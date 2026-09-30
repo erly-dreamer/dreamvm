@@ -68394,1815 +68394,223 @@ mod tests {
         assert!(kernel.resident_has_staged_ingress(&requester));
     }
 
-    /// Render one resident's BEAM-observable state with PIDs normalised to
-    /// fixture indexes, so two backends over different VM domains compare.
-    fn observable(
-        process: &dreamvm_process::Process,
-        pids: &[DreamPid],
-        refs: &[DreamRef],
-    ) -> String {
-        let index = |pid: &DreamPid| {
-            pids.iter()
-                .position(|candidate| candidate == pid)
-                .map_or_else(|| "?".to_owned(), |at| at.to_string())
-        };
-        let ref_index = |monitor_ref: &DreamRef| {
-            refs.iter()
-                .position(|candidate| candidate == monitor_ref)
-                .map_or_else(|| "?".to_owned(), |at| at.to_string())
-        };
-        let rare = process.rare_opt();
-        let mut links: Vec<String> = rare
-            .map(|rare| rare.links.iter().map(index).collect())
-            .unwrap_or_default();
-        links.sort();
-        let mut monitors_in: Vec<String> = rare
-            .map(|rare| {
-                rare.monitors_in
-                    .iter()
-                    .map(|(monitor_ref, pid)| format!("{}->{}", ref_index(monitor_ref), index(pid)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        monitors_in.sort();
-        let mut monitors_out: Vec<String> = rare
-            .map(|rare| {
-                rare.monitors_out
-                    .iter()
-                    .map(|(monitor_ref, target)| {
-                        format!(
-                            "{}->{}",
-                            ref_index(monitor_ref),
-                            target.process_pid().map_or_else(|| "-".to_owned(), &index)
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        monitors_out.sort();
-        let mut suspenders: Vec<String> = rare
-            .map(|rare| {
-                rare.suspenders
-                    .iter()
-                    .map(|(pid, count)| format!("{}:{count}", index(pid)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        suspenders.sort();
-        let mut suspending: Vec<String> = rare
-            .map(|rare| rare.suspending.keys().map(index).collect())
-            .unwrap_or_default();
-        suspending.sort();
-        format!(
-            "status={:?} trap_exit={} gl={} mailbox={:?} links=[{}] monitors_out=[{}] \
-             monitors_in=[{}] suspenders=[{}] suspending=[{}]",
-            process.status,
-            process.flags.trap_exit,
-            process
-                .group_leader
-                .as_ref()
-                .map_or_else(|| "-".to_owned(), index),
-            process
-                .inbox
-                .peek_all()
-                .iter()
-                .map(|term| {
-                    // Mailbox terms carry raw pids and refs, and the two VM
-                    // domains mint different ones for the same fixture slot.
-                    // Normalise both to their fixture index, exactly as the
-                    // relationship sets above already do.
-                    let mut rendered = format!("{term:?}");
-                    for (at, pid) in pids.iter().enumerate() {
-                        rendered = rendered.replace(&format!("{pid:?}"), &format!("pid{at}"));
-                    }
-                    for (at, monitor_ref) in refs.iter().enumerate() {
-                        rendered =
-                            rendered.replace(&format!("{monitor_ref:?}"), &format!("ref{at}"));
-                    }
-                    rendered
-                })
-                .collect::<Vec<_>>(),
-            links.join(","),
-            monitors_out.join(","),
-            monitors_in.join(","),
-            suspenders.join(","),
-            suspending.join(","),
-        )
-    }
-
-    /// Run one scripted `ResidentOps` sequence through the standalone
-    /// `ProcessTable` reference and through a production `ResidentStore` lease, and require
-    /// both the returned observations and the resulting resident state to
-    /// match.
-    ///
-    /// `ProcessTable` remains a process-layer reference implementation of the
-    /// same semantic contract. This comparison guards the Store-backed
-    /// derivation without granting the table production storage authority.
-    /// Which of the two callback bindings a comparison exercises.
-    ///
-    /// The scheduler binds `ResidentOps` with a current resident once per run
-    /// slice and without one at every slot-boundary site - drain, routing,
-    /// introspection, shutdown. Those are different code paths on both sides
-    /// of the comparison, so every script runs through both.
-    #[derive(Clone, Copy, Debug)]
-    enum ResidentBinding {
-        Current,
-        Unleased,
-    }
-
-    /// A complete removal walk applied to the fixture's resident 0 after the
-    /// script, through the owner seam rather than through `ResidentOps`.
-    ///
-    /// `exit_process` and `remove_process_halted` are the two bodies the
-    /// switch has to run under a different physical owner, and they are the
-    /// largest and most interleaved in the crate. Running them here is what
-    /// proves the store-side `ResidentOwner` implementation, and in particular
-    /// that its peer write derives the same run-lane membership the reference
-    /// expresses as a wake nomination.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum Removal {
-        /// The script is the whole comparison.
-        None,
-        /// `exit_process` with an abnormal reason.
-        Exit,
-        /// `remove_process_halted`.
-        Halted,
-    }
-
-    fn apply_removal(
-        owner: &mut impl dreamvm_process::ResidentOwner,
-        removal: Removal,
-        pid: &DreamPid,
-    ) -> Option<dreamvm_process::ResidentRetirement> {
-        match removal {
-            Removal::None => None,
-            Removal::Exit => dreamvm_process::exit_process(
-                owner,
-                pid,
-                ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
-            ),
-            Removal::Halted => dreamvm_process::remove_process_halted(owner, pid),
-        }
-    }
-
-    /// Apply the same common walk through the production table wrapper, which
-    /// consumes its returned retirement through the table's concrete cleanup.
-    fn apply_table_removal(table: &mut ProcessTable, removal: Removal, pid: &DreamPid) {
-        match removal {
-            Removal::None => {}
-            Removal::Exit => table.exit_process(
-                pid,
-                ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
-            ),
-            Removal::Halted => table.remove_process_halted(pid),
-        }
-    }
-
-    /// One scheduler-owned probe run against BOTH owners after the script.
-    ///
-    /// A `ResidentOps` script cannot reach a scheduler-owned operation:
-    /// publication of pending work, the delivery and distribution variants,
-    /// and the timers are `ResidentOwner` methods rather than semantic ones,
-    /// because each needs both halves at once and none is what a BIF sees.
-    /// Without this tier every one of them gets a store body at the storage
-    /// flip with no backend comparison at all.
-    ///
-    /// It is a trait rather than a closure because the two owners are
-    /// different concrete types and one closure cannot be generic over both.
-    trait OwnerProbe {
-        fn probe<O: ResidentOwner>(
-            &self,
-            owner: &mut O,
-            pids: &[DreamPid],
-            refs: &[DreamRef],
-        ) -> Vec<String>;
-    }
-
-    /// The probe for a fixture whose whole question `ResidentOps` answers.
-    struct NoProbe;
-
-    impl OwnerProbe for NoProbe {
-        fn probe<O: ResidentOwner>(
-            &self,
-            _owner: &mut O,
-            _pids: &[DreamPid],
-            _refs: &[DreamRef],
-        ) -> Vec<String> {
-            Vec::new()
-        }
-    }
-
-    /// Render a PID list as fixture indexes, so two VM domains compare.
-    fn pid_indexes(rendered: &[DreamPid], pids: &[DreamPid]) -> String {
-        rendered
-            .iter()
-            .map(|pid| {
-                pids.iter()
-                    .position(|candidate| candidate == pid)
-                    .map_or_else(|| "?".to_owned(), |at| at.to_string())
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-
-    /// Render one fixture resident, or say it is gone.
-    fn observable_or_gone(
-        process: Option<&dreamvm_process::Process>,
-        pids: &[DreamPid],
-        refs: &[DreamRef],
-    ) -> String {
-        process.map_or_else(
-            || "gone".to_owned(),
-            |process| observable(process, pids, refs),
-        )
-    }
-
-    /// Observe the standalone backend's wake count without consuming the
-    /// nomination the differential harness compares after the script.
-    fn observe_pending_wakeup_count(ops: &mut ResidentOps<'_>) -> usize {
-        let wakeups = ops.take_pending_wakeups();
-        let count = wakeups.len();
-        ops.queue_wakeups(wakeups);
-        count
-    }
-
-    fn assert_backends_agree(
-        residents: usize,
-        monitor_refs: usize,
-        prepare: impl Fn(usize, &mut dreamvm_process::Process),
-        script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
+    #[cfg(feature = "beam")]
+    fn install_selected_relationship_test_task(
+        lease: &mut crate::resident_store::RunLease<'_>,
+        state: &ProcessState,
     ) {
-        assert_backends_agree_with_tags(
-            residents,
-            monitor_refs,
-            prepare,
-            |_, _| Vec::new(),
-            script,
+        let pid = lease.process().pid.clone();
+        let module = crate::activate_test_module_for_state(
+            state, crate::portable_return_test_module("selected_relationship_scope"),
         );
+        let interp = lease.with_taskless_gc_scope(|_, heap, _| {
+            InterpreterProcess::new_in_term_scope(pid.clone(), heap)
+        }).expect("the relationship fixture initializes under its resident heap");
+        lease.replace_execution_for_test(crate::resident_store::ResidentExecution::Active(
+            crate::resident_store::ActiveExecution::Beam(Box::new(crate::Task::new(pid, interp, module))),
+        ));
     }
 
-    /// As [`assert_backends_agree`], with a custom DOWN tag retained by an
-    /// exact resident before the script runs.
-    ///
-    /// The two owners store tags in different places: `ProcessTable` keeps one
-    /// scheduler-global map keyed by ref, while a resident store keeps them in
-    /// the observing resident's own body. Seeding therefore has to name the
-    /// owner even though the reference implementation ignores it, which is the
-    /// whole reason the tag lookups carry one.
-    fn assert_backends_agree_with_tags(
-        residents: usize,
-        monitor_refs: usize,
-        prepare: impl Fn(usize, &mut dreamvm_process::Process),
-        tags: impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
-        script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
-    ) {
-        assert_backends_agree_through(
-            residents,
-            monitor_refs,
-            prepare,
-            tags,
-            |_, _, _, _| {},
-            script,
-            &NoProbe,
-            Removal::None,
-        );
-    }
-
-    /// As [`assert_backends_agree`], with a scheduler-owned probe run against
-    /// both owners after the script.
-    fn assert_backends_agree_probed(
-        residents: usize,
-        monitor_refs: usize,
-        prepare: impl Fn(usize, &mut dreamvm_process::Process),
-        script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
-        probe: &impl OwnerProbe,
-    ) {
-        assert_backends_agree_through(
-            residents,
-            monitor_refs,
-            prepare,
-            |_, _| Vec::new(),
-            |_, _, _, _| {},
-            script,
-            probe,
-            Removal::None,
-        );
-    }
-
-    /// As [`assert_backends_agree_with_tags`], with a post-ref body seeding
-    /// hook and a complete removal walk run through the owner seam after the
-    /// script.
-    ///
-    /// `seed` exists because the fixture mints its monitor refs after
-    /// `prepare` has run, so relationship state that is keyed by a ref -- an
-    /// EEP-76 priority monitor, a recorded name-monitor object -- cannot be
-    /// established until both exist. It writes through `Process` fields, which
-    /// live in the same place under both owners, so it seeds identically.
-    #[allow(clippy::too_many_arguments)]
-    fn assert_backends_agree_through(
-        residents: usize,
-        monitor_refs: usize,
-        prepare: impl Fn(usize, &mut dreamvm_process::Process),
-        tags: impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
-        seed: impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef], &[DreamPid]),
-        script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
-        probe: &impl OwnerProbe,
-        removal: Removal,
-    ) {
-        assert_binding_backends_agree(
-            ResidentBinding::Current,
-            residents,
-            monitor_refs,
-            &prepare,
-            &tags,
-            &seed,
-            &script,
-            probe,
-            removal,
-        );
-        assert_binding_backends_agree(
-            ResidentBinding::Unleased,
-            residents,
-            monitor_refs,
-            &prepare,
-            &tags,
-            &seed,
-            &script,
-            probe,
-            removal,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn assert_binding_backends_agree(
-        binding: ResidentBinding,
-        residents: usize,
-        monitor_refs: usize,
-        prepare: &impl Fn(usize, &mut dreamvm_process::Process),
-        tags: &impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
-        seed: &impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef], &[DreamPid]),
-        script: &impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
-        probe: &impl OwnerProbe,
-        removal: Removal,
-    ) {
-        // Reference: the standalone ProcessTable semantic backend.
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let table_pids: Vec<DreamPid> = (0..residents)
-            .map(|_| table.spawn(SpawnOpts::default()))
-            .collect();
-        for (at, pid) in table_pids.iter().enumerate() {
-            prepare(
-                at,
-                table.get_mut(pid).expect("the fixture resident is seated"),
-            );
-        }
-        let table_refs: Vec<DreamRef> = (0..monitor_refs).map(|_| table.mint_ref()).collect();
-        for at in 0..table_pids.len() {
-            for (monitor_ref, tag) in tags(at, &table_refs) {
-                table
-                    .monitor_tags
-                    .insert(monitor_ref, dreamvm_term::OffHeapTerm::detach(&tag));
-            }
-        }
-        for (at, pid) in table_pids.iter().enumerate() {
-            seed(
-                at,
-                table.get_mut(pid).expect("the fixture resident is seated"),
-                &table_refs,
-                &table_pids,
-            );
-        }
-        let current_key = table
-            .local_pid_key(&table_pids[0])
-            .expect("the fixture pid is local");
-        let table_current = match binding {
-            ResidentBinding::Current => Some(dreamvm_process::CurrentResident::new(
-                &table_pids[0],
-                &current_key,
-            )),
-            ResidentBinding::Unleased => None,
-        };
-        let mut residents_ops = ResidentOps::bind(&mut table, table_current);
-        let mut table_returns = script(&mut residents_ops, &table_pids, &table_refs);
-        table_returns.extend(probe.probe(&mut table, &table_pids, &table_refs));
-        apply_table_removal(&mut table, removal, &table_pids[0]);
-        let mut table_wakes: Vec<String> = table
-            .take_pending_wakeups()
-            .iter()
-            .map(|pid| {
-                table_pids
-                    .iter()
-                    .position(|candidate| candidate == pid)
-                    .map_or_else(|| "?".to_owned(), |at| at.to_string())
-            })
-            .collect();
-        table_wakes.sort();
-        table_wakes.dedup();
-        let table_state: Vec<String> = table_pids
-            .iter()
-            .map(|pid| observable_or_gone(table.get(pid), &table_pids, &table_refs))
-            .collect();
-
-        // Candidate: the lease-backed callback context.
-        let atoms = Arc::new(AtomTable::default());
-        let mut state = dreamvm_process::ProcessState::new_with_runtime_limits(
-            atoms,
-            Arc::new(SpawnDefaultsStore::new()),
-            Arc::new(PendingWorkDefaultsStore::new()),
-            ProcessLimit::new(64).expect("the fixture process limit is valid"),
-        );
-        let mut store = crate::resident_store::ResidentStore::new(
-            state.identity_domain().clone(),
-            state.pid_directory_handle(),
-            0,
-        );
-        store
-            .claim_current_thread()
-            .expect("the fixture starts on its final thread");
-        let store_pids: Vec<DreamPid> = (0..residents)
-            .map(|_| seat_beam_runtime_resident(&mut state, &mut store))
-            .collect();
-        for (at, pid) in store_pids.iter().enumerate() {
-            let mut lease = store
-                .lease_pid(pid)
-                .expect("the store observes its own resident")
-                .expect("the fixture resident is seated");
-            prepare(at, lease.process_mut());
-            lease.finish_parked();
-        }
-        let store_refs: Vec<DreamRef> = (0..monitor_refs).map(|_| state.mint_ref()).collect();
-        for (at, pid) in store_pids.iter().enumerate() {
-            let seeded = tags(at, &store_refs);
-            if seeded.is_empty() {
-                continue;
-            }
-            let mut lease = store
-                .lease_pid(pid)
-                .expect("the store observes its own resident")
-                .expect("the fixture resident is seated");
-            for (monitor_ref, tag) in seeded {
-                lease.insert_monitor_tag(monitor_ref, dreamvm_term::OffHeapTerm::detach(&tag));
-            }
-            lease.finish_parked();
-        }
-        for (at, pid) in store_pids.iter().enumerate() {
-            let mut lease = store
-                .lease_pid(pid)
-                .expect("the store observes its own resident")
-                .expect("the fixture resident is seated");
-            seed(at, lease.process_mut(), &store_refs, &store_pids);
-            lease.finish_parked();
-        }
-        let observed_exited_before_drop = Arc::new(AtomicBool::new(false));
-        if removal != Removal::None {
-            let mut lease = store
-                .lease_pid(&store_pids[0])
-                .expect("the store observes its own resident")
-                .expect("the fixture resident is seated");
-            lease
-                .body_mut()
-                .install_terminal_status_drop_probe(Arc::clone(&observed_exited_before_drop));
-            lease.finish_parked();
-        }
-        let current_key =
-            dreamvm_process::LocalPidKey::validated(state.identity_domain(), &store_pids[0])
-                .expect("the fixture pid is local");
-        // A resident the store leaves runnable while scheduling nothing for it
-        // sits on no run lane and nothing will ever pick it up. The comparison
-        // below cannot see one: its status row matches the reference exactly
-        // (both owners say `Runnable`), and a store that scheduled nothing
-        // trivially satisfies the containment check. So the set is measured
-        // before and after and required not to grow. The fixture seats every
-        // resident parked while its status is still the `Runnable` a fresh
-        // reservation carries, which is why this is a delta rather than an
-        // absolute.
-        let runnable_before: Vec<usize> = store_pids
-            .iter()
-            .enumerate()
-            .filter(|(_, pid)| {
-                store
-                    .with_resident(pid, |process| process.status == ProcessStatus::Runnable)
-                    .expect("the fixture store observes its own resident")
-                    .expect("the fixture resident is seated")
-            })
-            .map(|(at, _)| at)
-            .collect();
-        let store_returns = match binding {
-            ResidentBinding::Current => {
-                let mut lease = store
-                    .lease_pid(&store_pids[0])
-                    .expect("the store observes its own resident")
-                    .expect("the current resident is seated");
-                let (returns, disposition, retirement) = lease
-                    .with_active_beam(|scope| {
-                        let (_task, _roots, residents) = scope.into_parts();
-                        let mut context = ResidentCallbackContext {
-                            state: &mut state,
-                            residents: ResidentAccess::Current(residents),
-                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                        };
-                        let mut backend = dreamvm_process::ResidentCallbackBackend::new(
-                            &mut context,
-                            &ResidentCallbackContext::CALLBACKS,
-                        );
-                        let mut ops = ResidentOps::bind_callbacks(
-                            &mut backend,
-                            Some(dreamvm_process::CurrentResident::new(
-                                &store_pids[0],
-                                &current_key,
-                            )),
-                        );
-                        let mut returns = script(&mut ops, &store_pids, &store_refs);
-                        let _ = &ops;
-                        let _ = &backend;
-                        returns.extend(probe.probe(&mut context, &store_pids, &store_refs));
-                        let retirement = apply_removal(&mut context, removal, &store_pids[0]);
-                        (returns, context.current_disposition.get(), retirement)
-                    })
-                    .expect("the current differential installs active BEAM execution");
-                // The store expresses a wake as queue membership, not as a
-                // pending list, so the lease's own disposition is part of the
-                // answer. A terminal walk returns its close claim to this
-                // physical owner, which recovers and consumes the actual
-                // lease by value.
-                if let Some(retirement) = retirement {
-                    let (pid, closing) = retirement.into_parts();
-                    assert!(
-                        lease.is_current_pid(&pid),
-                        "a leased removal retires the resident whose slice is running"
-                    );
-                    lease.begin_close_with_claim(closing).finish();
-                } else {
-                    match disposition {
-                        CurrentLeaseDisposition::Restore => lease.finish_parked(),
-
-                        CurrentLeaseDisposition::Parked => lease.finish_parked(),
-                        CurrentLeaseDisposition::Queued => {
-                            let _queued = lease.finish_queued(false);
-                        }
-                    }
-                }
-                returns
-            }
-            ResidentBinding::Unleased => {
+    #[cfg(feature = "beam")]
+    #[test]
+    fn selected_self_demonitor_cleans_current_and_unleased_relationships() {
+        for current in [false, true] {
+            let mut kernel = claimed_kernel();
+            let pid = kernel.spawn_resident(SpawnOpts::default());
+            let reference = kernel.state.mint_ref();
+            let exercise = |context: &mut ResidentCallbackContext<'_, '_>| {
+                assert!(context.monitor(&pid, &pid, reference.clone(), None).is_some());
+                context.mark_monitor_priority(&pid, &reference);
+                context.state.insert_alias(reference.clone(), pid.clone());
+                context.write_process(&pid, |process| {
+                    let process = process.unwrap();
+                    process.try_reserve_selected_monitor_tag().unwrap();
+                    let rare = process.rare_mut();
+                    rare.alias_monitors_out.insert(reference.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
+                    rare.selected_monitor_tags.insert(reference.clone(), OwnedTerm::portable_atom(erly_symbols::Atom::known("mine")));
+                });
+                let route = context.state.prepare_resident_delivery_route(&pid).unwrap().unwrap();
+                let mut roots = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1).unwrap();
+                roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")));
+                let roots = dreamvm_term::OwnedTermCohort::from_preallocated(roots).unwrap();
+                let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
+                    reference.clone(), MonitorObject::Pid(pid.clone()), roots,
+                ).unwrap();
+                let delivery = route.prepare_signal_recipe_recover(recipe).unwrap_or_else(|_| panic!("the self DOWN is admitted"));
+                assert!(dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery).unwrap());
+                context.read_process(&pid, |process| {
+                    assert!(process.unwrap().has_staged_arrival(), "the exact DOWN is pending before demonitor");
+                });
+                assert!(context.commit_selected_process_demonitor(&pid, Some(&pid), &reference, true));
+                assert!(context.state.resolve_alias(&reference).is_none());
+                context.read_process(&pid, |process| {
+                    let process = process.unwrap();
+                    let rare = process.rare_opt().unwrap();
+                    assert!(!rare.monitors_out.contains_key(&reference));
+                    assert!(!rare.monitors_in.contains_key(&reference));
+                    assert!(!rare.priority_monitors_out.contains(&reference));
+                    assert!(!rare.alias_monitors_out.contains_key(&reference));
+                    assert!(!rare.selected_monitor_tags.contains_key(&reference));
+                    assert_eq!(process.inbox.signal_len(), 0);
+                    assert_eq!(process.inbox.message_len(), 0);
+                });
+            };
+            if current {
+                let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                install_selected_relationship_test_task(&mut lease, &kernel.state);
+                lease.with_active_beam(|scope| {
+                    let (_, _, _, resident) = scope.into_parts();
+                    let mut context = ResidentCallbackContext {
+                        state: &mut kernel.state,
+                        residents: ResidentAccess::Current(resident),
+                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    };
+                    exercise(&mut context);
+                }).unwrap();
+                lease.finish_parked();
+            } else {
                 let mut context = ResidentCallbackContext {
-                    state: &mut state,
-                    residents: ResidentAccess::Unleased(&mut store),
+                    state: &mut kernel.state,
+                    residents: ResidentAccess::Unleased(&mut kernel.residents),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                 };
-                let mut returns = ResidentOps::with_callbacks(
-                    &mut context,
-                    &ResidentCallbackContext::CALLBACKS,
-                    None,
-                    |ops| script(ops, &store_pids, &store_refs),
-                );
-                returns.extend(probe.probe(&mut context, &store_pids, &store_refs));
-                let retirement = apply_removal(&mut context, removal, &store_pids[0]);
-                let ResidentAccess::Unleased(store) = context.residents else {
-                    unreachable!("an unleased binding retains the store boundary")
-                };
-                if let Some(retirement) = retirement {
-                    let (pid, closing) = retirement.into_parts();
-                    let lease = store
-                        .lease_pid(&pid)
-                        .expect("a retiring resident observes a coherent store")
-                        .expect("a retiring resident remains seated until cleanup");
-                    lease.begin_close_with_claim(closing).finish();
-                }
-                returns
+                exercise(&mut context);
             }
-        };
-        if removal != Removal::None {
-            assert!(
-                observed_exited_before_drop.load(Ordering::Acquire),
-                "{removal:?} under {binding:?} must reach Exited before resident destruction"
-            );
+            kernel.drain_native_process_signals(&pid);
+            assert_eq!(kernel.with_resident(&pid, |process| process.inbox.message_len()), Some(0),
+                "the cancelled in-flight DOWN cannot reappear after owner draining");
         }
-        let _ = &current_key;
-        store
-            .drain_pending_wakeups()
-            .expect("the fixture store drains its own wakeups");
-        let mut store_wakes = Vec::new();
-        while let Some(lease) = store.dequeue().expect("the fixture queue stays valid") {
-            store_wakes.push(
-                store_pids
-                    .iter()
-                    .position(|candidate| candidate == &lease.process().pid)
-                    .map_or_else(|| "?".to_owned(), |at| at.to_string()),
-            );
-            lease.finish_parked();
-        }
-        store_wakes.sort();
-        store_wakes.dedup();
-        let store_state: Vec<String> = store_pids
-            .iter()
-            .map(|pid| {
-                let Some(lease) = store
-                    .lease_pid(pid)
-                    .expect("the store observes its own resident")
-                else {
-                    return "gone".to_owned();
-                };
-                let rendered = observable_or_gone(Some(lease.process()), &store_pids, &store_refs);
-                lease.finish_parked();
-                rendered
-            })
-            .collect();
+    }
 
-        assert_eq!(
-            store_returns, table_returns,
-            "the store backend answered differently from the table backend under {binding:?}"
-        );
-        // The two owners express a wake differently, and the difference is by
-        // design rather than an artefact. ProcessTable has no run-lane
-        // authority: it records wake candidates and lets its scheduler resolve
-        // eligibility at drain time. Some operations, including resume, may
-        // update process status before that drain. The Store decides physical
-        // membership eagerly because its run lanes are the membership. The raw
-        // lists therefore cannot be compared, nor can raw status while a wake
-        // is in flight.
-        //
-        // What IS asserted is that each owner's answer is complete on its own
-        // terms, in all four directions the switch can get wrong.
-
-        // 1. The store must never schedule a resident the reference would not
-        //    have considered at all.
-        for scheduled in &store_wakes {
-            assert!(
-                table_wakes.contains(scheduled),
-                "the store backend scheduled resident {scheduled} under {binding:?}, which \
-                 the table backend never nominated (store={store_wakes:?} \
-                 table={table_wakes:?})"
-            );
-        }
-
-        // 2. A `Waiting` resident under the store is one that nothing woke.
-        //    The reference nominating it means a delivery owed it a wake, and
-        //    an owed wake the store did not encode as membership is simply
-        //    lost: the resident holds a message it will never be scheduled to
-        //    read. This is invisible to the row comparison below, because a
-        //    lost wake leaves BOTH owners showing `Waiting`.
-        for (at, store_row) in store_state.iter().enumerate() {
-            let at = at.to_string();
-            assert!(
-                !(store_row.starts_with("status=Waiting ") && table_wakes.contains(&at)),
-                "resident {at} is still waiting under {binding:?} while the table nominated a \
-                 wake for it, so the store owes it a schedule it never took \
-                 (store={store_wakes:?} table={table_wakes:?})"
-            );
-        }
-
-        // 3. Rows compare exactly, except for the eager flip itself: where the
-        //    reference nominated a wake and the store took it, the store has
-        //    already made the transition the standalone table caller would make. Nothing
-        //    else about the row may differ, and the allowance is granted per
-        //    resident rather than globally.
-        for (at, (table_row, store_row)) in table_state.iter().zip(&store_state).enumerate() {
-            let key = at.to_string();
-            let table_row = if table_wakes.contains(&key)
-                && store_wakes.contains(&key)
-                && table_row.starts_with("status=Waiting ")
-            {
-                table_row.replacen("status=Waiting ", "status=Runnable ", 1)
-            } else {
-                table_row.clone()
+    #[cfg(feature = "beam")]
+    #[test]
+    fn selected_monitor_projects_two_noncurrent_peer_endpoints() {
+        let mut kernel = claimed_kernel();
+        let current = kernel.spawn_resident(SpawnOpts::default());
+        let observer = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let reference = kernel.state.mint_ref();
+        let mut lease = kernel.residents.lease_pid(&current).unwrap().unwrap();
+        install_selected_relationship_test_task(&mut lease, &kernel.state);
+        lease.with_active_beam(|scope| {
+            let (_, _, _, resident) = scope.into_parts();
+            let mut context = ResidentCallbackContext {
+                state: &mut kernel.state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
-            assert_eq!(
-                *store_row, table_row,
-                "resident {at} differs after the same operation sequence under {binding:?}"
-            );
-        }
-
-        // 4. The converse of (2): a resident the store left runnable without
-        //    scheduling sits on no run lane, and nothing will ever pick it up.
-        //    Three exclusions, each a fixture fact rather than a weakening:
-        //    the leased resident, whose disposition the run loop owns at the
-        //    end of its own slice; a resident that was already runnable and
-        //    parked before the sequence, which the fixture's own seating
-        //    produces; and a resident the reference never nominated either,
-        //    which is what a script that drains the wake buffer itself leaves
-        //    behind on both sides.
-        for (at, store_row) in store_state.iter().enumerate() {
-            if (matches!(binding, ResidentBinding::Current) && at == 0)
-                || runnable_before.contains(&at)
-                || !store_row.starts_with("status=Runnable ")
-                || store_wakes.contains(&at.to_string())
-                || !table_wakes.contains(&at.to_string())
-            {
-                continue;
-            }
-            panic!(
-                "resident {at} became runnable under {binding:?} without the store scheduling \
-                 it, so it holds no run-lane membership and no nomination and nothing will \
-                 ever pick it up (store={store_wakes:?} table={table_wakes:?})"
-            );
-        }
+            assert!(context.monitor(&observer, &target, reference.clone(), None).is_some());
+            context.read_process(&observer, |process| {
+                assert_eq!(process.unwrap().rare_opt().unwrap().monitors_out.get(&reference),
+                    Some(&dreamvm_process::OutgoingMonitorTarget::Pid(target.clone())));
+            });
+            context.read_process(&target, |process| {
+                assert_eq!(process.unwrap().rare_opt().unwrap().monitors_in.get(&reference), Some(&observer));
+            });
+            assert!(context.commit_selected_process_demonitor(&observer, Some(&target), &reference, true));
+            context.read_process(&observer, |process| {
+                assert!(!process.unwrap().rare_opt().unwrap().monitors_out.contains_key(&reference));
+            });
+            context.read_process(&target, |process| {
+                assert!(!process.unwrap().rare_opt().unwrap().monitors_in.contains_key(&reference));
+            });
+        }).unwrap();
+        lease.finish_parked();
+        assert!(kernel.contains_resident(&current));
+        assert!(kernel.contains_resident(&observer));
+        assert!(kernel.contains_resident(&target));
     }
 
-    /// The interpreter consumes Store wake nominations into its slot-local
-    /// signal buffer before the current lease settles. The membership write
-    /// therefore has to queue an active BEAM peer at the resume transition;
-    /// leaving it parked and relying only on the nomination strands a
-    /// `Runnable` process when the slot-local drain observes no status change.
-
+    #[cfg(feature = "beam")]
     #[test]
-    fn backends_agree_on_links_monitors_and_flags() {
-        assert_backends_agree(
-            3,
-            0,
-            |_, _| {},
-            |ops, pids, _refs| {
-                let mut out = Vec::new();
-                out.push(format!(
-                    "gl={}",
-                    ops.set_group_leader(&pids[0], pids[1].clone())
-                ));
-                out.push(format!("trap={:?}", ops.set_trap_exit(&pids[1], true)));
-                out.push(format!("link={}", ops.link(&pids[0], &pids[1])));
-                out.push(format!("link2={}", ops.link(&pids[1], &pids[2])));
-                out.push(format!("unlink={}", ops.unlink(&pids[1], &pids[2])));
-                out.push(format!("alive0={}", ops.is_alive(&pids[0])));
-                out.push(format!("alive2={}", ops.is_alive(&pids[2])));
-                out.push(format!("count={}", ops.resident_count()));
-                out
-            },
-        );
-    }
-
-    /// `TrapWaiting` is the one status the publication surface exists for,
-    /// and nothing else in this region produces it.
-    ///
-    /// A trap republication that goes missing is the invisible failure: no
-    /// panic, no wrong answer, just a resident that is never polled again. The
-    /// two owners publish through genuinely different mechanisms -- the table
-    /// keys its index by the exact pid, the store by a generation-checked
-    /// resident address -- so there is nothing vacuous about comparing them.
-    #[test]
-    fn backends_agree_on_republishing_a_trap_parked_resident() {
-        struct DrainPublishedTraps;
-
-        impl OwnerProbe for DrainPublishedTraps {
-            fn probe<O: ResidentOwner>(
-                &self,
-                owner: &mut O,
-                pids: &[DreamPid],
-                _refs: &[DreamRef],
-            ) -> Vec<String> {
-                let drained = owner.pids_with_pending_traps();
-                let again = owner.pids_with_pending_traps();
-                vec![
-                    format!("traps={}", pid_indexes(&drained, pids)),
-                    format!("drained={}", pid_indexes(&again, pids)),
-                ]
-            }
-        }
-
-        assert_backends_agree_probed(
-            3,
-            0,
-            |_at, process| {
-                // Every fixture resident is parked on an async trap. Only this
-                // status reaches the republication path at all: a `Waiting`
-                // resident is woken by a delivery, a `TrapWaiting` one only by
-                // its own trap being polled again.
-                process.status = ProcessStatus::TrapWaiting;
-            },
-            |ops, pids, _refs| {
-                vec![
-                    // Resident 0 is the LEASED one under the current binding,
-                    // and that is the production shape: a trap future polled
-                    // inside a slice republishes the resident running it.
-                    format!("p0={}", ops.publish_pending_trap(&pids[0])),
-                    format!("p1={}", ops.publish_pending_trap(&pids[1])),
-                    // A second publication of the same resident must not
-                    // produce a second candidate on either owner.
-                    format!("again1={}", ops.publish_pending_trap(&pids[1])),
-                    format!("p2={}", ops.publish_pending_trap(&pids[2])),
-                ]
-            },
-            &DrainPublishedTraps,
-        );
-    }
-
-    /// The scheduler's own delivery and distribution variants.
-    ///
-    /// None of these is what a BIF sees, so a semantic script cannot name one
-    /// and every one of them was invisible to this region until the owner
-    /// probe existed. Each needs the state half's directory, alias table or
-    /// name registry AND the target resident's mailbox in one operation, which
-    /// is why they are owner methods rather than a state call plus a visit.
-    ///
-    /// The wake behaviour is the part worth comparing: an off-VM send and an
-    /// inbound-distribution user message wake a parked receiver, a staged
-    /// token send deliberately does not, and the immediate DOWN nominates the
-    /// wake its semantic namesake correctly omits.
-    #[test]
-    fn backends_agree_on_the_owner_delivery_and_distribution_variants() {
-        struct DeliveryVariants;
-
-        impl OwnerProbe for DeliveryVariants {
-            fn probe<O: ResidentOwner>(
-                &self,
-                owner: &mut O,
-                pids: &[DreamPid],
-                refs: &[DreamRef],
-            ) -> Vec<String> {
-                let named =
-                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("named_server"), 0, 0);
-                let absent =
-                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("nobody"), 0, 0);
-                let mut out = Vec::new();
-                out.push(format!(
-                    "offvm={}",
-                    owner.deliver_off_vm_send(&pids[1], &Term::from(11_i64))
-                ));
-                out.push(format!(
-                    "offvm_gone={}",
-                    owner.deliver_off_vm_send(&pids[0], &Term::from(12_i64))
-                ));
-                out.push(format!(
-                    "staged={}",
-                    owner.send_msg_token_prio(
-                        &pids[2],
-                        &Term::from(13_i64),
-                        MsgToken::Undefined,
-                        false,
-                    )
-                ));
-                out.push(format!(
-                    "staged_prio={}",
-                    owner.send_msg_token_prio(&pids[2], &Term::from(14_i64), MsgToken::Nil, true,)
-                ));
-                out.push(format!(
-                    "extuser={}",
-                    owner.deliver_external_user(&pids[1], Term::from(15_i64), None)
-                ));
-                out.push(format!(
-                    "extalias={}",
-                    owner.deliver_external_alias(&refs[0], Term::from(16_i64), None, false)
-                ));
-                out.push(format!(
-                    "extalias_absent={}",
-                    owner.deliver_external_alias(&refs[1], Term::from(17_i64), None, false)
-                ));
-                // Resident 3 is untouched by everything above, so it is
-                // still parked when its DOWN arrives. That matters: every
-                // other peer here has already been woken by one of the
-                // deliveries, and a wake arm cannot be compared on a resident
-                // that is already runnable.
-                owner.deliver_immediate_pid_down_reason(&pids[3], &refs[1], &pids[1], "noproc");
-                out.push(format!(
-                    "byname={}",
-                    owner.monitor_by_name(&pids[2], &named, refs[2].clone())
-                ));
-                out.push(format!(
-                    "byname_absent={}",
-                    owner.monitor_by_name(&pids[2], &absent, refs[3].clone())
-                ));
-                out
-            }
-        }
-
-        assert_backends_agree_probed(
-            4,
-            4,
-            |at, process| {
-                // Both peers are parked at a receive, so every wake decision
-                // the probe makes is observable: the ones that wake flip the
-                // status, the staged send must leave it alone.
-                if at > 0 {
-                    process.status = ProcessStatus::Waiting;
-                }
-            },
-            |ops, pids, refs| {
-                let named =
-                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("named_server"), 0, 0);
-                vec![
-                    format!("reg={:?}", ops.register_name(named, pids[1].clone())),
-                    format!(
-                        "alias={}",
-                        ops.insert_alias(refs[0].clone(), pids[2].clone())
-                    ),
-                ]
-            },
-            &DeliveryVariants,
-        );
-    }
-
-    /// Distribution back-pressure parks and resumes senders by PORT.
-    ///
-    /// The wake law here is the sharp one: a sender that still holds another
-    /// suspend must NOT be resumed, and one whose last hold this releases must
-    /// be. Under the store both directions are run-lane membership, so a wrong
-    /// answer either strands a sender off every lane or schedules one BEAM
-    /// says is suspended.
-    #[test]
-    fn backends_agree_on_busy_dist_port_parks_and_resumes() {
-        struct BusyPortCycle;
-
-        impl OwnerProbe for BusyPortCycle {
-            fn probe<O: ResidentOwner>(
-                &self,
-                owner: &mut O,
-                pids: &[DreamPid],
-                _refs: &[DreamRef],
-            ) -> Vec<String> {
-                let first = owner
-                    .state()
-                    .identity_domain()
-                    .mint_port(101)
-                    .expect("the fixture port is local");
-                let second = owner
-                    .state()
-                    .identity_domain()
-                    .mint_port(102)
-                    .expect("the fixture port is local");
-                let status = |owner: &O, at: usize| {
-                    owner
-                        .with_resident(&pids[at], |process| format!("{:?}", process.status))
-                        .unwrap_or_else(|| "gone".to_owned())
-                };
-                let mut out = Vec::new();
-                // 1 parks on one port, 2 parks on both, 3 opted out of
-                // back-pressure entirely.
-                owner.suspend_on_dist_port(&pids[1], &first);
-                owner.suspend_on_dist_port(&pids[2], &first);
-                owner.suspend_on_dist_port(&pids[2], &second);
-                // Re-parking the same pair adds no second hold.
-                owner.suspend_on_dist_port(&pids[1], &first);
-                owner.suspend_on_dist_port(&pids[3], &first);
-                for at in 1..4 {
-                    out.push(format!("parked{at}={}", status(owner, at)));
-                }
-                owner.resume_dist_port(&first);
-                for at in 1..4 {
-                    out.push(format!("resumed{at}={}", status(owner, at)));
-                }
-                // The second port still holds 2, and draining it releases the
-                // last hold.
-                owner.resume_dist_port(&second);
-                out.push(format!("drained2={}", status(owner, 2)));
-                // An already-drained port is a no-op.
-                owner.resume_dist_port(&second);
-                out
-            }
-        }
-
-        assert_backends_agree_probed(
-            4,
-            0,
-            |at, process| {
-                // 3 carries `async_dist`, which OTP never suspends on a busy
-                // port because it never adds one to the suspended set.
-                if at == 3 {
-                    process.flags.async_dist = true;
-                }
-            },
-            |_ops, _pids, _refs| Vec::new(),
-            &BusyPortCycle,
-        );
-    }
-
-    /// The scheduler's own timer wheel, armed and expired through the owner.
-    ///
-    /// Three of the four kinds deliver no message at all: they act on the
-    /// resident directly, which is precisely why they are owner work rather
-    /// than a state call. Each carries a stale-ref guard, because the wheel
-    /// keeps lazy tombstones and firing a resolved deadline would resume a
-    /// resident parked on something else. The fourth resolves a registered
-    /// name at FIRE time and delivers.
-    #[test]
-    fn backends_agree_on_arming_and_expiring_scheduler_deadlines() {
-        struct DeadlineCycle;
-
-        impl OwnerProbe for DeadlineCycle {
-            fn probe<O: ResidentOwner>(
-                &self,
-                owner: &mut O,
-                pids: &[DreamPid],
-                _refs: &[DreamRef],
-            ) -> Vec<String> {
-                let named =
-                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("timer_target"), 0, 0);
-                let mut out = Vec::new();
-                // Everything is armed in the past so one expiry pass fires it.
-                owner.arm_receive_timer(&pids[1], 0, 4242);
-                // The await ref is retained by the CALLER on the await state,
-                // not by the arming call, and the expiry guard compares
-                // against exactly that field. Retaining it here is the
-                // production shape and the only way the await arm fires at
-                // all.
-                let await_ref = owner.arm_await_timeout(&pids[2], 0);
-                out.push(format!("await={}", await_ref.is_some()));
-                owner.with_resident_mut(&pids[2], |process| {
-                    if let Some(state) = process.mailbox_await.as_mut() {
-                        state.timeout_ref = await_ref;
-                    }
-                });
-                out.push(format!(
-                    "fiber={}",
-                    owner.arm_fiber_wake(&pids[3], 0).is_some()
-                ));
-                // A deadline for a pid this owner does not hold arms nothing.
-                out.push(format!(
-                    "await_gone={}",
-                    owner
-                        .arm_await_timeout(&unseated_pid(owner, 9_999), 0)
-                        .is_some()
-                ));
-                // A registered-name timer resolves its destination at fire
-                // time, so it reaches 1 even though the name was bound after
-                // the wheel entry existed.
-                //
-                // Deliberately the BARE form. The wrapped form embeds the
-                // timer's own ref in the delivered message, and the two
-                // fixtures mint refs from independent counters that have
-                // advanced by different amounts, so the rendered mailboxes
-                // would differ by an artefact rather than by behaviour. The
-                // wrapping itself is one shared state function and cannot
-                // diverge; the fire-time destination resolution is what is
-                // worth comparing here, and both forms take the same path to
-                // it.
-                owner
-                    .state_mut()
-                    .arm_native_timer_abs(
-                        &Term::atom_indexed(named.clone()),
-                        0,
-                        Term::from(99_i64),
-                        false,
-                    )
-                    .expect("the fixture timer destination is valid");
-                out.push(format!("fired={}", owner.expire_timers(1)));
-                out.push(format!("fired_again={}", owner.expire_timers(1)));
-                for (at, pid) in pids.iter().enumerate().take(4).skip(1) {
-                    let rendered = owner
-                        .with_resident(pid, |process| {
-                            format!(
-                                "status={:?} timed_out={:?} armed={} awaiting={:?} fiber_wake={}",
-                                process.status,
-                                process.receive_timed_out,
-                                process.receive_timer.is_some(),
-                                process.mailbox_await.as_ref().map(|state| state.timed_out),
-                                process.fiber_wake_timer().is_some(),
-                            )
-                        })
-                        .unwrap_or_else(|| "gone".to_owned());
-                    out.push(format!("r{at}={rendered}"));
-                }
-                out
-            }
-        }
-
-        /// One PID from this VM that no resident of either owner holds.
-        fn unseated_pid<O: ResidentOwner>(owner: &O, id: u32) -> DreamPid {
-            owner
-                .state()
-                .identity_domain()
-                .mint_pid(id, 0)
-                .expect("the fixture pid belongs to this VM")
-        }
-
-        assert_backends_agree_probed(
-            4,
-            0,
-            |at, process| {
-                // 1 is parked at a receive with a resume IP already stashed,
-                // 2 is a native mailbox await, 3 is a fiber parked on a trap.
-                match at {
-                    1 => process.status = ProcessStatus::Waiting,
-                    2 => {
-                        process.status = ProcessStatus::Waiting;
-                        process.mailbox_await =
-                            Some(Box::new(dreamvm_process::MailboxAwaitState {
-                                spec: dreamvm_error::MailboxAwait::new(Vec::new(), Some(0)),
-                                watermark: 0,
-                                removals_snapshot: 0,
-                                timeout_ref: None,
-                                timed_out: false,
-                            }));
-                    }
-                    3 => {
-                        process.status = ProcessStatus::TrapWaiting;
-                        process.flags.is_fiber = true;
-                        process.pending_trap = Some(Box::pin(std::future::pending()));
-                    }
-                    _ => {}
-                }
-            },
-            |ops, pids, _refs| {
-                let named =
-                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("timer_target"), 0, 0);
-                vec![format!(
-                    "reg={:?}",
-                    ops.register_name(named, pids[1].clone())
-                )]
-            },
-            &DeadlineCycle,
-        );
-    }
-
-    /// Inbound distributed spawn, both directions.
-    ///
-    /// The request arm is the one that needed a store primitive that did not
-    /// exist: the requester is on a PEER node, so the child has no local
-    /// parent and no slice to be admitted in. The reply arm's late branch is
-    /// the silent one -- with the requester's reply state already consumed,
-    /// a dropped teardown action leaks a remote monitor or link until the
-    /// connection goes down, and nothing local ever notices.
-    #[test]
-    fn backends_agree_on_inbound_dist_spawn_requests_and_replies() {
-        struct DistSpawnCycle;
-
-        fn atom(name: &str) -> Term {
-            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static atom"))
-        }
-
-        fn list(elems: Vec<Term>) -> Term {
-            elems
-                .into_iter()
-                .rev()
-                .fold(Term::nil(), |acc, e| Term::cons(e, acc))
-        }
-
-        impl OwnerProbe for DistSpawnCycle {
-            fn probe<O: ResidentOwner>(
-                &self,
-                owner: &mut O,
-                pids: &[DreamPid],
-                refs: &[DreamRef],
-            ) -> Vec<String> {
-                let module = owner
-                    .state()
-                    .atom_table()
-                    .intern("mod")
-                    .expect("the fixture atom table has room");
-                let function = owner
-                    .state()
-                    .atom_table()
-                    .intern("fun")
-                    .expect("the fixture atom table has room");
-                let mut out = Vec::new();
-
-                // Options the receiver rejects create NO child at all: OTP
-                // parses before `erl_create_process`.
-                out.push(format!(
-                    "badopt={:?}",
-                    owner.apply_dist_spawn_request(
-                        &pids[1],
-                        &refs[0],
-                        pids[2].clone(),
-                        module.clone(),
-                        function.clone(),
-                        Vec::new(),
-                        &list(vec![Term::tuple(vec![atom("reply"), atom("yes")])]),
-                    )
-                ));
-
-                let spawned = owner.apply_dist_spawn_request(
-                    &pids[1],
-                    &refs[0],
-                    pids[2].clone(),
-                    module,
-                    function,
-                    Vec::new(),
-                    &list(vec![atom("link"), atom("monitor")]),
-                );
-                let dreamvm_process::DistSpawnOutcome::Spawned {
-                    child,
-                    link_setup,
-                    monitor_setup,
-                } = spawned
-                else {
-                    out.push(format!("spawned={spawned:?}"));
-                    return out;
-                };
-                out.push(format!(
-                    "link_setup={link_setup} monitor_setup={monitor_setup}"
-                ));
-                // The child is not a fixture resident, so the row comparison
-                // never sees it. Render it here or nothing checks it at all.
-                out.push(
-                    owner
-                        .with_resident(&child, |process| {
-                            format!(
-                                "child status={:?} gl={:?} links={} monitors_in={}",
-                                process.status,
-                                process.group_leader.as_ref().and_then(|gl| pids
-                                    .iter()
-                                    .position(|candidate| candidate == gl)),
-                                process.rare_opt().map_or(0, |rare| rare.links.len()),
-                                process.rare_opt().map_or(0, |rare| rare.monitors_in.len()),
-                            )
-                        })
-                        .unwrap_or_else(|| "child gone".to_owned()),
-                );
-
-                // The reply's ORDINARY arm: the requester still owns its reply
-                // state, so the local link and monitor halves are installed
-                // and the reply message is delivered.
-                let outcome = owner.apply_dist_spawn_reply(dreamvm_process::DistSpawnReplyInput {
-                    requester: pids[1].clone(),
-                    request_ref: refs[1].clone(),
-                    result: dreamvm_process::DistSpawnReplyResult::Accepted(child.clone()),
-                    link_confirmed: true,
-                    monitor_confirmed: true,
-                });
-                out.push(format!(
-                    "reply delivered={:?} actions={}",
-                    outcome
-                        .delivered_to
-                        .as_ref()
-                        .and_then(|pid| pids.iter().position(|candidate| candidate == pid)),
-                    outcome.actions.len()
-                ));
-
-                // The LATE arm: the same ref again, with the reply state now
-                // consumed and no retained cleanup either, is a silent no-op.
-                let late = owner.apply_dist_spawn_reply(dreamvm_process::DistSpawnReplyInput {
-                    requester: pids[1].clone(),
-                    request_ref: refs[1].clone(),
-                    result: dreamvm_process::DistSpawnReplyResult::Accepted(child),
-                    link_confirmed: true,
-                    monitor_confirmed: true,
-                });
-                out.push(format!(
-                    "late delivered={:?} actions={}",
-                    late.delivered_to.is_some(),
-                    late.actions.len()
-                ));
-
-                // A refused reply for a requester with no state at all.
-                let refused = owner.apply_dist_spawn_reply(dreamvm_process::DistSpawnReplyInput {
-                    requester: pids[2].clone(),
-                    request_ref: refs[0].clone(),
-                    result: dreamvm_process::DistSpawnReplyResult::Refused(
-                        "system_limit".to_owned(),
-                    ),
-                    link_confirmed: false,
-                    monitor_confirmed: false,
-                });
-                out.push(format!(
-                    "refused delivered={:?} actions={}",
-                    refused.delivered_to.is_some(),
-                    refused.actions.len()
-                ));
-                out
-            }
-        }
-
-        assert_backends_agree_probed(
-            3,
-            2,
-            |at, process| {
-                if at == 1 {
-                    process.status = ProcessStatus::Waiting;
-                }
-            },
-            |ops, pids, refs| {
-                let peer =
-                    erly_symbols::NodeName::parse("peer@host").expect("valid fixture node name");
-                vec![format!(
-                    "state={}",
-                    ops.record_dist_spawn_reply_state(
-                        &pids[1],
-                        refs[1].clone(),
-                        dreamvm_process::DistSpawnReplyState {
-                            peer_node: peer,
-                            reply_tag: dreamvm_term::OffHeapTerm::detach(&Term::atom(
-                                erly_symbols::Atom::known("spawn_reply")
-                            )),
-                            no_smsg: false,
-                            no_emsg: false,
-                            link: true,
-                            monitor: true,
-                            monitor_tag: None,
-                        },
-                    )
-                )]
-            },
-            &DistSpawnCycle,
-        );
-    }
-
-    /// Render a fast-send outcome without its backend-specific PID.
-    fn fast_send_shape(outcome: &dreamvm_process::FastSend) -> String {
-        match outcome {
-            dreamvm_process::FastSend::Fallback => "fallback".to_owned(),
-            dreamvm_process::FastSend::DeadDrop => "dead".to_owned(),
-            dreamvm_process::FastSend::DeliveredPlain(_) => "plain".to_owned(),
-            dreamvm_process::FastSend::DeliveredPreflipped(_, priority) => {
-                format!("preflipped:{priority:?}")
-            }
+    fn selected_peer_down_consumes_custom_tag_once() {
+        let mut kernel = claimed_kernel();
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let observer = kernel.spawn_resident(SpawnOpts::default());
+        let reference = kernel.state.mint_ref();
+        kernel.with_resident_mut(&observer, |process| {
+            process.try_reserve_selected_monitor_tag().unwrap();
+            process.rare_mut().selected_monitor_tags.insert(reference.clone(),
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("mine")));
+        }).unwrap();
+        for tag in ["mine", "DOWN"] {
+            assert!(matches!(kernel.publish_selected_immediate_monitor_down(
+                &observer, &reference,
+                dreamvm_process::signal_queue::MonitorObject::Pid(target.clone()),
+                erly_symbols::Atom::known("noproc")),
+                SelectedInboundMonitorExitPublication::Settled { incident: None, .. }));
+            kernel.drain_native_process_signals(&observer);
+            let message = kernel.test_take_mailbox_message(&observer).unwrap().expect("the observer receives its DOWN");
+            let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(message).unwrap() else {
+                panic!("DOWN is a tuple");
+            };
+            assert_eq!(fields.len(), 5);
+            assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known(tag)));
+            assert_eq!(fields[4], erly_etf::Term::Atom(erly_symbols::Atom::known("noproc")));
+            kernel.with_resident(&observer, |process| {
+                let rare = process.rare_opt().unwrap();
+                assert!(!rare.selected_monitor_tags.contains_key(&reference));
+                assert!(!rare.monitors_out.contains_key(&reference));
+            }).unwrap();
+            assert!(kernel.test_take_mailbox_message(&observer).unwrap().is_none());
         }
     }
 
-    /// The delivery family is the largest hand-derived region of the lease
-    /// context and the one whose divergence would be worst: a lost or
-    /// misordered message is BEAM-visible and silent.
+    #[cfg(feature = "beam")]
     #[test]
-    fn backends_agree_on_one_wake_to_a_waiting_peer() {
-        // The narrowest wake there is: one delivery to a peer parked in
-        // `receive`, with nothing else in the sequence to schedule it. Under
-        // the table the wake is a nomination its caller resolves later; under
-        // the store the delivery itself has to name queued membership. If it
-        // names `Restore` instead, this resident ends runnable on no lane and
-        // only the stranded-resident check notices.
-        assert_backends_agree(
-            2,
-            0,
-            |at, process| {
-                if at == 1 {
-                    process.status = ProcessStatus::Waiting;
-                }
-            },
-            |ops, pids, _refs| {
-                vec![format!(
-                    "send={:?}",
-                    ops.deliver_send(
-                        &pids[0],
-                        &Term::pid(pids[1].clone()),
-                        &Term::from(1_i64),
-                        true,
-                    )
-                    .map(|delivered| delivered.is_some())
-                )]
-            },
-        );
-    }
-
-    /// The leased resident uses a disposition rather than peer lane mutation.
-    #[test]
-    fn backends_agree_on_one_wake_to_the_waiting_current_resident() {
-        assert_backends_agree(
-            2,
-            0,
-            |at, process| {
-                if at == 0 {
-                    process.status = ProcessStatus::Waiting;
-                }
-            },
-            |ops, pids, _refs| {
-                vec![format!(
-                    "send={:?}",
-                    ops.deliver_send(
-                        &pids[1],
-                        &Term::pid(pids[0].clone()),
-                        &Term::from(1_i64),
-                        true,
-                    )
-                    .map(|delivered| delivered.is_some())
-                )]
-            },
-        );
-    }
-
-    #[test]
-    fn backends_agree_on_the_delivery_family() {
-        assert_backends_agree(
-            3,
-            0,
-            |at, process| {
-                // One target parked in `receive`, so the preflip arm runs.
-                if at == 2 {
-                    process.status = ProcessStatus::Waiting;
-                }
-            },
-            |ops, pids, _refs| {
-                let mut out = Vec::new();
-                out.push(format!(
-                    "send_pid={:?}",
-                    ops.deliver_send(
-                        &pids[0],
-                        &Term::pid(pids[1].clone()),
-                        &Term::from(1_i64),
-                        true,
-                    )
-                    .map(|delivered| delivered.is_some())
-                ));
-                out.push(format!(
-                    "send_prio={:?}",
-                    ops.deliver_send_prio(
-                        &pids[0],
-                        &Term::pid(pids[2].clone()),
-                        &Term::from(2_i64),
-                        true,
-                        true,
-                    )
-                    .map(|delivered| delivered.is_some())
-                ));
-                out.push(format!(
-                    "send_self={:?}",
-                    ops.deliver_send(
-                        &pids[0],
-                        &Term::pid(pids[0].clone()),
-                        &Term::from(3_i64),
-                        true,
-                    )
-                    .map(|delivered| delivered.is_some())
-                ));
-                out.push(format!(
-                    "routed={}",
-                    ops.deliver_routed(&pids[1], Term::from(4_i64))
-                ));
-                out.push(format!(
-                    "external={}",
-                    ops.deliver_external(&pids[2], Term::from(5_i64))
-                ));
-                out.push(format!(
-                    "fast_peer={}",
-                    fast_send_shape(&ops.try_deliver_local_pid_user_fast(
-                        &pids[0],
-                        &pids[1],
-                        &Term::from(6_i64)
-                    ))
-                ));
-                out.push(format!(
-                    "fast_self={}",
-                    fast_send_shape(&ops.try_deliver_local_pid_user_fast(
-                        &pids[0],
-                        &pids[0],
-                        &Term::from(7_i64)
-                    ))
-                ));
-                out.push(format!(
-                    "exit_reset={}",
-                    ops.deliver_exit_reset(&pids[1], Term::from(8_i64))
-                        .is_some()
-                ));
-                out
-            },
-        );
-    }
-
-    #[test]
-    fn backends_agree_on_a_custom_down_tag_retained_by_a_peer_observer() {
-        // `ProcessTable` keeps one scheduler-global tag map, so a lookup by
-        // ref alone always finds the tag no matter which resident established
-        // it. The store keeps tags in the observing resident's body, so an
-        // immediate DOWN for an observer that is not the leased resident has
-        // to reach that observer's own map. Resident 1 is never current under
-        // either binding, which is what makes this the peer arm.
-        assert_backends_agree_with_tags(
-            2,
-            1,
-            |_, _| {},
-            |at, refs| {
-                if at == 1 {
-                    vec![(
-                        refs[0].clone(),
-                        Term::atom(erly_symbols::Atom::known("mine")),
-                    )]
-                } else {
-                    Vec::new()
-                }
-            },
-            |ops, pids, refs| {
-                let noproc = AtomIndex::pack(erly_symbols::Atom::known("noproc"), 0, 0);
-                ops.deliver_immediate_process_down(
-                    &pids[1],
-                    &refs[0],
-                    Term::pid(pids[0].clone()),
-                    noproc.clone(),
-                    Term::atom(erly_symbols::Atom::known("DOWN")),
-                );
-                // A one-shot tag: the second DOWN for the same ref must fall
-                // back to the default under both owners.
-                ops.deliver_immediate_process_down(
-                    &pids[1],
-                    &refs[0],
-                    Term::pid(pids[0].clone()),
-                    noproc,
-                    Term::atom(erly_symbols::Atom::known("DOWN")),
-                );
-                Vec::new()
-            },
-        );
-    }
-
-    #[test]
-    fn backends_agree_on_monitors_between_two_noncurrent_peers() {
-        assert_backends_agree(
-            3,
-            2,
-            |_, _| {},
-            |ops, pids, refs| {
-                let mut out = Vec::new();
-                // Neither endpoint is the leased resident: the operation has to
-                // reach two peers at once.
-                out.push(format!(
-                    "m12={}",
-                    ops.monitor(&pids[1], &pids[2], refs[0].clone()).is_some()
-                ));
-                out.push(format!(
-                    "m10={}",
-                    ops.monitor(&pids[1], &pids[0], refs[1].clone()).is_some()
-                ));
-                out.push(format!(
-                    "d12={}",
-                    ops.demonitor(
-                        &pids[1],
-                        &pids[2],
-                        &dreamvm_process::MonitorRef(refs[0].clone()),
-                        true
-                    )
-                ));
-                out
-            },
-        );
-    }
-
-    /// A self-monitor is one resident relationship, even when no resident is
-    /// leased at the callback boundary.
-    ///
-    /// The Store's distinct-peer projection deliberately rejects two equal
-    /// pids. Self-demonitor therefore has to select its one-body path before
-    /// considering whether either endpoint is current. This comparison also
-    /// pins the complete one-shot cleanup: both monitor maps, the EEP-76 and
-    /// alias marks, the custom DOWN tag, and an already-queued DOWN all leave
-    /// together.
-    #[test]
-    fn backends_agree_on_current_and_unleased_self_demonitor() {
-        struct SelfDemonitorProbe;
-
-        impl OwnerProbe for SelfDemonitorProbe {
-            fn probe<O: ResidentOwner>(
-                &self,
-                owner: &mut O,
-                pids: &[DreamPid],
-                refs: &[DreamRef],
-            ) -> Vec<String> {
-                owner
-                    .with_resident(&pids[0], |process| {
-                        let rare = process
-                            .rare_opt()
-                            .expect("the self-monitor allocated relationship state");
-                        assert!(!rare.monitors_out.contains_key(&refs[0]));
-                        assert!(!rare.monitors_in.contains_key(&refs[0]));
-                        assert!(!rare.priority_monitors_out.contains(&refs[0]));
-                        assert!(!rare.alias_monitors_out.contains_key(&refs[0]));
-                        assert_eq!(process.inbox.message_len(), 0, "flush removed the DOWN");
-                        assert_eq!(process.inbox.signal_len(), 0, "flush removed its signal");
-                    })
-                    .expect("the self-monitor resident remains seated");
-                assert!(
-                    owner.take_monitor_tag(&pids[0], &refs[0]).is_none(),
-                    "demonitor removed the observer-owned custom DOWN tag"
-                );
-                Vec::new()
-            }
+    fn selected_exit_releases_both_suspend_directions_and_preserves_named_down_fifo() {
+        let mut kernel = claimed_kernel();
+        let dying = kernel.spawn_resident(SpawnOpts::default());
+        let peer = kernel.spawn_resident(SpawnOpts::default());
+        let observer = kernel.spawn_resident(SpawnOpts::default());
+        let reference = kernel.state.mint_ref();
+        let name = kernel.atom_table.intern("dying");
+        {
+            let mut context = ResidentCallbackContext {
+                state: &mut kernel.state,
+                residents: ResidentAccess::Unleased(&mut kernel.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            context.register_name(name.clone(), dying.clone()).unwrap();
+            assert!(context.monitor(&observer, &dying, reference.clone(), Some(name.clone())).is_some());
         }
-
-        assert_backends_agree_through(
-            1,
-            1,
-            |_, _| {},
-            |at, refs| {
-                if at == 0 {
-                    vec![(
-                        refs[0].clone(),
-                        Term::atom(erly_symbols::Atom::known("mine")),
-                    )]
-                } else {
-                    Vec::new()
-                }
-            },
-            |_, _, _, _| {},
-            |ops, pids, refs| {
-                let monitor = ops
-                    .monitor(&pids[0], &pids[0], refs[0].clone())
-                    .expect("a resident can monitor itself");
-                ops.mark_monitor_priority(&pids[0], &refs[0]);
-                assert!(ops.record_alias_monitor_mode(
-                    &pids[0],
-                    refs[0].clone(),
-                    dreamvm_process::AliasMonitorMode::Demonitor,
-                ));
-                assert!(ops.enqueue_monitor_down(
-                    &pids[0],
-                    refs[0].clone(),
-                    MonitorObject::Pid(pids[0].clone()),
-                    Term::atom(erly_symbols::Atom::known("noproc")),
-                ));
-                let accepted = ops.demonitor(&pids[0], &pids[0], &monitor, true);
-                let residual_marks = ops.settle_monitor_down(&pids[0], &refs[0]);
-                vec![format!(
-                    "accepted={accepted} outgoing={} alias={} marks={residual_marks:?}",
-                    ops.has_outgoing_monitor(&pids[0], &refs[0]),
-                    ops.has_alias_monitor(&pids[0], &refs[0]),
-                )]
-            },
-            &SelfDemonitorProbe,
-            Removal::None,
-        );
-    }
-
-    #[test]
-    fn backends_agree_on_sends_and_name_registration() {
-        assert_backends_agree(
-            2,
-            0,
-            |_, _| {},
-            |ops, pids, _refs| {
-                let mut out = Vec::new();
-                let name =
-                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("fixture"), 0, 0);
-                out.push(format!(
-                    "reg={:?}",
-                    ops.register_name(name.clone(), pids[1].clone())
-                ));
-                out.push(format!("where={}", ops.whereis_name(&name).is_some()));
-                out.push(format!("send1={}", ops.send(&pids[1], Term::from(7_i64))));
-                out.push(format!("send2={}", ops.send(&pids[0], Term::from(8_i64))));
-                out.push(format!("peek={:?}", ops.peek_current_message(&pids[1])));
-                out.push(format!("names={}", ops.registered_names().len()));
-                out
-            },
-        );
-    }
-
-    /// The rich relationship fixture the exit walk is pinned against.
-    ///
-    /// Resident 0 is simultaneously a linker, a monitored target, a watcher, a
-    /// suspender, a suspend target, and a registered name; 3 is parked in a
-    /// receive so the DOWN it is owed has to schedule it. Every relationship
-    /// the walk touches is present, so a walk that drops one, delivers one
-    /// twice, or leaves a woken resident off every run lane cannot agree with
-    /// the reference.
-    fn exit_relationship_script(
-        ops: &mut ResidentOps<'_>,
-        pids: &[DreamPid],
-        refs: &[DreamRef],
-    ) -> Vec<String> {
-        let name = dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("dying"), 0, 0);
-        let mut out = Vec::new();
-        out.push(format!("l1={}", ops.link(&pids[0], &pids[1])));
-        out.push(format!("l2={}", ops.link(&pids[0], &pids[2])));
-        out.push(format!(
-            "m_in={}",
-            ops.monitor(&pids[3], &pids[0], refs[0].clone()).is_some()
-        ));
-        out.push(format!(
-            "m_out={}",
-            ops.monitor(&pids[0], &pids[4], refs[1].clone()).is_some()
-        ));
-        out.push(format!(
-            "reg={:?}",
-            ops.register_name(name.clone(), pids[0].clone())
-        ));
-        out
-    }
-
-    fn exit_suspension_seed(
-        at: usize,
-        process: &mut dreamvm_process::Process,
-        _refs: &[DreamRef],
-        pids: &[DreamPid],
-    ) {
-        let origin_target = match at {
-            0 => Some(6),
-            5 => Some(0),
-            _ => None,
+        for (origin, target) in [(&dying, &peer), (&peer, &dying)] {
+            kernel.with_resident_mut(origin, |process| {
+                let receipt = process.prepare_selected_suspend_origin(target.clone(), false, false).unwrap().unwrap();
+                process.commit_selected_suspend_origin(receipt);
+                process.activate_selected_suspend_origin(target);
+            }).unwrap();
+            kernel.with_resident_mut(target, |process| {
+                let receipt = process.prepare_selected_suspend_hold(origin.clone()).unwrap();
+                process.commit_selected_suspend_hold(receipt);
+                process.status = ProcessStatus::Suspended;
+            }).unwrap();
+        }
+        let earlier = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(71)?;
+            builder.select_result(value)
+        }).unwrap();
+        assert!(kernel.publish_selected_message_build_plan(&observer, earlier, false).unwrap().is_some());
+        kernel.exit_process(&dying, ExitReason::Normal);
+        assert!(!kernel.contains_resident(&dying));
+        kernel.with_resident(&peer, |process| {
+            assert_eq!(process.suspend_count(), 0);
+            assert_eq!(process.selected_suspend_origin_count(&dying), 0);
+            assert_ne!(process.status, ProcessStatus::Suspended);
+        }).unwrap();
+        kernel.drain_native_process_signals(&observer);
+        assert_eq!(kernel.test_take_mailbox_message(&observer).unwrap().expect("the earlier message remains first").as_portable_small(), Some(71));
+        let down = kernel.test_take_mailbox_message(&observer).unwrap().expect("named monitor receives terminal DOWN");
+        let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(down).unwrap() else {
+            panic!("DOWN is a tuple");
         };
-        if let Some(target) = origin_target {
-            let receipt = process
-                .prepare_selected_suspend_origin(pids[target].clone(), false, false)
-                .expect("the fixture admits its origin count")
-                .expect("the fixture starts without a hold");
-            process.commit_selected_suspend_origin(receipt);
-            process.activate_selected_suspend_origin(&pids[target]);
-        }
-        let suspender = match at {
-            0 => Some(5),
-            6 => Some(0),
-            _ => None,
-        };
-        if let Some(suspender) = suspender {
-            let receipt = process
-                .prepare_selected_suspend_hold(pids[suspender].clone())
-                .expect("the fixture admits its target hold");
-            process.commit_selected_suspend_hold(receipt);
-            process.status = ProcessStatus::Suspended;
-        }
-    }
-
-    fn exit_relationship_prepare(at: usize, process: &mut dreamvm_process::Process) {
-        // 1 traps its EXIT and keeps the link half until it drains; 3 is
-        // parked at a receive and is owed a wake by its DOWN.
-        if at == 1 {
-            process.flags.trap_exit = true;
-        }
-        if at == 3 {
-            process.status = ProcessStatus::Waiting;
-        }
-    }
-
-    /// The complete exit walk runs identically under both resident owners.
-    ///
-    /// `exit_process` is the largest interleaved body in `dreamvm-process` and
-    /// the one the switch cannot compile without. It is written once against
-    /// the owner seam, so the risk is not that the two owners run different
-    /// code -- they cannot -- but that the store's implementation of the seam
-    /// answers differently: a peer write that republishes stale run-lane
-    /// membership around a status flip, a monitor tag looked up in the wrong
-    /// resident's body, a terminal close that leaves the slot seated.
-    #[test]
-    fn backends_agree_on_the_whole_exit_walk() {
-        assert_backends_agree_through(
-            7,
-            2,
-            exit_relationship_prepare,
-            |_, _| Vec::new(),
-            exit_suspension_seed,
-            exit_relationship_script,
-            &NoProbe,
-            Removal::Exit,
-        );
-    }
-
-    /// The halt walk runs identically under both resident owners.
-    ///
-    /// `remove_process_halted` reuses everything the exit walk built -- the
-    /// suspend trio, the fiber-apply runner, the parked-introspect resolution,
-    /// the dist-park sweep, the tag lookups, and the terminal close -- but
-    /// pushes no DOWN or EXIT, so it is the arm where a dropped relationship
-    /// is silent rather than loud.
-    #[test]
-    fn backends_agree_on_the_whole_halt_walk() {
-        assert_backends_agree_through(
-            7,
-            2,
-            exit_relationship_prepare,
-            |_, _| Vec::new(),
-            exit_suspension_seed,
-            exit_relationship_script,
-            &NoProbe,
-            Removal::Halted,
-        );
-    }
-
-    /// Name-target DOWN conversion runs identically under both owners.
-    ///
-    /// The exit walk emits the same typed name object for each backend. The
-    /// ordinary observer drain then owns the custom tag and EEP-76 priority
-    /// conversion, so neither backend can bypass signal ordering.
-    #[test]
-    fn backends_agree_on_the_exit_walks_name_target_downs() {
-        let watching = Term::atom(erly_symbols::Atom::known("watching"));
-        assert_backends_agree_through(
-            3,
-            2,
-            |at, process| {
-                // 1 is parked at a receive: its DOWN owes it a wake.
-                if at == 1 {
-                    process.status = ProcessStatus::Waiting;
-                }
-            },
-            move |at, refs| {
-                if at == 1 {
-                    vec![(refs[0].clone(), watching.clone())]
-                } else {
-                    Vec::new()
-                }
-            },
-            |at, process, refs, _pids| {
-                // 2 watches by name with EEP-76 priority, so its DOWN inserts
-                // ahead of the ordinary message the script sends it.
-                if at == 2 {
-                    process
-                        .rare_mut()
-                        .priority_monitors_out
-                        .insert(refs[1].clone());
-                }
-            },
-            |ops, pids, refs| {
-                let name =
-                    dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("named_server"), 0, 0);
-                let mut out = Vec::new();
-                out.push(format!(
-                    "reg={:?}",
-                    ops.register_name(name.clone(), pids[0].clone())
-                ));
-                for (observer, monitor_ref) in [(1, &refs[0]), (2, &refs[1])] {
-                    out.push(format!(
-                        "m{observer}={}",
-                        ops.monitor_with_registered_name(
-                            &pids[observer],
-                            &pids[0],
-                            monitor_ref.clone(),
-                            name.clone(),
-                        )
-                        .is_some()
-                    ));
-                }
-                out.push(format!(
-                    "earlier={}",
-                    ops.send(&pids[2], Term::atom(erly_symbols::Atom::known("earlier")))
-                ));
-                out
-            },
-            &NoProbe,
-            Removal::Exit,
-        );
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")));
+        let erly_etf::Term::Tuple(object) = &fields[3] else { panic!("named DOWN retains name and node"); };
+        assert_eq!(object.len(), 2);
+        assert_eq!(object[0], erly_etf::Term::Atom(erly_symbols::Atom::known("dying")));
+        assert_eq!(fields[4], erly_etf::Term::Atom(erly_symbols::Atom::known("normal")));
+        assert!(kernel.test_take_mailbox_message(&observer).unwrap().is_none());
     }
 
     /// A fiber attachment key names one exact installation, not a pid.

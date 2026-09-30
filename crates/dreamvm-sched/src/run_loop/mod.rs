@@ -9468,6 +9468,7 @@ mod suspended_signal_service_tests {
                 process.pending_trap = Some(Box::pin(std::future::pending()));
                 process.push_signal(Signal::Exit {
                     from,
+                    origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
                     reason: ExitReason::Kill,
                     link_exit: false,
                     normal_kills: false,
@@ -9614,6 +9615,7 @@ mod suspended_signal_service_tests {
             .test_with_resident_mut_preserving_membership(&target, |target| {
                 target.push_signal(Signal::Exit {
                     from,
+                    origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
                     reason: ExitReason::Kill,
                     link_exit: false,
                     normal_kills: false,
