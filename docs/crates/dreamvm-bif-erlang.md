@@ -197,13 +197,10 @@ evaluation borrow the same lexical `BifArgs` cohort, with no `[Term]` overload
 or shadow array. Dispatch validates synchronous terminal installation and
 isolates a body panic by staging `ExceptionSpec::RustPanic`. Invalid handles,
 process sentinels, panicking costs, post-terminal panics, and terminal-contract
-violations return `StatelessDispatchFault`; selected dirty rows are rejected
-at admission. Process, environment, apply-fun, and mailbox operations retain
-their separate poles.
-The old dirty Rustler VM companion and small-integer `IntFastOp` table belong
-to the owning-`Term` dispatcher only. Selected arithmetic and comparisons
-use lexical providers and destination-owned results; those old direct-call
-helpers are absent from the selected table and exports.
+violations return `StatelessDispatchFault`. Process-aware Rustler callbacks
+use the retained `RustlerCall` purpose rather than stateless worker binding.
+Arithmetic and comparisons use lexical providers and destination-owned results;
+the owning-term dirty VM companion and integer direct-call table are absent.
 Selected unary `is_port`, `is_function`, `is_bitstring`, and OTP 29
 `is_record` inspect only the resident lexical class. The bitstring test
 accepts both aligned and partial-byte binary classes; unary `is_record`
@@ -885,13 +882,13 @@ instruction that stores the generic handle shape: it accepts only a canonical
 resolver sentinel and returns its `ProcessBifTable` slot. Attempting to dispatch
 such a sentinel through `BifTable` remains an invariant violation.
 
-Marked Rustler dirty registrations carry a same-declaration companion. The
-ordinary stateless path remains unchanged; an interpreter that has resolved
-exact loaded-resource authority uses a separate hidden entry which moves that
-owned capability into the companion's admitted worker. The worker receives
-only its existing exact-VM atom/reference/ETF capability, narrow process
-queries/effects, and the resource scope consumed by Rustler codecs. It never
-receives raw resident authority, `EnvOps`, or a general resource-registry service.
+Rustler registrations carry the closed normal or dirty callback purpose.
+The interpreter retains detached argument sources and exact loaded-resource
+capability. The scheduler executes the callback once, retaining its outcome
+through destination retries. Dirty workers receive source-free documents and
+an exact-VM query/send proxy; they never borrow resident execution words or a
+process table. Resource decoding recovers only from retained same-domain,
+same-generation argument sources.
 
 The canonical table builder also marks module-keyed Rustler registrations as
 wrapper-required by exact BEAM module and native crate owner. This includes
