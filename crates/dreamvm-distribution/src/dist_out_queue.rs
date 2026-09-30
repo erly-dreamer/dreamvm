@@ -494,6 +494,25 @@ mod tests {
     // (note_frame_flushed). The queue STAYS busy across sends until drained.
     // -----------------------------------------------------------------------
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn group_control_parks_its_caller_on_an_already_busy_queue() {
+        let mut queue = DistOutQueue::new(1000, Some(dist_port()));
+        let caller = pid(7);
+        queue.note_frame_queued(None, 1200);
+        assert!(queue.is_busy());
+        assert!(queue.take_parks().is_empty());
+        queue.reserve_prepared_frame_notifications(Some(&caller)).unwrap();
+        queue.note_group_leader_control_queued(&caller, 100);
+        assert_eq!(queue.take_parks(), vec![(caller.clone(), dist_port())]);
+        assert_eq!(queue.take_suspends(), vec![(caller, dist_port())]);
+        assert_eq!(queue.busy_edges(), 1);
+        queue.note_frame_flushed(901);
+        assert!(!queue.is_busy());
+        assert_eq!(queue.take_resumes(), vec![dist_port()]);
+        assert!(queue.take_resumes().is_empty());
+    }
+
     /// The accumulating path enqueues without draining, so the queue crosses the
     /// busy watermark on one frame and STAYS busy on the next -- recording a TRUE
     /// park (and a monitor crossing) for the sender that crossed, and NOTHING for

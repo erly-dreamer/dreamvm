@@ -301,6 +301,19 @@ main(_) ->
               [{RegisteredNamesBefore, RegisteredNamesAfter}]),
     {DeadInfoPid, DeadInfoRef} = spawn_monitor(fun() -> ok end),
     receive {'DOWN', DeadInfoRef, process, DeadInfoPid, _} -> ok end,
+
+    GroupTarget = spawn(fun() -> receive stop_group_target -> ok end end),
+    GroupRef = make_ref(),
+    ok = erts_internal:group_leader(self(), GroupTarget, GroupRef),
+    GroupReply = receive {GroupRef, GroupStatus} -> GroupStatus
+        after 3000 -> no_group_reply end,
+    GroupChanged = process_info(GroupTarget, group_leader) == {group_leader, self()},
+    GroupTarget ! stop_group_target,
+    DeadGroupRef = make_ref(),
+    ok = erts_internal:group_leader(self(), DeadInfoPid, DeadGroupRef),
+    DeadGroupReply = receive {DeadGroupRef, DeadGroupStatus} -> DeadGroupStatus
+        after 3000 -> no_dead_group_reply end,
+    io:format("group_leader_signal|~0p~n", [{GroupReply, GroupChanged, DeadGroupReply}]),
     BadInfo = try process_info(not_a_pid) of
         _ -> unexpected_success
     catch
@@ -675,6 +688,7 @@ fn process_edge_semantics_match_otp() {
             "spawn_request_abandon_unknown|{false,badarg}",
             "name_registry_transactions|{undefined,none,registered_name,register,unregister}",
             "registered_names_snapshot|{true,false}",
+            "group_leader_signal|{true,true,badarg}",
             "process_info_default|{[current_function,initial_call,status,\
 message_queue_len,links,dictionary,trap_exit,error_handler,priority,\
 group_leader,total_heap_size,heap_size,stack_size,reductions,\
