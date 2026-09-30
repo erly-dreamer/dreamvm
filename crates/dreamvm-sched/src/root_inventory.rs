@@ -3335,6 +3335,24 @@ pub(crate) enum RunningResidentPersistentTermDetachOutcome {
     SourcesReady { work_charged: usize },
 }
 
+/// Failure while detaching the exact Rustler call argument cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentRustlerCallDetachFailure {
+    Request(dreamvm_interp::ResidentStatelessBifFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
+}
+
+/// Charged progress of the retained Rustler argument cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentRustlerCallDetachOutcome {
+    Retry { work_charged: usize },
+    SourcesReady { work_charged: usize },
+}
+
 /// Why the exact running inventory could not detach configuration sources.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum RunningResidentConfigFdDetachFailure {
@@ -4611,6 +4629,169 @@ impl<'roots> RunningRootInventory<'roots> {
                     .map_err(RunningResidentNifInitPreparationFailure::Request)?;
                 RunningResidentNifInitDetachOutcome::DocumentReady {
                     work_charged: work_charged(work),
+                }
+            }
+        };
+        drop((process, zero, table));
+        Ok(outcome)
+    }
+
+    /// Advance one Rustler argument source cohort without argument replay.
+    pub(crate) fn advance_resident_rustler_call_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        call: &dreamvm_interp::ResidentProcessBifCall,
+    ) -> Result<
+        RunningResidentRustlerCallDetachOutcome,
+        RunningResidentRustlerCallDetachFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a Rustler argument detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a Rustler argument detach retains its complete running root plan"
+        );
+
+        if !interp
+            .resident_rustler_call_detach_installed(call)
+            .map_err(RunningResidentRustlerCallDetachFailure::Request)?
+        {
+            let start = interp.start_resident_rustler_call_detach(call, heap_scope, term_lease);
+            start
+                .map_err(RunningResidentRustlerCallDetachFailure::Request)?
+                .map_err(
+                    |failure| RunningResidentRustlerCallDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: 0,
+                    },
+                )?;
+            drop((process, zero, table));
+            return Ok(RunningResidentRustlerCallDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_resident_rustler_call_detach_mut(call, |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningResidentRustlerCallDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentRustlerCallDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                },
+            )?;
+        let progress = interp
+            .with_resident_rustler_call_detach_mut(call, |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningResidentRustlerCallDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentRustlerCallDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: refresh_work,
+                },
+            )?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("Rustler argument detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningResidentRustlerCallDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_resident_rustler_call_detach_mut(call, |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningResidentRustlerCallDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentRustlerCallDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentRustlerCallDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_resident_rustler_call_detach_mut(call, |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningResidentRustlerCallDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentRustlerCallDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentRustlerCallDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_resident_rustler_call_detach(call)
+                    .map_err(RunningResidentRustlerCallDetachFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(
+                        |failure| RunningResidentRustlerCallDetachFailure::Source {
+                            // The lower finish consumes its session. Its receipt
+                            // proves that every allocation need was already
+                            // satisfied, so any failure here is terminal.
+                            retry_safe: false,
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                let finish = interp.finish_resident_rustler_call_detach(call, cohort);
+                if let Err((failure, cohort)) = finish {
+                    drop(cohort);
+                    return Err(RunningResidentRustlerCallDetachFailure::Request(failure));
+                }
+                RunningResidentRustlerCallDetachOutcome::SourcesReady {
+                    work_charged: charged(work_charged),
                 }
             }
         };

@@ -33740,6 +33740,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let (invocation, effect) = match (invocation, effect) {
             (ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
+            }, Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(_)))
+                if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_rustler_call(task, heap_scope, call);
+            }
+            (ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
             }, Some(dreamvm_process::SelectedProcessBifEffect::Allocator(request)))
                 if atom.as_str() == "true" && retained_pins.is_empty() => {
                 return self.settle_running_selected_allocator(task, heap_scope, call, request);
@@ -37242,6 +37248,40 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(())
             }
         }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_rustler_call(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use crate::root_inventory::{RunningResidentRustlerCallDetachFailure as Failure,
+            RunningResidentRustlerCallDetachOutcome as Outcome};
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        if !task.interp.resident_rustler_call_needs_detach(&call)? {
+            // Document and callback settlement joins this same purpose next.
+            // The internal admission marker never becomes a user result.
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let progress = self.with_running_root_inventory(task, x_extent, y_extent, plan,
+            |lease, inventory| inventory.advance_resident_rustler_call_detach(heap_scope, lease, &call));
+        let work = match progress {
+            Ok(Ok(Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged })) => work_charged,
+            Ok(Err(Failure::Request(failure))) => return Err(failure),
+            Ok(Err(Failure::Source { failure, work_charged, retry_safe })) => {
+                task.interp.charge_selected_rustler_call_work(work_charged);
+                drop(failure);
+                return Err(if retry_safe { ResidentStatelessBifFailure::HolderAllocation }
+                    else { ResidentStatelessBifFailure::Dispatch });
+            }
+            Err(_) => return Err(ResidentStatelessBifFailure::RootInventory),
+        };
+        task.interp.charge_selected_rustler_call_work(work);
+        Ok(RunningSelectedProcessBifSettlement::Yield { resume_ip: task.interp.resident_rustler_call_resume_ip(&call)? })
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
