@@ -37415,7 +37415,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task, heap_scope, process_table, port_table, call,
                             dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
                                 terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
-                                    spec: dreamvm_error::ExceptionSpec::SystemLimit,
+                                    spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
                                     value: None,
                                 },
                                 retained_pins: Vec::new(),
