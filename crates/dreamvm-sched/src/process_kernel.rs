@@ -37449,20 +37449,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             });
         }
         if !task.interp.resident_rustler_call_needs_detach(&call)? {
-            if let Err(failure) = task.interp.prepare_resident_rustler_return(&call) {
+            let entry = process_table.entry_view(call.bif().slot())
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let atoms = self.context.state.arc_atom_table();
+            let terminal_atoms = (|| {
+                Ok::<_, ()>((
+                    atoms.intern(entry.module).map_err(|_| ())?.atom().clone(),
+                    atoms.intern(entry.function).map_err(|_| ())?.atom().clone(),
+                    atoms.intern("badarg").map_err(|_| ())?.atom().clone(),
+                    atoms.intern("nif_panicked").map_err(|_| ())?.atom().clone(),
+                ))
+            })();
+            let (module, function, badarg, panicked) = match terminal_atoms {
+                Ok(atoms) => atoms,
+                Err(()) => return Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                    resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
+                }),
+            };
+            if let Err(failure) = task.interp.prepare_resident_rustler_terminal(
+                &call, module, function, badarg, panicked) {
                 return if matches!(failure, ResidentStatelessBifFailure::HolderAllocation) {
                     Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                         resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
                     })
                 } else { Err(failure) };
             }
-            let (sources, recipe) = task.interp.take_resident_rustler_return_plan(&call)?;
+            let (raises, reason_code, sources, recipe) = task.interp.take_resident_rustler_terminal_plan(&call)?;
             let mut owned = Some(sources);
             let mut plan = Some(recipe);
             let build = match self.build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan) {
                 Ok(build) => build,
                 Err(failure) => {
-                    task.interp.restore_resident_rustler_return_plan(&call,
+                    task.interp.restore_resident_rustler_terminal_plan(&call,
                         owned.take().ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
                         plan.take().ok_or(ResidentStatelessBifFailure::TerminalInstall)?)?;
                     return if matches!(failure, ResidentStatelessBifFailure::HolderAllocation) {
@@ -37472,10 +37490,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     } else { Err(failure) };
                 }
             };
-            let terminal = task.interp.finish_direct_process_bif_return_build(call, build.built);
+            let terminal = if raises {
+                let nil = heap_scope.nil();
+                let mut installed = [nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+                heap_scope.unpack_built_tuple_into_slice(build.built, &mut installed[..4])
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let exception = dreamvm_error::ResidentExceptionInstallMetadata::private_nif_error(
+                    reason_code,
+                    call.site() == dreamvm_interp::ResidentStatelessBifSite::NifStartBifIntercept,
+                ).finish_installed(installed, nil);
+                task.interp.finish_direct_process_bif_exception(call, exception)
+            } else {
+                task.interp.finish_direct_process_bif_return_build(call, build.built)
+            };
             report_running_resident_stateless_build_retirement(build.retirement_incident, "rustler-call");
             terminal?;
-            task.interp.retire_installed_resident_rustler_return();
+            task.interp.retire_installed_resident_rustler_terminal();
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();

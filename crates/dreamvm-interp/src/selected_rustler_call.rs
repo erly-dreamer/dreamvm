@@ -38,6 +38,7 @@ pub(super) enum ResidentRustlerCallStage {
     },
     Terminal {
         raises: bool,
+        reason_code: u8,
         owned: Option<Vec<OwnedTerm>>,
         plan: Option<PreparedTermBuildPlan>,
     },
@@ -506,22 +507,49 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
-    /// Seal a returned document once and retain its source roles across installs.
+    /// Seal an actual callback terminal once and retain its source roles across installs.
     #[doc(hidden)]
-    pub fn prepare_resident_rustler_return(
+    pub fn prepare_resident_rustler_terminal(
         &mut self,
         call: &ResidentProcessBifCall,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        badarg: erly_symbols::Atom,
+        panicked: erly_symbols::Atom,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self.resident_rustler_call_mut(call)?;
-        if matches!(holder.stage, ResidentRustlerCallStage::Terminal { raises: false, .. }) {
+        if matches!(holder.stage, ResidentRustlerCallStage::Terminal { .. }) {
             return Ok(());
         }
-        let ResidentRustlerCallStage::CallbackComplete { outcome, effects, .. } = &holder.stage
+        let ResidentRustlerCallStage::CallbackComplete { arguments, outcome, effects } = &holder.stage
         else { return Err(ResidentStatelessBifFailure::StaleRequest); };
         if !effects.is_empty() { return Err(ResidentStatelessBifFailure::Dispatch); }
-        let dreamvm_bif_traits::NifCallOutcome::Return(document) = outcome
-        else { return Err(ResidentStatelessBifFailure::Dispatch); };
-        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(document)
+        use dreamvm_bif_traits::{NifCallOutcome as Outcome, NifCallTermDocument as Document};
+        let (document, raises, reason_code) = match outcome {
+            Outcome::Return(document) => (document.clone(), false, 0),
+            outcome => {
+                let (reason, code) = match outcome {
+                    Outcome::Raise(reason) => (reason.clone(), 0),
+                    Outcome::BadArg => (std::sync::Arc::new(Document::Atom(badarg)), 3),
+                    Outcome::Panicked => (std::sync::Arc::new(Document::Atom(panicked)), 0),
+                    Outcome::Return(_) => unreachable!("returns use the first terminal branch"),
+                };
+                let mut args = Vec::new();
+                args.try_reserve_exact(arguments.len())
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                args.extend(arguments.iter().cloned());
+                let mut roles = Vec::new();
+                roles.try_reserve_exact(4)
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                roles.push(reason);
+                roles.push(std::sync::Arc::new(Document::Atom(module)));
+                roles.push(std::sync::Arc::new(Document::Atom(function)));
+                roles.push(std::sync::Arc::new(Document::flat_list(args,
+                    std::sync::Arc::new(Document::Nil))));
+                (std::sync::Arc::new(Document::Tuple(roles)), true, code)
+            }
+        };
+        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&document)
             .map_err(|failure| {
                 let (owned, rejection, incident) = failure.into_parts();
                 drop(owned);
@@ -536,34 +564,34 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             })?;
         let (owned, plan) = recipe.into_parts();
         holder.stage = ResidentRustlerCallStage::Terminal {
-            raises: false, owned: Some(owned), plan: Some(plan),
+            raises, reason_code, owned: Some(owned), plan: Some(plan),
         };
         Ok(())
     }
 
-    /// Withdraw only a sealed return packet while the complete inventory installs it.
+    /// Withdraw only a sealed terminal packet while the complete inventory installs it.
     #[doc(hidden)]
-    pub fn take_resident_rustler_return_plan(
+    pub fn take_resident_rustler_terminal_plan(
         &mut self,
         call: &ResidentProcessBifCall,
-    ) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), ResidentStatelessBifFailure> {
+    ) -> Result<(bool, u8, Vec<OwnedTerm>, PreparedTermBuildPlan), ResidentStatelessBifFailure> {
         let holder = self.resident_rustler_call_mut(call)?;
-        let ResidentRustlerCallStage::Terminal { raises: false, owned, plan } = &mut holder.stage
+        let ResidentRustlerCallStage::Terminal { raises, reason_code, owned, plan } = &mut holder.stage
         else { return Err(ResidentStatelessBifFailure::StaleRequest); };
         if owned.is_none() || plan.is_none() { return Err(ResidentStatelessBifFailure::StaleRequest); }
-        Ok((owned.take().unwrap(), plan.take().unwrap()))
+        Ok((*raises, *reason_code, owned.take().unwrap(), plan.take().unwrap()))
     }
 
     /// Restore a refused destination packet without replaying the callback.
     #[doc(hidden)]
-    pub fn restore_resident_rustler_return_plan(
+    pub fn restore_resident_rustler_terminal_plan(
         &mut self,
         call: &ResidentProcessBifCall,
         sources: Vec<OwnedTerm>,
         recipe: PreparedTermBuildPlan,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self.resident_rustler_call_mut(call)?;
-        let ResidentRustlerCallStage::Terminal { raises: false, owned, plan } = &mut holder.stage
+        let ResidentRustlerCallStage::Terminal { owned, plan, .. } = &mut holder.stage
         else { return Err(ResidentStatelessBifFailure::StaleRequest); };
         if owned.is_some() || plan.is_some() { return Err(ResidentStatelessBifFailure::StaleRequest); }
         *owned = Some(sources);
@@ -571,11 +599,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Retire the exact installed return packet after its terminal advances.
+    /// Retire the exact installed terminal packet after its terminal advances.
     #[doc(hidden)]
-    pub fn retire_installed_resident_rustler_return(&mut self) {
+    pub fn retire_installed_resident_rustler_terminal(&mut self) {
         debug_assert!(matches!(self.resident_rustler_call.as_ref().map(|holder| &holder.stage),
-            Some(ResidentRustlerCallStage::Terminal { raises: false, owned: None, plan: None })));
+            Some(ResidentRustlerCallStage::Terminal { owned: None, plan: None, .. })));
         drop(self.resident_rustler_call.take());
     }
 }

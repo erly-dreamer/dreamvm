@@ -235,13 +235,23 @@ impl ResidentExceptionInstallMetadata {
     /// an external call retains its Erlang caller behind the synthetic frame.
     #[must_use]
     pub fn crypto_private_nif_error(omit_raise_site_frame: bool) -> Self {
+        Self::private_nif_error(0, omit_raise_site_frame)
+    }
+
+    /// Prepare a native callback error with its exact MFA and original arguments.
+    ///
+    /// The four roles are reason, module, function, and argument list. Native
+    /// callback errors carry no synthetic error-info map. A local NIF-start
+    /// call omits the already represented private stub frame.
+    #[must_use]
+    pub fn private_nif_error(reason_code: u8, omit_raise_site_frame: bool) -> Self {
         Self {
             class: Class::Error,
-            flags: ExceptionFlags::generic_error(),
+            flags: ExceptionFlags::generic_error().with_reason_code(reason_code),
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame,
             layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
-                .expect("a crypto private-NIF synthetic frame cannot conflict"),
+                .expect("a private-NIF synthetic frame cannot conflict"),
         }
     }
 

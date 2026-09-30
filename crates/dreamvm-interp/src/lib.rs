@@ -8150,6 +8150,12 @@ impl ResidentProcessBifCall {
         self.bif
     }
 
+    /// Opcode site whose current frame may already be the private NIF stub.
+    #[must_use]
+    pub const fn site(&self) -> ResidentStatelessBifSite {
+        self.site
+    }
+
     /// Whether the opcode carries a guard failure branch.
     #[must_use]
     pub fn has_failure_branch(&self) -> bool {
