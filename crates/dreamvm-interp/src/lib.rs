@@ -31689,7 +31689,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pair,
         } = stage
         {
-            if pair_count != 32 || insertion > pair_count || pair > pair_count {
+            if pair_count < 32 || insertion > pair_count || pair > pair_count {
                 return Err(MapUpdateSettlementFailure::InvalidInstruction);
             }
             if pair == pair_count {
@@ -31956,7 +31956,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let promoted_count = pair_count
                 .checked_add(1)
                 .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
-            if pair_count != 32
+            if pair_count < 32
                 || insertion > pair_count
                 || sorted == 0
                 || sorted >= promoted_count
