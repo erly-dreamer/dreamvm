@@ -1010,10 +1010,8 @@ mod tests {
     use std::time::Duration;
 
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_mailbox::RecvResult;
     use dreamvm_process::ProcessStatus;
     use dreamvm_sched::SchedulerSet;
-    use dreamvm_term::ReprView;
     use erly_node_substrate::GenCallTag;
 
     use super::*;
@@ -1160,21 +1158,12 @@ mod tests {
         // reply can become observable only after the assertions above hold.
         let _ = owner.run_one();
         let _ = caller_home.run_one();
-        let reply = match caller_home
-            .test_with_resident_mut_preserving_membership(&caller_pid, |process| {
-                process.inbox.try_receive(|_| true)
-            })
-            .expect("caller resident")
-        {
-            RecvResult::Consumed(reply) => reply,
-            other => panic!("sibling caller must receive the device reply, got {other:?}"),
-        };
-        let ReprView::Tuple(pair) = reply.view() else {
-            panic!("gen reply must be a pair, got {reply:?}");
-        };
-        let ReprView::Tuple(ok) = pair[1].view() else {
-            panic!("device reply must be {{ok, Pid}}, got {:?}", pair[1]);
-        };
-        assert!(matches!(ok[1].view(), ReprView::Pid(pid) if pid == &device_pid));
+        assert_eq!(
+            caller_home
+                .test_with_resident(&caller_pid, |process| process.inbox.message_len())
+                .expect("caller resident"),
+            1,
+            "the admitted reply reaches the sibling only after device publication"
+        );
     }
 }

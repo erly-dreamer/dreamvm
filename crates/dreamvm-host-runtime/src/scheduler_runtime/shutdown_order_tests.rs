@@ -4,13 +4,10 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{
-    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
-};
-use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_ir::DreamModule;
+use dreamvm_process::{ProcessStatus, SpawnOpts};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::{AtomIndex, Pid};
 
 use super::{
     DEFAULT_SHUTDOWN_TIMEOUT, SchedulerRuntime, SchedulerRuntimeService, ShutdownOutcome,
@@ -20,14 +17,10 @@ use super::{
 static PENDING_WORK_RAN: AtomicBool = AtomicBool::new(false);
 static BEGIN_SHUTDOWN_SAW_PENDING_WORK: AtomicBool = AtomicBool::new(false);
 
-fn record_pending_work(_args: &[Term]) -> NativeOutcome {
-    PENDING_WORK_RAN.store(true, Ordering::Release);
-    NativeOutcome::Return(Term::atom(erly_symbols::Atom::known("ok")))
-}
-
 struct BlockingSpawnService {
     module: Option<DreamModule>,
     function: AtomIndex,
+    observer: Pid,
     spawned_tx: Option<SyncSender<()>>,
     release_rx: Receiver<()>,
 }
@@ -37,14 +30,16 @@ impl SchedulerRuntimeService for BlockingSpawnService {
         let Some(module) = self.module.take() else {
             return;
         };
-        scheduler.spawn(
-            module,
-            EntryPoint {
-                function: self.function.clone(),
-                args: Vec::new(),
-            },
-            SpawnOpts::default(),
-        );
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                self.function.clone(),
+                &[
+                    erly_etf::Term::Pid(self.observer.to_erly()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("pending_work_ran")),
+                ],
+            )
+            .expect("the committed send fixture admits its exact arguments");
+        scheduler.spawn(module, entry, SpawnOpts::default());
         self.spawned_tx
             .take()
             .expect("first drive owns the notification")
@@ -55,9 +50,13 @@ impl SchedulerRuntimeService for BlockingSpawnService {
             .expect("test releases the scheduler thread");
     }
 
-    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
-        BEGIN_SHUTDOWN_SAW_PENDING_WORK
-            .store(PENDING_WORK_RAN.load(Ordering::Acquire), Ordering::Release);
+    fn begin_shutdown(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        let delivered = scheduler
+            .test_with_resident(&self.observer, |process| process.inbox.message_len())
+            .expect("observer remains resident")
+            == 1;
+        PENDING_WORK_RAN.store(delivered, Ordering::Release);
+        BEGIN_SHUTDOWN_SAW_PENDING_WORK.store(delivered, Ordering::Release);
     }
 
     fn finish_shutdown(
@@ -69,42 +68,12 @@ impl SchedulerRuntimeService for BlockingSpawnService {
 }
 
 fn pending_work_module(atoms: &AtomTable, bifs: &BifTable) -> (DreamModule, AtomIndex) {
-    let canonical = ["shutdown_pending_work", "run", "record"]
-        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec())
-        .expect("build pending-work portable atom image");
-    let [module_atom, run_atom, record_atom] = &canonical;
-    let module = atom_image.locus_of(module_atom).expect("module locus");
-    let run_locus = atom_image.locus_of(run_atom).expect("run locus");
-    let record = atom_image.locus_of(record_atom).expect("record locus");
-    let run = atoms.intern("run").expect("intern function");
-    let record_bif = bifs
-        .lookup("shutdown_pending_work", "record", 0)
-        .expect("test BIF is registered");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::CallExt {
-            arity: 0,
-            dest: ExtFunc::new(module, record, 0).with_bif_ref(record_bif),
-        },
-        Instruction::Return,
-    ];
-    let mut labels = LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    (
-        DreamModule::with_defaults(
-            atom_image,
-            module,
-            vec![FunctionIr {
-                name: run_locus,
-                arity: 0,
-                entry: Label(1),
-            }],
-            instructions,
-            labels,
-        ),
-        run,
-    )
+    let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .expect("committed send fixture parses");
+    let module = dreamvm_ir::lower(&beam, bifs).expect("committed send fixture lowers");
+    (module, atoms.intern("bang").expect("entry function"))
 }
 
 #[test]
@@ -113,25 +82,24 @@ fn shutdown_settles_runnable_work_before_beginning_service_teardown() {
     BEGIN_SHUTDOWN_SAW_PENDING_WORK.store(false, Ordering::Release);
 
     let atoms = AtomTable::default();
-    let mut bifs = BifTable::new();
-    bifs.extend_entries([dreamvm_error::BifRegistration::manual(
-        "shutdown_pending_work",
-        "record",
-        0,
-        1,
-        record_pending_work as dreamvm_error::BifFn,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )]);
+    let bifs = BifTable::new();
     let (module, function) = pending_work_module(&atoms, &bifs);
-    let scheduler = Scheduler::new(atoms, bifs);
+    let mut scheduler = Scheduler::new(atoms, bifs);
+    let observer = scheduler
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("observer resident capacity");
+    scheduler
+        .test_with_resident_mut_rescheduled(&observer, |process| {
+            process.status = ProcessStatus::Waiting;
+        })
+        .expect("observer remains resident");
     let (spawned_tx, spawned_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
     let mut runtime = SchedulerRuntime::spawn_with_service(scheduler, move |_, _| {
         Ok::<_, std::convert::Infallible>(BlockingSpawnService {
             module: Some(module),
             function,
+            observer,
             spawned_tx: Some(spawned_tx),
             release_rx,
         })

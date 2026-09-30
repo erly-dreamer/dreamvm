@@ -449,8 +449,8 @@ async fn absent_local_call_reports_noproc_without_consuming_the_deadline() {
         panic!("absent server must report ServerDown(noproc), got {result:?}");
     };
     assert_eq!(
-        reason.decode::<Atom>().expect("atom reason").as_str(),
-        "noproc"
+        dreamvm_etf::owned_to_etf(reason).expect("complete exit reason"),
+        EtfTerm::Atom(atom("noproc"))
     );
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(vm.quiesce_state(), Some(baseline));
@@ -480,8 +480,11 @@ async fn server_exit_completes_call_with_the_exact_reason() {
         panic!("server exit must complete the call, got {result:?}");
     };
     assert_eq!(
-        reason.decode::<(Atom, i64)>().expect("tuple reason"),
-        (atom("server_crash"), 42)
+        dreamvm_etf::owned_to_etf(reason).expect("complete exit reason"),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(atom("server_crash")),
+            EtfTerm::SmallInteger(42)
+        ])
     );
     assert_eq!(vm.quiesce_state(), Some(baseline));
 
@@ -490,8 +493,8 @@ async fn server_exit_completes_call_with_the_exact_reason() {
         panic!("an exited pid must report ServerDown(noproc), got {absent_pid:?}");
     };
     assert_eq!(
-        reason.decode::<Atom>().expect("atom reason").as_str(),
-        "noproc"
+        dreamvm_etf::owned_to_etf(reason).expect("complete exit reason"),
+        EtfTerm::Atom(atom("noproc"))
     );
 }
 
@@ -527,8 +530,8 @@ async fn reply_wins_when_the_server_exits_after_sending_it() {
         panic!("the normal self-exit must reclaim the server, got {after_exit:?}");
     };
     assert_eq!(
-        reason.decode::<Atom>().expect("atom reason").as_str(),
-        "noproc"
+        dreamvm_etf::owned_to_etf(reason).expect("complete exit reason"),
+        EtfTerm::Atom(atom("noproc"))
     );
 }
 

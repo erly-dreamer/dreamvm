@@ -303,7 +303,7 @@ fn serve_pg_test_command(command: PgTestCommand, scheduler: &mut Scheduler) -> b
                 .dist_outbox()
                 .take_sends()
                 .into_iter()
-                .map(|send| send.from)
+                .map(|send| send.into_parts().1)
                 .collect();
             let _ = reply.send(senders);
             false
@@ -1347,7 +1347,10 @@ fn supervised_route_fixture() -> (
 ) {
     let domain = VmIdentityDomain::new();
     let mut table = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain.clone());
-    let pid = table.spawn(SpawnOpts::default());
+    let pid = table
+        .reserve_direct_process(SpawnOpts::default())
+        .expect("reserve exact test resident")
+        .publish(&mut table);
     let (host_op_tx, host_op_rx) = std::sync::mpsc::channel::<HostOp>();
     let sender = HostOpSender::without_wake_in_domain(host_op_tx, domain)
         .with_pid_directory(table.pid_directory_handle());
@@ -1487,8 +1490,11 @@ fn retired_supervised_watcher_route_is_inert() {
 
     let runtime = Runtime::new().expect("multi-thread runtime");
     let (mut table, host_pid, host_op_rx, route) = supervised_route_fixture();
-    table.exit_process(&host_pid, dreamvm_process::ExitReason::Kill);
-    let replacement = table.spawn(SpawnOpts::default());
+    table.remove_process_halted(&host_pid);
+    let replacement = table
+        .reserve_direct_process(SpawnOpts::default())
+        .expect("reserve exact test resident")
+        .publish(&mut table);
     assert!(table.get(&replacement).is_some());
 
     runtime.block_on(async {
