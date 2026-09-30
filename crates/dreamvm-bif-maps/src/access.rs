@@ -17,20 +17,7 @@ pub fn maps_get_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let terminal = args.with_term_ref(1, |map| match map.class() {
-        Ok(LexicalTermClass::Map { .. }) => call.raise(ExceptionSpec::RustPanic),
-        Ok(_) => call.raise_badmap(map),
-        Err(RegionSetTermProjectionRejection::Allocation) => call.raise(ExceptionSpec::SystemLimit),
-        Err(_) => call.raise(ExceptionSpec::RustPanic),
-    });
-    match terminal {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(failure)) => selected_get_install_failure(call, failure),
-        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
-            selected_get_exception(call, ExceptionSpec::SystemLimit)
-        }
-        Err(_) => selected_get_exception(call, ExceptionSpec::RustPanic),
-    }
+    selected_map_value_admission(call, args)
 }
 
 fn selected_get_install_failure<'call>(
@@ -105,5 +92,25 @@ pub fn maps_take_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    maps_get_2_selected(call, args)
+    selected_map_value_admission(call, args)
+}
+
+fn selected_map_value_admission<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let terminal = args.with_term_ref(1, |map| match map.class() {
+        Ok(LexicalTermClass::Map { .. }) => call.raise(ExceptionSpec::RustPanic),
+        Ok(_) => call.raise_badmap(map),
+        Err(RegionSetTermProjectionRejection::Allocation) => call.raise(ExceptionSpec::SystemLimit),
+        Err(_) => call.raise(ExceptionSpec::RustPanic),
+    });
+    match terminal {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(failure)) => selected_get_install_failure(call, failure),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_get_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(_) => selected_get_exception(call, ExceptionSpec::RustPanic),
+    }
 }

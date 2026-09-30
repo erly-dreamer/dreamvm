@@ -4,7 +4,8 @@ use core::cmp::Ordering;
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
-    YieldingMapSnapshotId, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
+    YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed, YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
 };
 
@@ -20,7 +21,9 @@ pub fn maps_from_list_selected<'call>(
     _call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { keys: false }))
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
+        purpose: Purpose::Pairs,
+    }))
 }
 
 /// Build a map from a proper key list and one common value.
@@ -35,50 +38,97 @@ pub fn maps_from_keys_selected<'call>(
     _call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { keys: true }))
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
+        purpose: Purpose::Keys,
+    }))
 }
 
+/// Merge two maps, retaining the second map's value for each shared exact key.
+#[dreamvm_bif_macro::bif(
+    module = "maps",
+    name = "merge",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn maps_merge_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
+        purpose: Purpose::Merge,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Pairs,
+    Keys,
+    Merge,
+}
 struct Seed {
-    keys: bool,
+    purpose: Purpose,
 }
 impl YieldingBifSeed for Seed {
     fn root_seed_count(&self) -> usize {
-        3
+        if self.purpose == Purpose::Merge { 4 } else { 3 }
     }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
-        [
-            YieldingRootSeed::Argument(0),
-            YieldingRootSeed::Nil,
-            if self.keys {
-                YieldingRootSeed::Argument(1)
-            } else {
-                YieldingRootSeed::Nil
-            },
-        ]
-        .get(index)
-        .copied()
+        let seeds = match self.purpose {
+            Purpose::Merge => [
+                YieldingRootSeed::Nil,
+                YieldingRootSeed::Nil,
+                YieldingRootSeed::Argument(0),
+                YieldingRootSeed::Argument(1),
+            ],
+            Purpose::Keys => [
+                YieldingRootSeed::Argument(0),
+                YieldingRootSeed::Nil,
+                YieldingRootSeed::Argument(1),
+                YieldingRootSeed::Nil,
+            ],
+            Purpose::Pairs => [
+                YieldingRootSeed::Argument(0),
+                YieldingRootSeed::Nil,
+                YieldingRootSeed::Nil,
+                YieldingRootSeed::Nil,
+            ],
+        };
+        (index < self.root_seed_count()).then(|| seeds[index])
     }
     fn bind(
         self: Box<Self>,
         roots: &[YieldingRootId],
         snapshots: &[YieldingMapSnapshotId],
     ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        let [list, result, value] = roots else {
-            return Err(YieldingResumeFailure::InvalidRoot);
+        let (list, result, common, maps) = match (self.purpose, roots) {
+            (Purpose::Merge, [list, result, first, second]) => {
+                (*list, *result, None, Some([*first, *second]))
+            }
+            (Purpose::Keys, [list, result, value]) => (*list, *result, Some(*value), None),
+            (Purpose::Pairs, [list, result, _]) => (*list, *result, None, None),
+            _ => return Err(YieldingResumeFailure::InvalidRoot),
         };
         if !snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
         Ok(Box::new(Construction {
-            list: *list,
-            result: *result,
-            common: self.keys.then_some(*value),
+            list,
+            result,
+            common,
+            maps,
+            next_map: 0,
+            snapshot: None,
             item: None,
             key: None,
             value: None,
             rows: Vec::new(),
             unique: Vec::new(),
-            phase: Phase::Read,
+            phase: if maps.is_some() {
+                Phase::ValidateMerge
+            } else {
+                Phase::Read
+            },
             sorted: 1,
             low: 0,
             high: 1,
@@ -96,6 +146,9 @@ struct Row {
 }
 #[derive(Clone, Copy)]
 enum Phase {
+    ValidateMerge,
+    OpenMerge,
+    Snapshot,
     Read,
     Sort,
     Shift,
@@ -107,6 +160,9 @@ struct Construction {
     list: YieldingRootId,
     result: YieldingRootId,
     common: Option<YieldingRootId>,
+    maps: Option<[YieldingRootId; 2]>,
+    next_map: usize,
+    snapshot: Option<YieldingMapSnapshotId>,
     item: Option<YieldingRootId>,
     key: Option<YieldingRootId>,
     value: Option<YieldingRootId>,
@@ -152,6 +208,57 @@ impl YieldingBifContinuation for Construction {
         while reductions < 256 {
             reductions += 1;
             match self.phase {
+                Phase::ValidateMerge => {
+                    // OTP erl_map.c::maps_merge_2 reports the first non-map
+                    // operand before admitting either map snapshot.
+                    for map in self.maps.unwrap() {
+                        if !matches!(
+                            context.etf_term_class(map)?,
+                            dreamvm_term::LexicalTermClass::Map { .. }
+                        ) {
+                            context.raise_error(&[map], |builder, roots| {
+                                let badmap = builder.atom(erly_symbols::Atom::known("badmap"))?;
+                                let operand = builder.existing(roots.get(0).ok_or(
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                )?)?;
+                                let reason = builder.tuple(&[badmap, operand])?;
+                                builder.select_result(reason)
+                            })?;
+                            return Ok(YieldingBifStep::Complete { reductions });
+                        }
+                    }
+                    self.phase = Phase::OpenMerge;
+                }
+                Phase::OpenMerge => {
+                    self.snapshot = context.open_map_snapshot(
+                        self.maps.unwrap()[self.next_map],
+                        YieldingMapSnapshotDirection::Reverse,
+                        YieldingMapSnapshotRole::Association,
+                    )?;
+                    if self.snapshot.is_none() {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    }
+                    self.next_map += 1;
+                    self.phase = Phase::Snapshot;
+                }
+                Phase::Snapshot => {
+                    match context.advance_map_snapshot(self.snapshot.unwrap(), self.list)? {
+                        YieldingMapSnapshotStep::Pending { reductions: work } => {
+                            return Ok(YieldingBifStep::Yielded {
+                                reductions: reductions
+                                    .saturating_add(u32::try_from(work).unwrap_or(u32::MAX)),
+                            });
+                        }
+                        YieldingMapSnapshotStep::Advanced { has_more: true } => {
+                            reductions = reductions.saturating_add(4)
+                        }
+                        YieldingMapSnapshotStep::End
+                        | YieldingMapSnapshotStep::Advanced { has_more: false } => {
+                            self.snapshot = None;
+                            self.phase = Phase::Read;
+                        }
+                    }
+                }
                 Phase::Read => {
                     self.rows
                         .try_reserve(1)
@@ -159,7 +266,11 @@ impl YieldingBifContinuation for Construction {
                     if self.item.is_none() {
                         match context.pop_list_root(self.list)? {
                             YieldingListCell::Nil => {
-                                self.phase = Phase::Sort;
+                                self.phase = if self.maps.is_some() && self.next_map < 2 {
+                                    Phase::OpenMerge
+                                } else {
+                                    Phase::Sort
+                                };
                                 continue;
                             }
                             YieldingListCell::Cons { head } => self.item = Some(head),

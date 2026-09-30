@@ -5,7 +5,15 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 ## Purpose
 
 `dreamvm-bif-maps` registers the selected lexical `maps:*` BIF admissions
-and owns the bounded continuation for `maps:take/2` performs an exact resident query, then transfers its found
+and owns the bounded continuation for `maps:merge/2` validates its two map operands in OTP argument order, then
+streams each through the existing bounded association snapshot service.
+It shares the canonical construction continuation: Map1 associations precede
+Map2, so retained source ordinals select Map2's value for duplicate exact
+keys. Snapshots, comparisons, list cursors, and result publication retain the
+same root slab and retry contract as other construction purposes. Non-map
+operands raise the exact `{badmap, Operand}` reason.
+
+`maps:take/2` performs an exact resident query, then transfers its found
 value and original operand roots into the existing point-delete holder.
 Missing keys return `error`. The captured value remains an inventoried
 semantic-prefix seat while deletion retries. The same complete inventory
