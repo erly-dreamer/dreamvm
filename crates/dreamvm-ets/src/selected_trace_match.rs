@@ -342,6 +342,7 @@ pub struct SelectedTraceMatchProgram {
     variable_slots: usize,
     ets_pattern: bool,
     ets_object: bool,
+    ets_match_spec: bool,
     ets_events: Option<Vec<OwnedTermBoundedVisitEvent>>,
 }
 
@@ -373,6 +374,12 @@ impl SelectedTraceMatchProgram {
     #[must_use]
     pub const fn is_ets_pattern(&self) -> bool {
         self.ets_pattern
+    }
+
+    /// Whether ordinary body expressions return a table predicate value.
+    #[must_use]
+    pub const fn is_ets_match_spec(&self) -> bool {
+        self.ets_match_spec
     }
 
     /// Clone the immutable source specifically for `trace_info` read-back.
@@ -1917,6 +1924,15 @@ fn selected_trace_call_allowed_in_scope(
         )
 }
 
+// erl_db_util.c guard_tab marks TCW as DBIF_TRACE only; its special
+// trace forms use check_trace. The remaining shared catalog is DBIF_ALL.
+fn selected_table_call_allowed(opcode: SelectedTraceCallOpcode) -> bool {
+    selected_trace_call_allowed_in_scope(opcode, SelectedTraceExpressionScope::Guard)
+        && !matches!(opcode,
+            SelectedTraceCallOpcode::GetTraceControlWord
+            | SelectedTraceCallOpcode::IsSequentialTrace)
+}
+
 enum CompileState {
     Reading,
     Validating,
@@ -1977,6 +1993,7 @@ pub struct SelectedTraceMatchCompileWorkspace {
     backtrace_depth: usize,
     ets_pattern: bool,
     ets_object: bool,
+    ets_match_spec: bool,
     ets_events: Vec<OwnedTermBoundedVisitEvent>,
     cursor: Option<OwnedTermVisitCursor>,
     cursor_ready: bool,
@@ -2116,6 +2133,7 @@ fn install_validation_opcode(
     builder: &mut SourceIndexBuilder,
     bound_variables: &mut Vec<bool>,
     target: TraceMatchSpecTarget,
+    ets_match_spec: bool,
     task: ValidationTask,
 ) -> Result<(), SelectedTraceMatchCompileRejection> {
     match task {
@@ -2151,7 +2169,8 @@ fn install_validation_opcode(
         ValidationTask::Expr { node, scope } => {
             let opcode = expression_opcode_for(builder, target, node)?;
             if let SelectedTraceExpressionOpcode::Call(call) = opcode
-                && !selected_trace_call_allowed_in_scope(call, scope)
+                && ((!selected_trace_call_allowed_in_scope(call, scope))
+                    || (ets_match_spec && !selected_table_call_allowed(call)))
             {
                 return Err(invalid("trace action found in match-spec guard"));
             }
@@ -2180,6 +2199,7 @@ fn install_validation_opcode(
 fn validation_expansion(
     builder: &SourceIndexBuilder,
     target: TraceMatchSpecTarget,
+    ets_match_spec: bool,
     task: ValidationTask,
 ) -> Result<[Option<ValidationTask>; 2], SelectedTraceMatchCompileRejection> {
     let none = [None, None];
@@ -2336,7 +2356,9 @@ fn validation_expansion(
             .kind
         {
             SourceNodeKind::Nil => {
-                let _ = saw_expression;
+                if ets_match_spec && !saw_expression {
+                    return Err(invalid("table match-spec body must return a value"));
+                }
                 Ok(none)
             }
             SourceNodeKind::Cons => {
@@ -2524,6 +2546,7 @@ impl SelectedTraceMatchCompileWorkspace {
             backtrace_depth: 8,
             ets_pattern: false,
             ets_object: false,
+            ets_match_spec: false,
             ets_events: Vec::new(),
             cursor: Some(OwnedTermVisitCursor::new(source)),
             cursor_ready: false,
@@ -2558,6 +2581,15 @@ impl SelectedTraceMatchCompileWorkspace {
     pub fn new_ets_pattern(source: OwnedTerm) -> Self {
         let mut workspace = Self::new(source, TraceMatchSpecTarget::Call);
         workspace.ets_pattern = true;
+        workspace
+    }
+
+    /// Compile the table match-specification dialect through the same recipe
+    /// compiler. Table expressions exclude trace actions and require a result.
+    #[must_use]
+    pub fn new_ets_match_spec(source: OwnedTerm) -> Self {
+        let mut workspace = Self::new(source, TraceMatchSpecTarget::Call);
+        workspace.ets_match_spec = true;
         workspace
     }
 
@@ -2768,7 +2800,7 @@ impl SelectedTraceMatchCompileWorkspace {
                         self.validation_started = true;
                     }
                     if let Some(task) = self.validation.pop() {
-                        let expansion = match validation_expansion(&self.builder, self.target, task)
+                        let expansion = match validation_expansion(&self.builder, self.target, self.ets_match_spec, task)
                         {
                             Ok(expansion) => expansion,
                             Err(rejection) => {
@@ -2803,6 +2835,7 @@ impl SelectedTraceMatchCompileWorkspace {
                             &mut self.builder,
                             &mut self.bound_variables,
                             self.target,
+                            self.ets_match_spec,
                             task,
                         ) {
                             return Err(self.fail(rejection, work_charged + 1));
@@ -2834,6 +2867,7 @@ impl SelectedTraceMatchCompileWorkspace {
                         variable_slots: self.bound_variables.len(),
                         ets_pattern: self.ets_pattern,
                         ets_object: self.ets_object,
+                        ets_match_spec: self.ets_match_spec,
                         ets_events: (self.ets_pattern || self.ets_object)
                             .then(|| core::mem::take(&mut self.ets_events)),
                     });
@@ -3141,6 +3175,12 @@ impl SelectedTraceMatchEvaluationWorkspace {
             started: false,
             terminal: false,
         }
+    }
+
+    /// Whether the retained program uses ordinary table body result semantics.
+    #[must_use]
+    pub fn is_ets_match_spec(&self) -> bool {
+        self.program.is_ets_match_spec()
     }
 
     fn capacity(&self) -> SelectedTraceMatchEvaluationCapacity {
@@ -4555,8 +4595,8 @@ mod tests {
         let mut bindings = Vec::with_capacity(MAX_SELECTED_TRACE_VARIABLES);
         let mut work = 0;
         while let Some(task) = tasks.pop() {
-            let expansion = validation_expansion(builder, target, task)?;
-            install_validation_opcode(builder, &mut bindings, target, task)?;
+            let expansion = validation_expansion(builder, target, false, task)?;
+            install_validation_opcode(builder, &mut bindings, target, false, task)?;
             if let Some(second) = expansion[1] {
                 tasks.push(second);
             }
@@ -4585,6 +4625,7 @@ mod tests {
             variable_slots: MAX_SELECTED_TRACE_VARIABLES,
             ets_pattern: false,
             ets_object: false,
+            ets_match_spec: false,
             ets_events: None,
         })
     }
@@ -4602,11 +4643,12 @@ mod tests {
             }];
             while let Some(task) = tasks.pop() {
                 let expansion =
-                    validation_expansion(&builder, TraceMatchSpecTarget::Call, task).unwrap();
+                    validation_expansion(&builder, TraceMatchSpecTarget::Call, false, task).unwrap();
                 install_validation_opcode(
                     &mut builder,
                     &mut bindings,
                     TraceMatchSpecTarget::Call,
+                    false,
                     task,
                 )
                 .unwrap();
@@ -4629,6 +4671,7 @@ mod tests {
             variable_slots: bindings.len(),
             ets_pattern: pattern,
             ets_object: !pattern,
+            ets_match_spec: false,
             ets_events: Some(events),
         })
     }

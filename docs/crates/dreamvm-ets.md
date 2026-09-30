@@ -37,6 +37,16 @@ backtrace-depth option at compilation and lower current-stacktrace expressions
 into depth-qualified recipes, matching OTP's compile-time clamp. Runtime
 metadata providers and canonical term builders execute these recipes.
 
+The same compiler can qualify the table match-specification dialect. It
+retains general object heads, shared guard primitives, constructors and
+literal roles, excludes trace-only operations, and rejects an empty table
+body. The existing semantic expression consumer returns an exact-true
+predicate from the final table body expression. Earlier body exceptions
+produce `EXIT` values while later expressions still execute, as in OTP's
+match-program body sequence. The `internal_select_delete/2` producer and
+version-qualified survivor publication are being connected to this engine;
+this compiler support alone does not admit that missing runtime leaf.
+
 `ResidentEtsTable::begin_binary_info` freezes one immutable table version and
 walks table-owned binary roots with a bounded cursor. `snapshot_all` freezes
 public handles for `ets:all/0`; its creation-order result is a deterministic

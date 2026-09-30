@@ -324,6 +324,7 @@ impl SourceRequest {
                 cache,
                 context,
                 budget,
+                workspace.is_ets_match_spec(),
             )? {
                 expression::Progress::Pending {
                     work_charged,

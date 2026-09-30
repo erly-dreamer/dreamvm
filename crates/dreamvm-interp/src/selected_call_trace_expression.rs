@@ -229,6 +229,7 @@ impl Expression {
         cache: &SourceCache,
         context: Context<'_>,
         budget: usize,
+        table_predicate: bool,
     ) -> Result<Progress, Failure> {
         for charged in 0..budget {
             if self.failed_guard {
@@ -251,6 +252,22 @@ impl Expression {
             match self.step(workspace, source, cache, &context) {
                 Ok(Some(value)) => {
                     if self.body {
+                        if table_predicate {
+                            // Table match programs return their final body value.
+                            // Only the exact atom true requests select deletion.
+                            return Ok(Progress::Body {
+                                work_charged: charged + 1,
+                                outcome: SelectedTraceBodyOutcome {
+                                    emit: boolean(&value) == Some(true),
+                                    result_slot: None,
+                                    return_trace: false,
+                                    exception_trace: false,
+                                    silent: None,
+                                    flag_actions: Vec::new().into_boxed_slice(),
+                                },
+                                result: None,
+                            });
+                        }
                         let emit = self.message.as_ref().and_then(boolean) != Some(false);
                         let result = self.message.take().filter(|value| boolean(value).is_none());
                         return Ok(Progress::Body {
