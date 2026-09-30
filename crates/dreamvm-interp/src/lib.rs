@@ -1082,7 +1082,7 @@ impl RunningSlotContext {
 /// a VM-domain `Arc` bump on every slot (including pure-compute slots that never
 /// touch send/receive) and enforces that the identity cannot outlive the slot.
 /// Consumers reach the slot pid at its `'a` lifetime
-/// (`process_jit_current_pid`, the hot receive/send ops); the rare site that
+/// in the receive/send handlers; the rare site that
 /// needs an owned pid (`op_send`'s sender identity) clones on demand.
 #[derive(Clone, Debug)]
 pub struct CurrentProcessSlot<'a> {
@@ -1819,29 +1819,6 @@ fn is_port_down_for_ref(msg: &Term, mref: &dreamvm_term::Ref) -> bool {
     matches!(t[1].view(), ReprView::Ref(r) if r == mref)
 }
 
-/// Return the scheduler-current pid carried by a process-aware JIT context.
-///
-/// Process JIT entry is only valid from the scheduler slot path, where the
-/// current-process identity is installed. A missing slot means the caller is
-/// using the process-JIT shims from an entry context that cannot name the
-/// running process. Reads the cached slot pid directly -- no table lookup; the
-/// running process is always resident in its own slot, and callers that touch
-/// its state re-borrow it by key (which also confirms residence).
-#[cfg(feature = "unsafe-jit")]
-pub fn process_jit_current_pid<'a>(ctx: &ProcessBifCtx<'a>) -> Option<&'a dreamvm_term::Pid> {
-    // Re-borrow the slot pid at the ctx's `'a` data lifetime, NOT the anonymous
-    // borrow of `*ctx`: the running pid is owned by the scheduler for the whole
-    // slot, so the returned reference outlives every subsequent `&mut ctx` the
-    // receive/send helpers take, and avoids the node-atom `Arc` bump a clone paid
-    // on each helper call (the JIT-side twin of the interpreter receive-op borrow).
-    ctx.current_process.as_ref().map(|slot| slot.pid)
-}
-
-#[cfg(feature = "unsafe-jit")]
-fn process_jit_unsupported(name: &'static str) -> InterpError {
-    InterpError::UnsupportedInstruction { opcode: 0, name }
-}
-
 /// Return true when native execution may skip interpreter observability hooks.
 ///
 /// This is the single admission authority for local, external and process-aware
@@ -1862,188 +1839,6 @@ pub fn native_jit_observability_admitted(
         && !dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
         && !dreamvm_bif_erlang::debugger::attached()
         && !dreamvm_bif_erlang::debugger::any_line_breakpoint()
-}
-
-/// Return true when the current scheduler slot can run process-aware JIT code.
-///
-/// The generated process regions skip the interpreter observability hooks. A
-/// missing scheduler-current process or any active authority keeps execution in
-/// typed bytecode.
-#[cfg(feature = "unsafe-jit")]
-pub fn process_jit_context_admitted(ctx: &ProcessBifCtx<'_>) -> bool {
-    let Some(caller) = process_jit_current_pid(ctx) else {
-        return false;
-    };
-    ctx.resident_ops
-        .jit_observability(caller)
-        .is_some_and(|(trace_flags, save_calls_depth)| {
-            native_jit_observability_admitted(trace_flags, save_calls_depth)
-        })
-}
-
-/// Drain pending signals and peek the current receive candidate.
-///
-/// Mirrors the side-effecting part of `loop_rec`: staged cross-scheduler
-/// arrivals are ingested, signals are drained, and the message at the current
-/// save pointer is cloned without consuming it. Pattern tests remain in the
-/// generated body; `remove_message` or `loop_rec_end` settles the slot later.
-///
-/// # Errors
-///
-/// Returns [`InterpError::UnsupportedInstruction`] when called outside a
-/// scheduler slot (no current process).
-#[cfg(all(feature = "unsafe-jit", not(feature = "term-heap-kernel-migration")))]
-pub fn process_jit_loop_rec_peek(ctx: &mut ProcessBifCtx<'_>) -> Result<Option<Term>, InterpError> {
-    let caller = process_jit_current_pid(ctx).ok_or(InterpError::UnsupportedInstruction {
-        opcode: 0,
-        name: "process-jit-loop-rec-no-current-pid",
-    })?;
-    drain_signals(ctx, caller)?;
-    let peeked = ctx.resident_ops.peek_current_message(caller);
-    dreamvm_process::observe_selective_receive_scan!(&mut ctx.resident_ops, peeked.is_some());
-    Ok(peeked)
-}
-
-/// Advance the receive save pointer after a non-matching message.
-///
-/// This is the mailbox side of `loop_rec_end`. Reduction charging stays with
-/// generated code because native regions own their own `fcalls` accounting.
-///
-/// # Errors
-///
-/// Returns [`InterpError::UnsupportedInstruction`] when called outside a
-/// scheduler slot (no current process).
-#[cfg(all(feature = "unsafe-jit", not(feature = "term-heap-kernel-migration")))]
-pub fn process_jit_loop_rec_end(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
-    let caller = process_jit_current_pid(ctx).ok_or(InterpError::UnsupportedInstruction {
-        opcode: 0,
-        name: "process-jit-loop-rec-end-no-current-pid",
-    })?;
-    ctx.resident_ops.advance_receive_save(caller);
-    Ok(())
-}
-
-/// Fast process-aware `send` helper for the local-pid no-observability path.
-///
-/// All richer `do_send` cases return `UnsupportedInstruction` before side
-/// effects so the generated region can exit at the `Send` ip and let the
-/// interpreter execute the full opcode.
-///
-/// # Errors
-///
-/// Returns [`InterpError::RegisterOutOfBounds`] when `x_regs` has fewer
-/// than two entries (`X[0]`/`X[1]` are the destination and message).
-/// Returns [`InterpError::UnsupportedInstruction`] for every case this
-/// fast path declines to handle: no current process, the caller under
-/// observability (tracing/aliasing), a non-pid destination, or
-/// `try_deliver_local_pid_user_fast` falling back to the full send path;
-/// the caller re-executes the `Send` opcode through the interpreter in
-/// each case.
-#[cfg(feature = "unsafe-jit")]
-pub fn process_jit_send(
-    ctx: &mut ProcessBifCtx<'_>,
-    x_regs: &mut [Term],
-) -> Result<(), InterpError> {
-    let caller = process_jit_current_pid(ctx)
-        .ok_or_else(|| process_jit_unsupported("process-jit-send-no-current-pid"))?;
-    if !process_jit_context_admitted(ctx) {
-        return Err(process_jit_unsupported("process-jit-send-observed"));
-    }
-    let to_term = x_regs
-        .first()
-        .cloned()
-        .ok_or(InterpError::RegisterOutOfBounds {
-            reg: Register::X(0),
-        })?;
-    let msg_term = x_regs
-        .get(1)
-        .cloned()
-        .ok_or(InterpError::RegisterOutOfBounds {
-            reg: Register::X(1),
-        })?;
-
-
-    let ReprView::Pid(target_pid) = to_term.view() else {
-        return Err(process_jit_unsupported("process-jit-send-non-pid"));
-    };
-    use dreamvm_process::FastSend;
-    match ctx
-        .resident_ops
-        .try_deliver_local_pid_user_fast(caller, target_pid, &msg_term)
-    {
-        FastSend::Fallback => return Err(process_jit_unsupported("process-jit-send-full-path")),
-        FastSend::DeadDrop => {}
-        FastSend::DeliveredPlain(pid) => ctx.wakeups.push(Wake::plain(pid)),
-        FastSend::DeliveredPreflipped(pid, prio) => ctx.wakeups.push(Wake::preflipped(pid, prio)),
-    }
-    x_regs[0] = msg_term;
-    Ok(())
-}
-
-/// Fast process-aware `remove_message` helper.
-///
-/// This keeps the exact receive token and timer side effects for the normal
-/// untraced path. Trace and alias diagnostic modes fall back before consuming.
-///
-/// # Errors
-///
-/// Returns [`InterpError::UnsupportedInstruction`] when there is no
-/// current process, or when the caller is under observability (tracing/
-/// aliasing); either way the interpreter re-executes `remove_message`.
-#[cfg(all(feature = "unsafe-jit", not(feature = "term-heap-kernel-migration")))]
-pub fn process_jit_remove_message(
-    ctx: &mut ProcessBifCtx<'_>,
-    matched_msg: &Term,
-) -> Result<(), InterpError> {
-    let caller = process_jit_current_pid(ctx)
-        .ok_or_else(|| process_jit_unsupported("process-jit-remove-message-no-current-pid"))?;
-    if !process_jit_context_admitted(ctx) {
-        return Err(process_jit_unsupported(
-            "process-jit-remove-message-observed",
-        ));
-    }
-    // Consolidated current-process access: consume the matched message's token
-    // AND disarm the receive-after timer in a single keyed borrow (mirrors the
-    // interpreter `op_remove_message`); the wheel entry is cancelled just after.
-    let consumed = ctx.resident_ops.consume_current_message_state(caller);
-    dreamvm_process::observe_selective_receive_removal!(&mut ctx.resident_ops, consumed.is_some());
-    let (arrived_token, armed_timer) = consumed.unwrap_or((None, None));
-    if let Some(token) = arrived_token {
-        dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
-            &mut ctx.resident_ops,
-            &token,
-            caller,
-            matched_msg.clone(),
-        );
-    }
-    if let Some(r) = armed_timer {
-        ctx.resident_ops.cancel_receive_timer_ref(&r);
-    }
-    Ok(())
-}
-
-/// Fast process-aware `wait` prelude.
-///
-/// Drains signals exactly like `op_wait`. Alias diagnostics fall back so the
-/// interpreter can emit the receive-park event.
-///
-/// # Errors
-///
-/// Returns [`InterpError::UnsupportedInstruction`] when alias tracing is
-/// enabled or there is no current process (the interpreter re-executes
-/// `wait` in either case). Otherwise forwards the signal drain's errors:
-/// `Err(InterpError::Exception(exc))` when a drained exit signal converts
-/// to an uncaught exception on this process, or
-/// `Err(InterpError::DeferredMessageBuildYielded { reductions })` when the
-/// reduction budget runs out mid-drain.
-#[cfg(all(feature = "unsafe-jit", not(feature = "term-heap-kernel-migration")))]
-pub fn process_jit_wait(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
-    if dreamvm_resources::alias_trace::enabled() {
-        return Err(process_jit_unsupported("process-jit-wait-alias-trace"));
-    }
-    let caller = process_jit_current_pid(ctx)
-        .ok_or_else(|| process_jit_unsupported("process-jit-wait-no-current-pid"))?;
-    drain_signals(ctx, caller)
 }
 
 // ---------------------------------------------------------------------------
@@ -6860,10 +6655,22 @@ struct ResidentNifInitHolder {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedCallTraceInputFailure {
+    Invalid,
+    Storage,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedCallTraceInput {
     ArgumentList(usize),
     Argument(usize),
+    SelfPid,
+    CallerMfa,
+    CallerModule,
+    CallerFunction,
+    CallerArity,
+    ProcessDump,
 }
 
 /// Exact interpreter route that requested one selected stateless BIF.
@@ -55875,22 +55682,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         workspace: &SelectedTraceMatchEvaluationWorkspace,
         mut path: SelectedTraceInputPathId,
         arity: usize,
-    ) -> Result<(SelectedCallTraceInput, u32), ()> {
-        const MAX_PATH_DEPTH: usize = 64;
-        let mut steps = [SelectedTraceInputPathStep::Child(0); MAX_PATH_DEPTH];
+    ) -> Result<(SelectedCallTraceInput, u32), SelectedCallTraceInputFailure> {
+        let mut steps = Vec::new();
         let mut depth = 0;
         while let Some((parent, step)) = workspace.input_path_parent_step(path) {
-            if depth == MAX_PATH_DEPTH {
-                return Err(());
-            }
-            steps[depth] = step;
+            steps.try_reserve(1).map_err(|_| SelectedCallTraceInputFailure::Storage)?;
+            steps.push(step);
             depth += 1;
             path = parent;
         }
-        if workspace.input_path_root(path) != Some(SelectedTraceInputRole::MatchedObject) {
-            return Err(());
-        }
-        let mut input = SelectedCallTraceInput::ArgumentList(0);
+        let mut input = match workspace.input_path_root(path).ok_or(SelectedCallTraceInputFailure::Invalid)? {
+            SelectedTraceInputRole::MatchedObject => SelectedCallTraceInput::ArgumentList(0),
+            SelectedTraceInputRole::SelfPid => SelectedCallTraceInput::SelfPid,
+            SelectedTraceInputRole::CallerMfa => SelectedCallTraceInput::CallerMfa,
+            SelectedTraceInputRole::ProcessDump => SelectedCallTraceInput::ProcessDump,
+        };
         for step in steps[..depth].iter().rev() {
             input = match (input, step) {
                 (
@@ -55901,7 +55707,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     SelectedCallTraceInput::ArgumentList(index),
                     SelectedTraceInputPathStep::Child(1),
                 ) if index < arity => SelectedCallTraceInput::ArgumentList(index + 1),
-                _ => return Err(()),
+                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(0)) => SelectedCallTraceInput::CallerModule,
+                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(1)) => SelectedCallTraceInput::CallerFunction,
+                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(2)) => SelectedCallTraceInput::CallerArity,
+                _ => return Err(SelectedCallTraceInputFailure::Invalid),
             };
         }
         Ok((
@@ -55914,14 +55723,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn settle_rootless_selected_call_semantic(
         workspace: &SelectedTraceMatchEvaluationWorkspace,
         request: SelectedTraceSemanticRequest,
-        arity: usize,
-    ) -> (dreamvm_ets::SelectedTraceSemanticReply, u32) {
+        holder: &SelectedCallTraceEvaluationHolder,
+    ) -> (dreamvm_ets::SelectedTraceSemanticReply, u32, bool) {
+        let mut allocation_retry = false;
+        let result = (|| {
+        let arity = holder.arity as usize;
         match request.operation() {
             SelectedTraceSemanticOperation::Describe { input } => {
-                let Ok((input, charged)) =
-                    Self::resolve_selected_call_input(workspace, input, arity)
-                else {
-                    return (request.reply_rejected(), 1);
+                let (input, charged) = match Self::resolve_selected_call_input(workspace, input, arity) {
+                    Ok(input) => input,
+                    Err(failure) => {
+                        allocation_retry = matches!(failure, SelectedCallTraceInputFailure::Storage);
+                        return (request.reply_rejected(), 1);
+                    }
                 };
                 let shape = match input {
                     SelectedCallTraceInput::ArgumentList(index) if index == arity => {
@@ -55930,6 +55744,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     SelectedCallTraceInput::ArgumentList(index) if index < arity => {
                         SelectedTraceValueShape::Cons
                     }
+                    SelectedCallTraceInput::SelfPid => SelectedTraceValueShape::Pid(holder.tracee.to_erly().clone()),
+                    SelectedCallTraceInput::CallerMfa => match &holder.caller_mfa {
+                        Some(_) => SelectedTraceValueShape::Tuple { arity: 3 },
+                        None => SelectedTraceValueShape::Atom(Atom::known("undefined")),
+                    },
+                    SelectedCallTraceInput::CallerModule | SelectedCallTraceInput::CallerFunction | SelectedCallTraceInput::CallerArity => {
+                        let Some((module, function, arity)) = &holder.caller_mfa else { return (request.reply_rejected(), charged); };
+                        match input {
+                            SelectedCallTraceInput::CallerModule => SelectedTraceValueShape::Atom(module.clone()),
+                            SelectedCallTraceInput::CallerFunction => SelectedTraceValueShape::Atom(function.clone()),
+                            _ => SelectedTraceValueShape::Small(i64::from(*arity)),
+                        }
+                    },
+                    SelectedCallTraceInput::ProcessDump => SelectedTraceValueShape::Binary {
+                        bit_len: u64::try_from(holder.process_dump.len()).unwrap_or(u64::MAX).saturating_mul(8),
+                    },
                     SelectedCallTraceInput::ArgumentList(_)
                     | SelectedCallTraceInput::Argument(_) => {
                         return (request.reply_rejected(), charged);
@@ -55938,10 +55768,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 (request.reply_shape(shape), charged)
             }
             SelectedTraceSemanticOperation::ExactInputLiteral { input, literal } => {
-                let Ok((input, charged)) =
-                    Self::resolve_selected_call_input(workspace, input, arity)
-                else {
-                    return (request.reply_rejected(), 1);
+                let (input, charged) = match Self::resolve_selected_call_input(workspace, input, arity) {
+                    Ok(input) => input,
+                    Err(failure) => {
+                        allocation_retry = matches!(failure, SelectedCallTraceInputFailure::Storage);
+                        return (request.reply_rejected(), 1);
+                    }
                 };
                 let exact = match (input, workspace.program_node_shape(literal)) {
                     (
@@ -56026,6 +55858,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             | SelectedTraceSemanticOperation::MapLookup { .. }
             | SelectedTraceSemanticOperation::EvaluateGuard { .. } => (request.reply_rejected(), 1),
         }
+        })();
+        (result.0, result.1, allocation_retry)
     }
 
     /// Capture the caller CP and live dump once, before callee entry changes
@@ -56294,7 +56128,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             work_charged,
                             request,
                         }) => {
-                            let (reply, semantic_work) = {
+                            let (reply, semantic_work, allocation_retry) = {
                                 let workspace = self
                                     .process
                                     .selected_call_trace
@@ -56304,9 +56138,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Self::settle_rootless_selected_call_semantic(
                                     workspace,
                                     request,
-                                    arity as usize,
+                                    self.process.selected_call_trace.as_ref().expect("a semantic request retains its holder"),
                                 )
                             };
+                            if allocation_retry {
+                                return Err(InterpError::SelectedTraceSemanticService {
+                                    resume_ip: self.process.ip,
+                                    allocation_retry: true,
+                                });
+                            }
                             let accepted = self
                                 .process
                                 .selected_call_trace
@@ -84388,69 +84228,6 @@ mod tests {
             !dreamvm_resources::in_caught_dispatch(),
             "the guard clears even though the wrapped call unwound (self-healing)"
         );
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn process_jit_loop_rec_peek_uses_current_key_and_advances_save_pointer() {
-        use std::sync::Arc;
-
-        use dreamvm_bif_erlang::ProcessBifTable;
-        use dreamvm_process::{MsgToken, ProcessTable, SpawnOpts};
-
-        let atom_table = Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let caller = process_table.spawn(SpawnOpts::default());
-        let caller_key = process_table
-            .local_pid_key(&caller)
-            .expect("spawned pid must have a local key");
-        {
-            let proc = process_table.get_mut(&caller).expect("spawned process");
-            proc.inbox.push_message(Term::int(10), MsgToken::Undefined);
-            proc.inbox.push_message(Term::int(20), MsgToken::Undefined);
-        }
-
-        let process_bif_table = ProcessBifTable::new();
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.current_process = Some(CurrentProcessSlot {
-            pid: &caller,
-            key: &caller_key,
-        });
-
-        assert_eq!(process_jit_current_pid(&ctx), Some(&caller));
-        assert_eq!(
-            process_jit_loop_rec_peek(&mut ctx).expect("first peek"),
-            Some(Term::int(10))
-        );
-        assert_eq!(
-            process_jit_loop_rec_peek(&mut ctx).expect("peek does not consume"),
-            Some(Term::int(10))
-        );
-
-        process_jit_loop_rec_end(&mut ctx).expect("advance save pointer");
-        assert_eq!(
-            process_jit_loop_rec_peek(&mut ctx).expect("second peek"),
-            Some(Term::int(20))
-        );
-        process_jit_remove_message(&mut ctx, &Term::int(20)).expect("remove matched message");
-        assert_eq!(
-            process_jit_loop_rec_peek(&mut ctx).expect("remaining message peek"),
-            Some(Term::int(10))
-        );
-        process_jit_loop_rec_end(&mut ctx).expect("advance past remaining message");
-        assert_eq!(
-            process_jit_loop_rec_peek(&mut ctx).expect("empty peek"),
-            None
-        );
-        drop(ctx);
-
-        #[cfg(feature = "test-observability")]
-        {
-            let snapshot = process_table.message_observation();
-            assert_eq!(snapshot.selective_receive_scans(), 5);
-            assert_eq!(snapshot.selective_receive_scan_hits(), 4);
-            assert_eq!(snapshot.selective_receive_removals(), 1);
-        }
     }
 
     // -----------------------------------------------------------------------

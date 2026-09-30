@@ -1781,9 +1781,6 @@ fn initialize_runtime_support() {
     // Arm the optional per-ref alias-reply timeline capture.
     dreamvm_resources::alias_trace::init_from_env();
 
-    // Composition root for the optional S7 Cranelift leaf JIT (ADR 0009).
-    #[cfg(feature = "unsafe-jit")]
-    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
 }
 
 /// Install the retained AOT descriptors linked by a generated executable.

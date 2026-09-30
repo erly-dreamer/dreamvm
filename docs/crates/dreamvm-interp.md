@@ -1320,6 +1320,12 @@ deleted; higher-order calls use the selected dynamic-apply boundary.
 
 ## Optional JIT seam
 
+The owning-term process-JIT mailbox and send helpers are retired. The selected
+interpreter and ordered resident service own those operations. CLI startup
+does not register the legacy executable hook; its remaining hook and binding
+definitions await deletion with the executable product. Offline artifact
+inspection grants no generated entry into the selected runtime.
+
 The `unsafe-jit` feature exposes the `LeafJitHook` inversion point without
 making this crate depend on `dreamvm-jit-cranelift`. The top-level runtime
 registers a factory, and the interpreter asks the hook only at eligible call

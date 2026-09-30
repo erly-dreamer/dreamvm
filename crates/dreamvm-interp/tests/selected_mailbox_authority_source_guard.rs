@@ -72,10 +72,6 @@ fn legacy_interpreter_mailbox_authorities_are_default_only() {
         "MailboxAwaitContinue,",
         "pub mailbox_await_parked: bool,",
         "pub fn service_parked_process_signals(",
-        "pub fn process_jit_loop_rec_peek(",
-        "pub fn process_jit_loop_rec_end(",
-        "pub fn process_jit_remove_message(",
-        "pub fn process_jit_wait(",
     ] {
         assert!(
             cfg_prefix(&interp, marker).contains("not(feature = \"term-heap-kernel-migration\")"),
