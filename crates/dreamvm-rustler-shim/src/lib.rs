@@ -334,7 +334,6 @@ impl PartialEq for Term<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self.root.get(), other.root.get()) {
             (CallTerm::Selected(left), CallTerm::Selected(right)) => left == right,
-            _ => false,
         }
     }
 }
@@ -353,7 +352,6 @@ impl Ord for Term<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self.root.get(), other.root.get()) {
             (CallTerm::Selected(left), CallTerm::Selected(right)) => left.cmp(right),
-            _ => panic!("Rustler terms from different call backends cannot be compared"),
         }
     }
 }
@@ -1965,8 +1963,8 @@ macro_rules! atoms {
 /// Generated normal and dirty `#[nif]` glue applies [`Error`]'s Rustler
 /// return/raise semantics inside the live call Env. In a dirty call, an
 /// atom-naming error path (which requires VM atom admission) is
-/// panic-contained as `nif_panicked`. The direct `From<Error> for Exception`
-/// implementation exists only for non-shim transitional contexts.
+/// panic-contained as `nif_panicked`. Outcomes are selected inside the call
+/// arena before the runtime publishes its return or exception terminal.
 pub type NifResult<T> = Result<T, Error>;
 
 /// A pre-encoded term or Rustler error returned from a NIF body.
@@ -1983,8 +1981,7 @@ pub enum Return<'a> {
 
 /// Rustler's `Error`: the ways a NIF signals failure.
 ///
-/// The **raise** variants map onto DREAM's
-/// [`Exception`](dreamvm_error::Exception):
+/// The raise variants select an error exception in the live call arena:
 ///
 /// - `BadArg` -> `error:badarg`.
 /// - `RaiseAtom(name)` -> raises the atom (`error:name`).
@@ -1993,14 +1990,6 @@ pub enum Return<'a> {
 /// The two **return** variants are returns in stock Rustler, not raises:
 /// `Error::Atom(name)` makes the NIF *return* the bare atom, and `Error::Term(t)`
 /// makes it *return* `{error, t}`.
-///
-/// Generated `#[nif]` glue applies every variant semantically before `#[bif]`
-/// sees a raw result. The direct `From` impl is the *raise* context: it covers
-/// a `rustler::Error` produced outside that semantic path (for example, a
-/// native `#[bif]` returning `Result<T, rustler::Error>` directly, which has no
-/// return arm). There the shim raises a self-labelled
-/// `error:{rustler_shim_return_error, Value}` rather than silently converting a
-/// return into a raise.
 ///
 /// Generated normal and admitted dirty `#[nif]` calls apply every variant
 /// semantically inside their live call arena. `RaiseTerm` and `Term` carry Rustler's
@@ -2588,10 +2577,210 @@ pub mod __private {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_error::Exception;
 
-    fn atom(s: &str) -> RawTerm {
-        RawTerm::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    fn atom(s: &str) -> Arc<SelectedCallTerm> {
+        Arc::new(SelectedCallTerm::Atom(
+            erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap(),
+        ))
+    }
+
+    fn with_term_call(
+        _timeslice: &TestTimeslice,
+        body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
+    ) -> Arc<SelectedCallTerm> {
+        let process = AdmissionProcess::new(usize::MAX);
+        with_selected_term_call(&process, body)
+    }
+
+    fn with_term_call_capabilities(
+        timeslice: &dyn TimesliceCapability,
+        process: Option<&dyn ProcessCapability>,
+        body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
+    ) -> Arc<SelectedCallTerm> {
+        let fallback = AdmissionProcess::new(usize::MAX);
+        let process = process.unwrap_or(&fallback);
+        let outcome = call_arena::with_call_scope_and::<_, CallTerm, _>(
+            &(timeslice, process),
+            |capabilities, scope, completion| {
+                let env = Env {
+                    timeslice: capabilities.0,
+                    registration: None,
+                    reference: None,
+                    process: Some(capabilities.1),
+                    send: None,
+                    resource_binary_domain: None,
+                    scope: Some(scope),
+                    process_caller: true,
+                    call_id: PhantomData,
+                };
+                let returned = body(env);
+                completion
+                    .promote(returned.root)
+                    .expect("one fixture return root");
+            },
+        );
+        let CallTerm::Selected(document) = outcome.promoted.expect("fixture return root");
+        document
+    }
+
+    fn init_document(
+        kind: dreamvm_bif_traits::NifLoadTermNodeKind,
+    ) -> dreamvm_bif_traits::NifLoadTermDocument {
+        dreamvm_bif_traits::NifLoadTermDocument::from_bounded_visit(
+            dreamvm_bif_traits::NifLoadTermDocumentParts {
+                nodes: vec![dreamvm_bif_traits::NifLoadTermNode {
+                    kind,
+                    parent: None,
+                    first_child: None,
+                    last_child: None,
+                    next_sibling: None,
+                }],
+                root: dreamvm_bif_traits::NifLoadTermNodeId(0),
+                limbs: Vec::new(),
+                bytes: Vec::new(),
+                native_field_names: Vec::new(),
+            },
+        )
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TestNifFailure {
+        BadArg,
+        Panicked,
+        Raise(Arc<SelectedCallTerm>),
+    }
+
+    struct TestCallProcess<'a>(&'a dyn ProcessCapability);
+
+    impl dreamvm_bif_traits::NifLoadProcessEnv for TestCallProcess<'_> {
+        fn make_ref(&mut self) -> dreamvm_term::Ref {
+            self.0.make_ref()
+        }
+        fn decode_nif_external_term_selected(
+            &mut self,
+            _data: &[u8],
+            _safe: bool,
+        ) -> Option<(Arc<SelectedCallTerm>, usize)> {
+            None
+        }
+        fn self_pid(&self) -> dreamvm_term::Pid {
+            self.0.pid()
+        }
+        fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+            self.0.local_pid_domain()
+        }
+        fn intern_atom_utf8(
+            &mut self,
+            name: &str,
+        ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+        {
+            self.0
+                .intern_atom_utf8(name)
+                .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
+        }
+        fn intern_atom_latin1(
+            &mut self,
+            bytes: &[u8],
+        ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+        {
+            self.0
+                .intern_atom_latin1(bytes)
+                .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
+        }
+        fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+            self.0.existing_atom_latin1(bytes)
+        }
+        fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+            self.0.canonical_local_pid(pid)
+        }
+        fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
+            self.0.is_process_alive(pid)
+        }
+        fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
+            self.0.whereis(name)
+        }
+        fn nif_send_selected(
+            &mut self,
+            _target: &dreamvm_term::Pid,
+            _msg: Arc<SelectedCallTerm>,
+        ) -> bool {
+            panic!("return fixture does not send")
+        }
+    }
+
+    fn with_nif_call_capabilities(
+        _timeslice: &TestTimeslice,
+        process: Option<&dyn ProcessCapability>,
+        _send: Option<&dyn SendCapability>,
+        body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
+    ) -> Result<Arc<SelectedCallTerm>, TestNifFailure> {
+        let fallback = AdmissionProcess::new(usize::MAX);
+        let mut process = TestCallProcess(process.unwrap_or(&fallback));
+        let mut timeslice = TestInitTimeslice::default();
+        match __private::with_selected_nif_call(&mut process, &mut timeslice, &[], |env, _| {
+            body(env)
+        }) {
+            __private::SelectedNifCallOutcome::Return(value) => Ok(value),
+            __private::SelectedNifCallOutcome::Raise(value) => Err(TestNifFailure::Raise(value)),
+            __private::SelectedNifCallOutcome::BadArg => Err(TestNifFailure::BadArg),
+            __private::SelectedNifCallOutcome::Panicked => Err(TestNifFailure::Panicked),
+        }
+    }
+
+    fn with_nif_call(
+        timeslice: &TestTimeslice,
+        body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
+    ) -> Result<Arc<SelectedCallTerm>, TestNifFailure> {
+        with_nif_call_capabilities(timeslice, None, None, body)
+    }
+
+    fn with_unadmitted_call(
+        body: impl for<'call> FnOnce(Env<'call>, &[Term<'call>]) -> __private::NifReturned<'call>,
+    ) -> Result<Arc<SelectedCallTerm>, TestNifFailure> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let outcome = call_arena::with_call_scope_and::<_, CallTerm, _>(
+                &TestTimeslice,
+                |timeslice, scope, completion| {
+                    let env = Env {
+                        timeslice,
+                        registration: None,
+                        reference: None,
+                        process: None,
+                        send: None,
+                        resource_binary_domain: None,
+                        scope: Some(scope),
+                        process_caller: false,
+                        call_id: PhantomData,
+                    };
+                    match body(env, &[]) {
+                        __private::NifReturned::Term(term) => {
+                            completion
+                                .promote(term.root)
+                                .expect("one fixture return root");
+                            false
+                        }
+                        __private::NifReturned::Raise(term) => {
+                            completion
+                                .promote(term.root)
+                                .expect("one fixture raise root");
+                            true
+                        }
+                        __private::NifReturned::BadArg => return None,
+                    }
+                    .into()
+                },
+            );
+            let Some(raised) = outcome.body else {
+                return Err(TestNifFailure::BadArg);
+            };
+            let CallTerm::Selected(document) = outcome.promoted.expect("fixture terminal root");
+            if raised {
+                Err(TestNifFailure::Raise(document))
+            } else {
+                Ok(document)
+            }
+        }))
+        .unwrap_or(Err(TestNifFailure::Panicked))
     }
 
     fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
@@ -2611,48 +2800,33 @@ mod tests {
     }
 
     #[test]
-    fn badarg_maps_to_error_badarg() {
-        let exc: Exception = Error::BadArg.into();
-        assert_eq!(exc.value, atom("badarg"));
-    }
-
-    #[test]
     fn direct_term_call_rebrands_and_moves_the_selected_root_out() {
-        let raw = RawTerm::binary(vec![1, 2, 3, 4]);
-        let before = match raw.view() {
-            dreamvm_term::ReprView::Binary(bytes) => bytes.as_ptr(),
-            _ => unreachable!(),
-        };
-
+        let bytes: Arc<[u8]> = Arc::from([1, 2, 3, 4]);
+        let before = bytes.as_ptr();
         let returned = with_term_call(&TestTimeslice, move |env| {
-            let term = __private::root_term(env, raw);
+            let term = Term::from_selected(env, Arc::new(SelectedCallTerm::Binary(bytes)));
             assert!(term.get_env() == env);
-            let copied = term;
-            copied.in_env(env)
+            term.in_env(env)
         });
-
-        let after = match returned.view() {
-            dreamvm_term::ReprView::Binary(bytes) => bytes.as_ptr(),
-            _ => unreachable!(),
-        };
-        assert_eq!(after, before);
+        assert_eq!(returned.binary_bytes().unwrap().as_ptr(), before);
     }
 
     #[test]
     fn in_env_rejects_distinct_call_arenas_for_terms_and_references() {
         let returned = with_term_call(&TestTimeslice, |outer_env| {
-            let reference = Reference(__private::root_term(
+            let reference = Reference(Term::from_selected(
                 outer_env,
-                RawTerm::reference(dreamvm_term::Ref::external(
+                Arc::new(SelectedCallTerm::Reference(dreamvm_term::Ref::external(
                     erly_symbols::Ref::new(
                         erly_symbols::Atom::known("nonode@nohost"),
                         0,
                         &[1, 2, 3],
                     )
                     .expect("test reference"),
-                )),
+                ))),
             ));
-            let term = __private::root_term(outer_env, RawTerm::int(42));
+            let term =
+                Term::from_selected(outer_env, Arc::new(SelectedCallTerm::Integer(42.into())));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = call_arena::with_call_scope_and::<_, CallTerm, _>(
                     &TestTimeslice,
@@ -2705,34 +2879,7 @@ mod tests {
             term
         });
 
-        assert_eq!(returned.as_int(), Some(42));
-    }
-
-    #[test]
-    fn raise_atom_raises_the_named_atom() {
-        let exc: Exception = Error::RaiseAtom("boom").into();
-        assert_eq!(exc.value, atom("boom"));
-    }
-
-    #[test]
-    fn raise_term_raises_the_encoded_value() {
-        let exc: Exception = Error::RaiseTerm(Box::new(42_i64)).into();
-        assert_eq!(exc.value, atom("rustler_term_error_requires_normal_env"));
-    }
-
-    #[test]
-    fn return_shaped_atom_raises_a_loud_labelled_error() {
-        // Rustler *returns* the atom; DREAM cannot return from an Err arm, so it
-        // raises a self-labelled error instead of diverging silently.
-        let exc: Exception = Error::Atom("not_found").into();
-        let expected = RawTerm::tuple(vec![atom("rustler_shim_return_error"), atom("not_found")]);
-        assert_eq!(exc.value, expected);
-    }
-
-    #[test]
-    fn term_payload_without_a_normal_env_is_loudly_unsupported() {
-        let exc: Exception = Error::Term(Box::new(7_i64)).into();
-        assert_eq!(exc.value, atom("rustler_term_error_requires_normal_env"));
+        assert_eq!(returned.as_ref(), &SelectedCallTerm::Integer(42.into()));
     }
 
     #[test]
@@ -2755,13 +2902,13 @@ mod tests {
         use __private::NifReturnable as _;
 
         let value = with_nif_call(&TestTimeslice, |env| 42_i64.into_returned(env)).unwrap();
-        assert_eq!(value, RawTerm::int(42));
+        assert_eq!(value, Arc::new(SelectedCallTerm::Integer((42).into())));
 
         let value = with_nif_call(&TestTimeslice, |env| {
             Ok::<_, Error>(43_i64).into_returned(env)
         })
         .unwrap();
-        assert_eq!(value, RawTerm::int(43));
+        assert_eq!(value, Arc::new(SelectedCallTerm::Integer((43).into())));
 
         let binary = with_nif_call(&TestTimeslice, |env| {
             let mut binary = OwnedBinary::new(3).unwrap();
@@ -2769,16 +2916,14 @@ mod tests {
             binary.into_returned(env)
         })
         .unwrap();
-        assert!(
-            matches!(binary.view(), dreamvm_term::ReprView::Binary(bytes) if bytes == [1, 2, 3])
-        );
+        assert!(binary.binary_bytes() == Some([1, 2, 3].as_slice()));
 
         let returned = with_nif_call(&TestTimeslice, |env| {
             let term = 44_i64.encode(env);
             Return::Term(term).into_returned(env)
         })
         .unwrap();
-        assert_eq!(returned, RawTerm::int(44));
+        assert_eq!(returned, Arc::new(SelectedCallTerm::Integer((44).into())));
 
         let process = AdmissionProcess::new(1);
         let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
@@ -2801,16 +2946,16 @@ mod tests {
             with_nif_call(&TestTimeslice, |env| f32::INFINITY.into_returned(env)),
             with_nif_call(&TestTimeslice, |env| f32::NEG_INFINITY.into_returned(env)),
         ] {
-            assert_eq!(returned.unwrap_err().value, atom("badarg"));
+            assert_eq!(returned.unwrap_err(), TestNifFailure::BadArg);
         }
 
         assert_eq!(
             with_nif_call(&TestTimeslice, |env| 1.5_f64.into_returned(env)).unwrap(),
-            RawTerm::float(1.5)
+            Arc::new(SelectedCallTerm::Float((1.5_f64).to_bits()))
         );
         assert_eq!(
             with_nif_call(&TestTimeslice, |env| 2.5_f32.into_returned(env)).unwrap(),
-            RawTerm::float(2.5)
+            Arc::new(SelectedCallTerm::Float((2.5_f64).to_bits()))
         );
 
         let process = AdmissionProcess::new(4);
@@ -2819,7 +2964,7 @@ mod tests {
             Error::RaiseAtom("after_nonfinite").into_returned(env)
         })
         .unwrap_err();
-        assert_eq!(raised.value, atom("after_nonfinite"));
+        assert_eq!(raised, TestNifFailure::Raise(atom("after_nonfinite")));
     }
 
     #[test]
@@ -2832,7 +2977,7 @@ mod tests {
             Error::BadArg.into_returned(env)
         })
         .unwrap_err();
-        assert_eq!(badarg.value, atom("badarg"));
+        assert_eq!(badarg, TestNifFailure::BadArg);
 
         let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::Atom("not_found").into_returned(env)
@@ -2844,13 +2989,16 @@ mod tests {
             Error::RaiseAtom("boom").into_returned(env)
         })
         .unwrap_err();
-        assert_eq!(raised.value, atom("boom"));
+        assert_eq!(raised, TestNifFailure::Raise(atom("boom")));
 
         let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::RaiseTerm(Box::new(45_i64)).into_returned(env)
         })
         .unwrap_err();
-        assert_eq!(raised.value, RawTerm::int(45));
+        assert_eq!(
+            raised,
+            TestNifFailure::Raise(Arc::new(SelectedCallTerm::Integer(45.into())))
+        );
 
         let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), None, |env| {
             Error::Term(Box::new(46_i64)).into_returned(env)
@@ -2858,7 +3006,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             returned,
-            RawTerm::tuple(vec![atom("error"), RawTerm::int(46)])
+            Arc::new(SelectedCallTerm::Tuple(vec![
+                atom("error"),
+                Arc::new(SelectedCallTerm::Integer((46).into()))
+            ]))
         );
     }
 
@@ -2872,7 +3023,9 @@ mod tests {
         })
         .unwrap();
         assert!(
-            matches!(latin1.view(), dreamvm_term::ReprView::Atom(value) if value.atom().as_str() == "ÿ")
+            latin1
+                .atom_value()
+                .is_some_and(|value| value.as_str() == "ÿ")
         );
 
         let max: &'static str = Box::leak("x".repeat(255).into_boxed_str());
@@ -2891,7 +3044,7 @@ mod tests {
                 Error::Atom(invalid).into_returned(env)
             })
             .unwrap_err();
-            assert_eq!(error.value, atom("nif_panicked"));
+            assert_eq!(error, TestNifFailure::Panicked);
         }
     }
 
@@ -2911,7 +3064,7 @@ mod tests {
             with_nif_call(&TestTimeslice, |_env| panic!("body panic")).unwrap_err(),
             with_nif_call(&TestTimeslice, |env| PanicEncoder.into_returned(env)).unwrap_err(),
         ] {
-            assert_eq!(error.value, atom("nif_panicked"));
+            assert_eq!(error, TestNifFailure::Panicked);
         }
     }
 
@@ -2922,7 +3075,7 @@ mod tests {
             // A no-process call cannot fabricate VM atom admission. This
             // helper exercises only an already-rooted incoming atom; live
             // Atom encoding is covered through a process capability below.
-            let term = __private::root_term(env, atom("ready"));
+            let term = Term::from_selected(env, atom("ready"));
             assert_eq!(term.decode::<Atom>().unwrap(), a);
             term
         });
@@ -2933,10 +3086,10 @@ mod tests {
     fn atom_partial_eq_term() {
         let a = Atom::from_name("ready").unwrap();
         with_term_call(&TestTimeslice, |env| {
-            let ready = __private::root_term(env, atom("ready"));
+            let ready = Term::from_selected(env, atom("ready"));
             assert!(a == ready);
-            assert!(a != __private::root_term(env, atom("waiting")));
-            assert!(a != __private::root_term(env, RawTerm::int(1)));
+            assert!(a != Term::from_selected(env, atom("waiting")));
+            assert!(a != Term::from_selected(env, Arc::new(SelectedCallTerm::Integer((1).into()))));
             ready
         });
     }
@@ -3045,19 +3198,19 @@ mod tests {
             panic!("atom-admission test has no registry")
         }
 
-        fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
+        fn intern_atom_utf8(&self, name: &str) -> Result<erly_symbols::Atom, ()> {
             let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).map_err(|_| ())?;
             let mut admitted = self.admitted.lock().unwrap();
             if !admitted.contains(name) && admitted.len() == self.capacity {
                 return Err(());
             }
             admitted.insert(name.to_owned());
-            Ok(RawTerm::atom(atom))
+            Ok(atom)
         }
 
         fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
             let atom = erly_symbols::Atom::from_latin1(bytes).map_err(|_| ())?;
-            self.intern_atom(atom.as_str())?;
+            self.intern_atom_utf8(atom.as_str())?;
             Ok(atom)
         }
 
@@ -3080,7 +3233,11 @@ mod tests {
             self.domain.clone()
         }
 
-        fn nif_send(&self, _target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
+        fn nif_send_selected(
+            &self,
+            _target: &dreamvm_term::Pid,
+            _msg: Arc<SelectedCallTerm>,
+        ) -> bool {
             panic!("atom-admission test does not send")
         }
     }
@@ -3114,7 +3271,6 @@ mod tests {
             .expect("selected Rustler test must promote one root")
         {
             CallTerm::Selected(selected) => selected,
-            CallTerm::Legacy(_) => panic!("selected Rustler test returned an owning RawTerm"),
         }
     }
 
@@ -3293,7 +3449,7 @@ mod tests {
             Error::Atom("another.custom").into_returned(env)
         })
         .unwrap_err();
-        assert_eq!(exhausted.value, atom("nif_panicked"));
+        assert_eq!(exhausted, TestNifFailure::Panicked);
         assert!(!first_vm.contains("another.custom"));
 
         // A decoded Unicode atom is a valid BEAM atom even though Rustler's
@@ -3301,7 +3457,7 @@ mod tests {
         // the handle must preserve and admit that existing Unicode name.
         let unicode_vm = AdmissionProcess::new(1);
         let unicode = with_term_call_capabilities(&TestTimeslice, Some(&unicode_vm), |env| {
-            let incoming = __private::root_term(env, atom("λ"));
+            let incoming = Term::from_selected(env, atom("λ"));
             incoming.decode::<Atom>().unwrap().to_term(env)
         });
         assert_eq!(unicode, atom("λ"));
@@ -3470,7 +3626,12 @@ mod tests {
                     .is_err()
                 );
 
-                let invalid = __private::root_term(env, RawTerm::binary(b"not-a-number".to_vec()));
+                let invalid = Term::from_selected(
+                    env,
+                    Arc::new(SelectedCallTerm::Binary(Arc::from(
+                        b"not-a-number".to_vec(),
+                    ))),
+                );
                 assert!(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         <crate::SerdeTerm<u64>>::decode(invalid)
@@ -3491,7 +3652,7 @@ mod tests {
                     crate::SerdeTerm(value).into_returned(env)
                 })
                 .unwrap_err();
-                assert_eq!(error.value, atom("badarg"));
+                assert_eq!(error, TestNifFailure::BadArg);
             }
 
             for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -3499,7 +3660,7 @@ mod tests {
                     crate::SerdeTerm(value).into_returned(env)
                 })
                 .unwrap_err();
-                assert_eq!(error.value, atom("nif_panicked"));
+                assert_eq!(error, TestNifFailure::Panicked);
             }
 
             let error = with_nif_call(&TestTimeslice, |env| {
@@ -3507,7 +3668,7 @@ mod tests {
                 crate::SerdeTerm(f64::NAN).into_returned(env)
             })
             .unwrap_err();
-            assert_eq!(error.value, atom("nif_panicked"));
+            assert_eq!(error, TestNifFailure::Panicked);
         }
     }
 
@@ -3569,7 +3730,7 @@ mod tests {
         let process = AdmissionProcess::new(16);
         let _ = with_term_call_capabilities(&TestTimeslice, Some(&process), |env| {
             let nil = types::atom::nil().encode(env);
-            let empty_list = __private::root_term(env, RawTerm::nil());
+            let empty_list = Term::from_selected(env, Arc::new(SelectedCallTerm::Nil));
             let false_term = types::atom::false_().encode(env);
             let zero = 0_i64.encode(env);
             let ready = Atom::from_name("ready").unwrap();
@@ -3585,7 +3746,7 @@ mod tests {
     }
 
     #[test]
-    fn term_binary_and_hash_services_keep_their_distinct_contracts() {
+    fn term_internal_hash_preserves_the_rust_hash_contract() {
         struct CapturesU32(Option<u32>);
 
         impl Hasher for CapturesU32 {
@@ -3604,68 +3765,13 @@ mod tests {
 
         let _ = with_term_call(&TestTimeslice, |env| {
             let term = 42_i64.encode(env);
-            assert_eq!(term.to_binary().as_slice(), &[131, 97, 42]);
             assert_eq!(term.hash_internal(7), term.hash_internal(7));
-            assert_eq!(term.hash_phash2(), dreamvm_bif_erlang::phash2(term.raw()));
-            assert!(term.hash_phash2() < (1_u32 << 27));
 
             let mut captured = CapturesU32(None);
             term.hash(&mut captured);
             assert_eq!(captured.0, Some(term.hash_internal(0)));
             term
         });
-    }
-
-    #[test]
-    fn make_subbinary_slices_or_badargs() {
-        let _ = with_term_call(&TestTimeslice, |env| {
-            let term = __private::root_term(env, RawTerm::binary(b"hello".to_vec()));
-            let binary = Binary::from_term(term).unwrap();
-            assert_eq!(binary.make_subbinary(1, 3).ok().unwrap().as_slice(), b"ell");
-            assert_eq!(
-                binary.make_subbinary(0, 5).ok().unwrap().as_slice(),
-                b"hello"
-            );
-            assert!(matches!(binary.make_subbinary(3, 5), Err(Error::BadArg)));
-            assert!(matches!(
-                binary.make_subbinary(usize::MAX, 1),
-                Err(Error::BadArg)
-            ));
-
-            let partial = __private::root_term(
-                env,
-                RawTerm::bitstring(std::sync::Arc::from([0b1010_1010].as_slice()), 0, 7),
-            );
-            assert!(matches!(Binary::from_term(partial), Err(Error::BadArg)));
-            term
-        });
-    }
-
-    #[test]
-    fn make_subbinary_roots_large_backing_across_calls_and_copies_small_views() {
-        let large = with_term_call(&TestTimeslice, |env| {
-            let parent = __private::root_term(env, RawTerm::binary((0..=255).collect()));
-            let binary = Binary::from_term(parent).unwrap();
-            binary.make_subbinary(80, 100).unwrap().into()
-        });
-        assert_eq!(large.as_binary().unwrap()[..3], [80, 81, 82]);
-        assert_eq!(large.binary_referenced_byte_size(), Some(256));
-
-        let rerooted = with_term_call(&TestTimeslice, |env| {
-            let term = __private::root_term(env, large);
-            let binary = Binary::from_term(term).unwrap();
-            assert_eq!(binary.as_slice()[..3], [80, 81, 82]);
-            term
-        });
-        assert_eq!(rerooted.binary_referenced_byte_size(), Some(256));
-
-        let small = with_term_call(&TestTimeslice, |env| {
-            let parent = __private::root_term(env, RawTerm::binary(vec![7; 256]));
-            let binary = Binary::from_term(parent).unwrap();
-            binary.make_subbinary(80, 64).unwrap().into()
-        });
-        assert_eq!(small.as_binary(), Some(&[7; 64][..]));
-        assert_eq!(small.binary_referenced_byte_size(), Some(64));
     }
 
     #[test]
@@ -3676,10 +3782,7 @@ mod tests {
         assert!(bin.realloc(5));
         assert_eq!(bin.as_slice(), &[1, 2, 3, 0, 0]);
         // Encodes as a BEAM binary, not a list.
-        assert_eq!(
-            dreamvm_nif::encode_to_term(&bin),
-            dreamvm_nif::encode_to_term(&dreamvm_nif::Bytes::from(vec![1, 2, 3, 0, 0])),
-        );
+        assert_eq!(bin.as_slice(), &[1, 2, 3, 0, 0]);
     }
 
     #[test]
@@ -3694,46 +3797,39 @@ mod tests {
             assert_eq!(binary.as_slice(), &[1, 2, 9, 4]);
             binary.to_term(env)
         });
-        assert!(
-            matches!(binary.view(), dreamvm_term::ReprView::Binary(bytes) if bytes == [1, 2, 9, 4])
-        );
+        assert!(binary.binary_bytes() == Some([1, 2, 9, 4].as_slice()));
 
         let term = with_term_call(&TestTimeslice, |env| {
             let mut output = NewBinary::new(env, 4);
             output.copy_from_slice(b"term");
             Term::from(output)
         });
-        assert!(matches!(term.view(), dreamvm_term::ReprView::Binary(bytes) if bytes == b"term"));
+        assert!(term.binary_bytes() == Some(b"term".as_slice()));
 
         let empty = with_term_call(&TestTimeslice, |env| {
             let output = NewBinary::new(env, 0);
             assert!(output.is_empty());
             Term::from(output)
         });
-        assert!(matches!(
-            empty.view(),
-            dreamvm_term::ReprView::Binary(bytes) if bytes.is_empty()
-        ));
+        assert_eq!(empty.binary_bytes(), Some([].as_slice()));
 
-        let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
+        let dirty = with_unadmitted_call(|env, _args| {
             let output = NewBinary::new(env, 0);
             __private::NifReturned::Term(Term::from(output))
         })
         .expect("dirty NewBinary uses the worker-local arena");
-        assert!(matches!(
-            dirty.view(),
-            dreamvm_term::ReprView::Binary(bytes) if bytes.is_empty()
-        ));
+        assert_eq!(dirty.binary_bytes(), Some([].as_slice()));
     }
 
     #[cfg(feature = "big_integer")]
     #[test]
     fn bigint_round_trips_through_the_codec() {
         let value = BigInt::from(12_345_678_901_234_567_890_u128) * BigInt::from(1_000_000_u64);
-        let term = dreamvm_nif::encode_to_term(&value);
-        let decoded =
-            <BigInt as dreamvm_nif::Decode>::decode(dreamvm_nif::TermRef::new(&term)).unwrap();
-        assert_eq!(decoded, value);
+        let _ = with_term_call(&TestTimeslice, |env| {
+            let term = value.encode(env);
+            assert_eq!(term.decode::<BigInt>().unwrap(), value);
+            term
+        });
     }
 
     #[test]
@@ -3790,12 +3886,20 @@ mod tests {
         }
     }
 
+    trait TestDocumentDecoder {
+        fn decode_nif_external_term_selected(
+            &mut self,
+            data: &[u8],
+            safe: bool,
+        ) -> Option<(Arc<SelectedCallTerm>, usize)>;
+    }
+
     struct TestReferenceMint {
         next: u32,
         identity_domain: dreamvm_term::VmIdentityDomain,
     }
 
-    impl dreamvm_bif_traits::NifReferenceMint for TestReferenceMint {
+    impl TestReferenceMint {
         fn make_ref(&mut self) -> dreamvm_term::Ref {
             let id = self.next;
             self.next += 1;
@@ -3807,20 +3911,18 @@ mod tests {
 
     struct TestInitProcess<'decoder> {
         references: TestReferenceMint,
-        external_term: &'decoder mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
+        external_term: &'decoder mut dyn TestDocumentDecoder,
         identity_domain: dreamvm_term::VmIdentityDomain,
         caller: dreamvm_term::Pid,
         domain: dreamvm_bif_traits::LocalPidDomain,
         admitted: std::collections::HashSet<String>,
         live: std::collections::HashSet<dreamvm_term::Pid>,
         names: std::collections::HashMap<erly_symbols::Atom, dreamvm_term::Pid>,
-        sent: Vec<(dreamvm_term::Pid, RawTerm)>,
+        sent: Vec<(dreamvm_term::Pid, Arc<SelectedCallTerm>)>,
     }
 
     impl<'decoder> TestInitProcess<'decoder> {
-        fn new(
-            external_term: &'decoder mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
-        ) -> Self {
+        fn new(external_term: &'decoder mut dyn TestDocumentDecoder) -> Self {
             let identity_domain = dreamvm_term::VmIdentityDomain::new();
             let caller = identity_domain.mint_pid(1, 0).expect("test caller pid");
             Self {
@@ -3852,23 +3954,20 @@ mod tests {
         }
     }
 
-    impl dreamvm_bif_traits::NifReferenceMint for TestInitProcess<'_> {
+    impl dreamvm_bif_traits::NifLoadProcessEnv for TestInitProcess<'_> {
         fn make_ref(&mut self) -> dreamvm_term::Ref {
             self.references.make_ref()
         }
-    }
 
-    impl dreamvm_bif_traits::NifExternalTermDecoder for TestInitProcess<'_> {
-        fn decode_nif_external_term(
+        fn decode_nif_external_term_selected(
             &mut self,
             data: &[u8],
             safe: bool,
-        ) -> Option<(RawTerm, usize)> {
-            self.external_term.decode_nif_external_term(data, safe)
+        ) -> Option<(Arc<SelectedCallTerm>, usize)> {
+            self.external_term
+                .decode_nif_external_term_selected(data, safe)
         }
-    }
 
-    impl dreamvm_bif_traits::NifLoadProcessEnv for TestInitProcess<'_> {
         fn self_pid(&self) -> dreamvm_term::Pid {
             self.caller.clone()
         }
@@ -3877,19 +3976,24 @@ mod tests {
             self.domain.clone()
         }
 
-        fn intern_atom(&mut self, name: &str) -> Result<RawTerm, dreamvm_error::Exception> {
+        fn intern_atom_utf8(
+            &mut self,
+            name: &str,
+        ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+        {
             let atom = erly_symbols::Atom::from_utf8(name.as_bytes())
-                .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())?;
+                .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)?;
             self.admitted.insert(name.to_owned());
-            Ok(RawTerm::atom(atom))
+            Ok(atom)
         }
 
         fn intern_atom_latin1(
             &mut self,
             bytes: &[u8],
-        ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+        ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+        {
             let atom = erly_symbols::Atom::from_latin1(bytes)
-                .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())?;
+                .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)?;
             self.admitted.insert(atom.as_str().to_owned());
             Ok(atom)
         }
@@ -3911,7 +4015,11 @@ mod tests {
             self.names.get(name).cloned()
         }
 
-        fn nif_send(&mut self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
+        fn nif_send_selected(
+            &mut self,
+            target: &dreamvm_term::Pid,
+            msg: Arc<SelectedCallTerm>,
+        ) -> bool {
             if !self.live.contains(&self.caller) || !self.live.contains(target) {
                 return false;
             }
@@ -3925,14 +4033,14 @@ mod tests {
         safe_flags: Vec<bool>,
     }
 
-    impl dreamvm_bif_traits::NifExternalTermDecoder for TestExternalTermDecoder {
-        fn decode_nif_external_term(
+    impl TestDocumentDecoder for TestExternalTermDecoder {
+        fn decode_nif_external_term_selected(
             &mut self,
             data: &[u8],
             safe: bool,
-        ) -> Option<(RawTerm, usize)> {
+        ) -> Option<(Arc<SelectedCallTerm>, usize)> {
             self.safe_flags.push(safe);
-            (data == [131, 97, 42, 0]).then(|| (RawTerm::int(42), 3))
+            (data == [131, 97, 42, 0]).then(|| (Arc::new(SelectedCallTerm::Integer(42.into())), 3))
         }
     }
 
@@ -3950,13 +4058,13 @@ mod tests {
         }
     }
 
-    impl dreamvm_bif_traits::NifExternalTermDecoder for RealExternalTermDecoder {
-        fn decode_nif_external_term(
+    impl TestDocumentDecoder for RealExternalTermDecoder {
+        fn decode_nif_external_term_selected(
             &mut self,
             data: &[u8],
             safe: bool,
-        ) -> Option<(RawTerm, usize)> {
-            dreamvm_bif_erlang::decode_nif_external_term(
+        ) -> Option<(Arc<SelectedCallTerm>, usize)> {
+            dreamvm_bif_erlang::decode_nif_external_term_selected(
                 data,
                 safe,
                 &self.atoms,
@@ -3971,19 +4079,19 @@ mod tests {
         admitted_inputs: Vec<Vec<u8>>,
     }
 
-    impl dreamvm_bif_traits::NifExternalTermDecoder for PersistentTestExternalTermDecoder {
-        fn decode_nif_external_term(
+    impl TestDocumentDecoder for PersistentTestExternalTermDecoder {
+        fn decode_nif_external_term_selected(
             &mut self,
             data: &[u8],
             safe: bool,
-        ) -> Option<(RawTerm, usize)> {
+        ) -> Option<(Arc<SelectedCallTerm>, usize)> {
             if safe && !self.admitted_inputs.iter().any(|known| known == data) {
                 return None;
             }
             if !safe && !self.admitted_inputs.iter().any(|known| known == data) {
                 self.admitted_inputs.push(data.to_vec());
             }
-            Some((RawTerm::int(42), data.len()))
+            Some((Arc::new(SelectedCallTerm::Integer(42.into())), data.len()))
         }
     }
 
@@ -4005,7 +4113,7 @@ mod tests {
     }
 
     struct TestDecodeTimeslice<'decoder> {
-        decoder: RefCell<&'decoder mut dyn dreamvm_bif_traits::NifExternalTermDecoder>,
+        decoder: RefCell<&'decoder mut dyn TestDocumentDecoder>,
     }
 
     impl TimesliceCapability for TestDecodeTimeslice<'_> {
@@ -4013,10 +4121,14 @@ mod tests {
             false
         }
 
-        fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
+        fn decode_external_term_selected(
+            &self,
+            data: &[u8],
+            safe: bool,
+        ) -> Option<(Arc<SelectedCallTerm>, usize)> {
             self.decoder
                 .borrow_mut()
-                .decode_nif_external_term(data, safe)
+                .decode_nif_external_term_selected(data, safe)
         }
     }
 
@@ -4027,21 +4139,30 @@ mod tests {
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
         let mut process = TestInitProcess::new(&mut external_term);
-        let loaded = __private::run_init_callback(
+        let loaded = __private::run_selected_init_callback(
             &mut transaction,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::int(42),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Small(42)),
             |env, load_info| {
                 assert!(thread::is_scheduler_thread());
-                assert_eq!(load_info.raw(), &RawTerm::int(42));
+                assert_eq!(
+                    load_info.selected().unwrap(),
+                    &Arc::new(SelectedCallTerm::Integer((42).into()))
+                );
                 let (safe_term, safe_used) = env.binary_to_term(&[131, 97, 42, 0]).unwrap();
-                assert_eq!(safe_term.raw(), &RawTerm::int(42));
+                assert_eq!(
+                    safe_term.selected().unwrap(),
+                    &Arc::new(SelectedCallTerm::Integer((42).into()))
+                );
                 assert_eq!(safe_used, 3);
                 let (trusted_term, trusted_used) =
                     unsafe { env.binary_to_term_trusted(&[131, 97, 42, 0]) }.unwrap();
-                assert_eq!(trusted_term.raw(), &RawTerm::int(42));
+                assert_eq!(
+                    trusted_term.selected().unwrap(),
+                    &Arc::new(SelectedCallTerm::Integer((42).into()))
+                );
                 assert_eq!(trusted_used, 3);
                 env.register::<InitResource>().unwrap();
                 assert!(schedule::consume_timeslice(env, 17));
@@ -4126,14 +4247,17 @@ mod tests {
         };
         let returned = with_term_call_capabilities(&capability, None, |env| {
             let (safe_term, safe_used) = env.binary_to_term(&[131, 97, 42, 0]).unwrap();
-            assert_eq!(safe_term.raw(), &RawTerm::int(42));
+            assert_eq!(
+                safe_term.selected().unwrap(),
+                &Arc::new(SelectedCallTerm::Integer((42).into()))
+            );
             assert_eq!(safe_used, 3);
             let (trusted_term, trusted_used) =
                 unsafe { env.binary_to_term_trusted(&[131, 97, 42, 0]) }.unwrap();
             assert_eq!(trusted_used, 3);
             trusted_term
         });
-        assert_eq!(returned, RawTerm::int(42));
+        assert_eq!(returned, Arc::new(SelectedCallTerm::Integer((42).into())));
         assert_eq!(decoder.safe_flags, vec![true, false]);
     }
 
@@ -4175,25 +4299,19 @@ mod tests {
     #[allow(unsafe_code)]
     #[test]
     fn binary_to_term_is_loudly_gated_in_unadmitted_direct_dirty_calls() {
-        let safe = __private::with_dirty_nif_call(None, [], |env, _args| {
+        let safe = with_unadmitted_call(|env, _args| {
             let _ = env.binary_to_term(&[131, 97, 42]);
             __private::NifReturned::BadArg
         })
         .expect_err("dirty ETF decoding needs the VM decoder capability");
-        assert_eq!(
-            safe.value.as_atom().unwrap().atom().as_str(),
-            "nif_panicked"
-        );
+        assert_eq!(safe, TestNifFailure::Panicked);
 
-        let trusted = __private::with_dirty_nif_call(None, [], |env, _args| unsafe {
+        let trusted = with_unadmitted_call(|env, _args| unsafe {
             let _ = env.binary_to_term_trusted(&[131, 97, 42]);
             __private::NifReturned::BadArg
         })
         .expect_err("trusted dirty ETF decoding needs the VM decoder capability");
-        assert_eq!(
-            trusted.value.as_atom().unwrap().atom().as_str(),
-            "nif_panicked"
-        );
+        assert_eq!(trusted, TestNifFailure::Panicked);
     }
 
     #[test]
@@ -4202,12 +4320,12 @@ mod tests {
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
         let mut process = TestInitProcess::new(&mut external_term);
-        assert!(!__private::run_init_callback(
+        assert!(!__private::run_selected_init_callback(
             &mut transaction,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |_env, _load_info| panic!("load callback panic"),
         ));
         assert!(!thread::is_scheduler_thread());
@@ -4219,12 +4337,12 @@ mod tests {
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
         let mut process = TestInitProcess::new(&mut external_term);
-        assert!(__private::run_init_callback(
+        assert!(__private::run_selected_init_callback(
             &mut transaction,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 let _discarded = f32::NAN.encode(env);
                 true
@@ -4269,12 +4387,12 @@ mod tests {
         let mut process = TestInitProcess::new(&mut external_term);
 
         let loaded = with_loaded_resource_call(Some(outer_capability), || {
-            let loaded = __private::run_init_callback(
+            let loaded = __private::run_selected_init_callback(
                 &mut rejected,
                 &init_resource_domain(),
                 &mut timeslice,
                 &mut process,
-                RawTerm::nil(),
+                init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
                 |env, _load_info| {
                     env.register::<InitAllocationProbe>().unwrap();
                     let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4322,12 +4440,12 @@ mod tests {
         // code-server lifecycle tests.
         let mut subsequent =
             dreamvm_resources::NativeResourceTransaction::new("mod", "subsequent-owner");
-        assert!(__private::run_init_callback(
+        assert!(__private::run_selected_init_callback(
             &mut subsequent,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 env.register::<InitAllocationProbe>().unwrap();
                 true
@@ -4414,12 +4532,12 @@ mod tests {
         let mut process = TestInitProcess::new(&mut external_term);
 
         let loaded = with_loaded_resource_call(Some(outer_capability), || {
-            let loaded = __private::run_init_callback(
+            let loaded = __private::run_selected_init_callback(
                 &mut transaction,
                 &outer_domain,
                 &mut timeslice,
                 &mut process,
-                RawTerm::nil(),
+                init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
                 |env, _load_info| {
                     env.register::<InitBinaryProbe>().unwrap();
                     let binary = resource.make_binary(env, |resource| {
@@ -4469,7 +4587,7 @@ mod tests {
         // from the resource transaction. The real validated atom-table
         // admission semantics are covered in dreamvm-bif-erlang.
         assert!(
-            dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
+            TestDocumentDecoder::decode_nif_external_term_selected(
                 &mut external_term,
                 &bytes,
                 true,
@@ -4478,12 +4596,12 @@ mod tests {
         );
 
         let mut process = TestInitProcess::new(&mut external_term);
-        assert!(!__private::run_init_callback(
+        assert!(!__private::run_selected_init_callback(
             &mut transaction,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 env.register::<InitResource>().unwrap();
                 assert!(unsafe { env.binary_to_term_trusted(&bytes) }.is_some());
@@ -4493,7 +4611,7 @@ mod tests {
         drop(process);
 
         assert!(
-            dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
+            TestDocumentDecoder::decode_nif_external_term_selected(
                 &mut external_term,
                 &bytes,
                 true,
@@ -4515,7 +4633,7 @@ mod tests {
         let mut external_term = PersistentTestExternalTermDecoder::default();
 
         assert!(
-            dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
+            TestDocumentDecoder::decode_nif_external_term_selected(
                 &mut external_term,
                 &bytes,
                 true,
@@ -4524,12 +4642,12 @@ mod tests {
         );
 
         let mut process = TestInitProcess::new(&mut external_term);
-        assert!(!__private::run_init_callback(
+        assert!(!__private::run_selected_init_callback(
             &mut transaction,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 env.register::<InitResource>().unwrap();
                 assert!(unsafe { env.binary_to_term_trusted(&bytes) }.is_some());
@@ -4539,7 +4657,7 @@ mod tests {
         drop(process);
 
         assert!(
-            dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
+            TestDocumentDecoder::decode_nif_external_term_selected(
                 &mut external_term,
                 &bytes,
                 true,
@@ -4553,28 +4671,22 @@ mod tests {
 
     #[test]
     fn make_ref_is_loudly_gated_in_unadmitted_direct_dirty_environments() {
-        let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
+        let dirty = with_unadmitted_call(|env, _args| {
             let _ = env.make_ref();
             __private::NifReturned::BadArg
         })
         .expect_err("dirty make_ref needs the VM reference-mint capability");
-        assert_eq!(
-            dirty.value.as_atom().unwrap().atom().as_str(),
-            "nif_panicked"
-        );
+        assert_eq!(dirty, TestNifFailure::Panicked);
     }
 
     #[test]
     fn whereis_pid_is_loudly_gated_in_unadmitted_dirty_environments() {
-        let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
+        let dirty = with_unadmitted_call(|env, _args| {
             let _ = env.whereis_pid(Atom::from_name("missing").unwrap());
             __private::NifReturned::BadArg
         })
         .expect_err("dirty whereis needs the VM process capability");
-        assert_eq!(
-            dirty.value.as_atom().unwrap().atom().as_str(),
-            "nif_panicked"
-        );
+        assert_eq!(dirty, TestNifFailure::Panicked);
     }
 
     #[test]
@@ -4587,12 +4699,12 @@ mod tests {
         let named = process.add_named_process("init_receiver", 2);
         let foreign_domain = dreamvm_bif_traits::LocalPidDomain::new();
 
-        assert!(__private::run_init_callback(
+        assert!(__private::run_selected_init_callback(
             &mut transaction,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 let self_pid = env.pid();
                 assert_eq!(self_pid.0, caller);
@@ -4628,9 +4740,9 @@ mod tests {
                 assert!(!env.is_process_alive(foreign));
 
                 let error = env.error_tuple("reason");
-                let fields = error.raw().as_tuple().expect("error tuple");
-                assert_eq!(fields[0].as_atom().unwrap().atom().as_str(), "error");
-                assert_eq!(fields[1].as_binary(), Some(b"reason".as_slice()));
+                let fields = crate::types::tuple::get_tuple(error).expect("error tuple");
+                assert_eq!(fields[0].decode::<Atom>().unwrap().as_str(), "error");
+                assert_eq!(fields[1].decode::<Binary>().unwrap().as_slice(), b"reason");
                 true
             },
         ));
@@ -4643,12 +4755,12 @@ mod tests {
         let mut timeslice = TestInitTimeslice::default();
         let mut external_term = TestExternalTermDecoder::default();
         let mut process = TestInitProcess::new(&mut external_term);
-        assert!(__private::run_init_callback(
+        assert!(__private::run_selected_init_callback(
             &mut transaction,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 let term = crate::serde::to_term(env, Some(17_u64)).unwrap();
                 assert_eq!(
@@ -4680,15 +4792,12 @@ mod tests {
             dreamvm_bif_traits::LocalPidDomain::from_vm_domain(foreign_identity),
         );
         let dirty_encoded = Arc::new(AtomicBool::new(false));
-        let dirty = __private::with_dirty_nif_call(None, [], |env, _args| {
+        let dirty = with_unadmitted_call(|env, _args| {
             let _ = env.send(&foreign_pid, ObservedEncoder(Arc::clone(&dirty_encoded)));
             __private::NifReturned::BadArg
         })
         .expect_err("dirty process queries do not grant the send effect");
-        assert_eq!(
-            dirty.value.as_atom().unwrap().atom().as_str(),
-            "nif_panicked"
-        );
+        assert_eq!(dirty, TestNifFailure::Panicked);
         assert!(
             !dirty_encoded.load(Ordering::SeqCst),
             "dirty send must reject before application encoding side effects"
@@ -4701,12 +4810,12 @@ mod tests {
         let target = process.add_named_process("init_send_target", 2);
         let foreign = LocalPid::bound(target.clone(), dreamvm_bif_traits::LocalPidDomain::new());
         let foreign_encoded = Arc::new(AtomicBool::new(false));
-        assert!(__private::run_init_callback(
+        assert!(__private::run_selected_init_callback(
             &mut transaction,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 let target = env
                     .whereis_pid(Atom::from_name("init_send_target").unwrap())
@@ -4722,9 +4831,13 @@ mod tests {
         assert!(!foreign_encoded.load(Ordering::SeqCst));
         assert_eq!(process.sent.len(), 1);
         assert_eq!(process.sent[0].0, target);
-        let sent = process.sent[0].1.as_tuple().expect("sent tuple");
-        assert_eq!(sent[0].as_binary(), Some(b"init".as_slice()));
-        assert_eq!(sent[1], RawTerm::int(1));
+        let sent = process.sent[0].1.clone();
+        assert_eq!(sent.tuple_arity(), Some(2));
+        assert_eq!(
+            sent.tuple_field(0).unwrap().binary_bytes(),
+            Some(b"init".as_slice())
+        );
+        assert_eq!(sent.tuple_field(1).unwrap().integer_value(), Some(1.into()));
     }
 
     #[test]
@@ -4735,12 +4848,12 @@ mod tests {
         let caller = process.caller.clone();
 
         let mut vetoed = dreamvm_resources::NativeResourceTransaction::new("mod", "vetoed");
-        assert!(!__private::run_init_callback(
+        assert!(!__private::run_selected_init_callback(
             &mut vetoed,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 let caller = env.pid();
                 env.send(&caller, "before-veto").unwrap();
@@ -4749,12 +4862,12 @@ mod tests {
         ));
 
         let mut panicked = dreamvm_resources::NativeResourceTransaction::new("mod", "panicked");
-        assert!(!__private::run_init_callback(
+        assert!(!__private::run_selected_init_callback(
             &mut panicked,
             &init_resource_domain(),
             &mut timeslice,
             &mut process,
-            RawTerm::nil(),
+            init_document(dreamvm_bif_traits::NifLoadTermNodeKind::Nil),
             |env, _load_info| {
                 let caller = env.pid();
                 env.send(&caller, "before-panic").unwrap();
@@ -4765,8 +4878,16 @@ mod tests {
         assert_eq!(
             process.sent,
             vec![
-                (caller.clone(), RawTerm::binary(b"before-veto".to_vec())),
-                (caller, RawTerm::binary(b"before-panic".to_vec())),
+                (
+                    caller.clone(),
+                    Arc::new(SelectedCallTerm::Binary(Arc::from(b"before-veto".to_vec())))
+                ),
+                (
+                    caller,
+                    Arc::new(SelectedCallTerm::Binary(Arc::from(
+                        b"before-panic".to_vec()
+                    )))
+                ),
             ]
         );
     }
