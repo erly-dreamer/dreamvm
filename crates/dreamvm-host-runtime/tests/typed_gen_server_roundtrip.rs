@@ -14,7 +14,8 @@ mod common;
 
 use dreamvm_host_runtime::ServiceContext as SvcCtx;
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
@@ -406,6 +407,8 @@ struct TerminationEffects {
     observer: DreamPid,
     timer: Option<DreamRef>,
     published_timer: Arc<Mutex<Option<DreamRef>>>,
+    terminating: Arc<AtomicBool>,
+    release: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl TypedGenServer for TerminationEffects {
@@ -426,6 +429,19 @@ impl TypedGenServer for TerminationEffects {
     }
 
     fn terminate(mut self, _reason: OwnedTerm, context: &mut SvcCtx<'_>) {
+        self.terminating.store(true, Ordering::Release);
+        let (lock, ready) = &*self.release;
+        let released = ready
+            .wait_timeout_while(
+                lock.lock().expect("termination release lock"),
+                Duration::from_secs(2),
+                |released| !*released,
+            )
+            .expect("termination release wait");
+        assert!(
+            *released.0,
+            "test releases the retained termination callback"
+        );
         let timer = self.timer.take().expect("started installed a timer");
         context
             .cancel_timer(&timer)
@@ -433,6 +449,18 @@ impl TypedGenServer for TerminationEffects {
         context
             .send(self.observer, 7_i64)
             .expect("termination cleanup notification queues");
+    }
+}
+
+struct KillTerminationProbe(Arc<AtomicUsize>);
+
+impl TypedGenServer for KillTerminationProbe {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, _reason: OwnedTerm, _context: &mut SvcCtx<'_>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -703,6 +731,8 @@ fn termination_effects_finish_before_down_is_published() {
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let observer = spawn_caller(&mut sched);
     let published_timer = Arc::new(Mutex::new(None));
+    let terminating = Arc::new(AtomicBool::new(false));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("termination_effects"),
@@ -710,6 +740,8 @@ fn termination_effects_finish_before_down_is_published() {
             observer: observer.clone(),
             timer: None,
             published_timer: Arc::clone(&published_timer),
+            terminating: Arc::clone(&terminating),
+            release: Arc::clone(&release),
         },
         rt.handle(),
     )
@@ -743,17 +775,26 @@ fn termination_effects_finish_before_down_is_published() {
     );
 
     sched.terminate_process(&pid, ExitReason::Normal);
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        if terminating.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(
-        matches!(
-            sched.test_with_resident(&pid, |process| process.status.clone()),
-            Some(ProcessStatus::Exiting(_))
-        ),
-        "orderly exit retains an Exiting process until terminate completes"
+        terminating.load(Ordering::Acquire),
+        "owner exit admits the terminate callback"
     );
+    for _ in 0..8 {
+        let _ = sched.run_one();
+    }
     assert!(
         pop_message(&mut sched, &observer).is_none(),
-        "DOWN is not published when the terminal callback is merely scheduled"
+        "the retained close withholds DOWN while the callback is held"
     );
+    *release.0.lock().expect("termination release lock") = true;
+    release.1.notify_one();
 
     let mut observed = Vec::new();
     for _ in 0..400 {
@@ -793,17 +834,30 @@ fn kill_and_termination_panics_bypass_the_orderly_completion_fence() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
+    let terminate_calls = Arc::new(AtomicUsize::new(0));
     let killed = spawn_typed_gen_server(
         &mut sched,
         atom("killed_service"),
-        TrappingTypedService,
+        KillTerminationProbe(Arc::clone(&terminate_calls)),
         rt.handle(),
     )
     .expect("spawn killed service");
     sched.terminate_process(&killed, ExitReason::Kill);
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        if !sched.test_contains_resident(&killed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(
         !sched.test_contains_resident(&killed),
-        "untrappable kill removes the process synchronously without waiting for terminate"
+        "untrappable kill completes owner-exit admission"
+    );
+    assert_eq!(
+        terminate_calls.load(Ordering::SeqCst),
+        0,
+        "kill bypasses terminate rather than awaiting it"
     );
 
     let panicking = spawn_typed_gen_server(

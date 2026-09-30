@@ -5668,6 +5668,49 @@ impl<'store> RunLease<'store> {
         }))
     }
 
+    /// Consume a callback heap scope beside its exact retained close.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_closing_rust_host_gc_scope<R>(
+        &mut self,
+        expected: HostAttachmentKey,
+        closing: &PreparedClosingResident,
+        owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            RustHostResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.prevalidate_closing(closing, owner_exit)
+            .map_err(|_| ResidentRootAuthorityBlock::Execution(ResidentExecutionKind::RustHost))?;
+        self.validate_gc_root_authority_with(|_| {})?;
+        let ResidentExecution::Active(ActiveExecution::RustHost(installed)) =
+            &self.body().execution
+        else {
+            return Err(ResidentRootAuthorityBlock::Execution(
+                self.body().execution.kind(),
+            ));
+        };
+        if *installed != expected {
+            return Err(ResidentRootAuthorityBlock::Execution(
+                ResidentExecutionKind::RustHost,
+            ));
+        }
+        let body = self
+            .body
+            .as_deref_mut()
+            .expect("an armed lease owns its body");
+        Ok(body.heap.with_term_scope(|heap_scope| {
+            run(
+                &mut body.process,
+                heap_scope,
+                RustHostResidentStoreRootAuthority {
+                    _scope: PhantomData,
+                },
+            )
+        }))
+    }
+
     /// Consume one Rust-host GC scope beside its pending Action token, when
     /// the caller entered through the Action index.
     #[cfg(feature = "beam")]

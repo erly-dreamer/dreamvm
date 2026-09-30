@@ -181,7 +181,7 @@ use crate::host_attachment::RustHostAttachmentRootAuthority;
 use crate::host_attachment::{
     CommittedActiveHostAttachment, CommittedPendingHostAttachment, DetachedHostAttachment,
     HostAttachmentKey, HostAttachmentStore, HostTerminalSelection, PreparedActiveHostAttachment,
-    PreparedHostAttachment, PreparedHostTerminalAttachment,
+    PreparedHostAttachment, PreparedHostTerminalAttachment, RustHostEffectPurpose,
 };
 use crate::resident_store::ActiveBeamResidentScope;
 #[cfg(not(feature = "beam"))]
@@ -259,6 +259,7 @@ enum PendingSelectedHostPublicationPurpose {
     NativeSend {
         generation: Option<DirectoryGeneration>,
         dest: SendDest,
+        purpose: RustHostEffectPurpose,
     },
     #[cfg(feature = "beam")]
     Exit {
@@ -8101,6 +8102,47 @@ enum ClaimedSelectedOwnerExitWork {
 pub(crate) struct DeferredSelectedOwnerExitClaim<'store> {
     lease: Option<crate::resident_store::RunLease<'store>>,
     prepared: Option<PreparedSelectedResidentTerminal>,
+}
+
+/// One send scope, retaining the current close when the sender is terminating.
+#[cfg(feature = "beam")]
+enum RustHostSendLease<'store> {
+    Live(RunLease<'store>),
+    Callback(DeferredSelectedOwnerExitClaim<'store>),
+}
+
+#[cfg(feature = "beam")]
+impl RustHostSendLease<'_> {
+    fn with_gc_scope<R>(
+        &mut self,
+        key: HostAttachmentKey,
+        run: impl for<'scope> FnOnce(
+            &'scope mut dreamvm_process::Process,
+            dreamvm_gc::ProcessTermScope<'scope>,
+            crate::resident_store::RustHostResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, crate::resident_store::ResidentRootAuthorityBlock> {
+        match self {
+            Self::Live(lease) => lease.with_rust_host_gc_scope(key, run),
+            Self::Callback(claim) => {
+                let prepared = claim.prepared.as_ref().expect("callback retains its close");
+                let lease = claim.lease.as_mut().expect("callback retains its resident");
+                lease.with_closing_rust_host_gc_scope(
+                    key,
+                    &prepared.closing,
+                    &prepared.owner_exit,
+                    run,
+                )
+            }
+        }
+    }
+
+    fn finish(self) {
+        match self {
+            Self::Live(lease) => lease.finish_parked(),
+            Self::Callback(claim) => drop(claim),
+        }
+    }
 }
 
 impl<'store> DeferredSelectedOwnerExitClaim<'store> {
@@ -43211,6 +43253,7 @@ impl ProcessKernel {
         &'scope mut self,
         pid: &'scope DreamPid,
         directory: DirectoryGeneration,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
     ) -> Result<
         (
             &'scope mut ProcessState,
@@ -43269,9 +43312,15 @@ impl ProcessKernel {
         if fibers.contains(pid) {
             return Err(RustHostGcBlock::NativeFiber);
         }
-        let attachment = host_attachments
-            .exact_active_root_authority(pid, directory)
-            .ok_or(RustHostGcBlock::MissingAttachment)?;
+        let attachment = match purpose {
+            crate::host_attachment::RustHostEffectPurpose::Live => {
+                host_attachments.exact_active_root_authority(pid, directory)
+            }
+            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                host_attachments.exact_callback_root_authority(pid, directory)
+            }
+        }
+        .ok_or(RustHostGcBlock::MissingAttachment)?;
         Ok((
             state,
             residents,
@@ -43307,6 +43356,7 @@ impl ProcessKernel {
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
 
+        let purpose = pending.purpose();
         let state = pending.into_state();
         let (preflight, source_state) = match state {
             PendingSelectedRustHostSendState::Build {
@@ -43345,7 +43395,7 @@ impl ProcessKernel {
                 },
             ),
             other => {
-                let pending = PendingSelectedRustHostSend::from_state(other);
+                let pending = PendingSelectedRustHostSend::from_state_for(purpose, other);
                 let incident = pending.retire_with_incident();
                 return RustHostSendSourceSettlement::Fatal {
                     failure: Failure::StaleRequest,
@@ -43357,42 +43407,57 @@ impl ProcessKernel {
         let installed_detach = source_state.detach_request();
         let ordinary_trace_count = preflight.ordinary_trace_count();
         let atom_table = Arc::clone(&self.atom_table);
-        let (state_owner, residents, native_owner) = match self
-            .split_rust_host_gc_owner(pid, directory)
-        {
-            Ok(parts) => parts,
-            Err(_) => {
-                if let Some(request) = installed_detach {
-                    let _ = self.with_resident_mut(pid, |process| {
-                        process.cancel_resident_send_source_detach(request)
-                    });
+        let (state_owner, residents, native_owner) =
+            match self.split_rust_host_gc_owner(pid, directory, purpose) {
+                Ok(parts) => parts,
+                Err(_) => {
+                    if let Some(request) = installed_detach {
+                        let _ = self.with_resident_mut(pid, |process| {
+                            process.cancel_resident_send_source_detach(request)
+                        });
+                    }
+                    let pending = PendingSelectedRustHostSend::from_state_for(
+                        purpose,
+                        source_state.with_preflight(preflight),
+                    );
+                    let incident = pending.retire_with_incident();
+                    return RustHostSendSourceSettlement::Fatal {
+                        failure: Failure::StaleRequest,
+                        retirement_incident: incident.is_some(),
+                        incident,
+                    };
                 }
-                let pending =
-                    PendingSelectedRustHostSend::from_state(source_state.with_preflight(preflight));
-                let incident = pending.retire_with_incident();
-                return RustHostSendSourceSettlement::Fatal {
-                    failure: Failure::StaleRequest,
-                    retirement_incident: incident.is_some(),
-                    incident,
-                };
+            };
+        if native_owner.attachment_key() != key || native_owner.receive_trace_pending() {
+            return RustHostSendSourceSettlement::Retry(
+                PendingSelectedRustHostSend::from_state_for(
+                    purpose,
+                    source_state.with_preflight(preflight),
+                ),
+            );
+        }
+        let admitted = match purpose {
+            crate::host_attachment::RustHostEffectPurpose::Live => residents
+                .lease_pid(pid)
+                .expect("an exact RustHost attachment retains its resident")
+                .map(RustHostSendLease::Live),
+            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                claim_deferred_selected_owner_exit(residents, pid)
+                    .ok()
+                    .flatten()
+                    .map(RustHostSendLease::Callback)
             }
         };
-        if native_owner.attachment_key() != key || native_owner.receive_trace_pending() {
-            return RustHostSendSourceSettlement::Retry(PendingSelectedRustHostSend::from_state(
-                source_state.with_preflight(preflight),
-            ));
-        }
-        let Some(mut lease) = residents
-            .lease_pid(pid)
-            .expect("an exact RustHost attachment retains its resident")
-        else {
+        let Some(mut lease) = admitted else {
             if let Some(request) = installed_detach {
                 let _ = residents.with_resident_mut(pid, |process| {
                     process.cancel_resident_send_source_detach(request)
                 });
             }
-            let pending =
-                PendingSelectedRustHostSend::from_state(source_state.with_preflight(preflight));
+            let pending = PendingSelectedRustHostSend::from_state_for(
+                purpose,
+                source_state.with_preflight(preflight),
+            );
             let incident = pending.retire_with_incident();
             return RustHostSendSourceSettlement::Fatal {
                 failure: Failure::StaleRequest,
@@ -43401,7 +43466,7 @@ impl ProcessKernel {
             };
         };
         let term_lease = state_owner.term_domain_lease();
-        let prepared = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
+        let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
             let start = match source_state {
                 EitherRustHostSource::Build {
                     owned,
@@ -43562,14 +43627,14 @@ impl ProcessKernel {
                 }
             }
         });
-        lease.finish_parked();
+        lease.finish();
         match prepared {
             Ok(RustHostSourceBuildPass::Ready(pending)) => {
                 RustHostSendSourceSettlement::Ready(pending)
             }
-            Ok(RustHostSourceBuildPass::Retry(state)) => {
-                RustHostSendSourceSettlement::Retry(PendingSelectedRustHostSend::from_state(state))
-            }
+            Ok(RustHostSourceBuildPass::Retry(state)) => RustHostSendSourceSettlement::Retry(
+                PendingSelectedRustHostSend::from_state_for(purpose, state),
+            ),
             Ok(RustHostSourceBuildPass::Fatal {
                 failure,
                 retirement_incident,
@@ -43612,7 +43677,7 @@ impl ProcessKernel {
 
         let atom_table = Arc::clone(&self.atom_table);
         let (state_owner, residents, native_owner) =
-            match self.split_rust_host_gc_owner(pid, directory) {
+            match self.split_rust_host_gc_owner(pid, directory, crate::host_attachment::RustHostEffectPurpose::Live) {
                 Ok(parts) => parts,
                 Err(_) => return RustHostExitSourceBuildPass::Fatal,
             };
@@ -43923,7 +43988,7 @@ impl ProcessKernel {
                         return SelectedReceiveTraceService::Pending;
                     };
                     let Ok((state, residents, _native_owner)) =
-                        self.split_rust_host_gc_owner(target, directory)
+                        self.split_rust_host_gc_owner(target, directory, RustHostEffectPurpose::Live)
                     else {
                         return SelectedReceiveTraceService::Pending;
                     };
@@ -44600,7 +44665,7 @@ impl ProcessKernel {
                     };
                     let atom_table = Arc::clone(&self.atom_table);
                     let Ok((state, residents, native_owner)) =
-                        self.split_rust_host_gc_owner(target, directory)
+                        self.split_rust_host_gc_owner(target, directory, RustHostEffectPurpose::Live)
                     else {
                         return ResidentStagedDrainOutcome::Parked;
                     };
@@ -47811,7 +47876,7 @@ impl ProcessKernel {
         };
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, native_owner) = self
-            .split_rust_host_gc_owner(target, directory)
+            .split_rust_host_gc_owner(target, directory, RustHostEffectPurpose::Live)
             .map_err(ResidentMailboxPublicationFailure::RustHostOwner)?;
         let Some(mut lease) = residents
             .lease_pid(target)
@@ -53774,19 +53839,42 @@ impl ProcessKernel {
         dest: SendDest,
         source: SelectedHostSendSource,
     ) {
+        self.accept_selected_native_host_send_for(
+            from,
+            generation,
+            dest,
+            source,
+            RustHostEffectPurpose::Live,
+        );
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn accept_selected_native_host_send_for(
+        &mut self,
+        from: DreamPid,
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+        purpose: RustHostEffectPurpose,
+    ) {
         let valid_subject = from.local_parts(self.state().identity_domain()).is_some()
-            && generation.is_none_or(|generation| {
-                self.state()
-                    .pid_directory_handle()
-                    .directory_generation(&from)
-                    == Some(generation)
-                    && self.contains_resident(&from)
-                    && self
-                        .host_attachments
-                        .selected_native_effect_identity(&from)
-                        .map(|(active, _)| active)
+            && match purpose {
+                RustHostEffectPurpose::Live => generation.is_none_or(|generation| {
+                    self.state()
+                        .pid_directory_handle()
+                        .directory_generation(&from)
                         == Some(generation)
-            });
+                        && self.contains_resident(&from)
+                        && self
+                            .host_attachments
+                            .selected_native_effect_identity(&from)
+                            .map(|(active, _)| active)
+                            == Some(generation)
+                }),
+                RustHostEffectPurpose::TerminalCallback => generation.is_some_and(|generation| {
+                    self.hosted_callback_close_matches(&from, generation)
+                }),
+            };
         if !valid_subject || self.selected_host_op_cutoff_active() {
             if let Some(incident) = source.retire_with_incident() {
                 crate::host_attachment::retire_panic_contained(incident);
@@ -53809,7 +53897,11 @@ impl ProcessKernel {
         };
         self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
             from,
-            purpose: PendingSelectedHostPublicationPurpose::NativeSend { generation, dest },
+            purpose: PendingSelectedHostPublicationPurpose::NativeSend {
+                generation,
+                dest,
+                purpose,
+            },
             state: PendingSelectedOffVmSendState::Semantic(source),
         });
     }
@@ -53985,20 +54077,32 @@ impl ProcessKernel {
             return false;
         };
         #[cfg(not(feature = "beam"))]
-        if matches!(
-            &pending.purpose,
+        let stale_native_send = match &pending.purpose {
             PendingSelectedHostPublicationPurpose::NativeSend {
-                generation: Some(generation),
+                generation,
+                purpose,
                 ..
-            } if self.state().pid_directory_handle().directory_generation(&pending.from)
-                != Some(*generation)
-                || !self.contains_resident(&pending.from)
-                || self
-                    .host_attachments
-                    .selected_native_effect_identity(&pending.from)
-                    .map(|(active, _)| active)
-                    != Some(*generation)
-        ) {
+            } => match purpose {
+                RustHostEffectPurpose::Live => generation.is_some_and(|generation| {
+                    self.state()
+                        .pid_directory_handle()
+                        .directory_generation(&pending.from)
+                        != Some(generation)
+                        || !self.contains_resident(&pending.from)
+                        || self
+                            .host_attachments
+                            .selected_native_effect_identity(&pending.from)
+                            .map(|(active, _)| active)
+                            != Some(generation)
+                }),
+                RustHostEffectPurpose::TerminalCallback => !generation.is_some_and(|generation| {
+                    self.hosted_callback_close_matches(&pending.from, generation)
+                }),
+            },
+            _ => false,
+        };
+        #[cfg(not(feature = "beam"))]
+        if stale_native_send {
             let incident = match pending.state {
                 PendingSelectedOffVmSendState::Semantic(source) => source.retire_with_incident(),
                 PendingSelectedOffVmSendState::Build { owned, plan, .. } => {
@@ -54097,8 +54201,17 @@ impl ProcessKernel {
                         self.settle_selected_off_vm_send(pending.from, dest, message)
                     }
                     #[cfg(not(feature = "beam"))]
-                    PendingSelectedHostPublicationPurpose::NativeSend { generation, dest } => self
-                        .settle_selected_native_host_send(pending.from, generation, dest, message),
+                    PendingSelectedHostPublicationPurpose::NativeSend {
+                        generation,
+                        dest,
+                        purpose,
+                    } => self.settle_selected_native_host_send(
+                        pending.from,
+                        generation,
+                        dest,
+                        message,
+                        purpose,
+                    ),
                     #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::Exit {
                         to,
@@ -54371,6 +54484,26 @@ impl ProcessKernel {
         self.access_selected_native_timer_admitted(owner, generation, timer_ref, cancel, ack);
     }
 
+    /// Check the terminal callback against its sole parked owner-exit authority.
+    fn hosted_callback_close_matches(
+        &mut self,
+        owner: &DreamPid,
+        generation: DirectoryGeneration,
+    ) -> bool {
+        let Ok(Some(claim)) = claim_deferred_selected_owner_exit(&mut self.residents, owner) else {
+            return false;
+        };
+        let prepared = claim
+            .prepared
+            .as_ref()
+            .expect("a callback claim retains its close");
+        let PreparedTerminalAttachment::RustHost(host) = &prepared.prepared.attachment else {
+            return false;
+        };
+        self.host_attachments
+            .terminal_callback_matches(host, owner, generation)
+    }
+
     /// Consume one timer cancellation beside the exact deferred close.
     pub(crate) fn cancel_hosted_callback_timer(
         &mut self,
@@ -54378,19 +54511,9 @@ impl ProcessKernel {
         generation: DirectoryGeneration,
         timer_ref: DreamRef,
     ) {
-        let Ok(Some(claim)) = claim_deferred_selected_owner_exit(&mut self.residents, &owner) else {
-            return;
-        };
-        let prepared = claim.prepared.as_ref().expect("a callback claim retains its close");
-        let PreparedTerminalAttachment::RustHost(host) = &prepared.prepared.attachment else {
-            return;
-        };
-        if !self.host_attachments.terminal_callback_matches(host, &owner, generation) {
+        if !self.hosted_callback_close_matches(&owner, generation) {
             return;
         }
-        // Restoring the same close cannot admit a new generation. This lane
-        // remains on its owner thread through the timer operation below.
-        drop(claim);
         self.access_selected_native_timer_admitted(owner, generation, timer_ref, true, None);
     }
 
@@ -54753,19 +54876,25 @@ impl ProcessKernel {
         generation: Option<DirectoryGeneration>,
         dest: SendDest,
         message: OwnedTerm,
+        purpose: RustHostEffectPurpose,
     ) -> bool {
-        if generation.is_some_and(|generation| {
-            self.state()
-                .pid_directory_handle()
-                .directory_generation(&from)
-                != Some(generation)
-                || !self.contains_resident(&from)
-                || self
-                    .host_attachments
-                    .selected_native_effect_identity(&from)
-                    .map(|(active, _)| active)
-                    != Some(generation)
-        }) {
+        let valid = match purpose {
+            RustHostEffectPurpose::Live => generation.is_none_or(|generation| {
+                self.state()
+                    .pid_directory_handle()
+                    .directory_generation(&from)
+                    == Some(generation)
+                    && self.contains_resident(&from)
+                    && self
+                        .host_attachments
+                        .selected_native_effect_identity(&from)
+                        .map(|(active, _)| active)
+                        == Some(generation)
+            }),
+            RustHostEffectPurpose::TerminalCallback => generation
+                .is_some_and(|generation| self.hosted_callback_close_matches(&from, generation)),
+        };
+        if !valid {
             if let Some(incident) = retire_selected_send_values(message) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
@@ -54791,7 +54920,9 @@ impl ProcessKernel {
                             return true;
                         }
                         Err(()) => {
-                            self.retry_selected_native_host_send(from, generation, dest, message);
+                            self.retry_selected_native_host_send(
+                                from, generation, dest, message, purpose,
+                            );
                             return true;
                         }
                     };
@@ -54838,13 +54969,13 @@ impl ProcessKernel {
                 return true;
             }
             Err(()) => {
-                self.retry_selected_native_host_send(from, generation, dest, message);
+                self.retry_selected_native_host_send(from, generation, dest, message, purpose);
                 return true;
             }
         };
         let mut roles = Vec::new();
         if roles.try_reserve_exact(1).is_err() {
-            self.retry_selected_native_host_send(from, generation, dest, message);
+            self.retry_selected_native_host_send(from, generation, dest, message, purpose);
             return true;
         }
         let payload =
@@ -54857,7 +54988,7 @@ impl ProcessKernel {
                     if let Some(incident) = retire_selected_send_values((route, recipe)) {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
-                    self.retry_selected_native_host_send(from, generation, dest, message);
+                    self.retry_selected_native_host_send(from, generation, dest, message, purpose);
                     return true;
                 }
             }
@@ -54873,7 +55004,7 @@ impl ProcessKernel {
                     if let Some(incident) = retire_selected_send_values((route, staged)) {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
-                    self.retry_selected_native_host_send(from, generation, dest, message);
+                    self.retry_selected_native_host_send(from, generation, dest, message, purpose);
                     return true;
                 }
             }
@@ -54897,10 +55028,15 @@ impl ProcessKernel {
         generation: Option<DirectoryGeneration>,
         dest: SendDest,
         message: OwnedTerm,
+        purpose: RustHostEffectPurpose,
     ) {
         self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
             from,
-            purpose: PendingSelectedHostPublicationPurpose::NativeSend { generation, dest },
+            purpose: PendingSelectedHostPublicationPurpose::NativeSend {
+                generation,
+                dest,
+                purpose,
+            },
             state: PendingSelectedOffVmSendState::Owned(message),
         });
     }
@@ -56445,6 +56581,7 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         target: crate::task::PendingResidentSendTarget,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
     ) -> RustHostResidentSendPreflightOutcome {
         use crate::task::{PendingResidentSendCompletion, PendingResidentSendPreflight};
         use dreamvm_interp::SelectedSendFailure as Failure;
@@ -56455,7 +56592,25 @@ impl ProcessKernel {
                 failure: Failure::ProgramGeneration,
             };
         };
-        let Some(sender) = self.with_resident(pid, |process| process.pid.clone()) else {
+        let sender = match purpose {
+            crate::host_attachment::RustHostEffectPurpose::Live => {
+                self.with_resident(pid, |process| process.pid.clone())
+            }
+            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                claim_deferred_selected_owner_exit(&mut self.residents, pid)
+                    .ok()
+                    .flatten()
+                    .map(|claim| {
+                        claim
+                            .prepared
+                            .as_ref()
+                            .expect("callback retains its close")
+                            .pid()
+                            .clone()
+                    })
+            }
+        };
+        let Some(sender) = sender else {
             return RustHostResidentSendPreflightOutcome::Fatal {
                 target,
                 failure: Failure::StaleRequest,
@@ -56785,10 +56940,11 @@ impl ProcessKernel {
             return self.restore_rust_host_selected_send(pid, directory, key, pending);
         }
 
+        let purpose = pending.purpose();
         let state = pending.into_state();
         let next = match state {
             PendingSelectedRustHostSendState::Unprepared { target, source } => {
-                match self.prepare_rust_host_selected_send_preflight_for(&pid, target) {
+                match self.prepare_rust_host_selected_send_preflight_for(&pid, target, purpose) {
                     RustHostResidentSendPreflightOutcome::Ready(preflight) => {
                         PendingSelectedRustHostSendState::Preflight { preflight, source }
                     }
@@ -56796,7 +56952,8 @@ impl ProcessKernel {
                         PendingSelectedRustHostSendState::Unprepared { target, source }
                     }
                     RustHostResidentSendPreflightOutcome::Fatal { target, failure } => {
-                        let pending = PendingSelectedRustHostSend::from_state(
+                        let pending = PendingSelectedRustHostSend::from_state_for(
+                            purpose,
                             PendingSelectedRustHostSendState::Unprepared { target, source },
                         );
                         return Self::fatal_rust_host_selected_send(pending, failure, false, None);
@@ -56831,7 +56988,7 @@ impl ProcessKernel {
                             rejection: _,
                             incident,
                         } => {
-                            let pending = PendingSelectedRustHostSend::from_state(
+                            let pending = PendingSelectedRustHostSend::from_state_for(purpose,
                                 PendingSelectedRustHostSendState::Preflight {
                                     preflight,
                                     source: crate::host_attachment::PendingSelectedRustHostSendSource::Reply(
@@ -56870,7 +57027,7 @@ impl ProcessKernel {
                             }
                         }
                         dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
-                            let pending = PendingSelectedRustHostSend::from_state(
+                            let pending = PendingSelectedRustHostSend::from_state_for(purpose,
                                 PendingSelectedRustHostSendState::Preflight {
                                     preflight,
                                     source: crate::host_attachment::PendingSelectedRustHostSendSource::Host(
@@ -56891,7 +57048,7 @@ impl ProcessKernel {
             build @ (PendingSelectedRustHostSendState::Build { .. }
             | PendingSelectedRustHostSendState::Owned { .. }
             | PendingSelectedRustHostSendState::Detaching { .. }) => {
-                let pending = PendingSelectedRustHostSend::from_state(build);
+                let pending = PendingSelectedRustHostSend::from_state_for(purpose, build);
                 match self.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
                     RustHostSendSourceSettlement::Ready(pending) => {
                         PendingSelectedRustHostSendState::Prepared(pending)
@@ -56913,6 +57070,20 @@ impl ProcessKernel {
                 }
             }
             PendingSelectedRustHostSendState::Prepared(pending) => {
+                if purpose == RustHostEffectPurpose::TerminalCallback
+                    && !self.hosted_callback_close_matches(&pid, directory)
+                {
+                    return Self::fatal_rust_host_selected_send(
+                        PendingSelectedRustHostSend::from_state_for(
+                            purpose,
+                            PendingSelectedRustHostSendState::Prepared(pending),
+                        ),
+                        Failure::StaleRequest,
+                        false,
+                        None,
+                    );
+                }
+
                 let settlement = {
                     let mut context = ResidentCallbackContext {
                         state: &mut self.state,
@@ -56936,7 +57107,8 @@ impl ProcessKernel {
                             pid,
                             directory,
                             key,
-                            PendingSelectedRustHostSend::from_state(
+                            PendingSelectedRustHostSend::from_state_for(
+                                purpose,
                                 PendingSelectedRustHostSendState::Prepared(pending),
                             ),
                         );
@@ -56959,7 +57131,7 @@ impl ProcessKernel {
             pid,
             directory,
             key,
-            PendingSelectedRustHostSend::from_state(next),
+            PendingSelectedRustHostSend::from_state_for(purpose, next),
         )
     }
 
@@ -57081,15 +57253,39 @@ impl ProcessKernel {
         dest: SendDest,
         source: dreamvm_node_substrate::SelectedHostSendSource,
     ) {
+        self.accept_selected_rust_host_send_source_for(
+            subject,
+            generation,
+            dest,
+            source,
+            RustHostEffectPurpose::Live,
+        );
+    }
+
+    #[cfg(feature = "beam")]
+    fn accept_selected_rust_host_send_source_for(
+        &mut self,
+        subject: DreamPid,
+        generation: DirectoryGeneration,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+        purpose: RustHostEffectPurpose,
+    ) {
         use crate::task::PendingResidentSendTarget;
 
-        if self
-            .state()
-            .pid_directory_handle()
-            .directory_generation(&subject)
-            != Some(generation)
-            || !self.contains_resident(&subject)
-        {
+        let valid = match purpose {
+            RustHostEffectPurpose::Live => {
+                self.state()
+                    .pid_directory_handle()
+                    .directory_generation(&subject)
+                    == Some(generation)
+                    && self.contains_resident(&subject)
+            }
+            RustHostEffectPurpose::TerminalCallback => {
+                self.hosted_callback_close_matches(&subject, generation)
+            }
+        };
+        if !valid {
             drop(source);
             return;
         }
@@ -57117,8 +57313,11 @@ impl ProcessKernel {
                 PendingResidentSendTarget::Alias(alias_ref)
             }
         };
-        let pending =
+        let mut pending =
             crate::host_attachment::PendingSelectedRustHostSend::unprepared_host(target, source);
+        if purpose == RustHostEffectPurpose::TerminalCallback {
+            pending = pending.for_terminal_callback();
+        }
         let rejected = self
             .host_attachments
             .install_selected_send(&subject, generation, pending)
@@ -57140,6 +57339,31 @@ impl ProcessKernel {
         source: SelectedHostSendSource,
     ) {
         self.accept_selected_native_host_send(subject, Some(generation), dest, source);
+    }
+
+    pub(crate) fn accept_hosted_callback_send_source(
+        &mut self,
+        subject: DreamPid,
+        generation: DirectoryGeneration,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) {
+        #[cfg(feature = "beam")]
+        self.accept_selected_rust_host_send_source_for(
+            subject,
+            generation,
+            dest,
+            source,
+            RustHostEffectPurpose::TerminalCallback,
+        );
+        #[cfg(not(feature = "beam"))]
+        self.accept_selected_native_host_send_for(
+            subject,
+            Some(generation),
+            dest,
+            source,
+            RustHostEffectPurpose::TerminalCallback,
+        );
     }
 
     /// Install one exact-generation callback-owned hosted-exit source at the
@@ -58609,7 +58833,7 @@ impl ProcessKernel {
                     return DeferredMessageSliceOutcome::Retry;
                 };
                 let Ok((state, residents, native_owner)) =
-                    self.split_rust_host_gc_owner(pid, directory)
+                    self.split_rust_host_gc_owner(pid, directory, crate::host_attachment::RustHostEffectPurpose::Live)
                 else {
                     return DeferredMessageSliceOutcome::Retry;
                 };
@@ -58755,7 +58979,7 @@ impl ProcessKernel {
                     return ResidentSignalFoldSliceOutcome::Retry;
                 };
                 let Ok((state, residents, native_owner)) =
-                    self.split_rust_host_gc_owner(pid, directory)
+                    self.split_rust_host_gc_owner(pid, directory, crate::host_attachment::RustHostEffectPurpose::Live)
                 else {
                     return ResidentSignalFoldSliceOutcome::Retry;
                 };
@@ -59483,7 +59707,7 @@ impl ProcessKernel {
                     return SelectedSocketDataAdmission::Retry;
                 };
                 let Ok((_state, residents, _native_owner)) =
-                    self.split_rust_host_gc_owner(pid, directory)
+                    self.split_rust_host_gc_owner(pid, directory, crate::host_attachment::RustHostEffectPurpose::Live)
                 else {
                     return SelectedSocketDataAdmission::Retry;
                 };
@@ -59644,7 +59868,7 @@ impl ProcessKernel {
                     return SelectedSocketDataAdmission::Retry;
                 };
                 let Ok((_state, residents, _native_owner)) =
-                    self.split_rust_host_gc_owner(pid, directory)
+                    self.split_rust_host_gc_owner(pid, directory, crate::host_attachment::RustHostEffectPurpose::Live)
                 else {
                     return SelectedSocketDataAdmission::Retry;
                 };

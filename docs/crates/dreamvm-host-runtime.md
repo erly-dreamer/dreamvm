@@ -312,12 +312,15 @@ waits for scheduler acknowledgement. The context is neither cloneable nor
 and typed constructors remain state-only; raw `handle_continue` and typed
 `started` provide the first context-aware callback before mailbox delivery.
 Typed orderly termination captures the service's admitted directory generation.
-Timer cancellation uses a dedicated callback effect whose consumer validates
-that generation and host attachment against the retained deferred close.
-Normal resident effects still require a live directory route. The callback
-capability does not make a closing process available to regular senders.
-The canonical cleanup-send path still requires its closing-aware source
-preparation join; it must retain the existing send holder and root inventory.
+Cleanup sends and timer cancellation use dedicated callback effects whose
+consumers validate that generation and host attachment against the retained
+deferred close. Cleanup sends retain the ordinary semantic send holder through
+preflight, source construction, detach, and publication. Their collecting scope
+borrows the same parked close and complete process inventory, restoring the
+close on retry or unwinding. Native-only publication retains the same purpose
+and generation at its existing HostOp cutoff. Normal resident effects still
+require a live directory route. The callback capability does not make a
+closing process available to regular senders.
 
 ETF values entering through raw callback sends, replies, timers, and request
 tags are classified against that service's VM throughout the complete nested

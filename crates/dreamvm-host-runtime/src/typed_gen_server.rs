@@ -173,12 +173,18 @@ impl<'a> ServiceContext<'a> {
             }
         };
         let source = SelectedHostSendSource::from_typed(message);
-        self.host_op_tx
-            .send_selected_host_source(self.service_pid.clone(), destination, source)
-            .map_err(|source| {
-                drop(source);
-                ProcessEffectError::VmStopped
-            })
+        let result = match self.terminal_effects {
+            Some(effects) => effects.send_hosted_callback_source(destination, source),
+            None => self.host_op_tx.send_selected_host_source(
+                self.service_pid.clone(),
+                destination,
+                source,
+            ),
+        };
+        result.map_err(|source| {
+            drop(source);
+            ProcessEffectError::VmStopped
+        })
     }
 
     /// Queue a typed message back to this service.

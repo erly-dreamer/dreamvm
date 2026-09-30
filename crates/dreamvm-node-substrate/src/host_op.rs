@@ -2510,6 +2510,14 @@ pub enum ResidentHostOp {
         /// Move-only source whose lexical plan is prepared on the scheduler.
         source: SelectedHostSendSource,
     },
+    /// Send a semantic source from this generation's deferred termination callback.
+    #[doc(hidden)]
+    HostedCallbackSendSource {
+        /// Resolved destination.
+        dest: SendDest,
+        /// Exact move-only semantic source.
+        source: SelectedHostSendSource,
+    },
     /// Deliver one bounded semantic exit reason from this exact resident.
 
     #[doc(hidden)]
@@ -2700,7 +2708,7 @@ impl ResidentHostOp {
                 panic!("a selected reply source must enter its RustHost send terminal")
             }
 
-            Self::SendSource { .. } => {
+            Self::HostedCallbackSendSource { .. } | Self::SendSource { .. } => {
                 panic!("a selected host send source must enter its RustHost send terminal")
             }
 
@@ -2825,7 +2833,8 @@ impl ResidentHostOp {
 
             Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
 
-            Self::SendSource { source, .. } => retire_selected_host_send_source(source),
+            Self::HostedCallbackSendSource { source, .. }
+            | Self::SendSource { source, .. } => retire_selected_host_send_source(source),
 
             Self::ExitSource {
                 source,
@@ -3193,6 +3202,33 @@ impl ResidentHostEffects {
                     }
                 }
                 HostOpSendError
+            })
+    }
+
+    /// Queue a send for this generation's deferred termination callback.
+    ///
+    /// The scheduler validates the retained close before source preparation.
+    #[doc(hidden)]
+    pub fn send_hosted_callback_source(
+        &self,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), SelectedHostSendSource> {
+        self.sender
+            .send_recover(HostOp::Resident {
+                subject: self.pid.clone(),
+                generation: self.generation,
+                op: ResidentHostOp::HostedCallbackSendSource { dest, source },
+            })
+            .map_err(|rejected| {
+                let HostOp::Resident {
+                    op: ResidentHostOp::HostedCallbackSendSource { source, .. },
+                    ..
+                } = rejected.into_op()
+                else {
+                    unreachable!("callback send retains its exact source envelope")
+                };
+                source
             })
     }
 

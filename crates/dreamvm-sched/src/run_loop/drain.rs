@@ -3762,6 +3762,10 @@ impl Scheduler {
                 op,
             } => {
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackSendSource { dest, source } => {
+                        self.kernel.accept_hosted_callback_send_source(subject, generation, dest, source);
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } => {
                         self.kernel.accept_selected_rust_host_send_source(
                             subject, generation, dest, source,

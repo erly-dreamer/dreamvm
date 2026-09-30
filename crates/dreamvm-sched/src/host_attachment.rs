@@ -93,9 +93,17 @@ pub(crate) enum PendingSelectedRustHostSendState {
     Prepared(crate::task::PendingResidentSend),
 }
 
+/// Admission purpose retained through hosted effect retries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RustHostEffectPurpose {
+    Live,
+    TerminalCallback,
+}
+
 /// Contained owner for a pending Rust-host send transaction.
 #[cfg(feature = "beam")]
 pub(crate) struct PendingSelectedRustHostSend {
+    purpose: RustHostEffectPurpose,
     state: Option<PendingSelectedRustHostSendState>,
 }
 
@@ -178,6 +186,7 @@ impl PendingSelectedRustHostSend {
         source: dreamvm_messaging::SelectedNodeReplySource,
     ) -> Self {
         Self {
+            purpose: RustHostEffectPurpose::Live,
             state: Some(PendingSelectedRustHostSendState::Unprepared {
                 target: target.into(),
                 source: PendingSelectedRustHostSendSource::Reply(source),
@@ -190,6 +199,7 @@ impl PendingSelectedRustHostSend {
         source: dreamvm_node_substrate::SelectedHostSendSource,
     ) -> Self {
         Self {
+            purpose: RustHostEffectPurpose::Live,
             state: Some(PendingSelectedRustHostSendState::Unprepared {
                 target,
                 source: PendingSelectedRustHostSendSource::Host(source),
@@ -198,7 +208,26 @@ impl PendingSelectedRustHostSend {
     }
 
     pub(crate) fn from_state(state: PendingSelectedRustHostSendState) -> Self {
-        Self { state: Some(state) }
+        Self::from_state_for(RustHostEffectPurpose::Live, state)
+    }
+
+    pub(crate) fn from_state_for(
+        purpose: RustHostEffectPurpose,
+        state: PendingSelectedRustHostSendState,
+    ) -> Self {
+        Self {
+            purpose,
+            state: Some(state),
+        }
+    }
+
+    pub(crate) fn purpose(&self) -> RustHostEffectPurpose {
+        self.purpose
+    }
+
+    pub(crate) fn for_terminal_callback(mut self) -> Self {
+        self.purpose = RustHostEffectPurpose::TerminalCallback;
+        self
     }
 
     pub(crate) fn into_state(mut self) -> PendingSelectedRustHostSendState {
@@ -526,6 +555,7 @@ struct HostAttachmentEntry {
 
 pub(crate) struct RustHostAttachmentRootAuthority<'scope> {
     entry: &'scope HostAttachmentEntry,
+    purpose: RustHostEffectPurpose,
 }
 
 
@@ -546,7 +576,11 @@ impl RustHostAttachmentRootAuthority<'_> {
             pending_hosted_exit,
         } = self.entry;
         assert!(
-            matches!(phase, HostAttachmentPhase::Active(_)),
+            match self.purpose {
+                RustHostEffectPurpose::Live => matches!(phase, HostAttachmentPhase::Active(_)),
+                RustHostEffectPurpose::TerminalCallback =>
+                    matches!(phase, HostAttachmentPhase::Closing { .. }),
+            },
             "a RustHost root scope retains one live active attachment"
         );
         let _: &Option<PendingSelectedNativeReceiveSettlement> = pending_receive_trace;
@@ -556,7 +590,10 @@ impl RustHostAttachmentRootAuthority<'_> {
     }
 
     pub(crate) fn reborrow(&self) -> RustHostAttachmentRootAuthority<'_> {
-        RustHostAttachmentRootAuthority { entry: self.entry }
+        RustHostAttachmentRootAuthority {
+            entry: self.entry,
+            purpose: self.purpose,
+        }
     }
 
     /// Whether this exact attachment still owes receive-trace publication.
@@ -953,7 +990,27 @@ impl HostAttachmentStore {
         if !matches!(entry.phase, HostAttachmentPhase::Active(_)) {
             return None;
         }
-        Some(RustHostAttachmentRootAuthority { entry })
+        Some(RustHostAttachmentRootAuthority { entry, purpose: RustHostEffectPurpose::Live })
+    }
+
+    /// Retain the rootless host tombstone for a callback's close-qualified scope.
+    pub(crate) fn exact_callback_root_authority(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+    ) -> Option<RustHostAttachmentRootAuthority<'_>> {
+        let key = self.key_for(pid, directory)?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| Self::entry_matches(entry, pid, key))?;
+        if !matches!(entry.phase, HostAttachmentPhase::Closing { .. }) {
+            return None;
+        }
+        Some(RustHostAttachmentRootAuthority {
+            entry,
+            purpose: RustHostEffectPurpose::TerminalCallback,
+        })
     }
 
     pub(crate) fn pids(&self) -> impl Iterator<Item = &Pid> {
@@ -1247,7 +1304,13 @@ impl HostAttachmentStore {
         else {
             return Err(pending);
         };
-        if !matches!(entry.phase, HostAttachmentPhase::Active(_)) || entry.pending_send.is_some() {
+        let phase_matches = match pending.purpose() {
+            RustHostEffectPurpose::Live => matches!(entry.phase, HostAttachmentPhase::Active(_)),
+            RustHostEffectPurpose::TerminalCallback => {
+                matches!(entry.phase, HostAttachmentPhase::Closing { .. })
+            }
+        };
+        if !phase_matches || entry.pending_send.is_some() {
             return Err(pending);
         }
         entry.pending_send = Some(pending);
@@ -1447,7 +1510,13 @@ impl HostAttachmentStore {
         else {
             return Err(pending);
         };
-        if !matches!(entry.phase, HostAttachmentPhase::Active(_)) || entry.pending_send.is_some() {
+        let phase_matches = match pending.purpose() {
+            RustHostEffectPurpose::Live => matches!(entry.phase, HostAttachmentPhase::Active(_)),
+            RustHostEffectPurpose::TerminalCallback => {
+                matches!(entry.phase, HostAttachmentPhase::Closing { .. })
+            }
+        };
+        if !phase_matches || entry.pending_send.is_some() {
             return Err(pending);
         }
         entry.pending_send = Some(pending);
