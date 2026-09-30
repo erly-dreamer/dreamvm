@@ -49,7 +49,7 @@ fn scheduler_bind_order_from_name(name: &str) -> Option<u8> {
 }
 
 /// Shared binding authority owned by one VM. CPU masks contain scalar IDs only.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SchedulerBindings {
     state: Arc<Mutex<BindingState>>,
 }
@@ -145,6 +145,12 @@ impl SchedulerBindings {
         })
     }
 
+    /// Check that an admitted policy still belongs to the current generation.
+    pub fn is_current(&self, prepared: &PreparedSchedulerBinding) -> bool {
+        let state = self.state.lock().expect("scheduler binding lock poisoned");
+        Arc::ptr_eq(&self.state, &prepared.owner) && state.generation == prepared.expected
+    }
+
     /// Publish the admitted policy after the prior return terminal is ready.
     pub fn activate(
         &self,
@@ -216,6 +222,31 @@ impl SchedulerBindings {
         let result = action();
         if let Ok(realized) = result {
             *slot = realized;
+        }
+        Ok(result)
+    }
+
+    /// Restore an exiting home's original mask and retire its realized binding.
+    ///
+    /// The caller must run on that home's thread. The action is a safe OS
+    /// affinity syscall only; it must not reenter the owner or run callbacks.
+    pub fn release_home<E>(
+        &self,
+        home: usize,
+        restore: impl FnOnce(&[u32]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, SchedulerBindingFailure> {
+        let mut state = self.state.lock().expect("scheduler binding lock poisoned");
+        let mask = state
+            .initial_masks
+            .get(home)
+            .and_then(Option::as_deref)
+            .ok_or(SchedulerBindingFailure::Invalid)?;
+        let result = restore(mask);
+        if result.is_ok() {
+            *state
+                .realized
+                .get_mut(home)
+                .ok_or(SchedulerBindingFailure::Invalid)? = None;
         }
         Ok(result)
     }

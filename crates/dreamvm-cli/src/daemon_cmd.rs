@@ -7599,7 +7599,7 @@ fn run_erl_shim_flags_scaled(
                     // #158: pin this scheduler thread to its assigned logical CPU
                     // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
                     // scheduler `i + 2` (the primary is 1). No-op when unbound.
-                    dreamvm_sched::affinity::bind_current_scheduler_thread(&sib.vm_registries(), i + 2);
+                    let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(&sib.vm_registries(), i + 2);
                     loop {
                         if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;
@@ -11001,7 +11001,7 @@ async fn drive_scheduler_until_signal(
         // #158: this thread drives the primary scheduler (scheduler 1). Pin
         // it to its assigned logical CPU when a bind type (`+stbt` / `+sbt`)
         // is set; no-op when unbound.
-        dreamvm_sched::affinity::bind_current_scheduler_thread(&scheduler.vm_registries(), 1);
+        let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(&scheduler.vm_registries(), 1);
 
         // Track whether we have already delivered teardown signals so we
         // call `begin_shutdown_drain` exactly once.
@@ -11234,7 +11234,7 @@ async fn drive_scheduler_until_signal(
                     // #158: pin this scheduler thread to its assigned logical CPU
                     // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
                     // scheduler `i + 2` (the primary is 1). No-op when unbound.
-                    dreamvm_sched::affinity::bind_current_scheduler_thread(&sib.vm_registries(), i + 2);
+                    let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(&sib.vm_registries(), i + 2);
                     loop {
                         if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;

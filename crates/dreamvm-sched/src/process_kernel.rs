@@ -31827,94 +31827,194 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
         name: Option<erly_symbols::Atom>,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::SchedulerBindingFailure as BindingFailure;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
-        let _setter = vm.system_flags.lock_selected_setter();
-        let router = self.query_router.ok_or(Failure::Dispatch)?;
-        let count = router.senders.len();
-        if router.home >= count || router.notifies.len() != count
-            || count != vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(Failure::Dispatch);
-        }
-        let unsupported = match crate::affinity::probe_binding_support(&vm.scheduler_bindings, router.home) {
-            Ok(()) => false,
-            Err(crate::affinity::BindingApplyFailure::Unsupported) => true,
-            Err(_) => return Err(Failure::HolderAllocation),
-        };
-        let exception = if unsupported && !(vm.scheduler_bindings.policy() == "unbound"
-            && name.as_ref().is_some_and(|name| name.as_str() == "unbound")) {
-            Some(dreamvm_bif_traits::ExceptionSpec::ErrorName("notsup"))
-        } else if name.is_none() { Some(dreamvm_bif_traits::ExceptionSpec::Badarg) } else { None };
-        if let Some(spec) = exception {
-            return self.settle_running_direct_process_bif(task, heap_scope, process_table, port_table, call,
-                dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                    terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception { spec, value: None }, retained_pins: Vec::new(),
-                }, None);
-        }
-        let name = name.expect("validated binding atom");
-        let prepared = match vm.scheduler_bindings.prepare(name.as_str(), count) {
-            Ok(prepared) => prepared,
-            Err(BindingFailure::Storage) => return Err(Failure::HolderAllocation),
-            Err(_) => return self.settle_running_direct_process_bif(task, heap_scope, process_table, port_table, call,
-                dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                    terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception { spec: dreamvm_bif_traits::ExceptionSpec::Badarg, value: None }, retained_pins: Vec::new(),
-                }, None),
-        };
-        let normalized = if name.as_str() == "default_bind" { "thread_no_node_processor_spread" } else { name.as_str() };
-        let cores = if unsupported {
-            Vec::new()
-        } else {
-            let topology = vm.system_flags.read_cpu_topology(|value| dreamvm_interp::cpu_topology::validate_cpu_topology(value.clone()));
-            let topology = match topology {
-                Ok(Some(topology)) => Some(topology),
-                Ok(None) => dreamvm_interp::cpu_topology::detect(),
-                Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation) => return Err(Failure::HolderAllocation),
-                Err(_) => return Err(Failure::Dispatch),
-            };
-            let Some(topology) = topology else {
-                return self.settle_running_direct_process_bif(task, heap_scope, process_table, port_table, call,
-                    dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                        terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception { spec: dreamvm_bif_traits::ExceptionSpec::Badarg, value: None }, retained_pins: Vec::new(),
-                    }, None);
-            };
-            crate::affinity::prepare_bindings(&vm.scheduler_bindings, router.home, normalized, &topology, count)
-                .map_err(|_| Failure::HolderAllocation)?
-        };
-        let mut requests = Vec::new();
-        requests.try_reserve_exact(cores.len()).map_err(|_| Failure::HolderAllocation)?;
-        for (home, core) in cores.iter().copied().enumerate() {
-            let (reply, _wait) = tokio::sync::oneshot::channel();
-            requests.push((router.senders[home].clone(), router.notifies[home].clone(),
-                SubstrateQuery::SchedulerBindChange {
-                    domain: self.identity_domain().clone(), home, generation: prepared.generation(), core, reply: reply.into(),
-                }));
-        }
-        let prepared = prepared.with_requests(cores);
-        let prior = prepared.prior();
-        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
-            let result = builder.atom(erly_symbols::Atom::known(prior))?;
-            builder.select_result(result)
-        }).map_err(|error| match error {
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => Failure::HolderAllocation,
-            _ => Failure::TerminalInstall,
-        })?;
-        let containment = self.prepare_running_process_bif_postpublication_containment()?;
-        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-        report_running_resident_stateless_build_retirement(built.retirement_incident, "scheduler-bind-prior");
-        task.interp.finish_direct_process_bif_return_build(call, built.built)?;
-        if vm.scheduler_bindings.activate(prepared).is_err() {
-            return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment));
-        }
-        for (sender, notify, request) in requests {
-            if sender.send(request).is_err() {
-                tracing::error!("scheduler binding control home stopped after policy publication");
-                return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment));
+        loop {
+            let setter = vm.system_flags.lock_selected_setter();
+            let router = self.query_router.ok_or(Failure::Dispatch)?;
+            let count = router.senders.len();
+            if router.home >= count
+                || router.notifies.len() != count
+                || count
+                    != vm
+                        .total_schedulers
+                        .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(Failure::Dispatch);
             }
-            notify.notify_one();
+            let unsupported =
+                match crate::affinity::probe_binding_support(&vm.scheduler_bindings, router.home) {
+                    Ok(()) => false,
+                    Err(crate::affinity::BindingApplyFailure::Unsupported) => true,
+                    Err(_) => return Err(Failure::HolderAllocation),
+                };
+            let exception = if unsupported
+                && !(vm.scheduler_bindings.policy() == "unbound"
+                    && name.as_ref().is_some_and(|name| name.as_str() == "unbound"))
+            {
+                Some(dreamvm_bif_traits::ExceptionSpec::ErrorName("notsup"))
+            } else if name.is_none() {
+                Some(dreamvm_bif_traits::ExceptionSpec::Badarg)
+            } else {
+                None
+            };
+            if let Some(spec) = exception {
+                drop(setter);
+                return self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                        terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                            spec,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                );
+            }
+            let name = name.expect("validated binding atom");
+            let prepared = match vm.scheduler_bindings.prepare(name.as_str(), count) {
+                Ok(prepared) => prepared,
+                Err(BindingFailure::Storage) => return Err(Failure::HolderAllocation),
+                Err(_) => {
+                    drop(setter);
+                    return self.settle_running_direct_process_bif(
+                        task,
+                        heap_scope,
+                        process_table,
+                        port_table,
+                        call,
+                        dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                            terminal:
+                                dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                    spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                                    value: None,
+                                },
+                            retained_pins: Vec::new(),
+                        },
+                        None,
+                    );
+                }
+            };
+            let normalized = if name.as_str() == "default_bind" {
+                "thread_no_node_processor_spread"
+            } else {
+                name.as_str()
+            };
+            let cores = if unsupported {
+                Vec::new()
+            } else {
+                let topology = vm.system_flags.read_cpu_topology(|value| {
+                    dreamvm_interp::cpu_topology::validate_cpu_topology(value.clone())
+                });
+                let topology = match topology {
+                    Ok(Some(topology)) => Some(topology),
+                    Ok(None) => dreamvm_interp::cpu_topology::detect(),
+                    Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation) => {
+                        return Err(Failure::HolderAllocation);
+                    }
+                    Err(_) => return Err(Failure::Dispatch),
+                };
+                let Some(topology) = topology else {
+                    drop(setter);
+                    return self.settle_running_direct_process_bif(
+                        task,
+                        heap_scope,
+                        process_table,
+                        port_table,
+                        call,
+                        dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                            terminal:
+                                dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                    spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                                    value: None,
+                                },
+                            retained_pins: Vec::new(),
+                        },
+                        None,
+                    );
+                };
+                crate::affinity::prepare_bindings(
+                    &vm.scheduler_bindings,
+                    router.home,
+                    normalized,
+                    &topology,
+                    count,
+                )
+                .map_err(|_| Failure::HolderAllocation)?
+            };
+            let mut requests = Vec::new();
+            requests
+                .try_reserve_exact(cores.len())
+                .map_err(|_| Failure::HolderAllocation)?;
+            for (home, core) in cores.iter().copied().enumerate() {
+                let (reply, _wait) = tokio::sync::oneshot::channel();
+                requests.push((
+                    router.senders[home].clone(),
+                    router.notifies[home].clone(),
+                    SubstrateQuery::SchedulerBindChange {
+                        domain: self.identity_domain().clone(),
+                        home,
+                        generation: prepared.generation(),
+                        core,
+                        reply: reply.into(),
+                    },
+                ));
+            }
+            let prepared = prepared.with_requests(cores);
+            let prior = prepared.prior();
+            let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let result = builder.atom(erly_symbols::Atom::known(prior))?;
+                builder.select_result(result)
+            })
+            .map_err(|error| match error {
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => {
+                    Failure::HolderAllocation
+                }
+                _ => Failure::TerminalInstall,
+            })?;
+            let containment = self.prepare_running_process_bif_postpublication_containment()?;
+            // Heap preparation can retire resources and run callbacks. Recheck the
+            // checked policy credit after preparing the prior result without locks.
+            drop(setter);
+            let built =
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            let _setter = vm.system_flags.lock_selected_setter();
+            if !vm.scheduler_bindings.is_current(&prepared) {
+                drop(built);
+                continue;
+            }
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "scheduler-bind-prior",
+            );
+            task.interp
+                .finish_direct_process_bif_return_build(call, built.built)?;
+            if vm.scheduler_bindings.activate(prepared).is_err() {
+                return Ok(
+                    RunningSelectedProcessBifSettlement::PostpublicationIncident(containment),
+                );
+            }
+            for (sender, notify, request) in requests {
+                if sender.send(request).is_err() {
+                    tracing::error!(
+                        "scheduler binding control home stopped after policy publication"
+                    );
+                    return Ok(
+                        RunningSelectedProcessBifSettlement::PostpublicationIncident(containment),
+                    );
+                }
+                notify.notify_one();
+            }
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
-        Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
     /// Admit the exact previous flag value before publishing its replacement.

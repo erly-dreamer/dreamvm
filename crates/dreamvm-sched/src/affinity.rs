@@ -188,8 +188,57 @@ pub fn apply_current_binding(
     }
 }
 
+/// Affinity lifetime of one scheduler on its current OS thread.
+///
+/// Retain this guard until the thread leaves the scheduler loop. Dropping it
+/// restores the original host mask, including on unwind, so a reused host
+/// thread does not carry this VM's placement into its next task.
+#[must_use]
+pub struct SchedulerThreadBinding {
+    owner: dreamvm_process::SchedulerBindings,
+    home: usize,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for SchedulerThreadBinding {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let result = self.owner.release_home(self.home, |initial| {
+                let mut mask = rustix::thread::CpuSet::new();
+                for &cpu in initial {
+                    mask.set(cpu as usize);
+                }
+                rustix::thread::sched_setaffinity(None, &mask)
+            });
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::error!(
+                    home = self.home,
+                    "scheduler thread affinity restoration failed"
+                );
+            }
+        }
+    }
+}
+
+/// Enter the exact VM's scheduler affinity scope on the current thread.
+pub fn enter_scheduler_thread(
+    vm: &dreamvm_bif_erlang::VmRegistries,
+    scheduler_no: usize,
+) -> Option<SchedulerThreadBinding> {
+    let home = scheduler_no.checked_sub(1)?;
+    capture_current_mask(&vm.scheduler_bindings, home).ok()?;
+    let guard = SchedulerThreadBinding {
+        owner: vm.scheduler_bindings.clone(),
+        home,
+        _thread: std::marker::PhantomData,
+    };
+    bind_current_scheduler_thread(vm, scheduler_no);
+    Some(guard)
+}
+
 /// Join the actual VM at scheduler-thread entry, preserving its initial mask.
-pub fn bind_current_scheduler_thread(
+fn bind_current_scheduler_thread(
     vm: &dreamvm_bif_erlang::VmRegistries,
     scheduler_no: usize,
 ) -> Option<u32> {
@@ -454,6 +503,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn threads_really_pin_and_the_observable_reflects_it() {
         let Some(available) = available_cores() else {
@@ -491,8 +541,20 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             let vm = Arc::clone(&vm);
             handles.push(std::thread::spawn(move || {
+                let original = rustix::thread::sched_getaffinity(None).unwrap();
                 barrier.wait();
-                bind_current_scheduler_thread(&vm, i + 1)
+                let guard = enter_scheduler_thread(&vm, i + 1).unwrap();
+                let bound = vm.scheduler_bindings.with_realized(|slots| slots[i]);
+                let actual = rustix::thread::sched_getaffinity(None).unwrap();
+                assert_eq!(actual.count(), 1);
+                assert!(actual.is_set(bound.unwrap() as usize));
+                drop(guard);
+                let restored = rustix::thread::sched_getaffinity(None).unwrap();
+                for cpu in 0..rustix::thread::CpuSet::MAX_CPU {
+                    assert_eq!(restored.is_set(cpu), original.is_set(cpu));
+                }
+                assert_eq!(vm.scheduler_bindings.with_realized(|slots| slots[i]), None);
+                bound
             }));
         }
         let bound: Vec<Option<u32>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -509,15 +571,10 @@ mod tests {
             );
         }
 
-        // The observable now reads REAL core ids, not `{unbound}`.
-        let map = vm.scheduler_bindings.with_realized(|slots| slots.to_vec());
-        assert_eq!(map.len(), n, "one binding slot per pinned scheduler");
-        for i in 0..n {
-            assert_eq!(map[i], Some(expected[i]));
-        }
-        assert!(
-            map.iter().all(|b| b.is_some()),
-            "no pinned scheduler may read back as unbound"
-        );
+        // A stopped home is unbound after its host mask is restored.
+        vm.scheduler_bindings.with_realized(|slots| {
+            assert_eq!(slots.len(), n);
+            assert!(slots.iter().all(Option::is_none));
+        });
     }
 }

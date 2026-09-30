@@ -3434,3 +3434,9 @@ restoration through rustix. Other platforms report unsupported binding;
 binding support or topology is absent, while `+stbt` leaves the default unbound
 policy intact. Both seed the same VM owner used by dynamic calls. Binding
 ordering uses the canonical current topology and fallible scratch admission.
+
+Scheduler-thread affinity has an explicit thread-bound lifetime guard. The
+normal home restores its original host CPU mask and retires its realized
+binding before that thread can enter another host task. Binding prior-result
+heap preparation runs without the setter lock; checked owner generation is
+revalidated before the allocation-free return and policy publication.
