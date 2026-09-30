@@ -228,6 +228,10 @@ fn enter_interpreter_external_callsite(
 }
 
 mod code_service;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_rustler_call;
+#[cfg(feature = "term-heap-kernel-migration")]
+use selected_rustler_call::ResidentRustlerCallHolder;
 // Not gated on `test-observability`. `ProcessBifCtx` names this module in a
 // field that scheduler crates fill in with a struct literal, and a struct's
 // field set may not depend on a feature its constructors cannot observe. See
@@ -13856,6 +13860,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_nif_init: Option<ResidentNifInitHolder>,
     #[cfg(feature = "term-heap-kernel-migration")]
+    resident_rustler_call: Option<ResidentRustlerCallHolder>,
+    #[cfg(feature = "term-heap-kernel-migration")]
     next_resident_nif_init_generation: Option<core::num::NonZeroU64>,
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_writable_construction: Option<ResidentWritableConstructionHolder>,
@@ -20985,6 +20991,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_nif_init: _resident_nif_init,
             #[cfg(feature = "term-heap-kernel-migration")]
+                resident_rustler_call: _resident_rustler_call,
+            #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_nif_init_generation: _next_resident_nif_init_generation,
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_writable_construction: _resident_writable_construction,
@@ -21347,6 +21355,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_map_update_generation: Some(core::num::NonZeroU64::MIN),
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_nif_init: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_rustler_call: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             next_resident_nif_init_generation: Some(core::num::NonZeroU64::MIN),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -46852,6 +46862,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(holder) = self.resident_rustler_call.as_mut() {
+                    holder.visit_roots_mut(|root| {
+                        visit(InterpreterExecutionRootRole::ResidentNifInit, root);
+                    });
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 for holder in self
                     .resident_ets
                     .iter_mut()
@@ -47230,7 +47246,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 _ => 0,
                             })
                         })
-                        .expect("resident NIF-init root count fits usize");
+                        .and_then(|count| count.checked_add(self.resident_rustler_call
+                            .as_ref().map_or(0, ResidentRustlerCallHolder::root_count)))
+                        .expect("resident NIF callback root count fits usize");
                     counts[InterpreterExecutionRootRole::ResidentEts as usize] = self
                         .resident_ets
                         .iter()
@@ -48347,7 +48365,11 @@ fn linked_resource_call_owner(
     module: &str,
 ) -> Option<&'static dreamvm_code_server::nif_interception::ModuleNifInterception> {
     let entry = process_bif_table.entry_view(idx)?;
-    if entry.pole != dreamvm_bif_traits::BifCostPole::Env
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let expected_pole = dreamvm_bif_traits::BifCostPole::Process;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let expected_pole = dreamvm_bif_traits::BifCostPole::Env;
+    if entry.pole != expected_pole
         || entry.module != module
         || entry.cost_metadata.authoring_surface != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
     {
@@ -69722,6 +69744,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         call: ResidentProcessBifCall,
     ) -> Result<DispatchStep, InterpError> {
+        if let Some(selected) = self.process.replay_resident_rustler_call(&call)? {
+            return Err(InterpError::ProcessBifSettlementReady {
+                completion: ResidentProcessBifCompletion {
+                    call,
+                    invocation: ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(
+                            erly_symbols::Atom::known("ok")),
+                        retained_pins: Vec::new(),
+                    },
+                    effect: Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(selected)),
+                },
+            });
+        }
         let caller = self.process.pid.clone();
         let invocation = (|| {
             let ctx = self
@@ -69825,13 +69860,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 debug_assert!(effect.is_none());
                 Err(InterpError::ProcessBifNotHandled)
             }
-            Ok((invocation, effect)) => Err(InterpError::ProcessBifSettlementReady {
-                completion: ResidentProcessBifCompletion {
-                    call,
-                    invocation,
-                    effect,
-                },
-            }),
+            Ok((invocation, effect)) => {
+                if let Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(selected)) = &effect {
+                    if !matches!(&invocation, ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                        retained_pins,
+                    } if atom.as_str() == "ok" && retained_pins.is_empty()) {
+                        return Err(ResidentStatelessBifFailure::Dispatch.into());
+                    }
+                    let ctx = self.proc_ctx.as_deref().ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    let entry = ctx.process_bif_table.entry_view(call.bif.slot())
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    if entry.arity != selected.arity || entry.cost_metadata.schedule != selected.schedule {
+                        return Err(ResidentStatelessBifFailure::Dispatch.into());
+                    }
+                    let route = if self.cur_module.owner().module().module_name().as_str() == entry.module {
+                        exact_loaded_resource_call_route(ctx.process_bif_table, call.bif.slot(),
+                            self.cur_module.owner(), ctx)
+                    } else {
+                        current_loaded_resource_call_route(ctx.process_bif_table,
+                            call.bif.slot(), entry.module, ctx)
+                    }.ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    self.process.prepare_resident_rustler_call(&call, *selected, route.into_capability())?;
+                }
+                Err(InterpError::ProcessBifSettlementReady {
+                    completion: ResidentProcessBifCompletion { call, invocation, effect },
+                })
+            },
             Err(failure) => Err(InterpError::ProcessBifPrepublicationFailed { failure }),
         }
     }

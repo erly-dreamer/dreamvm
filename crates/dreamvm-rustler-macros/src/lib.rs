@@ -445,6 +445,12 @@ fn lower_selected_semantic_call(
     let name = &user_fn.sig.ident;
     let callback = Ident::new(&format!("__dream_rustler_{name}_call"), name.span());
     let attrs = &user_fn.attrs;
+    // Conditional compilation governs both generated halves. Declaration
+    // attributes stay on the canonical provider rather than registering the
+    // source-free callback as another NIF.
+    let callback_attrs: Vec<_> = attrs.iter().filter(|attribute| {
+        attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr")
+    }).collect();
     let visibility = &user_fn.vis;
     let scheduler = match schedule {
         RustlerSchedule::Normal => quote! { Normal },
@@ -452,6 +458,7 @@ fn lower_selected_semantic_call(
         RustlerSchedule::DirtyIo(_) => quote! { DirtyIo },
     };
     Ok(quote! {
+        #(#callback_attrs)*
         fn #callback(
             process: &mut dyn ::rustler::__private::bif_traits::NifLoadProcessEnv,
             timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
