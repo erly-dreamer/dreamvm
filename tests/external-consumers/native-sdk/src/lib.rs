@@ -24,9 +24,7 @@ use sdk::embed::{
 };
 use sdk::imports::{ImportError, beam_module};
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
-use sdk::messaging::{
-    Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo, Sig,
-};
+use sdk::messaging::{Dest, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo, Sig};
 use sdk::prelude::*;
 use sdk::process::raw::{Call, CallReply, CastReply, EffectError, EtfTerm, GenServer, InfoReply};
 use sdk::process::{
@@ -103,6 +101,7 @@ pub fn classify_process_effect_error(error: &ProcessEffectError) -> &'static str
         ProcessEffectError::UnroutableDestination => "unroutable_destination",
         ProcessEffectError::VmStopped => "vm_stopped",
         ProcessEffectError::ReplyScope(_) => "reply_scope",
+        ProcessEffectError::EncodingUnavailable => "encoding_unavailable",
     }
 }
 
@@ -241,11 +240,11 @@ fn echo<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutc
 fn increment<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
     let value = match args.with_term_ref(0, |term| term.integer_sign_magnitude()) {
         Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => value,
-        Ok(Ok(_)) => return call.raise(ExceptionSpec::BadArg).expect("one terminal"),
+        Ok(Ok(_)) => return call.raise(ExceptionSpec::Badarg).expect("one terminal"),
         _ => return call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     };
     let Some(value) = value.checked_add(1) else {
-        return call.raise(ExceptionSpec::BadArg).expect("one terminal");
+        return call.raise(ExceptionSpec::Badarg).expect("one terminal");
     };
     call.return_built(args, &[], move |builder| {
         let value = builder.unsigned_integer(value)?;
@@ -290,7 +289,7 @@ fn list_size<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> Nativ
                 builder.select(result)
             })
             .expect("install validated list length"),
-        Ok(Ok(None)) => call.raise(ExceptionSpec::BadArg).expect("one terminal"),
+        Ok(Ok(None)) => call.raise(ExceptionSpec::Badarg).expect("one terminal"),
         _ => call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     }
 }
@@ -309,7 +308,7 @@ fn byte_count<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> Nati
                 builder.select(result)
             })
             .expect("install binary byte count"),
-        Ok(Ok(None)) => call.raise(ExceptionSpec::BadArg).expect("one terminal"),
+        Ok(Ok(None)) => call.raise(ExceptionSpec::Badarg).expect("one terminal"),
         _ => call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     }
 }
@@ -506,11 +505,11 @@ impl<T: Encode + Decode> Request for RoundTrip<'_, T> {
 }
 
 /// A caller may validate an open reply against a separate typed contract.
-pub struct DecodeAs<'a, T, R> {
-    value: &'a T,
-    reply: std::marker::PhantomData<R>,
+pub struct DecodeAs<T, R> {
+    value: T,
+    reply: std::marker::PhantomData<fn() -> R>,
 }
-impl<T: Encode, R> Encode for DecodeAs<'_, T, R> {
+impl<T: Encode, R> Encode for DecodeAs<T, R> {
     fn selected_owned_role_count(&self) -> usize {
         self.value.selected_owned_role_count()
     }
@@ -518,22 +517,25 @@ impl<T: Encode, R> Encode for DecodeAs<'_, T, R> {
         &self,
         context: &mut SelectedEncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        RoundTrip { value: self.value }.encode_selected(context)
+        RoundTrip { value: &self.value }.encode_selected(context)
     }
 }
-impl<T: Encode, R: Encode + Decode> Request for DecodeAs<'_, T, R> {
+impl<T: Encode, R: Encode + Decode> Request for DecodeAs<T, R> {
     type Reply = R;
 }
 
 /// Round-trip a protocol through an admitted ETF service, including decode.
-pub fn round_trip<T: Encode + Decode>(service: &ProcessHandle, value: &T) -> Result<T, CallError> {
+pub fn round_trip<T: Encode + Decode + Send + 'static>(
+    service: &ProcessHandle,
+    value: T,
+) -> Result<T, CallError> {
     decode_as(service, value)
 }
 
 /// Decode the admitted reply without constructing an off-VM term owner.
-pub fn decode_as<T: Encode, R: Encode + Decode>(
+pub fn decode_as<T: Encode + Send + 'static, R: Encode + Decode + 'static>(
     service: &ProcessHandle,
-    value: &T,
+    value: T,
 ) -> Result<R, CallError> {
     service.call_blocking(
         DecodeAs {
@@ -654,7 +656,7 @@ pub fn field_bound_derive_contract(service: &ProcessHandle) -> Result<(), CallEr
     let value = FieldBoundEnvelope::<MarkerWithoutCodec> {
         marker: WireMarker(std::marker::PhantomData),
     };
-    let _: FieldBoundEnvelope<MarkerWithoutCodec> = round_trip(service, &value)?;
+    let _: FieldBoundEnvelope<MarkerWithoutCodec> = round_trip(service, value)?;
     Ok(())
 }
 
@@ -667,7 +669,7 @@ pub struct NestedNumbers {
 
 /// Byte lists require an acknowledgement so they cannot be mistaken for
 /// binaries in a derived mixed-language protocol.
-#[derive(Debug, PartialEq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Decode, Encode)]
 pub struct ByteShapes {
     /// Binary wire field.
     pub binary: Bytes,
@@ -808,10 +810,13 @@ pub async fn application_pool_size(
     node: &Node,
     timeout: std::time::Duration,
 ) -> Result<OwnedTerm, EvalError> {
-    node.eval(
+    node.eval_terms(
         "application",
         "get_env",
-        &[atom("native_sdk_consumer"), atom("pool_size")],
+        vec![
+            OwnedTerm::portable_atom(atom("native_sdk_consumer")),
+            OwnedTerm::portable_atom(atom("pool_size")),
+        ],
         timeout,
     )
     .await
@@ -880,7 +885,7 @@ pub fn inspect_fiber_multi_call<T>(
 
 /// Send a typed request directly to a spawned process handle.
 pub async fn send_to_spawned(process: &ProcessHandle, message: &Ping) -> Result<(), SendError> {
-    process.send(message).await
+    process.send(message.clone()).await
 }
 
 /// Arm the async process home's scheduler timer through the renamed facade.
@@ -1027,7 +1032,6 @@ pub fn assert_public_error_contracts() {
     assert_error::<ChildCommandPolicyError>();
     assert_error::<CompileError>();
     assert_error::<ConvError>();
-    assert_error::<DestError>();
     assert_error::<DetachedReplyError>();
     assert_error::<EvalError>();
     assert_error::<EpmdStartError>();
@@ -1193,7 +1197,10 @@ pub fn non_pid_resolver_reply(error: &ResolveError) -> Option<(&Atom, &OwnedTerm
 /// one-dependency facade.
 pub fn resolver_module(error: &ResolveError) -> &Atom {
     match error {
-        ResolveError::Eval { module, .. } | ResolveError::NotPid { module, .. } => module,
+        ResolveError::Eval { module, .. }
+        | ResolveError::NotPid { module, .. }
+        | ResolveError::ResultUnavailable { module, .. }
+        | ResolveError::ResultRetirementIncident { module } => module,
     }
 }
 
@@ -1446,7 +1453,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use crate::{ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd};
+    use crate::{
+        ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd,
+        index_node_destinations,
+    };
     use sdk::codec::ConvError;
     use sdk::embed::{
         ApplicationBundle, BootError, EpmdOwnership, LocalClusterStartError, NamedNodeBootError,
@@ -1515,10 +1525,10 @@ mod tests {
             binary: Bytes::from(source.clone()),
             byte_list: source.clone(),
         };
-        let result =
-            crate::round_trip(&service, &value).expect("actual binary/list codec transaction");
+        let result = crate::round_trip(&service, value.clone())
+            .expect("actual binary/list codec transaction");
         assert_eq!(result, value);
-        let manual: Pong = crate::decode_as(&service, &crate::ManualPong(Pong { sequence: 42 }))
+        let manual: Pong = crate::decode_as(&service, crate::ManualPong(Pong { sequence: 42 }))
             .expect("manual encoder delegates the current recipe");
         assert_eq!(manual.sequence, 42);
         crate::field_bound_derive_contract(&service).expect("field-based generic codec bounds");
@@ -1576,14 +1586,14 @@ mod tests {
                 Bytes::copy_from_slice(b"many"),
             )])],
         };
-        let error = crate::decode_as::<_, NestedNumbers>(&service, &value)
+        let error = crate::decode_as::<_, NestedNumbers>(&service, value)
             .expect_err("binary is not integer");
         let CallError::Decode(error) = error else {
             panic!("conversion failure must retain its typed source");
         };
         assert!(error.to_string().contains("integer"));
         let result =
-            crate::round_trip(&service, &Envelope { value: 42_i64 }).expect("generic owned field");
+            crate::round_trip(&service, Envelope { value: 42_i64 }).expect("generic owned field");
         assert_eq!(result.value, 42);
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
