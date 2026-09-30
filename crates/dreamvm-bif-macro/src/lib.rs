@@ -50,8 +50,8 @@
 //! not charge reductions or isolate panics themselves; the dispatch table owns
 //! that accounting around the full call.
 //!
-//! With `term-heap-kernel-migration` active on `dreamvm-bif-traits`, a converted
-//! stateless declaration registers a higher-ranked lexical callback:
+//! A stateless declaration with the lexical signature registers a
+//! higher-ranked callback:
 //!
 //! ```text
 //! for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
@@ -61,7 +61,7 @@
 //! A converted body declares its BEAM `arity` explicitly. The selected shim
 //! and dynamic cost callback receive the exact `BifArgs` cohort, with no
 //! owning-term adapter. Environment and process forms retain their distinct
-//! inventories. Selected dirty declarations fail at compile time.
+//! inventories. Lexical stateless dirty declarations fail at compile time.
 //!
 //! # Main entry points
 //!

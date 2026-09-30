@@ -1657,7 +1657,6 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             "term-heap-kernel-migration".to_owned(),
             HashSet::from([
                 "dreamvm-bif-erlang/term-heap-kernel-migration".to_owned(),
-                "dreamvm-bif-traits/term-heap-kernel-migration".to_owned(),
                 "dreamvm-code-server/term-heap-kernel-migration".to_owned(),
                 "dreamvm-error/term-heap-kernel-migration".to_owned(),
                 "dreamvm-etf/term-heap-kernel-migration".to_owned(),
