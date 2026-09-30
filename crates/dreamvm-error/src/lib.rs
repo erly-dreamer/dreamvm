@@ -157,6 +157,24 @@ pub enum TrapCompletion {
     Resume(Box<dyn ResumeRecipe + Send>),
 }
 
+/// Exact retained Rustler worker purpose resumed by its caller scheduler.
+///
+/// This coordinate carries no term, process pointer or heap capability.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RustlerCallResumeRequest {
+    generation: core::num::NonZeroU64,
+}
+
+impl RustlerCallResumeRequest {
+    /// Bind the nonwrapping generation reserved by the interpreter holder.
+    #[must_use]
+    pub const fn new(generation: core::num::NonZeroU64) -> Self { Self { generation } }
+    /// Read the exact retained callback generation.
+    #[must_use]
+    pub const fn generation(self) -> core::num::NonZeroU64 { self.generation }
+}
+
 /// Single-use destination-scoped continuation for one native completion.
 #[doc(hidden)]
 pub trait ResumeRecipe: Send + 'static {
@@ -933,6 +951,14 @@ pub trait ResumeDestination {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
     }
 
+    /// Restore the once-only worker outcome in the exact retained Rustler call.
+    fn install_rustler_call_completion(
+        &mut self,
+        _request: RustlerCallResumeRequest,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Restore a completed regex worker's bounded result builder into its
     /// existing parked yielding holder without publishing a return value.
     fn install_regex_continuation(
@@ -981,11 +1007,25 @@ pub enum ResumeContextTerminal {
     Returned,
     /// The destination atomically published a resident exception.
     Raised,
-    /// The destination restored the same yielding holder's result builder.
+    /// The destination restored its retained regex or Rustler result purpose.
     Continued,
 }
 
 impl<'resume> ResumeContext<'resume> {
+    /// Restore an admitted Rustler outcome before bounded terminal construction.
+    ///
+    /// The exact destination checks the retained generation and executable
+    /// owner. No callback executes and no result value is published here.
+    pub fn resume_rustler_call(
+        &mut self,
+        request: RustlerCallResumeRequest,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_rustler_call_completion(request)?;
+        self.terminal = ResumeContextTerminal::Continued;
+        Ok(ResumeDisposition { kind: ResumeDispositionKind::Continued })
+    }
+
     /// Restore one completed regex result builder without repeating engine work.
     ///
     /// # Errors

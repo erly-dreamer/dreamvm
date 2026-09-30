@@ -605,6 +605,13 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_trap_owned_fresh_exception(self.pid, class, values, plan)
     }
 
+    fn install_rustler_call_completion(
+        &mut self,
+        request: dreamvm_error::RustlerCallResumeRequest,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel.install_parked_rustler_call_completion(self.pid, request)
+    }
+
     fn install_regex_continuation(
         &mut self,
         continuation: Box<dyn dreamvm_error::YieldingBifContinuation + Send>,

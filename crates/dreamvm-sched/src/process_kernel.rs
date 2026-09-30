@@ -12976,6 +12976,97 @@ pub(crate) struct ActiveBeamKernelScope<'scope> {
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct RustlerWorkerProcessEnv {
+    caller: dreamvm_term::Pid,
+    services: ProcessServices,
+    atoms: Arc<AtomTable>,
+    exports: Option<Arc<dyn dreamvm_bif_traits::ExportLookup>>,
+    sender: std::sync::mpsc::Sender<SubstrateQuery>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl RustlerWorkerProcessEnv {
+    fn query<T>(&self, request: impl FnOnce(std::sync::mpsc::Sender<T>) -> SubstrateQuery) -> Option<T> {
+        let (reply, receipt) = std::sync::mpsc::channel();
+        self.sender.send(request(reply)).ok()?;
+        self.wake.notify_one();
+        receipt.recv().ok()
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerWorkerProcessEnv {
+    fn make_ref(&mut self) -> dreamvm_term::Ref { self.services.mint_ref() }
+    fn self_pid(&self) -> dreamvm_term::Pid { self.caller.clone() }
+    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.services.local_pid_domain()
+    }
+    fn decode_nif_external_term_selected(&mut self, data: &[u8], safe: bool)
+        -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
+        dreamvm_bif_erlang::decode_nif_external_term_selected(data, safe, &self.atoms,
+            self.exports.as_deref(), self.services.identity_domain())
+    }
+    fn intern_atom_utf8(&mut self, name: &str)
+        -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
+        self.atoms.intern(name).map(|atom| atom.atom().clone())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
+    }
+    fn intern_atom_latin1(&mut self, bytes: &[u8])
+        -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
+        self.atoms.intern_latin1(bytes).map(|atom| atom.atom().clone())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
+    }
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.atoms.existing_latin1(bytes).map(|atom| atom.atom().clone())
+    }
+    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+        pid.local_parts(self.services.identity_domain())?;
+        self.query(|reply| SubstrateQuery::CanonicalLocalPid { pid: pid.clone(), reply })
+            .expect("an admitted dirty PID query retains its exact scheduler route")
+    }
+    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
+        if pid.local_parts(self.services.identity_domain()).is_none() { return false; }
+        self.query(|reply| SubstrateQuery::IsProcessAlive { pid: pid.clone(), reply })
+            .expect("an admitted dirty liveness query retains its exact scheduler route")
+    }
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
+        self.query(|reply| SubstrateQuery::Whereis { name: name.clone(), reply })
+            .expect("an admitted dirty name query retains its exact scheduler route")
+    }
+    fn nif_send_selected(&mut self, target: &dreamvm_term::Pid,
+        source: Arc<dreamvm_bif_traits::NifCallTermDocument>) -> bool {
+        if target.local_parts(self.services.identity_domain()).is_none() { return false; }
+        self.query(|reply| SubstrateQuery::RustlerNifSend {
+            caller: self.caller.clone(), target: target.clone(),
+            msg: dreamvm_nif::SelectedEncodeSource::from_owned(source), reply,
+        }).unwrap_or(false)
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct RustlerWorkerTimeslice;
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_resources::NativeLoadTimeslice for RustlerWorkerTimeslice {
+    fn consume_timeslice(&mut self, _percent: i32) -> bool {
+        // OTP erl_nif.c enif_consume_timeslice returns zero on dirty schedulers.
+        false
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct RustlerWorkerResume(dreamvm_error::RustlerCallResumeRequest);
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_error::ResumeRecipe for RustlerWorkerResume {
+    fn resume(self: Box<Self>, context: &mut dreamvm_error::ResumeContext<'_>)
+        -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        context.resume_rustler_call(self.0)
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct ResidentNifInitTimeslice<'borrow> {
     interp: &'borrow mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
 }
@@ -13156,6 +13247,10 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
 pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     #[cfg(feature = "term-heap-kernel-migration")]
     query_router: Option<&'scope SubstrateQueryRouter>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    query_sender: &'scope std::sync::mpsc::Sender<SubstrateQuery>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    query_wake: &'scope Arc<tokio::sync::Notify>,
     context: ResidentCallbackContext<'scope, 'scope>,
     store_roots: BeamResidentStoreRootAuthority<'scope>,
     services: &'scope ProcessServices,
@@ -13805,6 +13900,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             resource_owners: _,
             terminal: _,
             query_router: _,
+            query_sender: _,
+            query_wake: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
@@ -13870,6 +13967,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             persistent_term_table: _,
             terminal: _,
             query_router: _,
+            query_sender: _,
+            query_wake: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
@@ -14053,6 +14152,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             persistent_term_table: _,
             terminal: _,
             query_router: _,
+            query_sender: _,
+            query_wake: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM prefix fold owns its current resident")
@@ -37277,9 +37378,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if task.interp.resident_rustler_call_callback_ready(&call)? {
             let invocation = task.interp.take_resident_rustler_call_invocation(&call)?;
             if invocation.selected.schedule != dreamvm_bif_traits::BifSchedule::Normal {
-                // Dirty admission must park before the worker can send through
-                // its caller-home route. It cannot execute on this scheduler.
-                return Err(ResidentStatelessBifFailure::Dispatch);
+                let generation = invocation.generation;
+                let mut env = RustlerWorkerProcessEnv {
+                    caller: self.process().pid.clone(), services: self.services().clone(),
+                    atoms: self.context.state.arc_atom_table(),
+                    exports: self.context.state.export_lookup().cloned(),
+                    sender: self.query_sender.clone(), wake: Arc::clone(self.query_wake),
+                };
+                let (reply, receipt) = std::sync::mpsc::channel();
+                let worker = dreamvm_resources::native_trap::submit_blocking_with(
+                    dreamvm_resources::blocking_pool::current(),
+                    dreamvm_resources::cancel::CancelToken::never(), move |_cancel| {
+                        let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            dreamvm_resources::with_loaded_resource_call(
+                                Some(invocation.capability.clone()), || {
+                                    dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                                        (invocation.selected.callback)(&mut env, &mut RustlerWorkerTimeslice,
+                                            &invocation.arguments)
+                                    })
+                                })
+                        })).unwrap_or(dreamvm_bif_traits::NifCallOutcome::Panicked);
+                        dreamvm_interp::ResidentRustlerCallCompletion { invocation, outcome }
+                    }).map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                task.interp.install_resident_rustler_call_worker(&call, generation, receipt)?;
+                let future = Box::pin(async move {
+                    let completion = worker.await;
+                    let _ = reply.send(completion);
+                    dreamvm_error::TrapCompletion::Resume(Box::new(RustlerWorkerResume(
+                        dreamvm_error::RustlerCallResumeRequest::new(generation))))
+                });
+                return Ok(RunningSelectedProcessBifSettlement::Trap { call, future, publication: None });
             }
             let caller = self.process().pid.clone();
             let mut timeslice = ResidentNifInitTimeslice { interp: &mut task.interp };
@@ -39089,6 +39218,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             resource_owners: _,
             terminal: _,
             query_router: _,
+            query_sender: _,
+            query_wake: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root scope owns its current resident")
@@ -39142,6 +39273,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             resource_owners: _,
             terminal: _,
             query_router: _,
+            query_sender: _,
+            query_wake: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")
@@ -39199,6 +39332,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             persistent_term_table: _,
             terminal: _,
             query_router: _,
+            query_sender: _,
+            query_wake: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")
@@ -39253,6 +39388,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             resource_owners: _,
             terminal: _,
             query_router: _,
+            query_sender: _,
+            query_wake: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate scope owns its current resident")
@@ -43208,7 +43345,7 @@ impl ProcessKernel {
                 pending_selected_off_vm_eval: _,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_receive_traces: _,
-            query_tx: _,
+            query_tx,
             query_rx: _,
             #[cfg(feature = "beam")]
                 query_router,
@@ -43222,7 +43359,7 @@ impl ProcessKernel {
                 native_gc_owner_proof_checks: _,
             eval_pending: _,
             live_node: _,
-            external_ingress_notify: _,
+            external_ingress_notify,
             reply_scope: _,
             resource_owner_registry,
             #[cfg(feature = "beam")]
@@ -43257,6 +43394,10 @@ impl ProcessKernel {
                     resident: ActiveBeamKernelResidentScope {
                         #[cfg(feature = "term-heap-kernel-migration")]
                         query_router: query_router.as_ref(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        query_sender: query_tx,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        query_wake: external_ingress_notify,
                         context,
                         store_roots,
                         services,
@@ -50162,6 +50303,37 @@ impl ProcessKernel {
         }
     }
 
+    /// Restore a completed Rustler callback under the exact parked resident lease.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_rustler_call_completion(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_error::RustlerCallResumeRequest,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{ResumeFailure, ResumeFailureKind};
+        let mut lease = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+            .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let result = lease.with_active_beam(|scope| {
+            let (task, _heap, _store, resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            task.interp
+                .restore_parked_rustler_call(request)
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))
+        });
+        lease
+            .restore_origin()
+            .expect("Rustler completion restores its exact parked origin");
+        result.map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+    }
+
     /// Restore a completed regex builder under the exact parked resident lease.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn install_parked_regex_continuation(
@@ -50238,15 +50410,17 @@ impl ProcessKernel {
                     }
                 }
                 ResumeContextTerminal::Continued => {
-                    if direct_process_bif
-                        || task.interp.has_resident_exception()
-                        || !task.interp.finish_parked_regex_resume()
-                    {
-                        return false;
-                    }
+                    if task.interp.has_resident_exception()
+                        || if direct_process_bif {
+                            !task.interp.finish_parked_rustler_call_resume()
+                        } else {
+                            !task.interp.finish_parked_regex_resume()
+                        }
+                    { return false; }
                 }
                 ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => {
                     task.interp.retire_failed_parked_yielding_bif();
+                    task.interp.retire_failed_parked_rustler_call();
                     if task.interp.has_resident_exception() {
                         return false;
                     }
@@ -65256,6 +65430,8 @@ impl ProcessKernel {
         let vm_registries = self.vm_registries.as_deref();
         let persistent_term_table = self.persistent_term_table.as_deref();
         let query_router = self.query_router.as_ref();
+        let query_sender = &self.query_tx;
+        let query_wake = &self.external_ingress_notify;
         let mut terminal = None;
         let driven = lease.with_active_beam(|scope| {
             let (task, mut heap_scope, store_roots, resident) = scope.into_parts();
@@ -65269,6 +65445,8 @@ impl ProcessKernel {
             };
             let mut resident = ActiveBeamKernelResidentScope {
                 query_router,
+                query_sender,
+                query_wake,
                 context,
                 store_roots,
                 services,
@@ -65316,6 +65494,8 @@ impl ProcessKernel {
         let vm_registries = self.vm_registries.as_deref();
         let persistent_term_table = self.persistent_term_table.as_deref();
         let query_router = self.query_router.as_ref();
+        let query_sender = &self.query_tx;
+        let query_wake = &self.external_ingress_notify;
         let mut terminal = None;
         let driven = lease.with_active_beam(|scope| {
             let (task, mut heap_scope, store_roots, resident) = scope.into_parts();
@@ -65326,6 +65506,8 @@ impl ProcessKernel {
             };
             let mut resident = ActiveBeamKernelResidentScope {
                 query_router,
+                query_sender,
+                query_wake,
                 context,
                 store_roots,
                 services,
