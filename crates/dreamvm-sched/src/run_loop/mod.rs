@@ -1168,8 +1168,10 @@ fn settle_running_non_send_materialization<'scope>(
                 &slot.env.code_server,
                 request,
             ) {
-                crate::process_kernel::RunningResidentNifInitSettlement::Installed => {
-                    PendingResidentMaterializationAttempt::Installed
+                crate::process_kernel::RunningResidentNifInitSettlement::ResultReady(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::StatelessBif(request),
+                    )
                 }
                 crate::process_kernel::RunningResidentNifInitSettlement::Retry {
                     request,
@@ -6680,8 +6682,38 @@ impl Scheduler {
                             &slot.env.code_server,
                             request,
                         ) {
-                            crate::process_kernel::RunningResidentNifInitSettlement::Installed => {
-                                continue;
+                            crate::process_kernel::RunningResidentNifInitSettlement::ResultReady(request) => {
+                                match active_kernel.install_running_resident_stateless_bif(
+                                    task,
+                                    &mut heap_scope,
+                                    &slot.env.bifs.bif_table,
+                                    request,
+                                ) {
+                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Retry(request) => {
+                                        task.pending_resident_materialization = Some(
+                                            PendingResidentMaterialization::StatelessBif(request),
+                                        );
+                                        break (
+                                            Err(InterpError::Yielded {
+                                                resume_ip: task.interp.ip,
+                                            }),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                    RunningResidentMaterialization::Fatal(failure) => {
+                                        break (
+                                            Err(InterpError::StatelessBifDispatchFailed(failure)),
+                                            slot.take_default_message_wakes(),
+                                            slot.take_default_signal_wakes(),
+                                            std::mem::take(slot.deleted_modules_scratch),
+                                            iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                        );
+                                    }
+                                }
                             }
                             crate::process_kernel::RunningResidentNifInitSettlement::Retry {
                                 request,

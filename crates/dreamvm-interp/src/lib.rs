@@ -27527,7 +27527,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         receipt: ResidentNifInitResultReceipt,
         initialized: bool,
         finalized: bool,
-    ) -> Result<(), ResidentNifInitFailure> {
+    ) -> Result<ResidentStatelessBifRequest, ResidentNifInitFailure> {
         let answer = if initialized && finalized {
             ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known("ok"))
         } else if !initialized {
@@ -27551,7 +27551,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             receipt.owner,
             answer,
         ) {
-            Err(InterpError::StatelessBifDispatchRequested { .. }) => Ok(()),
+            Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(request),
             Ok(()) | Err(_) => Err(ResidentNifInitFailure::InvalidStage),
         }
     }

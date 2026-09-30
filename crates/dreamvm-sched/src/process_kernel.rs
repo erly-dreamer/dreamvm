@@ -672,7 +672,7 @@ pub(crate) enum RunningMapUpdateSettlement {
 /// Scheduler settlement for one selected Rustler module initialization.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningResidentNifInitSettlement {
-    Installed,
+    ResultReady(dreamvm_interp::ResidentStatelessBifRequest),
     Retry {
         request: dreamvm_interp::ResidentNifInitRequest,
         allocation_retry: bool,
@@ -18243,7 +18243,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .install_resident_nif_init_result(receipt, false, finalized)
                 {
-                    Ok(()) => RunningResidentNifInitSettlement::Installed,
+                    Ok(request) => RunningResidentNifInitSettlement::ResultReady(request),
                     Err(failure) => RunningResidentNifInitSettlement::Fatal(failure),
                 }
             }
@@ -18305,7 +18305,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .install_resident_nif_init_result(receipt, true, finalized)
                 {
-                    Ok(()) => RunningResidentNifInitSettlement::Installed,
+                    Ok(request) => RunningResidentNifInitSettlement::ResultReady(request),
                     Err(failure) => RunningResidentNifInitSettlement::Fatal(failure),
                 }
             }

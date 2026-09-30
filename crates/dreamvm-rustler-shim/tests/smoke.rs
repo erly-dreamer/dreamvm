@@ -207,6 +207,7 @@ fn dirty_vm_ops<'a>(
         .ok_or(rustler::Error::BadArg)?;
     let mut trusted_bytes = vec![131, 119, 15];
     trusted_bytes.extend_from_slice(b"d2_trusted_atom");
+    #[allow(unsafe_code)]
     let (trusted, trusted_used) = unsafe {
         env.binary_to_term_trusted(&trusted_bytes)
             .ok_or(rustler::Error::BadArg)?
@@ -446,7 +447,7 @@ mod runtime_proof {
                 1 => Err(rustler::Error::RaiseTerm(Box::new((raised(), 77_i64)))),
                 2 => Err(rustler::Error::BadArg),
                 3 => panic!("native callback panic"),
-                4 => Ok(env.consume_timeslice(100).encode(env)),
+                4 => Ok(rustler::schedule::consume_timeslice(env, 100).encode(env)),
                 5 => Ok(env.send(&env.pid(), 73_i64).is_ok().encode(env)),
                 _ => Err(rustler::Error::BadArg),
             };
@@ -472,8 +473,8 @@ mod runtime_proof {
             }
         }
         if let Ok((target, value)) = input.decode::<(rustler::LocalPid, i64)>() {
-            let caller_live = env.is_process_alive(&env.pid());
-            let target_live = env.is_process_alive(&target);
+            let caller_live = env.is_process_alive(env.pid());
+            let target_live = env.is_process_alive(target.clone());
             let registered = env.whereis_pid(query_atoms::rustler_dirty_cross_home()) == Some(target.clone());
             let sent = env.send(&target, value).is_ok();
             DIRTY_RESOURCE_BODY_STARTED.store(true, std::sync::atomic::Ordering::Release);

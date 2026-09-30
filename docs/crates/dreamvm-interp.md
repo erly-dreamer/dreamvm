@@ -382,6 +382,10 @@ scheduler-owned synchronous effect drain. The executor delegates exact
 local-pid admission to the current resident owner, emits ordinary process send
 tracing only after a successful admission and before publishing the payload,
 then commits delivery.
+A completed module-load callback transfers its retained result request directly
+into the existing stateless result builder before opcode replay. Allocation
+retries retain that request and its issuing instruction, so neither the load
+callback nor the library lifecycle transition executes again.
 Rustler module-load callbacks enter the same executor through a separate,
 call-bounded adapter over the real process that invoked `load_nif/2`, matching
 OTP's `erts_pre_nif` setup. The adapter also projects only the atom, reference,
