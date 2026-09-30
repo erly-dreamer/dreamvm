@@ -41,12 +41,11 @@ remain in the runtime layer.
 
 ## Native surface
 
-The ordinary crate build uses the selected term boundary. Each native body
-publishes its canonical `BifRegistration` through macro inventory, and the
-legacy shim registry is absent. The inverse-only `BIF_REGISTRY` remains for
-the transition build. The selected feature is forwarded through
-inet, BIF traits, errors, resources, and terms so the provider stack cannot
-mix execution-word callbacks with default lower authorities.
+The ordinary crate build uses the canonical lexical term boundary. Native
+bodies publish `BifRegistration` through macro inventory. The replaced static
+registry, raw operation modules, owning reply builder, and callback trap-send
+helpers are absent. Workers return semantic replies for construction on the
+resumed caller's heap.
 `prim_file:list_dir/1` has one canonical lexical ProcessBIF registration in
 the selected authority. Its process-owned continuation retains the caller
 identity and projects the path before dirty-I/O admission;
