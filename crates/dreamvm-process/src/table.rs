@@ -3226,6 +3226,15 @@ impl PreparedResidentSignalDelivery {
         batch.mark_process_liveness_alive();
     }
 
+    /// Select scalar native metadata before publishing its exact caller reply.
+    #[doc(hidden)]
+    pub fn select_native_info_snapshot(&mut self, value: Option<crate::NativeResidentSnapshot>) {
+        let PreparedResidentDeliveryBatch::Signal(batch) = &mut self.batch else {
+            unreachable!("a native diagnostic reply retains one identity signal")
+        };
+        batch.select_native_info_snapshot(value);
+    }
+
     /// Select the owner result of an admitted suspension reply.
     #[doc(hidden)]
     pub fn select_process_suspension_result(
@@ -3660,6 +3669,20 @@ impl PreparedResidentDeliveryRoute {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::Signal(batch),
         })
+    }
+
+    /// Bind one default-undefined native snapshot to the stable caller route.
+    #[doc(hidden)]
+    pub fn prepare_native_info_reply(self, fence: crate::process_bif::SelectedNativeInfoReplyFence) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::NativeInfoReply { fence }).map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+    }
+
+    /// Admit one source-free native diagnostic request at the target owner.
+    #[doc(hidden)]
+    pub fn prepare_native_info_request(self, reply: PreparedResidentSignalDelivery) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::NativeInfoRequest { reply }).map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
     }
 
     /// Bind one default-false liveness reply to this stable caller route.

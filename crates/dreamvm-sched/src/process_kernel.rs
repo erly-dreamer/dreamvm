@@ -3614,6 +3614,8 @@ impl ResidentCallbackContext<'_, '_> {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 publish_process_liveness_reply: Self::publish_process_liveness_reply,
                 #[cfg(feature = "term-heap-kernel-migration")]
+                publish_native_info_reply: Self::publish_native_info_reply,
+                #[cfg(feature = "term-heap-kernel-migration")]
                 request_internal_system_code_check: Self::request_internal_system_code_check,
                 #[cfg(feature = "term-heap-kernel-migration")]
                 publish_hard_purge_kills: Self::publish_hard_purge_kills,
@@ -4401,6 +4403,12 @@ impl ResidentCallbackContext<'_, '_> {
         if alive {
             reply.mark_process_liveness_alive();
         }
+        dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_native_info_reply(&mut self, mut reply: dreamvm_process::PreparedResidentSignalDelivery, snapshot: Option<dreamvm_process::NativeResidentSnapshot>) -> std::thread::Result<bool> {
+        reply.select_native_info_snapshot(snapshot);
         dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
     }
 
@@ -59306,6 +59314,14 @@ impl ProcessKernel {
                     }
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::NativeInfoRequest { mut reply } => {
+                    let snapshot = self.with_resident(&resident_pid, dreamvm_process::NativeResidentSnapshot::capture).flatten();
+                    reply.select_native_info_snapshot(snapshot);
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) { std::panic::resume_unwind(incident); }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 Signal::ProcessBooleanQuery { query, mut reply } => {
                     let value = match query {
                         dreamvm_process::ProcessBooleanQuery::Alive => true,
@@ -59410,6 +59426,12 @@ impl ProcessKernel {
                         | (Result::SystemLimit, Control::Suspend { increment: true, .. }) => process.release_selected_suspend_origin(&target),
                         _ => {}
                     });
+                    fence.complete();
+                    #[cfg(feature = "beam")]
+                    let _ = self.publish_pending_trap(pid);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::NativeInfoReply { fence } => {
                     fence.complete();
                     #[cfg(feature = "beam")]
                     let _ = self.publish_pending_trap(pid);

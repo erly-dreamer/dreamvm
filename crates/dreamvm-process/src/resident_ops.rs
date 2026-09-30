@@ -291,6 +291,11 @@ declare_resident_semantic_callbacks! {
             alive: bool
         ) -> std::thread::Result<bool>;
         #[cfg(feature = "term-heap-kernel-migration")]
+        fn publish_native_info_reply(
+            reply: crate::PreparedResidentSignalDelivery,
+            snapshot: Option<NativeResidentSnapshot>
+        ) -> std::thread::Result<bool>;
+        #[cfg(feature = "term-heap-kernel-migration")]
         fn request_internal_system_code_check(
             requester: &Pid,
             target: &Pid,
@@ -1049,6 +1054,12 @@ impl ResidentSemanticBackend for ProcessTable {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_native_info_reply(&mut self, mut reply: crate::PreparedResidentSignalDelivery, snapshot: Option<NativeResidentSnapshot>) -> std::thread::Result<bool> {
+        reply.select_native_info_snapshot(snapshot);
+        crate::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn request_internal_system_code_check(
         &mut self,
         requester: &Pid,
@@ -1230,6 +1241,29 @@ pub struct NativeResidentSnapshot {
     pub type_name: erly_symbols::Atom,
     /// Current native park classification.
     pub pending: &'static str,
+}
+
+impl NativeResidentSnapshot {
+    /// Capture only the native kind and park fields measured by this owner.
+    #[doc(hidden)]
+    pub fn capture(process: &crate::Process) -> Option<Self> {
+        let type_name = if process.flags.is_fiber {
+            erly_symbols::Atom::known("fiber")
+        } else {
+            match process.initial_call.as_ref() {
+                Some((module, function, _)) if module.atom().as_str() == "dreamvm_native" => function.atom().clone(),
+                _ => return None,
+            }
+        };
+        let pending = if process.flags.is_fiber && process.fiber_park().is_some() {
+            "await"
+        } else if process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some() {
+            "trap"
+        } else {
+            "none"
+        };
+        Some(Self { pid: process.pid.clone(), type_name, pending })
+    }
 }
 
 /// Owned layer-6 fields combined with an in-flight interpreter snapshot.
@@ -7549,36 +7583,13 @@ impl<'a> ResidentOps<'a> {
     /// Return one resident's native-only metadata, if it is a native process.
     #[must_use]
     pub fn native_resident(&self, pid: &Pid) -> Option<NativeResidentSnapshot> {
-        self.read_process(pid, |process| {
-            let process = process?;
-            let type_name = if process.flags.is_fiber {
-                erly_symbols::Atom::known("fiber")
-            } else {
-                match process.initial_call.as_ref() {
-                    Some((module, function, _)) if module.atom().as_str() == "dreamvm_native" => {
-                        function.atom().clone()
-                    }
-                    _ => return None,
-                }
-            };
+        self.read_process(pid, |process| process.and_then(NativeResidentSnapshot::capture))
+    }
 
-            #[cfg(feature = "term-heap-kernel-migration")]
-            let awaiting = false;
-            let pending = if awaiting || (process.flags.is_fiber && process.fiber_park().is_some())
-            {
-                "await"
-            } else if process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some()
-            {
-                "trap"
-            } else {
-                "none"
-            };
-            Some(NativeResidentSnapshot {
-                pid: process.pid.clone(),
-                type_name,
-                pending,
-            })
-        })
+    /// Publish a preadmitted scalar snapshot through the caller's ordered ingress.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn publish_native_info_reply(&mut self, reply: crate::PreparedResidentSignalDelivery, snapshot: Option<NativeResidentSnapshot>) -> std::thread::Result<bool> {
+        self.backend.publish_native_info_reply(reply, snapshot)
     }
 
     /// Return native-only metadata for every native resident.

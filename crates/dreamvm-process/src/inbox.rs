@@ -7206,7 +7206,7 @@ impl StagedEntry {
             StagedEntry::Signal(signal)
                 if matches!(
                     &signal.0,
-                    StagedSignalKind::ProcessBooleanQuery { .. } | StagedSignalKind::ResetSeqTrace { .. }
+                    StagedSignalKind::ProcessBooleanQuery { .. } | StagedSignalKind::ResetSeqTrace { .. } | StagedSignalKind::NativeInfoRequest { .. }
                         | StagedSignalKind::InternalSystemTask { .. }
                 )
         ) {
@@ -7218,6 +7218,7 @@ impl StagedEntry {
         let reply = match signal.0 {
             StagedSignalKind::ProcessBooleanQuery { reply, .. }
             | StagedSignalKind::ResetSeqTrace { reply }
+            | StagedSignalKind::NativeInfoRequest { reply }
             | StagedSignalKind::InternalSystemTask { reply, .. } => reply,
             _ => unreachable!("boolean request retirement preclassified its exact variant"),
         };
@@ -7366,6 +7367,10 @@ enum StagedSignalKind {
         reply: crate::PreparedResidentSignalDelivery,
     },
     #[cfg(feature = "term-heap-kernel-migration")]
+    NativeInfoRequest { reply: crate::PreparedResidentSignalDelivery },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    NativeInfoReply { fence: crate::process_bif::SelectedNativeInfoReplyFence },
+    #[cfg(feature = "term-heap-kernel-migration")]
     ProcessBooleanQuery {
         query: crate::signal_queue::ProcessBooleanQuery,
         reply: crate::PreparedResidentSignalDelivery,
@@ -7445,7 +7450,7 @@ impl StagedSignalKind {
                 let _: &ResidentSignalPublicationRecipe = recipe;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } => {
+            Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } | Self::NativeInfoRequest { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -7471,6 +7476,10 @@ impl StagedSignalKind {
                 let _: &dreamvm_term::Pid = target;
                 let _: &crate::signal_queue::ProcessSuspensionControl = control;
                 let _: &dreamvm_resources::ProcessSuspensionReplyFence = fence;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::NativeInfoReply { fence } => {
+                let _: &crate::process_bif::SelectedNativeInfoReplyFence = fence;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ProcessLivenessReply { fence } => {
@@ -7568,6 +7577,10 @@ impl StagedSignal {
                 control,
                 fence,
             }),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            StagedSignalKind::NativeInfoRequest { reply } => ResidentStagedSignal::Identity(Signal::NativeInfoRequest { reply }),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            StagedSignalKind::NativeInfoReply { fence } => ResidentStagedSignal::Identity(Signal::NativeInfoReply { fence }),
             #[cfg(feature = "term-heap-kernel-migration")]
             StagedSignalKind::ProcessLivenessReply { fence } => {
                 ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { fence })
@@ -7672,6 +7685,10 @@ impl StagedSignal {
                 control,
                 fence,
             },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::NativeInfoRequest { reply } => StagedSignalKind::NativeInfoRequest { reply },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::NativeInfoReply { fence } => StagedSignalKind::NativeInfoReply { fence },
             #[cfg(feature = "term-heap-kernel-migration")]
             Signal::ProcessLivenessReply { fence } => {
                 StagedSignalKind::ProcessLivenessReply { fence }
@@ -8827,6 +8844,16 @@ impl PreparedResidentSignalBatch {
     }
 
     /// Mark the unique stable liveness reply as a live-target answer.
+    pub(crate) fn select_native_info_snapshot(&mut self, value: Option<crate::NativeResidentSnapshot>) {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            unreachable!("a native diagnostic reply retains its identity signal")
+        };
+        let StagedSignalKind::NativeInfoReply { fence } = &mut signal.0 else {
+            unreachable!("a native diagnostic reply retains its exact purpose")
+        };
+        fence.select(value);
+    }
+
     pub(crate) fn mark_process_liveness_alive(&mut self) {
         let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
             unreachable!("a prepared liveness reply retains one identity signal")
@@ -11869,7 +11896,7 @@ impl Inbox {
         let count = self.signal_iter().try_fold(0usize, |count, signal| {
             count.checked_add(match signal {
                 Signal::SystemTask { .. } | Signal::ProcessBooleanQuery { .. }
-                | Signal::ResetSeqTrace { .. } | Signal::InternalSystemTask { .. } => 1,
+                | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. } | Signal::InternalSystemTask { .. } => 1,
                 Signal::ProcessSuspensionRequest { tag_reply, .. } => 1 + usize::from(tag_reply.is_some()),
                 _ => 0,
             })
@@ -11880,7 +11907,7 @@ impl Inbox {
             let scalar = Some(SelectedQueuedExitReplyOrder::ProcessLiveness);
             match signal {
                 Signal::SystemTask { .. } => [Some(SelectedQueuedExitReplyOrder::SystemTask), None],
-                Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. }
+                Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
                 | Signal::InternalSystemTask { .. } => [scalar, None],
                 Signal::ProcessSuspensionRequest { tag_reply, .. } => [scalar, tag_reply.as_ref().map(|_| SelectedQueuedExitReplyOrder::ProcessLiveness)],
                 _ => [None, None],
@@ -11893,7 +11920,7 @@ impl Inbox {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
         self.signal_iter().map(|signal| match signal {
-            Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. }
+            Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
             | Signal::InternalSystemTask { .. } => 1,
             Signal::ProcessSuspensionRequest { tag_reply, .. } => 1 + usize::from(tag_reply.is_some()),
             _ => 0,
@@ -12016,7 +12043,7 @@ impl Inbox {
                 InboxEntry::Signal(signal)
                     if matches!(
                         &**signal,
-                        Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::InternalSystemTask { .. } | Signal::ProcessSuspensionRequest { .. }
+                        Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. } | Signal::InternalSystemTask { .. } | Signal::ProcessSuspensionRequest { .. }
                     )
             );
             if !is_request {
@@ -12035,6 +12062,7 @@ impl Inbox {
                 }
                 Signal::ProcessBooleanQuery { reply, .. }
                 | Signal::ResetSeqTrace { reply }
+                | Signal::NativeInfoRequest { reply }
                 | Signal::InternalSystemTask { reply, .. } => reply,
                 _ => unreachable!("boolean request preflight selected its exact request"),
             };
@@ -13659,8 +13687,8 @@ impl Inbox {
             && self.signal_iter().any(|signal| {
                 matches!(
                     signal,
-                    Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. }
-                ) || matches!(signal, Signal::ProcessLivenessReply { .. } | Signal::ProcessSuspensionReply { .. })
+                    Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
+                ) || matches!(signal, Signal::ProcessLivenessReply { .. } | Signal::NativeInfoReply { .. } | Signal::ProcessSuspensionReply { .. })
             })
     }
 

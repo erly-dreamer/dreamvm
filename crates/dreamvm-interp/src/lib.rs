@@ -6590,6 +6590,9 @@ struct SelectedCallTraceEvaluationHolder {
     arity: u32,
     routes: Vec<dreamvm_trace::registry::SelectedCallTraceRoute>,
     supports_exception_trace: bool,
+    tail_call: bool,
+    caller_mfa: Option<(Atom, Atom, u32)>,
+    process_dump: Vec<u8>,
     next_route: usize,
     workspace: Option<SelectedTraceMatchEvaluationWorkspace>,
     pending_emission: Option<SelectedCallTracePendingEmission>,
@@ -51337,7 +51340,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         #[cfg(feature = "term-heap-kernel-migration")]
-        let return_trace = self.selected_call_trace_preflight(&target_borrow, entry_ip)?;
+        let return_trace = self.selected_call_trace_preflight(&target_borrow, entry_ip, is_tail)?;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let return_trace = self.call_entry_trace(&target_borrow, entry_ip, is_tail);
         if is_tail {
@@ -56025,19 +56028,79 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Capture the caller CP and live dump once, before callee entry changes
+    /// the stack. The selected call holder retains only canonical identities
+    /// and bytes; allocation refusal precedes event publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn capture_selected_call_context(
+        &self,
+        tail_call: bool,
+    ) -> Result<(Option<(Atom, Atom, u32)>, Vec<u8>), InterpError> {
+        let current = self.cur_module.owner().dispatch_borrow();
+        let mfa = |module: &ExecutionModuleDispatchBorrow, ip| {
+            module.function_at_ip(ip).map(|function| (
+                module.atom(module.name).atom().clone(),
+                module.atom(function.name).atom().clone(),
+                function.arity,
+            ))
+        };
+        let mut caller = if tail_call { None } else { mfa(&current, self.process.ip) };
+        let mut dump = Vec::new();
+        let mut written = 0;
+        let mut append = |frame: Option<(Atom, Atom, u32)>| -> Result<(), InterpError> {
+            if written == dreamvm_error::DEFAULT_BACKTRACE_SIZE {
+                return Ok(());
+            }
+            if let Some((module, function, arity)) = frame {
+                let capacity = module.as_str().len().checked_add(function.as_str().len())
+                    .and_then(|length| length.checked_add(13))
+                    .ok_or(SelectedCallTraceEmissionFailure::Publication)?;
+                dump.try_reserve(capacity)
+                    .map_err(|_| InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.process.ip, allocation_retry: true,
+                    })?;
+                use std::io::Write;
+                writeln!(&mut dump, "{}:{}/{}", module.as_str(), function.as_str(), arity)
+                    .map_err(|_| InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.process.ip, allocation_retry: true,
+                    })?;
+                written += 1;
+            }
+            Ok(())
+        };
+        append(mfa(&current, self.process.ip))?;
+        let mut active = None;
+        for frame in self.process.call_stack.iter().rev() {
+            let module = match &frame.return_module {
+                Some(owner) => {
+                    active = Some(owner.dispatch_borrow());
+                    active.as_ref().expect("a return owner was installed")
+                }
+                None => active.as_ref().unwrap_or(&current),
+            };
+            let frame = mfa(module, frame.return_ip);
+            if tail_call && caller.is_none() {
+                caller = frame.clone();
+            }
+            append(frame)?;
+        }
+        Ok((caller, dump))
+    }
+
     /// Finish every selected call route before the callee body becomes live.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_call_trace_preflight(
         &mut self,
         callee_module: &ExecutionModuleDispatchBorrow,
         target_ip: usize,
+        tail_call: bool,
     ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
         let function = callee_module
             .function_at_ip(target_ip)
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
         let module = callee_module.atom(callee_module.name).atom().clone();
         let name = callee_module.atom(function.name).atom().clone();
-        self.selected_call_trace_preflight_mfa(module, name, function.arity, true)
+        self.selected_call_trace_preflight_mfa(module, name, function.arity, true, tail_call)
     }
 
     /// Finish the selected call breakpoint for one exact MFA before its entry
@@ -56054,6 +56117,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         name: erly_symbols::Atom,
         arity: u32,
         supports_exception_trace: bool,
+        tail_call: bool,
     ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
         if let Some(holder) = self.process.selected_call_trace.as_ref() {
             if holder.resume_ip != self.process.ip
@@ -56062,6 +56126,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 || holder.arity != arity
                 || holder.tracee != self.process.pid
                 || holder.supports_exception_trace != supports_exception_trace
+                || holder.tail_call != tail_call
             {
                 self.process.selected_call_trace = None;
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
@@ -56099,6 +56164,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             }
+            let (caller_mfa, process_dump) = self.capture_selected_call_context(tail_call)?;
             let generation = self
                 .process
                 .next_selected_call_trace_generation
@@ -56117,6 +56183,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arity,
                 routes,
                 supports_exception_trace,
+                tail_call,
+                caller_mfa,
+                process_dump,
                 next_route: 0,
                 workspace: None,
                 pending_emission: None,
@@ -56357,6 +56426,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &str,
         function: &str,
         arity: u32,
+        tail_call: bool,
     ) -> Result<(), InterpError> {
         let module = erly_symbols::Atom::from_utf8(module.as_bytes())
             .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?;
@@ -56371,7 +56441,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Ok(());
         }
-        let mark = self.selected_call_trace_preflight_mfa(module, function, arity, false)?;
+        let mark = self.selected_call_trace_preflight_mfa(module, function, arity, false, tail_call)?;
         debug_assert!(mark.is_none());
         Ok(())
     }
@@ -57029,7 +57099,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "term-heap-kernel-migration")]
         let return_trace_mark = {
             let callee_module = self.cur_module.owner().dispatch_borrow();
-            self.selected_call_trace_preflight(&callee_module, target_ip)?
+            self.selected_call_trace_preflight(&callee_module, target_ip, false)?
         };
 
         // S7: if the local callee is a JIT-compiled leaf, run it as a black-box
@@ -57236,7 +57306,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "term-heap-kernel-migration")]
         let mark = {
             let callee_module = self.cur_module.owner().dispatch_borrow();
-            self.selected_call_trace_preflight(&callee_module, target_ip)?
+            self.selected_call_trace_preflight(&callee_module, target_ip, true)?
         };
 
         // S7: tail call to a JIT-compiled leaf. A tail call pushes NO frame, so
@@ -62462,7 +62532,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let entry_ip = lease.entry_ip();
             let owner = ExecutionModuleOwner::pending_on_load(lease);
             let target = owner.dispatch_borrow();
-            let return_trace = match self.selected_call_trace_preflight(&target, entry_ip) {
+            let return_trace = match self.selected_call_trace_preflight(&target, entry_ip, is_tail) {
                 Ok(return_trace) => return_trace,
                 Err(error) => return Some(Err(error)),
             };
@@ -69686,7 +69756,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // and reaches the selected body exactly once.
         #[cfg(feature = "term-heap-kernel-migration")]
         if let Err(error) =
-            self.selected_named_call_trace_preflight(module_name, func_name, dest_arity)
+            self.selected_named_call_trace_preflight(module_name, func_name, dest_arity, is_tail)
         {
             return Handled(Err(error));
         }
@@ -77896,7 +77966,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let target_borrow = target_owner.dispatch_borrow();
         let entry_ip = resolve_label(&target_borrow, Label(metadata.fun_label))?;
-        let return_trace_mark = self.selected_call_trace_preflight(&target_borrow, entry_ip)?;
+        let return_trace_mark = self.selected_call_trace_preflight(&target_borrow, entry_ip, site.is_tail())?;
 
         let env_top = arity_usize
             .checked_add(metadata.environment_len)
@@ -78362,7 +78432,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let target_borrow = target_owner.dispatch_borrow();
             let entry_ip = resolve_label(&target_borrow, Label(closure.fun_label))?;
             #[cfg(feature = "term-heap-kernel-migration")]
-            let return_trace_mark = self.selected_call_trace_preflight(&target_borrow, entry_ip)?;
+            let return_trace_mark = self.selected_call_trace_preflight(&target_borrow, entry_ip, false)?;
             // Bind captured env into X[arity..arity+num_free] only after every
             // autoload / badfun early return is behind us. Autoload re-runs the
             // same CallFun instruction with the original X registers; writing env
@@ -81641,6 +81711,14 @@ fn drain_signals_inner(
                 DrainOutcome::Discard
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::NativeInfoRequest { reply } => {
+                let snapshot = ctx.resident_ops.native_resident(caller_erl_pid);
+                if let Err(incident) = ctx.resident_ops.publish_native_info_reply(reply, snapshot) {
+                    std::panic::resume_unwind(incident);
+                }
+                DrainOutcome::Discard
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             Signal::ProcessBooleanQuery { query, reply } => {
                 let value = match query {
                     dreamvm_process::ProcessBooleanQuery::Alive => true,
@@ -81655,6 +81733,12 @@ fn drain_signals_inner(
                 {
                     std::panic::resume_unwind(incident);
                 }
+                DrainOutcome::Discard
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::NativeInfoReply { fence } => {
+                fence.complete();
+                let _ = ctx.resident_ops.publish_pending_trap(caller_erl_pid);
                 DrainOutcome::Discard
             }
             #[cfg(feature = "term-heap-kernel-migration")]

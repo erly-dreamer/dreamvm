@@ -439,6 +439,19 @@ pub enum Signal {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    /// Observe native metadata at this exact owner after earlier signals fold.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    NativeInfoRequest {
+        /// Preadmitted default-undefined caller reply.
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+    /// Release a native snapshot after its caller's ordered ingress folds.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    NativeInfoReply {
+        /// Closed scalar snapshot and existing completion channel.
+        fence: crate::process_bif::SelectedNativeInfoReplyFence,
+    },
+
     /// Ordered suspension control carrying only preadmitted caller replies.
     #[cfg(feature = "term-heap-kernel-migration")]
     ProcessSuspensionRequest {
@@ -681,7 +694,7 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } => {
+            Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } | Self::NativeInfoRequest { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             Self::ProcessSuspensionRequest {
@@ -704,6 +717,9 @@ impl Signal {
                 let _: &Pid = target;
                 let _: &ProcessSuspensionControl = control;
                 let _: &dreamvm_resources::ProcessSuspensionReplyFence = fence;
+            }
+            Self::NativeInfoReply { fence } => {
+                let _: &crate::process_bif::SelectedNativeInfoReplyFence = fence;
             }
             Self::ProcessLivenessReply { fence } => {
                 let _: &dreamvm_resources::ProcessLivenessReplyFence = fence;
@@ -793,6 +809,8 @@ impl Signal {
             | Self::InternalSystemTask { .. }
             | Self::ProcessBooleanQuery { .. }
             | Self::ResetSeqTrace { .. }
+            | Self::NativeInfoRequest { .. }
+            | Self::NativeInfoReply { .. }
             | Self::ProcessLivenessReply { .. }
             | Self::ProcessSuspensionRequest { .. }
             | Self::ProcessSuspensionReply { .. }
@@ -860,6 +878,8 @@ impl Signal {
             | Self::InternalSystemTask { .. }
             | Self::ProcessBooleanQuery { .. }
             | Self::ResetSeqTrace { .. }
+            | Self::NativeInfoRequest { .. }
+            | Self::NativeInfoReply { .. }
             | Self::ProcessLivenessReply { .. }
             | Self::ProcessSuspensionRequest { .. }
             | Self::ProcessSuspensionReply { .. }

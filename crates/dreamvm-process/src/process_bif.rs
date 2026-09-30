@@ -387,6 +387,60 @@ pub enum SelectedSystemInfoQuery {
     Identity(SelectedSystemInfoIdentityQuery),
 }
 
+/// Preadmitted scalar reply for one ordered native diagnostic observation.
+#[doc(hidden)]
+pub struct SelectedNativeInfoReplyFence {
+    snapshot: std::sync::Arc<std::sync::Mutex<Option<crate::NativeResidentSnapshot>>>,
+    fence: dreamvm_resources::ProcessLivenessReplyFence,
+}
+
+impl std::fmt::Debug for SelectedNativeInfoReplyFence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SelectedNativeInfoReplyFence")
+            .field("completion", &self.fence).finish_non_exhaustive()
+    }
+}
+
+/// Wait for the caller's ordered reply ingress before consuming its snapshot.
+#[doc(hidden)]
+pub struct SelectedNativeInfoWait {
+    snapshot: std::sync::Arc<std::sync::Mutex<Option<crate::NativeResidentSnapshot>>>,
+    wait: dreamvm_resources::ProcessLivenessWait,
+}
+
+impl SelectedNativeInfoReplyFence {
+    /// Create one closed reply seat and its once-only caller wait.
+    pub fn channel() -> (Self, SelectedNativeInfoWait) {
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        (Self { snapshot: snapshot.clone(), fence: ack.into_reply_fence() },
+         SelectedNativeInfoWait { snapshot, wait })
+    }
+
+    /// Select metadata privately, before the admitted caller reply publishes.
+    pub(crate) fn select(&mut self, value: Option<crate::NativeResidentSnapshot>) {
+        *self.snapshot.lock().expect("native diagnostic reply lock poisoned") = value;
+        self.fence.mark_alive();
+    }
+
+    /// Release the result only after its exact caller ingress has folded.
+    pub fn complete(self) { self.fence.complete(); }
+}
+
+impl std::future::Future for SelectedNativeInfoWait {
+    type Output = Option<crate::NativeResidentSnapshot>;
+    fn poll(self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        match std::future::Future::poll(std::pin::Pin::new(&mut this.wait), context) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(delivered) => {
+                let value = this.snapshot.lock().expect("native diagnostic reply lock poisoned").take();
+                std::task::Poll::Ready(if delivered { value } else { None })
+            }
+        }
+    }
+}
+
 /// Immutable point-in-time native enumeration owned by its continuation resource.
 #[doc(hidden)]
 pub struct SelectedNativeInfoSnapshot {
