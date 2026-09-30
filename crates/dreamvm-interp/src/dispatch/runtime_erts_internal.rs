@@ -4,7 +4,7 @@
 //! Code mutation is owned by the scheduler code service.
 
 /// The ETS native leaves use the process-owned selected ETS holder.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn selected_ets_operation(
     func_name: &str,
     arity: u32,

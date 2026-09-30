@@ -11,15 +11,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use dreamvm_code_server::LoadedFilename;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::TrapCompletion;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{Exception, OffHeapException};
+
 use dreamvm_process::TrapFuture;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
+
 use dreamvm_term::Pid;
 use erly_symbols::Atom;
 
@@ -28,12 +24,8 @@ use erly_symbols::Atom;
 /// The selected service carries host bytes after copying them from the
 /// caller's process heap. The old composition retains its detached term.
 #[doc(hidden)]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub type CodeServiceBinary = Vec<u8>;
-/// Bytes retained by a normalized `code:load_binary/3` request.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type CodeServiceBinary = OffHeapTerm;
 
 /// Private result tag for an off-thread release-registry check.
 #[doc(hidden)]
@@ -55,19 +47,9 @@ pub const RELEASE_INSTALL_CONTINUE: &str = "continue";
 #[doc(hidden)]
 pub const LOAD_BINARY_PURGE_REQUIRED_MARKER: &str = "$dreamvm_load_binary_purge_required";
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn charge_load_binary_completion(outcome: TrapCompletion, reductions: u32) -> TrapCompletion {
     let TrapCompletion::Resume(recipe) = outcome;
     TrapCompletion::Resume(dreamvm_error::resume::with_reductions(recipe, reductions))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn charge_load_binary_completion(
-    outcome: LoadBinaryPurgeCompletion,
-    reductions: u32,
-) -> LoadBinaryPurgeCompletion {
-    dreamvm_error::extra_reductions::charge_extra_reductions(reductions);
-    outcome
 }
 
 const LOAD_BINARY_PREPARING: u8 = 0;
@@ -78,32 +60,12 @@ const LOAD_BINARY_WAITING_EXISTING_PURGE: u8 = 4;
 const LOAD_BINARY_FINAL_DELIVERED: u8 = 5;
 const LOAD_BINARY_WAITING_EXISTING_PURGE_DEAD: u8 = 6;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type LoadBinaryPurgeCompletion = Result<OffHeapTerm, OffHeapException>;
-#[cfg(feature = "term-heap-kernel-migration")]
 type LoadBinaryPurgeCompletion = TrapCompletion;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn load_binary_trap_completion(outcome: LoadBinaryPurgeCompletion) -> Result<Term, Exception> {
-    outcome
-        .map(OffHeapTerm::into_term)
-        .map_err(OffHeapException::into_exception)
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn load_binary_trap_completion(outcome: LoadBinaryPurgeCompletion) -> TrapCompletion {
     outcome
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn load_binary_purge_required_completion() -> Result<Term, Exception> {
-    Ok(Term::atom(
-        Atom::from_utf8(LOAD_BINARY_PURGE_REQUIRED_MARKER.as_bytes())
-            .expect("private load-binary marker is a valid atom"),
-    ))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn load_binary_purge_required_completion() -> TrapCompletion {
     let marker = Atom::from_utf8(LOAD_BINARY_PURGE_REQUIRED_MARKER.as_bytes())
         .expect("private load-binary marker is a valid atom");
@@ -496,23 +458,11 @@ impl LoadBinaryPurgeService {
         }
     }
 
-    /// Publish the operation's final result to the process completion future.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the private completion mutex was poisoned by an earlier
-    /// framework-invariant failure or if the one-shot completion was already
-    /// published.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn complete(&self, outcome: Result<OffHeapTerm, OffHeapException>, reductions: u32) {
-        self.complete_inner(outcome, reductions);
-    }
-
     /// Publish the selected operation's destination-scoped final recipe.
     ///
     /// The recipe retains only process-independent owners or host DTOs until
     /// it installs through the exact destination resident.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn complete(&self, outcome: TrapCompletion, reductions: u32) {
         self.complete_inner(outcome, reductions);
     }
@@ -583,9 +533,13 @@ pub enum ModuleStatusRequest {
 pub struct BootLoadOrigin(super::ExecutionModuleDispatchBorrow);
 
 impl BootLoadOrigin {
-    pub(super) fn new(owner: super::ExecutionModuleDispatchBorrow) -> Self { Self(owner) }
+    pub(super) fn new(owner: super::ExecutionModuleDispatchBorrow) -> Self {
+        Self(owner)
+    }
     /// Retain the same issuing execution authority for scheduler completion.
-    pub fn retain(&self) -> Self { Self(self.0.shared()) }
+    pub fn retain(&self) -> Self {
+        Self(self.0.shared())
+    }
     /// Verify the issuing authority against the VM's current driver generation.
     pub fn matches(&self, module: &dreamvm_code_server::ActivatedExecutionModule) -> bool {
         self.0.module().module_name().as_str() == "dreamvm_boot_driver"
@@ -601,7 +555,6 @@ impl BootLoadOrigin {
 #[doc(hidden)]
 pub enum CodeServiceOperation {
     /// Read exact VM code metadata for an ordered native-process observation.
-    #[cfg(feature = "term-heap-kernel-migration")]
     NativeInfo(dreamvm_process::NativeResidentSnapshot),
     /// `code:ensure_loaded/1`.
     EnsureLoaded(Atom),
@@ -639,21 +592,13 @@ pub enum CodeServiceOperation {
     AtomicLoad(Vec<AtomicLoadInput>),
     /// `erlang:finish_loading/1`: validate and claim prepared modules after
     /// preceding code transactions leave the serialized loading lane.
-    #[cfg(feature = "term-heap-kernel-migration")]
     FinishLoading {
         /// The same VM registry that minted the loader capabilities.
         registry: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
         /// Typed capabilities in caller order, retained while waiting.
         handles: Vec<dreamvm_term::MagicPayload>,
     },
-    /// Commit detached images already claimed by the legacy interpreter.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    FinishLoading {
-        /// Detached images in the caller's exact list order.
-        inputs: Vec<AtomicLoadInput>,
-        /// Exclusive handle owner, restored on every non-installing terminal.
-        claim: dreamvm_bif_erlang::prepared_code::PreparedCodeBatchClaim,
-    },
+
     /// Complete one successful pending `-on_load` generation through the
     /// scheduler's serialized publication lane.
     ///
@@ -753,21 +698,19 @@ pub type CodeServiceHandle = Arc<dyn CodeService>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     use dreamvm_error::{
         Class, ResumeContext, ResumeContextTerminal, ResumeDestination, ResumeFailure,
     };
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     use dreamvm_term::PreparedTermBuildPlan;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[derive(Default)]
     struct SelectedDestination {
         built_returns: usize,
         built_raises: usize,
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     impl ResumeDestination for SelectedDestination {
         fn install_return_owned_term(
             &mut self,
@@ -801,7 +744,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_return(
         completion: TrapCompletion,
         destination: &mut SelectedDestination,
@@ -815,7 +757,6 @@ mod tests {
         reductions
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_completion_and_retry_marker_settle_at_the_destination() {
         let mut destination = SelectedDestination::default();
@@ -846,7 +787,6 @@ mod tests {
         assert_eq!(destination.built_raises, 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test(flavor = "current_thread")]
     async fn selected_purge_control_moves_one_recipe_to_the_destination() {
         let module = Atom::known("selected_purge_completion");

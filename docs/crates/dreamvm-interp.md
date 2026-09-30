@@ -9,6 +9,12 @@ process at a time. It owns register and call-stack
 state, bytecode control flow, exception unwinding, reduction charging, and the
 typed outcomes that return control to the scheduler.
 
+The ordinary interpreter uses canonical execution words, inventoried resident
+roots, lexical term access, and bounded destination-owned construction. There
+is no migration selector or owning-term opcode backend. The retired extracted
+guard, data, map, and atom opcode modules are absent; current opcode execution
+and registered process providers own those boundaries.
+
 The crate is the canonical semantic path even when the optional JIT is active.
 The JIT handles supported regions and returns to the interpreter for unsupported
 instructions, deoptimization, tracing, breakpoints, and other observable work.
@@ -86,10 +92,11 @@ node, so later child paths retain their source without rescanning or copying
 the graph. Cache search consumes one retained entry per unit. The running
 source service publishes nested Store descriptors once and retains them on
 storage refusal; a refusal never replies that the key is missing. The cache
-belongs to one route evaluation and is cleared before the next route. Guards
-and general body settlement still need to join this boundary before ordinary
-match programs are complete.
-The ETS workspace remains the sole match evaluator.
+belongs to one route evaluation and is cleared before the next route. Guards and body expressions use the same semantic
+holder and selected primitive
+services; return and exception routes retain their exact session marks through
+once-only publication. The ETS workspace remains the sole match evaluator and
+also supplies table-predicate evaluation for selected ETS deletion.
 
 ## Process state
 

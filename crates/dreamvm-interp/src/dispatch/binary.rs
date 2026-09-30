@@ -9,12 +9,12 @@
 
 use dreamvm_ir::{BsConstructSegment, BsFieldFlags, Label, Operand};
 use dreamvm_term::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
-#[cfg(feature = "term-heap-kernel-migration")]
+
+use crate::{ProcessImpl, SchedulingPolicy, resolve_label};
 use dreamvm_term::{
     OtpUtfSizingRole, OwnedBitstringBytes, RegionSetBinarySizeInteger, RegionSetNumber,
     RegionSetTermRef, RegionSetWritableAppendMode, SelectedBinaryBuilderReservationFailure,
 };
-use crate::{ProcessImpl, SchedulingPolicy, resolve_label};
 
 #[cfg(feature = "test-observability")]
 use std::cell::Cell;
@@ -130,7 +130,6 @@ pub fn reset_bs_match_observability() {
     });
 }
 
-
 /// Map `dreamvm_ir::BsFieldFlags` onto the construction-side
 /// `dreamvm_term::BuildFlags` (drops `signed`, which does not affect layout).
 fn build_flags(f: BsFieldFlags) -> BuildFlags {
@@ -140,7 +139,6 @@ fn build_flags(f: BsFieldFlags) -> BuildFlags {
     }
 }
 
-
 /// Resolve a fixed combined-command field width without truncation.
 ///
 /// Lowered BEAM commands have already passed this bound. The checked runtime
@@ -149,7 +147,6 @@ fn build_flags(f: BsFieldFlags) -> BuildFlags {
 fn fixed_bs_match_field_bits(size: u64, unit: u32) -> Option<usize> {
     usize::try_from(u128::from(size) * u128::from(unit)).ok()
 }
-
 
 /// Frozen OTP ptab geometry used only by the UTF-16 sizing pass.
 ///
@@ -181,7 +178,6 @@ impl OtpUtfSizingContext {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_small_word(self, value: i64) -> u64 {
         if (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(&value) {
             otp_small_word(value)
@@ -190,18 +186,15 @@ impl OtpUtfSizingContext {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_atom_word(self, index: u32) -> u64 {
         (u64::from(index) << 6) | 0x0b
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_pid_data_word(self, id: u32, serial: u32) -> u64 {
         self.process
             .word((u64::from(serial) << 28) | u64::from(id), 0x03)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_port_data_word(self, id: u64) -> u64 {
         self.port.word(id, 0x07)
     }
@@ -245,7 +238,6 @@ impl OtpPtabSizingGeometry {
         (physical_data << 4) | tag
     }
 }
-
 
 /// How many bits of bitstring payload one reduction buys.
 ///
@@ -338,11 +330,9 @@ pub(crate) fn charge_selected_writable_copy_reductions<P: SchedulingPolicy>(
     }
 }
 
-
 const fn otp_small_word(value: i64) -> u64 {
     ((value as u64) << 4) | 0x0f
 }
-
 
 const fn otp_utf16_sizing_bytes(word: u64) -> usize {
     if word < otp_small_word(0x1_0000) {
@@ -352,14 +342,11 @@ const fn otp_utf16_sizing_bytes(word: u64) -> usize {
     }
 }
 
-
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedWritableTermRef<'term> {
     Resident(RegionSetTermRef<'term>),
     Activated(dreamvm_term::ActivatedModuleLiteralTermRef<'term>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedWritableTermRef<'_> {
     fn number(
         &self,
@@ -439,7 +426,6 @@ impl SelectedWritableTermRef<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_projection_failure(
     rejection: dreamvm_term::RegionSetTermProjectionRejection,
 ) -> crate::WritableConstructionSettlementFailure {
@@ -451,7 +437,6 @@ fn selected_projection_failure(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn with_selected_writable_operand<R>(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -498,7 +483,6 @@ fn with_selected_writable_operand<R>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_number(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -510,7 +494,6 @@ fn selected_writable_number(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_activated_bitstring(
     holder: &crate::ResidentWritableConstructionHolder,
     operand_index: usize,
@@ -533,7 +516,6 @@ fn selected_writable_activated_bitstring(
         .map_err(selected_projection_failure)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_bitstring_bit_len(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -545,7 +527,6 @@ fn selected_writable_bitstring_bit_len(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_push_bitstring(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -560,7 +541,6 @@ fn selected_writable_push_bitstring(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_push_integer(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -575,7 +555,6 @@ fn selected_writable_push_integer(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_push_float(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -593,7 +572,6 @@ fn selected_writable_push_float(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_small(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -605,7 +583,6 @@ fn selected_writable_small(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_utf16_word(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -641,7 +618,6 @@ fn selected_writable_utf16_word(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_failure(
     segment: usize,
     type_atom: &'static str,
@@ -658,7 +634,6 @@ fn selected_writable_failure(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_size_bits(
     holder: &crate::ResidentWritableConstructionHolder,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -736,7 +711,6 @@ fn selected_writable_size_bits(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_build_failure(
     segment: usize,
     type_atom: &'static str,
@@ -753,7 +727,6 @@ fn selected_writable_build_failure(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_writable_zero_payload(
     bits: usize,
 ) -> Result<OwnedBitstringBytes, crate::WritableConstructionSettlementFailure> {
@@ -774,7 +747,6 @@ fn selected_writable_zero_payload(
     .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn prepare_selected_writable_construction<P: crate::SchedulingPolicy>(
     process: &mut crate::ProcessImpl<P>,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -1275,7 +1247,6 @@ pub(crate) fn prepare_selected_writable_construction<P: crate::SchedulingPolicy>
     Ok(crate::WritableConstructionPreparation::Ready)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn settle_selected_writable_failure<P: crate::SchedulingPolicy>(
     process: &mut crate::ProcessImpl<P>,
     request: &crate::WritableConstructionSettlementRequest,
@@ -1318,7 +1289,6 @@ fn settle_selected_writable_failure<P: crate::SchedulingPolicy>(
     Ok(crate::WritableConstructionPostAppendOutcome::Branched)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_postappend_failure(
     segment: usize,
     type_atom: &'static str,
@@ -1349,7 +1319,7 @@ fn selected_postappend_failure(
 /// copy work. This pass performs no allocation or scheduler-visible retry.
 /// Every successful binary put charges before the next put, while failure is
 /// retained as one durable terminal and never replays the walker.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
     process: &mut crate::ProcessImpl<P>,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -1639,11 +1609,9 @@ pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
     Ok(crate::WritableConstructionPostAppendOutcome::Installed)
 }
 
-
 fn bitstring_fits_unit(bit_len: u64, unit: u32) -> bool {
     unit <= 1 || bit_len.is_multiple_of(u64::from(unit))
 }
-
 
 fn value_fail_atom(fail: ValueFail) -> &'static str {
     match fail {

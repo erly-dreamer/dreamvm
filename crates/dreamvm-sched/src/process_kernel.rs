@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::collections::VecDeque;
 #[cfg(not(feature = "beam"))]
 use std::future::Future;
@@ -14,11 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-#[cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 thread_local! {
     static TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY: Cell<u8> = const { Cell::new(0) };
     static TEST_SELECTED_ONCE_TERMINAL_SETTLEMENT_RETRY: Cell<Option<u8>> = const { Cell::new(None) };
@@ -36,11 +32,7 @@ thread_local! {
     static TEST_SELECTED_MAP_SIZE_BADMAP_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
 }
 
-#[cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 fn take_test_selected_resident_action_install_retry() -> bool {
     TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY.with(|remaining| {
         let attempts = remaining.get();
@@ -52,11 +44,7 @@ fn take_test_selected_resident_action_install_retry() -> bool {
     })
 }
 
-#[cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 fn take_test_selected_once_terminal_settlement_retry() -> bool {
     TEST_SELECTED_ONCE_TERMINAL_SETTLEMENT_RETRY.with(|remaining| match remaining.get() {
         None => false,
@@ -71,47 +59,27 @@ fn take_test_selected_once_terminal_settlement_retry() -> bool {
     })
 }
 
-#[cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 fn take_test_selected_map_size_badmap_prepublication_refusal() -> bool {
     TEST_SELECTED_MAP_SIZE_BADMAP_PREPUBLICATION_REFUSAL.replace(false)
 }
 
-#[cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 fn take_test_selected_prim_file_list_dir_prepublication_refusal() -> bool {
     TEST_SELECTED_PRIM_FILE_LIST_DIR_PREPUBLICATION_REFUSAL.replace(false)
 }
 
-#[cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 fn take_test_selected_mailbox_await_prepublication_refusal() -> bool {
     TEST_SELECTED_MAILBOX_AWAIT_PREPUBLICATION_REFUSAL.replace(false)
 }
 
-#[cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 fn take_test_selected_rust_host_mailbox_prepublication_refusal() -> bool {
     TEST_SELECTED_RUST_HOST_MAILBOX_PREPUBLICATION_REFUSAL.replace(false)
 }
 
-#[cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 fn take_test_selected_crypto_hash_nif_error_refusal() -> bool {
     TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_REFUSALS.with(|remaining| {
         let value = remaining.get();
@@ -124,13 +92,11 @@ fn take_test_selected_crypto_hash_nif_error_refusal() -> bool {
 }
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-use dreamvm_error::MailboxAwait;
+
 #[cfg(not(feature = "beam"))]
 use dreamvm_fiber::{Desire, TimerDeadline};
 use dreamvm_fiber::{FiberFuture, Resume};
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-use dreamvm_node_substrate::LargestProcessMemoryAggregation;
+
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::{
     BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, MemoryQueryAggregation,
@@ -141,75 +107,68 @@ use dreamvm_node_substrate::{
     ProcessEffectOutcome, ReplyScope, SendDest, SubstrateQuery, SupervisedHostTaskOutcome,
     SupervisedHostTaskRole,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::{OffVmCallSource, SelectedOffVmCallSealFailure};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::{
     ProcessEffectAck, SelectedHostSendSource, SelectedNativeExitSource,
     SelectedNativeTimerDestination,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::DirectoryGeneration;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::MsgToken;
-#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
+
 use dreamvm_process::ProcessStateRootAuthorities;
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
 #[cfg(feature = "beam")]
 use dreamvm_process::ResidentCallbackBackend;
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 use dreamvm_process::ResidentRootlessStagedFrontPreparation;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::StagedEntry;
 use dreamvm_process::signal_queue::Signal;
 #[cfg(feature = "beam")]
 use dreamvm_process::signal_queue::SystemTaskKind;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::signal_queue::down_message_with_object;
+
 use dreamvm_process::{
     CurrentResident, LocalPidKey, ResidentCallbacks, ResidentOps, ResidentSemanticCallbacks,
 };
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 use dreamvm_process::{
     DistSendTarget, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
     ResidentOwnedSendPayload, SelectedMonitoredChannelAliasAdmissionFailure,
 };
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MonitorRef, NameRegError, PendingWorkDefaultsStore,
-    PendingWorkLimits, ProcessLimit, ProcessServices, ProcessState,
-    ProcessStatus, RegName, ResidentCloseClaim, ResidentMessageAdmission, ResidentOwner,
-    ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    PendingWorkLimits, ProcessLimit, ProcessServices, ProcessState, ProcessStatus, RegName,
+    ResidentCloseClaim, ResidentMessageAdmission, ResidentOwner, ResidentRetirement,
+    SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
-#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-use dreamvm_process::{MailboxAwaitResolution, MailboxAwaitState};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::{
     OutgoingMonitorTarget, PrevalidatedResidentStagedPublication,
     ResidentInboxPublicationInstallFailure, ResidentSignalFoldAdmission, ResidentSignalFoldReason,
     ResidentSignalFoldRequest, ResidentSignalFoldSnapshot,
     SchedulerResidentInboxPostcommitPublication,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::RustPanicMessage;
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
 };
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 use dreamvm_resources::{OwnedMessageEnvelope, OwnedMessagePayload, StagedToken};
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 use dreamvm_term::ExecutionWord;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::PreparedTermBuildPlan;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{OwnedBinaryBytes, SchedulerTermLease};
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 use dreamvm_term::{RegionSetPinnedTerm, RegionSetTermBuildRejection};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
@@ -217,7 +176,7 @@ use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::host_attachment::RustHostAttachmentRootAuthority;
 use crate::host_attachment::{
     CommittedActiveHostAttachment, CommittedPendingHostAttachment, DetachedHostAttachment,
@@ -225,11 +184,11 @@ use crate::host_attachment::{
     PreparedHostAttachment, PreparedHostTerminalAttachment,
 };
 use crate::resident_store::ActiveBeamResidentScope;
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 use crate::resident_store::NativeSelectedResidentStoreRootAuthority;
-#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
+
 use crate::resident_store::PendingResidentKind;
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 use crate::resident_store::RustHostResidentStoreRootAuthority;
 use crate::resident_store::{
     ActiveExecution, CurrentResidentProjection, FiberAttachmentGeneration, FiberAttachmentKey,
@@ -238,21 +197,18 @@ use crate::resident_store::{
 };
 #[cfg(feature = "beam")]
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::resident_store::{PendingResidentServiceObservation, PreparedClosingResident};
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 use crate::root_inventory::{
     DeferredMessageSliceOutcome, ResidentSignalFoldSliceOutcome, RustHostRootInventory,
 };
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 use crate::root_inventory::{HibernateRootInventory, RunningRootInventory};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 #[cfg(feature = "beam")]
 use crate::{LatencyPolicy, Task};
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-type LargestProcessMemoryTag = OffHeapTerm;
 
 /// Capacity and per-pass drain limit for untrusted host ingress.
 ///
@@ -267,7 +223,7 @@ pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
 /// The semantic source is `Send` and crosses only the ingress channel. Its
 /// thread-bound build plan is minted here, under scheduler ownership, and is
 /// consumed into one canonical immutable owner before route publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct PendingSelectedOffVmCall {
     alias: DreamRef,
     from: DreamPid,
@@ -275,7 +231,6 @@ struct PendingSelectedOffVmCall {
     state: PendingSelectedOffVmCallState,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PendingSelectedOffVmCallState {
     Semantic(OffVmCallSource),
     Build {
@@ -290,14 +245,13 @@ enum PendingSelectedOffVmCallState {
 /// Each state transition consumes its predecessor. Allocation pressure
 /// restores the exact current state, so semantic encoding, owner construction,
 /// and destination publication are each performed at most once.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct PendingSelectedOffVmSend {
     from: DreamPid,
     purpose: PendingSelectedHostPublicationPurpose,
     state: PendingSelectedOffVmSendState,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PendingSelectedHostPublicationPurpose {
     #[cfg(feature = "beam")]
     Send { dest: SendDest },
@@ -328,7 +282,6 @@ enum PendingSelectedHostPublicationPurpose {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedNativeExitDisposition {
     Normal,
@@ -337,13 +290,11 @@ enum SelectedNativeExitDisposition {
     Owned,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PendingSelectedNativeStartup {
     kind: Option<crate::spawn_child::ChildExecutionKind>,
     ticket: Arc<crate::spawn_child::StartupCloseTicket>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PendingSelectedOffVmSendState {
     Semantic(SelectedHostSendSource),
     Build {
@@ -356,7 +307,7 @@ enum PendingSelectedOffVmSendState {
 
 /// One selected off-VM eval retained at the HostOp FIFO cutoff while its
 /// destination-neutral argument recipes become canonical owners.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct PendingSelectedOffVmEval {
     alias: DreamRef,
     module: erly_symbols::Atom,
@@ -368,7 +319,7 @@ struct PendingSelectedOffVmEval {
 }
 
 /// One fully built selected eval request ready for private-child admission.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) struct PreparedSelectedOffVmEval {
     pub(crate) alias: DreamRef,
     pub(crate) module: erly_symbols::Atom,
@@ -377,7 +328,7 @@ pub(crate) struct PreparedSelectedOffVmEval {
     pub(crate) undef_stacktrace: Option<OwnedTerm>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn off_vm_monitor_target_to_send_dest(target: &OffVmRemoteChannelTarget) -> SendDest {
     match target {
         OffVmRemoteChannelTarget::Pid(pid) => SendDest::RemotePid(pid.clone()),
@@ -389,7 +340,7 @@ fn off_vm_monitor_target_to_send_dest(target: &OffVmRemoteChannelTarget) -> Send
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_pg_notification_matches(
     message: &dreamvm_term::RegionSetTermRef<'_>,
     reference: &DreamRef,
@@ -406,7 +357,7 @@ fn selected_pg_notification_matches(
     Ok(matches?.unwrap_or(false))
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_mailbox_tuple_arity_at(
     value: dreamvm_term::RegionSetTermRef<'_>,
     path: &[usize],
@@ -420,7 +371,7 @@ fn selected_mailbox_tuple_arity_at(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_mailbox_atom_at(
     value: dreamvm_term::RegionSetTermRef<'_>,
     path: &[usize],
@@ -434,7 +385,7 @@ fn selected_mailbox_atom_at(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_mailbox_pin_at(
     value: dreamvm_term::RegionSetTermRef<'_>,
     path: &[usize],
@@ -449,14 +400,14 @@ fn selected_mailbox_pin_at(
 }
 
 /// Outcome of one selected prepublication materialization attempt.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentMaterialization<Request, Failure> {
     Installed,
     Retry(Request),
     Fatal(Failure),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum RunningResidentOnceBuild {
     Built {
         built: dreamvm_gc::ProcessBuiltTerm,
@@ -466,19 +417,19 @@ enum RunningResidentOnceBuild {
     Fatal(dreamvm_interp::ResidentStatelessBifFailure),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RunningResidentStatelessBuild {
     built: dreamvm_gc::ProcessBuiltTerm,
     retirement_incident: bool,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RunningSelectedPortControlBuild<'table> {
     result: RunningResidentStatelessBuild,
     control_effect: RunningSelectedPortControlEffect<'table>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum RunningSelectedPortControlEffect<'table> {
     Ip(dreamvm_port::PreparedIpTracerPortControl<'table>),
     Inet(dreamvm_port::PreparedInetPortControl<'table>),
@@ -488,7 +439,7 @@ enum RunningSelectedPortControlEffect<'table> {
 ///
 /// Both effect paths keep their exact private bytes in a fixed value. A
 /// refused destination rebuilds from those bytes without repeating a syscall.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[derive(Clone, Copy)]
 enum SelectedInetControlReply {
     Bind(dreamvm_port::SelectedInetBindReply),
@@ -496,7 +447,7 @@ enum SelectedInetControlReply {
     ListenError(dreamvm_port::SelectedInetBindReply),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl SelectedInetControlReply {
     fn as_bytes(&self) -> &[u8] {
         match self {
@@ -527,63 +478,89 @@ impl SelectedInetControlReply {
 }
 
 /// Retain the checked reset outcome while all ordered owner fences settle.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-struct SelectedAllocatorResumeRecipe { published: bool, observed_work: u32 }
+#[cfg(feature = "beam")]
+struct SelectedAllocatorResumeRecipe {
+    published: bool,
+    observed_work: u32,
+}
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_error::ResumeRecipe for SelectedAllocatorResumeRecipe {
-    fn resume(mut self: Box<Self>, context: &mut dreamvm_error::ResumeContext<'_>)
-        -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure>
-    {
+    fn resume(
+        mut self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
         context.charge_reductions(self.observed_work);
         self.observed_work = 0;
         if !self.published {
-            return Err(dreamvm_error::ResumeFailure::new(dreamvm_error::ResumeFailureKind::DestinationUnavailable, false));
+            return Err(dreamvm_error::ResumeFailure::new(
+                dreamvm_error::ResumeFailureKind::DestinationUnavailable,
+                false,
+            ));
         }
         context.return_term_or_retry(self, |builder, roots| {
-            if !roots.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
             let result = builder.atom(erly_symbols::Atom::known("true"))?;
             builder.select_result(result)
         })
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct SelectedSeqTraceResetResumeRecipe {
     activated: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_error::ResumeRecipe for SelectedSeqTraceResetResumeRecipe {
-    fn resume(self: Box<Self>, context: &mut dreamvm_error::ResumeContext<'_>)
-        -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure>
-    {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
         let activated = self.activated.load(std::sync::atomic::Ordering::Acquire);
-        fn build_result<'build>(builder: &mut dreamvm_term::TermBuilder<'build>, roots: dreamvm_term::TermBuildRootCohort<'build>, activated: bool)
-            -> Result<(), RegionSetTermBuildRejection>
-        {
-            if !roots.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
-            let result = builder.atom(erly_symbols::Atom::known(if activated { "true" } else { "system_limit" }))?;
+        fn build_result<'build>(
+            builder: &mut dreamvm_term::TermBuilder<'build>,
+            roots: dreamvm_term::TermBuildRootCohort<'build>,
+            activated: bool,
+        ) -> Result<(), RegionSetTermBuildRejection> {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let result = builder.atom(erly_symbols::Atom::known(if activated {
+                "true"
+            } else {
+                "system_limit"
+            }))?;
             builder.select_result(result)
         }
-        if activated { context.return_term_or_retry(self, |builder, roots| build_result(builder, roots, true)) }
-        else { context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| build_result(builder, roots, false)) }
+        if activated {
+            context.return_term_or_retry(self, |builder, roots| build_result(builder, roots, true))
+        } else {
+            context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                build_result(builder, roots, false)
+            })
+        }
     }
 }
 
 /// A process-independent completion recipe allocated before the host effect.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct SelectedInetControlResumeRecipe {
     reply: Arc<std::sync::Mutex<SelectedInetControlReply>>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_error::ResumeRecipe for SelectedInetControlResumeRecipe {
     fn resume(
         self: Box<Self>,
         context: &mut dreamvm_error::ResumeContext<'_>,
     ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
-        let reply = *self.reply.lock().expect("inet control reply lock remains unpoisoned");
+        let reply = *self
+            .reply
+            .lock()
+            .expect("inet control reply lock remains unpoisoned");
         context.return_term_or_retry(self, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -599,7 +576,7 @@ impl dreamvm_error::ResumeRecipe for SelectedInetControlResumeRecipe {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn report_running_resident_stateless_build_retirement(
     retirement_incident: bool,
     consumer: &'static str,
@@ -617,7 +594,7 @@ fn report_running_resident_stateless_build_retirement(
 }
 
 /// Result of one stopped selected child activation attempt.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedPendingBeamActivation {
     /// Argument import, private task installation, directory publication, and
     /// initial run-lane publication all completed in that order.
@@ -631,7 +608,7 @@ pub(crate) enum SelectedPendingBeamActivation {
     Fatal,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedPendingBeamBuild {
     Ready {
         interp: dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
@@ -642,7 +619,7 @@ enum SelectedPendingBeamBuild {
 }
 
 /// Result of building one selected pre-activation child exit reason.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedPendingBeamExit {
     Ready {
         reason: ExitReason,
@@ -653,14 +630,14 @@ pub(crate) enum SelectedPendingBeamExit {
     Fatal,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningGetMapElementsSettlement {
     Installed,
     Retry,
     Fatal(dreamvm_interp::GetMapElementsSettlementFailure),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningMapUpdateSettlement {
     Continue,
     Completed,
@@ -670,7 +647,7 @@ pub(crate) enum RunningMapUpdateSettlement {
 }
 
 /// Scheduler settlement for one selected Rustler module initialization.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentNifInitSettlement {
     ResultReady(dreamvm_interp::ResidentStatelessBifRequest),
     Retry {
@@ -682,7 +659,7 @@ pub(crate) enum RunningResidentNifInitSettlement {
 }
 
 /// Outcome of one selected writable-construction phase-one attempt.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningWritableConstructionPhaseOne {
     /// The unpublished writer and copied-bit charge are rooted in the holder.
     Installed,
@@ -695,7 +672,7 @@ pub(crate) enum RunningWritableConstructionPhaseOne {
 }
 
 /// Outcome of the non-yielding selected writable put and publication phase.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningWritableConstructionPostAppend {
     Installed,
     Branched,
@@ -704,7 +681,7 @@ pub(crate) enum RunningWritableConstructionPostAppend {
 }
 
 /// Outcome of one complete resident-exception heap transaction.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentExceptionMaterialization {
     Installed,
     /// A writable failure holder retained every input for exception-only retry.
@@ -713,7 +690,7 @@ pub(crate) enum RunningResidentExceptionMaterialization {
 }
 
 /// Outcome of the retryable EEP-54 terminal after a writable put failure.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningWritableConstructionException {
     Installed,
     Retry(dreamvm_interp::WritableConstructionSettlementRequest),
@@ -722,7 +699,7 @@ pub(crate) enum RunningWritableConstructionException {
 }
 
 /// Complete scheduler settlement for one selected writable opcode.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningWritableConstructionSettlement {
     Installed,
     RetryPhaseOne(dreamvm_interp::WritableConstructionSettlementRequest),
@@ -731,7 +708,7 @@ pub(crate) enum RunningWritableConstructionSettlement {
 }
 
 /// Complete scheduler settlement for one selected `bs_init_writable`.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningWritableInitialization {
     Installed,
     Retry(dreamvm_interp::WritableInitializationRequest),
@@ -739,7 +716,7 @@ pub(crate) enum RunningWritableInitialization {
 }
 
 /// Outcome of selected raw-socket deferred-message admission.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedSocketDataAdmission {
     /// The destination placeholder owns the copied builder.
     Installed,
@@ -750,7 +727,7 @@ pub(crate) enum SelectedSocketDataAdmission {
 }
 
 /// Result of one bounded selected BEAM-fiber receive service pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedFiberReceiveDrive {
     /// No selected receive holder belongs to this task.
     Absent,
@@ -771,7 +748,7 @@ pub(crate) enum SelectedFiberReceiveDrive {
 }
 
 /// Result of one bounded selected native mailbox-await service pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedMailboxAwaitDrive {
     /// No selected mailbox-await holder belongs to this task.
     Absent,
@@ -792,14 +769,14 @@ pub(crate) enum SelectedMailboxAwaitDrive {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedMailboxAwaitReturnPreparation {
     Built(RunningResidentStatelessBuild),
     Retry,
     Fatal(dreamvm_error::ResumeFailure),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum PreparedSelectedMailboxAwaitDemonitor {
     Resident,
     Routed(Option<dreamvm_process::PreparedResidentSignalDelivery>),
@@ -807,7 +784,7 @@ enum PreparedSelectedMailboxAwaitDemonitor {
 }
 
 /// Outcome of one selected send preparation or publication attempt.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentSendSettlement {
     Installed(crate::task::PendingResidentSendOutcome),
     Retry(crate::task::PendingResidentSend),
@@ -815,7 +792,7 @@ pub(crate) enum RunningResidentSendSettlement {
 }
 
 /// Outcome of one bounded selected classic-inet ownership-transfer pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentInetControlSettlement {
     /// One matching message is ready for the common send transaction.
     Send(crate::task::PendingResidentSend),
@@ -830,7 +807,7 @@ pub(crate) enum RunningResidentInetControlSettlement {
 }
 
 /// Source-free Rust-host send preflight outcome.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RustHostResidentSendPreflightOutcome {
     Ready(crate::task::PendingResidentSendPreflight),
     Retry(crate::task::PendingResidentSendTarget),
@@ -841,7 +818,7 @@ pub(crate) enum RustHostResidentSendPreflightOutcome {
 }
 
 /// Result of one task-independent Rust-host send settlement pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RustHostResidentSendSettlement {
     Installed,
     Retry(crate::task::PendingResidentSend),
@@ -853,7 +830,7 @@ pub(crate) enum RustHostResidentSendSettlement {
 }
 
 /// Result of one exact Rust-host source-build pass before common settlement.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RustHostSendSourceSettlement {
     Ready(crate::task::PendingResidentSend),
     Retry(crate::host_attachment::PendingSelectedRustHostSend),
@@ -865,7 +842,7 @@ pub(crate) enum RustHostSendSourceSettlement {
 }
 
 /// Result of one durable Rust-host send drive pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RustHostSelectedSendDrive {
     /// Ordinary trace, sequential trace, and payload publication completed.
     Installed,
@@ -880,7 +857,7 @@ pub(crate) enum RustHostSelectedSendDrive {
 }
 
 /// Result of one callback-requested selected hosted-exit preparation pass.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RustHostSelectedExitDrive {
     /// The owner-exit transaction now owns the exact reason source.
     Installed,
@@ -890,7 +867,7 @@ pub(crate) enum RustHostSelectedExitDrive {
     Retired,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum EitherRustHostSource {
     Build {
         owned: Vec<dreamvm_term::OwnedTerm>,
@@ -907,7 +884,7 @@ enum EitherRustHostSource {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl EitherRustHostSource {
     fn with_preflight(
         self,
@@ -951,7 +928,7 @@ impl EitherRustHostSource {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum RustHostSourceBuildPass {
     Ready(crate::task::PendingResidentSend),
     Retry(crate::host_attachment::PendingSelectedRustHostSendState),
@@ -962,7 +939,7 @@ enum RustHostSourceBuildPass {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum RustHostExitSourceBuildPass {
     Ready {
         source: OwnedTerm,
@@ -976,7 +953,6 @@ enum RustHostExitSourceBuildPass {
     Fatal,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum RunningNativeEncodeBuild {
     Ready {
         source: dreamvm_term::OwnedTerm,
@@ -987,7 +963,7 @@ enum RunningNativeEncodeBuild {
 }
 
 /// One bounded selected fiber Eval argument-build pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentFiberEvalSettlement {
     /// Every argument is a canonical owner and may cross the postlease gate.
     Ready(crate::task::PreparedResidentFiberEval),
@@ -998,7 +974,7 @@ pub(crate) enum RunningResidentFiberEvalSettlement {
 }
 
 /// One bounded selected native-fiber resolver source-build pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentFiberResolverSettlement {
     /// The resolver name and retained operation payload are canonical owners.
     Ready(crate::task::PreparedResidentFiberResolver),
@@ -1009,7 +985,7 @@ pub(crate) enum RunningResidentFiberResolverSettlement {
 }
 
 /// One bounded selected native-fiber `exit/2` pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentFiberExitSettlement {
     /// The signal committed, the local target was absent, or distribution is
     /// unavailable and the exact application outcome may resume the fiber.
@@ -1021,7 +997,7 @@ pub(crate) enum RunningResidentFiberExitSettlement {
 }
 
 /// One bounded selected native-fiber monitor or demonitor pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentFiberRelationshipSettlement {
     /// Both relationship halves, or one exact no-op result, are committed.
     Ready(dreamvm_process::FiberDeliver),
@@ -1031,7 +1007,7 @@ pub(crate) enum RunningResidentFiberRelationshipSettlement {
     Fatal,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedFiberRelationshipPreparationFailure {
     Retry,
     Fatal,
@@ -1039,7 +1015,7 @@ enum SelectedFiberRelationshipPreparationFailure {
 
 /// Result of applying one arrival-ordered selected signal under its resident
 /// owner. A retry leaves the original signal rooted behind its exact marker.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SelectedSignalFoldService {
     Absent,
     Retry,
@@ -1047,14 +1023,13 @@ enum SelectedSignalFoldService {
     Exited,
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum ResidentSignalFoldSliceOutcome {
     Absent,
     Retry,
     Installed { retirement_incident: bool },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedSelectedReplyDemonitor {
     Local {
         reference: DreamRef,
@@ -1074,7 +1049,7 @@ enum PreparedSelectedReplyDemonitor {
 }
 
 /// One bounded selected fiber timer-arm pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentFiberTimerSettlement {
     /// The canonical payload was committed to the wheel.
     Ready(dreamvm_process::FiberDeliver),
@@ -1085,7 +1060,7 @@ pub(crate) enum RunningResidentFiberTimerSettlement {
 }
 
 /// One prepublication selected fiber gen-call preparation pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentFiberGenCallSettlement {
     /// The monitor and deadline are installed and the exact common send owns
     /// the continuation.
@@ -1098,14 +1073,14 @@ pub(crate) enum RunningResidentFiberGenCallSettlement {
     Fatal,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentMailboxAwaitStartSettlement {
     Send(crate::task::PendingResidentSend),
     Retry(crate::task::PendingResidentMailboxAwaitSeed),
     Fatal,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentFiberMultiCallSettlement {
     Send(crate::task::PendingResidentSend),
     Retry(crate::task::PendingResidentFiberMultiCall),
@@ -1113,7 +1088,7 @@ pub(crate) enum RunningResidentFiberMultiCallSettlement {
     Fatal,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedNativeFiberPrepublication {
     Continue,
     Retry,
@@ -1121,7 +1096,7 @@ enum SelectedNativeFiberPrepublication {
     Fatal(dreamvm_interp::SelectedSendFailure),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn finish_selected_fiber_multi_call(
     mut scatter: crate::task::PendingResidentFiberMultiCallScatter,
 ) -> Result<crate::task::PendingNativeFiberSendSuccess, crate::host_attachment::HostPanic> {
@@ -1168,7 +1143,7 @@ fn finish_selected_fiber_multi_call(
     })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn finish_selected_fiber_multi_call_settlement(
     scatter: crate::task::PendingResidentFiberMultiCallScatter,
 ) -> RunningResidentFiberMultiCallSettlement {
@@ -1181,7 +1156,7 @@ fn finish_selected_fiber_multi_call_settlement(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn finish_selected_native_fiber_send(
     completion: crate::task::PendingNativeFiberSendContinuation,
 ) -> Result<crate::task::PendingNativeFiberSendSuccess, crate::host_attachment::HostPanic> {
@@ -1218,7 +1193,7 @@ fn finish_selected_native_fiber_send(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn finish_selected_native_fiber_no_process(
     completion: crate::task::PendingNativeFiberSendContinuation,
 ) -> Result<crate::task::PendingNativeFiberSendSuccess, crate::host_attachment::HostPanic> {
@@ -1264,7 +1239,7 @@ fn finish_selected_native_fiber_no_process(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl RunningNativeEncodeBuild {
     fn retry(
         owned: &mut Option<Vec<dreamvm_term::OwnedTerm>>,
@@ -1281,12 +1256,11 @@ impl RunningNativeEncodeBuild {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_send_values<T>(value: T) -> Option<crate::host_attachment::HostPanic> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))).err()
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn retire_selected_device_apply_attempt(
     owned: &mut Option<Vec<OwnedTerm>>,
     plan: &mut Option<PreparedTermBuildPlan>,
@@ -1312,7 +1286,7 @@ fn retire_selected_device_apply_attempt(
 /// A caught destructor or encoder panic is chronologically earlier than the
 /// scheduler's typed send failure, so its bounded diagnostic wins. Destroying
 /// that panic payload remains contained before the host terminal is selected.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn rust_host_selected_send_fatal_exit(
     failure: dreamvm_interp::SelectedSendFailure,
     retirement_incident: bool,
@@ -1356,7 +1330,7 @@ fn rust_host_selected_send_fatal_exit(
     dreamvm_rust_process::RustHostFatalExit::RustPanic(message)
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct PreparedSelectedSendDestination {
     destination: crate::task::PendingResidentSendDestination,
     trace_target: dreamvm_process::ResidentSendTraceTarget,
@@ -1365,13 +1339,13 @@ struct PreparedSelectedSendDestination {
     operation: dreamvm_process::ResidentSendTraceOperation,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct SelectedMailboxAwaitEnvelope {
     caller: DreamPid,
     reply_alias: DreamRef,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_send_noconnect_short_circuit(
     state: &ProcessState,
     vm: &dreamvm_bif_erlang::VmRegistries,
@@ -1404,7 +1378,7 @@ fn selected_send_noconnect_short_circuit(
     !connected && !pending
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_nif::Encode for SelectedMailboxAwaitEnvelope {
     fn encode_selected<'build>(
         &self,
@@ -1421,7 +1395,7 @@ impl dreamvm_nif::Encode for SelectedMailboxAwaitEnvelope {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn prepare_selected_send_destination_in(
     state: &mut ProcessState,
     sender: &DreamPid,
@@ -1638,7 +1612,7 @@ fn prepare_selected_send_destination_in(
 }
 
 /// Result of settling one rootless selected `exception_from` event.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentExceptionFromSettlement {
     /// The event published or became inapplicable. A contained incident, when
     /// present, must remain attached to the later owner-exit terminal.
@@ -1648,7 +1622,7 @@ pub(crate) enum RunningResidentExceptionFromSettlement {
 }
 
 /// Result of advancing one ordered selected `exception_from` sequence.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningResidentExceptionFromSequenceSettlement {
     /// One bounded event was settled and the sequence is complete.
     Complete(crate::task::CompletedResidentExceptionFromSequence),
@@ -1656,10 +1630,14 @@ pub(crate) enum RunningResidentExceptionFromSequenceSettlement {
     Retry(crate::task::PendingResidentExceptionFromSequence),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum RunningOrdinarySendTraceAdvance {
     Ready(crate::task::PendingResidentOrdinarySendTrace, usize),
-    Retry(crate::task::PendingResidentOrdinarySendTrace, usize, crate::task::SelectedPortTracePending),
+    Retry(
+        crate::task::PendingResidentOrdinarySendTrace,
+        usize,
+        crate::task::SelectedPortTracePending,
+    ),
     Unsupported,
 }
 
@@ -1831,32 +1809,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    /// Admit one BEAM child OF A LOCAL PARENT into this owner.
-    ///
-    /// A spawn from local BEAM code runs in the spawning process's own slice,
-    /// so the child is seated beneath a live parent lease, and an unleased
-    /// context reaching this has lost its parent on the way in.
-    ///
-    /// Not every BEAM child has a local parent: an inbound `SPAWN_REQUEST`
-    /// names its requester on a peer node and is admitted at a boundary with
-    /// no slice at all. That is a different admission with its own name,
-    /// [`Self::admit_boundary_beam_child`], rather than a parentless arm of
-    /// this one -- the check here is real for the case it was written for.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn admit_beam_child(
-        &mut self,
-        state: &mut ProcessState,
-        parent: &DreamPid,
-        opts: dreamvm_process::SpawnOpts,
-        intent: dreamvm_process::SpawnIntent,
-        linked: bool,
-    ) -> Result<Option<DreamPid>, dreamvm_process::SpawnLimitError> {
-        match self {
-            Self::Current(lease) => lease.admit_beam_child(state, parent, opts, intent, linked),
-            Self::Unleased(_) => Self::no_leased_owner("admitting a BEAM child of a local parent"),
-        }
-    }
-
     /// Admit one BEAM child that has no local parent at all.
     ///
     /// Reached from a boundary drain applying an inbound `SPAWN_REQUEST`, so
@@ -1931,7 +1883,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn visit_residents_with_heap_observation(
         &self,
         visit: impl for<'resident> FnMut(
@@ -1945,15 +1896,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn queue_wakeup(&mut self, pid: DreamPid) {
-        match self {
-            Self::Current(lease) => lease.queue_wakeup(pid),
-            Self::Unleased(store) => store.queue_wakeup(pid),
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_postlease_reconcile(
         &mut self,
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
@@ -1974,7 +1916,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_fiber_apply_cancels(
         &mut self,
         runners: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
@@ -1985,27 +1926,10 @@ impl ResidentAccess<'_> {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn has_pending_wakeups(&self) -> bool {
-        match self {
-            Self::Current(lease) => lease.has_pending_wakeups(),
-            Self::Unleased(store) => store.has_pending_wakeups(),
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn has_pending_resident_actions(&self) -> bool {
         match self {
             Self::Current(lease) => lease.has_pending(PendingResidentKind::Action),
             Self::Unleased(store) => store.has_pending(PendingResidentKind::Action),
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
-        match self {
-            Self::Current(lease) => lease.take_pending_wakeups(),
-            Self::Unleased(store) => store.take_pending_wakeups(),
         }
     }
 
@@ -2103,7 +2027,7 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
     current_disposition: Cell<CurrentLeaseDisposition>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) struct PreparedSelectedProcessBifEffect {
     request: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     failure_reply: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -2115,14 +2039,18 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
     relationship: Option<PreparedSelectedProcessBifRelationship>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum PreparedSelectedProcessBifRelationship {
     GroupLeader {
         operation: dreamvm_process::PendingDistGroupLeader,
         connect: Option<dreamvm_resources::connect_queue::PreparedAutoConnect>,
     },
     Allocator {
-        requests: Vec<(std::sync::mpsc::Sender<SubstrateQuery>, Arc<tokio::sync::Notify>, SubstrateQuery)>,
+        requests: Vec<(
+            std::sync::mpsc::Sender<SubstrateQuery>,
+            Arc<tokio::sync::Notify>,
+            SubstrateQuery,
+        )>,
     },
     NativeInfo {
         requests: Vec<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -2161,23 +2089,26 @@ enum PreparedSelectedProcessBifRelationship {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum PreparedSelectedRelationshipTraceEvent {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct PreparedSelectedRelationshipTrace {
     events: Vec<PreparedSelectedRelationshipTraceEvent>,
     ports: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
     work_charged: usize,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum PreparedSelectedCallerRelationship {
     Noop,
-    Priority { target: DreamPid, priority: bool },
+    Priority {
+        target: DreamPid,
+        priority: bool,
+    },
     Exception(dreamvm_bif_traits::ExceptionSpec),
     Link {
         target: DreamPid,
@@ -2190,10 +2121,12 @@ enum PreparedSelectedCallerRelationship {
         delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
         distribution: Option<dreamvm_process::PreparedSelectedDistUnlinkAdmission>,
     },
-    Remove { target: DreamPid },
+    Remove {
+        target: DreamPid,
+    },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum PreparedSelectedCallerLinkRoute {
     Local {
         delivery: dreamvm_process::PreparedResidentSignalDelivery,
@@ -2204,7 +2137,7 @@ enum PreparedSelectedCallerLinkRoute {
     Immediate(dreamvm_process::PreparedResidentSignalDelivery),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn prepare_selected_relationship_trace(
     state: &mut ProcessState,
     mut port_table: Option<&mut dreamvm_port::PortTable>,
@@ -2222,60 +2155,100 @@ fn prepare_selected_relationship_trace(
     payloads.try_reserve_exact(routes.len()).map_err(|_| ())?;
     let mut work_charged = 0usize;
     for route in routes {
-        let Some(destination) = selected_builtin_tracer_destination(
-            &route.destination, tracee, port_table.as_deref(),
-        )? else { continue };
+        let Some(destination) =
+            selected_builtin_tracer_destination(&route.destination, tracee, port_table.as_deref())?
+        else {
+            continue;
+        };
         let recipe = dreamvm_process::ResidentCallTraceRecipe::relationship_event(
-            tracee.clone(), operation,
-            authored.map_or_else(|| Target::Pid(target.clone()), |source| Target::Owned(source.clone())),
+            tracee.clone(),
+            operation,
+            authored.map_or_else(
+                || Target::Pid(target.clone()),
+                |source| Target::Owned(source.clone()),
+            ),
             dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags)),
         );
         match destination {
             Destination::Process(tracer) => {
-                let Some(route) = state.prepare_resident_delivery_route(&tracer)? else { continue };
+                let Some(route) = state.prepare_resident_delivery_route(&tracer)? else {
+                    continue;
+                };
                 events.push(PreparedSelectedRelationshipTraceEvent::Process(
                     route.prepare_call_trace(recipe).map_err(|_| ())?,
                 ));
             }
             Destination::Port(port) => {
-                let mut event = crate::task::PendingSelectedPortTrace::new(port, recipe.into_selected_port_parts());
-                work_charged = work_charged.saturating_add(event.prepare_relationship_before_publication()?);
-                payloads.push((event.port.clone(), event.ready.take().expect("a prepared relationship owns its complete frame")));
+                let mut event = crate::task::PendingSelectedPortTrace::new(
+                    port,
+                    recipe.into_selected_port_parts(),
+                );
+                work_charged =
+                    work_charged.saturating_add(event.prepare_relationship_before_publication()?);
+                payloads.push((
+                    event.port.clone(),
+                    event
+                        .ready
+                        .take()
+                        .expect("a prepared relationship owns its complete frame"),
+                ));
                 events.push(PreparedSelectedRelationshipTraceEvent::Port(event));
             }
             Destination::Module { .. } => unreachable!("the built-in tracer resolves its endpoint"),
         }
     }
-    let ports = if payloads.is_empty() { None } else {
-        Some(port_table.as_mut().ok_or(())?.prepare_selected_trace_port_batch(payloads).map_err(|_| ())?)
+    let ports = if payloads.is_empty() {
+        None
+    } else {
+        Some(
+            port_table
+                .as_mut()
+                .ok_or(())?
+                .prepare_selected_trace_port_batch(payloads)
+                .map_err(|_| ())?,
+        )
     };
-    Ok(PreparedSelectedRelationshipTrace { events, ports, work_charged })
+    Ok(PreparedSelectedRelationshipTrace {
+        events,
+        ports,
+        work_charged,
+    })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn publish_selected_relationship_trace(
     owner: &mut impl dreamvm_process::ResidentOwner,
     mut port_table: Option<&mut dreamvm_port::PortTable>,
     prepared: PreparedSelectedRelationshipTrace,
 ) -> std::thread::Result<()> {
-    let PreparedSelectedRelationshipTrace { events, mut ports, .. } = prepared;
+    let PreparedSelectedRelationshipTrace {
+        events, mut ports, ..
+    } = prepared;
     for event in events {
         match event {
             PreparedSelectedRelationshipTraceEvent::Process(delivery) => {
                 dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)?;
             }
             PreparedSelectedRelationshipTraceEvent::Port(event) => {
-                let delivered = ports.as_mut().expect("prepared relationship frames retain their port batch")
-                    .commit_next(port_table.as_mut().expect("a prepared port trace retains its exact table"))
+                let delivered = ports
+                    .as_mut()
+                    .expect("prepared relationship frames retain their port batch")
+                    .commit_next(
+                        port_table
+                            .as_mut()
+                            .expect("a prepared port trace retains its exact table"),
+                    )
                     .expect("one relationship frame owns one admitted port seat");
-                if delivered { event.finish_after_port_commit()?; }
+                if delivered {
+                    event.finish_after_port_commit()?;
+                }
             }
         }
     }
     Ok(())
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct PreparedSelectedProcessMonitorOptions {
     priority: bool,
     tag: Option<OwnedTerm>,
@@ -2283,7 +2256,7 @@ struct PreparedSelectedProcessMonitorOptions {
     alias: Option<dreamvm_process::SelectedProcessAliasReservation>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum PreparedSelectedProcessMonitor {
     SelfTarget,
     Immediate {
@@ -2304,7 +2277,7 @@ enum PreparedSelectedProcessMonitor {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum PreparedSelectedProcessFlag {
     Plain(dreamvm_process::SelectedProcessFlag),
     ErrorHandler(dreamvm_term::AtomIndex),
@@ -2324,32 +2297,32 @@ enum PreparedSelectedProcessFlag {
 /// Preparation performs every fallible seat and attachment check before the
 /// effect publishes. The carrier is rootless and is consumed only when a
 /// caught postpublication incident must terminate the caller.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) struct PreparedRunningProcessBifContainment {
     retry: PreparedPendingResident,
     terminal: PreparedResidentTerminal,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) struct PreparedSelectedProcessBifPublication {
     effect: PreparedSelectedProcessBifEffect,
     containment: PreparedRunningProcessBifContainment,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningSelectedProcessBifEffectCommit {
     Committed,
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
     PostpublicationIncident(PreparedRunningProcessBifContainment),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedSeqTraceDestination<'trace> {
     Direct(dreamvm_interp::ResidentProcessBifCall),
     CallTrace(&'trace dreamvm_interp::SelectedCallTraceSourceRequest),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningSelectedProcessBifSettlement {
     Continue,
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
@@ -2377,7 +2350,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 }
 
 /// Scheduler disposition of one selected lexical port call.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningSelectedPortSettlement {
     /// The synchronous terminal is installed and execution may continue.
     Continue,
@@ -2399,10 +2372,10 @@ pub(crate) enum RunningSelectedPortSettlement {
 
 /// Armed retirement for a decoded port request until one terminal or trap
 /// consumes its lexical coordinates.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct PendingSelectedPortRequest(Option<dreamvm_interp::ResidentPortSettlementRequest>);
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl PendingSelectedPortRequest {
     fn new(request: dreamvm_interp::ResidentPortSettlementRequest) -> Self {
         Self(Some(request))
@@ -2421,7 +2394,7 @@ impl PendingSelectedPortRequest {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl Drop for PendingSelectedPortRequest {
     fn drop(&mut self) {
         let Some(request) = self.0.take() else {
@@ -2434,7 +2407,7 @@ impl Drop for PendingSelectedPortRequest {
 }
 
 /// Install one private port BIF atom after all earlier checks have settled.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn finish_running_selected_port_atom(
     task: &mut crate::Task<crate::LatencyPolicy>,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -2458,7 +2431,7 @@ fn finish_running_selected_port_atom(
     Ok(RunningSelectedPortSettlement::Continue)
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_introspect_list<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     values: &[dreamvm_term::BuiltTerm<'build>],
@@ -2470,7 +2443,7 @@ fn selected_introspect_list<'build>(
     Ok(list)
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_introspect_pair<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     key: dreamvm_term::BuiltTerm<'build>,
@@ -2479,7 +2452,7 @@ fn selected_introspect_pair<'build>(
     builder.tuple(&[key, value])
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_introspect_bool<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     value: bool,
@@ -2491,7 +2464,7 @@ fn selected_introspect_bool<'build>(
     }))
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_port_charlist<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     value: &str,
@@ -2504,7 +2477,7 @@ fn selected_port_charlist<'build>(
     Ok(list)
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_static_charlist<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     value: &'static str,
@@ -2517,7 +2490,7 @@ fn selected_static_charlist<'build>(
     Ok(list)
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_existing_build_root<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     roots: dreamvm_term::TermBuildRootCohort<'build>,
@@ -2533,7 +2506,7 @@ fn selected_existing_build_root<'build>(
 /// Split one already-detached proper Args list into independently retained
 /// roots without revisiting the caller heap. The lexical BIF supplied its
 /// length, so every path is a validated cons head at this boundary.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_local_spawn_arguments(
     source: dreamvm_term::OwnedTerm,
     arity: usize,
@@ -2567,7 +2540,7 @@ fn selected_local_spawn_arguments(
 
 /// Select one arbitrary custom DOWN tag by the path the lexical option parser
 /// validated. The detached Opts owner retires after its tag role is retained.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_local_spawn_monitor_tag(
     source: dreamvm_term::OwnedTerm,
     path: dreamvm_process::SelectedSpawnTagPath,
@@ -2603,7 +2576,7 @@ fn selected_local_spawn_monitor_tag(
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_port_info_value<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     snapshot: &dreamvm_port::ResidentPortInfoSnapshot,
@@ -2662,7 +2635,7 @@ fn selected_port_info_value<'build>(
     })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_port_info_term_plan(
     snapshot: Option<dreamvm_port::ResidentPortInfoSnapshot>,
     item: Option<dreamvm_port::ResidentPortInfoItem>,
@@ -2755,7 +2728,7 @@ fn selected_port_info_term_plan(
     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn parse_taskless_selected_introspect_request(
     process: &dreamvm_process::Process,
     scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -2919,7 +2892,7 @@ fn parse_taskless_selected_introspect_request(
     })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn prepare_selected_introspect_plan(
     parsed: dreamvm_interp::SelectedIntrospectParsedRequest,
     execution: dreamvm_interp::SelectedIntrospectExecutionSnapshot,
@@ -3301,7 +3274,7 @@ fn prepare_selected_introspect_plan(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CurrentLeaseDisposition {
     Restore,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Parked,
     Queued,
 }
@@ -3331,7 +3304,6 @@ fn membership_for_status(before: &ProcessStatus, after: &ProcessStatus) -> PeerD
     PeerDisposition::Restore
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn apply_status_disposed<R>(
     process: &mut dreamvm_process::Process,
     write: impl FnOnce(&mut dreamvm_process::Process) -> R,
@@ -3343,7 +3315,7 @@ fn apply_status_disposed<R>(
 }
 
 /// Consume one selected resident lease into its already classified membership.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn finish_selected_lease_disposition(
     lease: RunLease<'_>,
     disposition: PeerDisposition,
@@ -3371,7 +3343,7 @@ fn finish_selected_lease_disposition(
 /// immediately or moves the remaining native, parked, or semantic work to the
 /// pre-sized Service authority. A retry keeps Action indexed and restores the
 /// exact origin.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn finish_selected_staged_action_lease(
     mut lease: RunLease<'_>,
     kind: ResidentExecutionKind,
@@ -3463,7 +3435,6 @@ enum ResidentDeliveryWake {
 impl ResidentCallbackContext<'_, '_> {
     const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn with_term_domain_lease(
         &mut self,
         visit: &mut dyn for<'lease> FnMut(&'lease dreamvm_term::SchedulerTermLease),
@@ -3471,7 +3442,7 @@ impl ResidentCallbackContext<'_, '_> {
         visit(self.state.term_domain_lease());
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[allow(clippy::too_many_arguments)]
     fn admit_selected_dist_spawn_child(
         &mut self,
@@ -3532,10 +3503,7 @@ impl ResidentCallbackContext<'_, '_> {
             |context| context.state.arc_atom_table(),
             |context| context.state.export_lookup(),
             |context| context.state.trace_code_barrier(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            |context| context.state.native_spawner(),
             ResidentSemanticCallbacks {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 with_term_domain_lease: Self::with_term_domain_lease,
                 is_alive: Self::is_alive,
                 is_alive_observed: Self::is_alive_observed,
@@ -3543,16 +3511,14 @@ impl ResidentCallbackContext<'_, '_> {
                 whereis_name: Self::whereis_name,
                 name_of_pid: Self::name_of_pid,
                 registered_names: Self::registered_names,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 selected_registered_atoms: Self::selected_registered_atoms,
                 resolve_alias: Self::resolve_alias,
                 is_priority_alias: Self::is_priority_alias,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                stage_prepared_nif_send_trace: Self::stage_prepared_nif_send_trace,
+
                 record_dist_spawn_cleanup: Self::record_dist_spawn_cleanup,
                 inbox_directory_installed: Self::inbox_directory_installed,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                route_cross_sched: Self::route_cross_sched,
+
                 resident_pids: Self::resident_pids,
                 resident_count: Self::resident_count,
                 process_limit: Self::process_limit,
@@ -3573,13 +3539,9 @@ impl ResidentCallbackContext<'_, '_> {
                 route_control_to_home: Self::route_control_to_home,
                 has_due_timer: Self::has_due_timer,
                 has_pending_trap_candidates: Self::has_pending_trap_candidates,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                has_pending_wakeups: Self::has_pending_wakeups,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 has_pending_resident_actions: Self::has_pending_resident_actions,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                route_or_deliver_introspect_reply: Self::route_or_deliver_introspect_reply,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 register_name: Self::register_name,
                 set_process_fullsweep_after: Self::set_process_fullsweep_after,
                 set_process_min_bin_vheap_size: Self::set_process_min_bin_vheap_size,
@@ -3588,90 +3550,45 @@ impl ResidentCallbackContext<'_, '_> {
                 insert_alias: Self::insert_alias,
                 insert_priority_alias: Self::insert_priority_alias,
                 remove_alias: Self::remove_alias,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                deliver_send: Self::deliver_send,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                deliver_send_prio: Self::deliver_send_prio,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                send: Self::send,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                deliver_routed: Self::deliver_routed,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                deliver_external: Self::deliver_external,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                deliver_exit_reset: Self::deliver_exit_reset,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                try_deliver_local_pid_user_fast: Self::try_deliver_local_pid_user_fast,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                prepare_nif_send: Self::prepare_nif_send,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                prepare_nif_callback_send: Self::prepare_nif_callback_send,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                commit_nif_send: Self::commit_nif_send,
+
                 publish_runtime_mailbox: Self::publish_runtime_mailbox,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                try_spawn_beam_from: Self::try_spawn_beam_from,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                try_spawn_beam_link: Self::try_spawn_beam_link,
+
                 link: Self::link,
                 unlink: Self::unlink,
                 mark_link_priority: Self::mark_link_priority,
                 monitor: Self::monitor,
                 mark_monitor_priority: Self::mark_monitor_priority,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                demonitor: Self::demonitor,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                demonitor_without_pid: Self::demonitor_without_pid,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                flush_down: Self::flush_down,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                deliver_immediate_named_down: Self::deliver_immediate_named_down,
+
                 record_dist_spawn_reply_state: Self::record_dist_spawn_reply_state,
                 take_dist_spawn_reply_state: Self::take_dist_spawn_reply_state,
                 queue_dist_spawn_request: Self::queue_dist_spawn_request,
                 cancel_queued_dist_spawn_request: Self::cancel_queued_dist_spawn_request,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                clear_all_seq_trace_tokens: Self::clear_all_seq_trace_tokens,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                ingest: Self::ingest,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                seal_ingress_and_ingest: Self::seal_ingress_and_ingest,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                ingest_and_has_signals: Self::ingest_and_has_signals,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                sweep_self_mailbox: Self::sweep_self_mailbox,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                push_pending_introspect: Self::push_pending_introspect,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 admit_next_selected_introspect: Self::admit_next_selected_introspect,
                 publish_pending_trap: Self::publish_pending_trap,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 publish_process_liveness_reply: Self::publish_process_liveness_reply,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                publish_group_leader_reply: Self::publish_group_leader_reply,                #[cfg(feature = "term-heap-kernel-migration")]
+
+                publish_group_leader_reply: Self::publish_group_leader_reply,
                 publish_native_info_reply: Self::publish_native_info_reply,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 request_internal_system_code_check: Self::request_internal_system_code_check,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 publish_hard_purge_kills: Self::publish_hard_purge_kills,
                 subscribe_signal: Self::subscribe_signal,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                arm_native_timer: Self::arm_native_timer,
+
                 access_native_timer: Self::access_native_timer,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                deliver_port_badsig: Self::deliver_port_badsig,
+
                 cancel_receive_timer_ref: Self::cancel_receive_timer_ref,
                 take_pending_self_gc: Self::take_pending_self_gc,
                 take_pending_self_system_task: Self::take_pending_self_system_task,
                 take_pending_self_signal_drain: Self::take_pending_self_signal_drain,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                take_pending_wakeups: Self::take_pending_wakeups,
+
                 clear_slot_entry_one_shots: Self::clear_slot_entry_one_shots,
                 arm_pending_self_gc: Self::arm_pending_self_gc,
                 arm_pending_self_system_task: Self::arm_pending_self_system_task,
                 arm_pending_self_signal_drain: Self::arm_pending_self_signal_drain,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                queue_wakeups: Self::queue_wakeups,
+
                 queue_dist_monitor: Self::queue_dist_monitor,
                 queue_dist_demonitor: Self::queue_dist_demonitor,
                 queue_dist_link: Self::queue_dist_link,
@@ -3679,10 +3596,6 @@ impl ResidentCallbackContext<'_, '_> {
                 queue_dist_exit: Self::queue_dist_exit,
                 queue_dist_relationship_noproc: Self::queue_dist_relationship_noproc,
                 access_local_timer: Self::access_local_timer,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                start_timer: Self::start_timer,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                start_timer_abs: Self::start_timer_abs,
             },
         );
         #[cfg(feature = "test-observability")]
@@ -3692,14 +3605,13 @@ impl ResidentCallbackContext<'_, '_> {
                 |context| context.state.record_selective_receive_removal(),
             );
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             callbacks = callbacks.with_native_mailbox_take(Self::take_native_mailbox_message);
         }
         callbacks
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn take_native_mailbox_message(
         context: &mut Self,
         pid: &DreamPid,
@@ -3783,7 +3695,6 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.record_demonitor();
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn retire_selected_monitor_tag(&mut self, observer: &DreamPid, monitor_ref: &DreamRef) {
         let tag = self.write_process(observer, |process| {
             process?
@@ -3868,7 +3779,7 @@ impl ResidentCallbackContext<'_, '_> {
     /// so a failed seat or stale resident must return the future intact. The
     /// caller can then abort the continuation before it retires the future,
     /// including when the future's destructor panics.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn install_pending_direct_process_bif_trap(
         &mut self,
         pid: &DreamPid,
@@ -3878,7 +3789,7 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     /// Install one selected trap future without consuming it on refusal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn install_pending_trap_recovering(
         &mut self,
         pid: &DreamPid,
@@ -3912,7 +3823,7 @@ impl ResidentCallbackContext<'_, '_> {
     /// The semantic action already proved the resident generation and route.
     /// Committing through this surface never falls back to PID lookup or a
     /// second directory observation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn write_exact_process_by_status<R>(
         &mut self,
         address: crate::resident_store::ResidentAddress,
@@ -4039,11 +3950,8 @@ impl ResidentCallbackContext<'_, '_> {
     fn route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
         if self.read_process(signal.target(), |process| process.is_some()) {
             return false;
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        return self.state.try_route_nonresident_cross_sched(signal);
+        };
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let target = signal.target();
             let Some(home) = self.state.coordination_owner_home(target) else {
@@ -4057,7 +3965,6 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     fn process_summary(&self, pid: &DreamPid) -> Option<dreamvm_bif_traits::ProcessSummary> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let heap_words = self
             .process_heap_observation(pid)
             .map_or(0, |heap| heap.live_words);
@@ -4086,9 +3993,7 @@ impl ResidentCallbackContext<'_, '_> {
                 pending_signal_count: process.pending_signal_len(),
                 pending_message_limit: pending.pending_messages().map(|limit| limit.get()),
                 pending_signal_limit: pending.pending_signals().map(|limit| limit.get()),
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                heap_words: process.heap.young_len() + process.heap.old_len(),
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 heap_words,
                 reductions: process.reductions,
                 initial_call: process
@@ -4108,13 +4013,7 @@ impl ResidentCallbackContext<'_, '_> {
             total_heap_words: 0,
             total_message_queue_len: 0,
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.residents.visit_residents(|process| {
-            stats.process_count += 1;
-            stats.total_heap_words += process.heap.young_len() + process.heap.old_len();
-            stats.total_message_queue_len += process.inbox.message_len();
-        });
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.residents
             .visit_residents_with_heap_observation(|process, heap| {
                 stats.process_count += 1;
@@ -4146,16 +4045,6 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn is_priority_alias(&self, alias: &DreamRef) -> bool {
         self.state.is_priority_alias(alias)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn stage_prepared_nif_send_trace(
-        &self,
-        prepared: &dreamvm_process::PreparedNifSend,
-        tracer: &DreamPid,
-        event: &Term,
-    ) -> bool {
-        prepared.stage_trace(tracer, event)
     }
 
     fn record_dist_spawn_reply_state(
@@ -4202,150 +4091,6 @@ impl ResidentCallbackContext<'_, '_> {
             .cancel_queued_dist_spawn_request(requester, request_ref)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn clear_all_seq_trace_tokens(&mut self) {
-        for pid in self.resident_pids() {
-            self.write_process(&pid, |process| {
-                if let Some(process) = process {
-                    process.reset_seq_trace_state();
-                    process.inbox.clear_message_tokens();
-                }
-            });
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn fold_staged(&mut self, pid: &DreamPid, staged: Vec<dreamvm_process::StagedEntry>) {
-        for entry in staged {
-            self.fold_staged_entry(pid, entry);
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn fold_staged_entry(&mut self, pid: &DreamPid, entry: dreamvm_process::StagedEntry) {
-        match entry {
-            dreamvm_process::StagedEntry::Message {
-                term,
-                token,
-                priority,
-            } => {
-                if let Some(outcome) =
-                    self.admit_resident_message(pid, &term, token.into_token(), priority, false)
-                {
-                    self.finish_resident_delivery(outcome, &term);
-                }
-            }
-            dreamvm_process::StagedEntry::Signal(signal) => {
-                self.write_process(pid, |process| {
-                    if let Some(process) = process {
-                        process.inbox.push_signal((*signal).into_signal());
-                    }
-                });
-            }
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn ingest(&mut self, pid: &DreamPid) {
-        let Some(staged) = self.write_process(pid, |process| {
-            process.map(|process| process.inbox.take_staged())
-        }) else {
-            return;
-        };
-        self.fold_staged(pid, staged);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn seal_ingress_and_ingest(&mut self, pid: &DreamPid) -> bool {
-        let Some(staged) = self.write_process(pid, |process| {
-            process.map(|process| process.close_inbox_and_take_staged())
-        }) else {
-            return false;
-        };
-        self.fold_staged(pid, staged);
-        true
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn ingest_and_has_signals(
-        &mut self,
-        pid: &DreamPid,
-        _current_key: Option<&LocalPidKey>,
-    ) -> bool {
-        self.ingest(pid);
-        self.read_process(pid, |process| {
-            process.is_some_and(dreamvm_process::Process::has_pending_signals)
-        })
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn sweep_self_mailbox(
-        &mut self,
-        pid: &DreamPid,
-        decide: &mut dyn FnMut(&Term) -> dreamvm_mailbox::SweepAction<DreamPid>,
-    ) -> (usize, usize) {
-        let Some(removed) = self.write_process(pid, |process| {
-            process.map(|process| process.inbox.sweep(decide))
-        }) else {
-            return (0, 0);
-        };
-        let mut forwards = Vec::new();
-        let mut removed_count = 0;
-        for removal in removed {
-            match removal.action {
-                dreamvm_mailbox::SweepAction::Forward(target) => {
-                    forwards.push((target, removal.term));
-                }
-                dreamvm_mailbox::SweepAction::Remove => removed_count += 1,
-                dreamvm_mailbox::SweepAction::Keep => {}
-            }
-        }
-        let mut forwarded = 0;
-        for (target, message) in forwards {
-            if self.send(&target, message) {
-                forwarded += 1;
-            }
-        }
-        (forwarded, removed_count)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn push_pending_introspect(
-        &mut self,
-        pid: &DreamPid,
-        request: dreamvm_process::PendingIntrospect,
-    ) -> bool {
-        let admissible = self.read_process(pid, |process| {
-            process.is_some_and(|process| {
-                !matches!(
-                    process.status,
-                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                )
-            })
-        });
-        if !admissible {
-            return false;
-        }
-        let prepared = self
-            .residents
-            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Introspect)
-            .expect("introspection publication capacity is preflighted before mutation");
-        let accepted = self.write_process(pid, |process| {
-            let Some(process) = process else {
-                unreachable!("exclusive store ownership preserves the preflighted resident");
-            };
-            assert!(!matches!(
-                process.status,
-                ProcessStatus::Exiting(_) | ProcessStatus::Exited
-            ));
-            process.pending_introspect_mut().push(request);
-            true
-        });
-        self.residents.commit_pending(prepared);
-        accepted
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn admit_next_selected_introspect(
         context: &mut Self,
         pid: &DreamPid,
@@ -4428,7 +4173,6 @@ impl ResidentCallbackContext<'_, '_> {
         true
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn publish_process_liveness_reply(
         &mut self,
         mut reply: dreamvm_process::PreparedResidentSignalDelivery,
@@ -4440,19 +4184,27 @@ impl ResidentCallbackContext<'_, '_> {
         dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn publish_group_leader_reply(&mut self, mut reply: dreamvm_process::PreparedResidentSignalDelivery, changed: bool) -> std::thread::Result<bool> {
-        if changed { reply.select_suspension_tag_status(erly_symbols::Atom::known("true")); }
+    fn publish_group_leader_reply(
+        &mut self,
+        mut reply: dreamvm_process::PreparedResidentSignalDelivery,
+        changed: bool,
+    ) -> std::thread::Result<bool> {
+        if changed {
+            reply.select_suspension_tag_status(erly_symbols::Atom::known("true"));
+        }
         dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn publish_native_info_reply(&mut self, mut reply: dreamvm_process::PreparedResidentSignalDelivery, snapshot: Option<dreamvm_process::NativeResidentSnapshot>) -> std::thread::Result<bool> {
+    fn publish_native_info_reply(
+        &mut self,
+        mut reply: dreamvm_process::PreparedResidentSignalDelivery,
+        snapshot: Option<dreamvm_process::NativeResidentSnapshot>,
+    ) -> std::thread::Result<bool> {
         reply.select_native_info_snapshot(snapshot);
         dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn request_internal_system_code_check(
         &mut self,
         requester: &DreamPid,
@@ -4483,7 +4235,7 @@ impl ResidentCallbackContext<'_, '_> {
         Ok(wait)
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn request_internal_system_code_check(
         &mut self,
         _requester: &DreamPid,
@@ -4493,7 +4245,6 @@ impl ResidentCallbackContext<'_, '_> {
         Err(())
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn publish_hard_purge_kills(&mut self, residents: &[DreamPid]) -> Result<bool, ()> {
         let from = DreamPid::external(erly_symbols::Pid::new(
             erly_symbols::Atom::known("nonode@nohost"),
@@ -4563,7 +4314,7 @@ impl ResidentCallbackContext<'_, '_> {
             .filter_map(|(pid, name)| Some((pid.local_parts(domain)?, name)))
             .collect();
         let mut snapshots = Vec::new();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let heap_words: HashMap<(u32, u32), u64> = {
             let mut heap_words = HashMap::new();
             self.residents
@@ -4607,9 +4358,7 @@ impl ResidentCallbackContext<'_, '_> {
                         )
                     }),
                 reductions: process.reductions,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                stack_heap_words: (process.heap.young_len() + process.heap.old_len()) as u64,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 stack_heap_words: process
                     .pid
                     .local_parts(domain)
@@ -4736,39 +4485,10 @@ impl ResidentCallbackContext<'_, '_> {
             .has_pending(crate::resident_store::PendingResidentKind::Trap)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn has_pending_wakeups(&self) -> bool {
-        self.residents.has_pending_wakeups()
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn has_pending_resident_actions(&self) -> bool {
         self.residents.has_pending(PendingResidentKind::Action)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn route_or_deliver_introspect_reply(
-        &self,
-        requester: &DreamPid,
-        request_ref: &DreamRef,
-        result: Term,
-        reply: &dreamvm_resources::cross_sched::IntrospectReply,
-    ) {
-        if self.target_is_home_local(requester) {
-            reply.deliver(result);
-            return;
-        }
-        let signal = CrossSchedSignal::IntrospectReply {
-            target: requester.clone(),
-            req_ref: request_ref.clone(),
-            result: OffHeapTerm::detach(&result),
-        };
-        if !self.route_cross_sched(signal) {
-            reply.deliver(result);
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_registered_atoms(
         &self,
     ) -> Result<
@@ -4862,664 +4582,6 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn admit_resident_message(
-        &mut self,
-        target: &DreamPid,
-        message: &Term,
-        token: MsgToken,
-        priority: bool,
-        wake_target: bool,
-    ) -> Option<ResidentDeliveryOutcome> {
-        #[cfg(feature = "test-observability")]
-        let copied_token_label = matches!(&token, MsgToken::Token(_));
-        let kind = self
-            .residents
-            .resident_execution_kind(target)
-            .expect("message delivery observes coherent resident execution")?;
-        if self.residents.is_current_pid(target) {
-            let outcome = self.write_process(target, |process| {
-                let process = process?;
-                #[cfg(feature = "test-observability")]
-                let mailbox_state =
-                    dreamvm_process::message_observation::MailboxTargetState::from_process(process);
-                let target = process.pid.clone();
-                let admission = process.admit_resident_message(message, token, priority);
-                let (wake, _disposition) = Self::classify_delivery_wake(kind, process, wake_target);
-                Some(ResidentDeliveryOutcome {
-                    target,
-                    admission,
-                    wake,
-                    #[cfg(feature = "test-observability")]
-                    mailbox_state,
-                    #[cfg(feature = "test-observability")]
-                    copied_token_label,
-                })
-            });
-            return outcome.inspect(|outcome| match outcome.wake {
-                #[cfg(feature = "beam")]
-                ResidentDeliveryWake::BeamQueued(_) => self
-                    .current_disposition
-                    .set(CurrentLeaseDisposition::Queued),
-                ResidentDeliveryWake::Owner => {
-                    self.residents.queue_wakeup(outcome.target.clone());
-                }
-                ResidentDeliveryWake::None => {}
-            });
-        }
-
-        self.residents
-            .with_noncurrent_process_mut(target, |_, target| {
-                #[cfg(feature = "test-observability")]
-                let mailbox_state =
-                    dreamvm_process::message_observation::MailboxTargetState::from_process(target);
-                let exact_target = target.pid.clone();
-                let admission = target.admit_resident_message(message, token, priority);
-                let (wake, disposition) = Self::classify_delivery_wake(kind, target, wake_target);
-                (
-                    ResidentDeliveryOutcome {
-                        target: exact_target,
-                        admission,
-                        wake,
-                        #[cfg(feature = "test-observability")]
-                        mailbox_state,
-                        #[cfg(feature = "test-observability")]
-                        copied_token_label,
-                    },
-                    disposition,
-                )
-            })
-            .expect("message target retains a coherent resident address")
-            .inspect(|outcome| {
-                if outcome.wake == ResidentDeliveryWake::Owner {
-                    self.residents.queue_wakeup(outcome.target.clone());
-                }
-            })
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn finish_resident_delivery(
-        &mut self,
-        outcome: ResidentDeliveryOutcome,
-        message: &Term,
-    ) -> DreamPid {
-        #[cfg(feature = "test-observability")]
-        self.state.record_resident_delivery();
-        match outcome.admission {
-            ResidentMessageAdmission::Mailbox { trace_receive } => {
-                #[cfg(feature = "test-observability")]
-                self.state.record_resident_mailbox_admission(
-                    outcome.mailbox_state,
-                    outcome.copied_token_label,
-                );
-                if trace_receive {
-                    self.trace_message_enqueued(&outcome.target, message);
-                }
-            }
-            ResidentMessageAdmission::IoReply {
-                observer,
-                monitor_ref,
-                target,
-            } => {
-                #[cfg(feature = "test-observability")]
-                self.state.record_io_reply_intercept();
-                let monitor_ref = MonitorRef(monitor_ref);
-                match target {
-                    Some(dreamvm_process::OutgoingMonitorTarget::Pid(target)) => {
-                        if target.local_parts(self.state.identity_domain()).is_none() {
-                            self.state.queue_dist_demonitor(
-                                dreamvm_process::PendingDistDemonitor {
-                                    watcher: observer.clone(),
-                                    target: dreamvm_process::DistMonitorTarget::Pid(target.clone()),
-                                    ref_: monitor_ref.0.clone(),
-                                },
-                            );
-                        }
-                        if self.residents.is_current_pid(&observer)
-                            || self.residents.is_current_pid(&target)
-                        {
-                            let _ = self.demonitor(&observer, &target, &monitor_ref, true);
-                        } else if observer == target {
-                            #[cfg_attr(
-                                not(feature = "test-observability"),
-                                allow(unused_variables)
-                            )]
-                            let accepted = self
-                                .residents
-                                .with_noncurrent_body_mut(&observer, |_, observer| {
-                                    let removed = observer.process.rare_opt().is_some_and(|rare| {
-                                        rare.monitors_out.contains_key(&monitor_ref.0)
-                                    });
-                                    SignalDispatch::demonitor_observer(
-                                        &mut observer.process,
-                                        &monitor_ref,
-                                        true,
-                                    );
-                                    if removed {
-                                        observer.process.remove_incoming_monitor(&monitor_ref.0);
-                                    }
-                                    (true, crate::resident_store::PeerDisposition::Restore)
-                                })
-                                .expect("self-monitor observer retains a coherent address")
-                                .unwrap_or(false);
-                            #[cfg(feature = "test-observability")]
-                            if accepted {
-                                self.state.record_demonitor();
-                            }
-                        } else {
-                            #[cfg_attr(
-                                not(feature = "test-observability"),
-                                allow(unused_variables)
-                            )]
-                            let accepted = self
-                                .residents
-                                .with_two_noncurrent_bodies_mut(
-                                    &observer,
-                                    &target,
-                                    |_current, observer, target| {
-                                        SignalDispatch::demonitor(
-                                            &mut observer.process,
-                                            &mut target.process,
-                                            &monitor_ref,
-                                            true,
-                                        );
-                                        true
-                                    },
-                                )
-                                .expect("I/O-reply monitor endpoints retain coherent addresses")
-                                .unwrap_or_else(|| {
-                                    self.residents
-                                        .with_noncurrent_body_mut(&observer, |_, observer| {
-                                            SignalDispatch::demonitor_observer(
-                                                &mut observer.process,
-                                                &monitor_ref,
-                                                true,
-                                            );
-                                            (true, crate::resident_store::PeerDisposition::Restore)
-                                        })
-                                        .expect("I/O-reply observer retains a coherent address")
-                                        .unwrap_or(false)
-                                });
-                            #[cfg(feature = "test-observability")]
-                            if accepted {
-                                self.state.record_demonitor();
-                            }
-                        }
-                    }
-                    Some(dreamvm_process::OutgoingMonitorTarget::Name {
-                        name,
-                        node,
-                        resolved_local_pid,
-                    }) => {
-                        self.state
-                            .queue_dist_demonitor(dreamvm_process::PendingDistDemonitor {
-                                watcher: observer.clone(),
-                                target: dreamvm_process::DistMonitorTarget::Name {
-                                    node: node.atom().clone(),
-                                    name: name.atom().clone(),
-                                },
-                                ref_: monitor_ref.0.clone(),
-                            });
-                        if let Some(target) = resolved_local_pid {
-                            let _ = self.demonitor(&observer, &target, &monitor_ref, true);
-                        } else {
-                            let _ = self.demonitor_without_pid(&observer, &monitor_ref, true);
-                        }
-                    }
-                    None => {
-                        let _ = self.demonitor_without_pid(&observer, &monitor_ref, true);
-                    }
-                }
-            }
-        }
-        outcome.target
-    }
-
-    /// Wake one resident after a delivery that came from outside every slice.
-    ///
-    /// Only a genuinely parked receiver is woken: a resident already runnable
-    /// picks the message up at its next signal drain, and nominating it would
-    /// hand the scheduler an entry whose wake is a no-op.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn wake_external_delivery(&mut self, target: &DreamPid) {
-        let Some(kind) = self
-            .residents
-            .resident_execution_kind(target)
-            .expect("external delivery observes coherent resident execution")
-        else {
-            return;
-        };
-        if self.residents.is_current_pid(target) {
-            let wake = self.write_process(target, |process| {
-                let process = process?;
-                let target = process.pid.clone();
-                let (wake, _disposition) = Self::classify_delivery_wake(kind, process, true);
-                Some((target, wake))
-            });
-            if let Some((target, wake)) = wake {
-                match wake {
-                    #[cfg(feature = "beam")]
-                    ResidentDeliveryWake::BeamQueued(_) => self
-                        .current_disposition
-                        .set(CurrentLeaseDisposition::Queued),
-                    ResidentDeliveryWake::Owner => self.residents.queue_wakeup(target),
-                    ResidentDeliveryWake::None => {}
-                }
-            }
-            return;
-        }
-        let wake = self
-            .residents
-            .with_noncurrent_process_mut(target, |_, process| {
-                let target = process.pid.clone();
-                let (wake, disposition) = Self::classify_delivery_wake(kind, process, true);
-                ((target, wake), disposition)
-            })
-            .expect("external delivery target retains a coherent resident address");
-        if let Some((target, ResidentDeliveryWake::Owner)) = wake {
-            self.residents.queue_wakeup(target);
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_local_pid_routed(
-        &mut self,
-        target: DreamPid,
-        message: &Term,
-        token: MsgToken,
-        wake_target: bool,
-        priority: bool,
-    ) -> Option<DreamPid> {
-        if target.local_parts(self.state.identity_domain()).is_none() {
-            self.record_fast_dead_delivery();
-            return None;
-        }
-        if self.read_process(&target, |process| process.is_some()) {
-            if self.state.inbox_directory_installed() {
-                self.ingest(&target);
-            }
-            let outcome =
-                self.admit_resident_message(&target, message, token, priority, wake_target)?;
-            return Some(self.finish_resident_delivery(outcome, message));
-        }
-        let target_pid = target.clone();
-        let signal = CrossSchedSignal::Send {
-            target: target.clone(),
-            msg: OffHeapTerm::detach(message),
-            token: token.into_staged(&target),
-            priority,
-        };
-        if self.state.try_route_nonresident_cross_sched(signal) {
-            Some(target_pid)
-        } else {
-            #[cfg(feature = "test-observability")]
-            self.state.record_fast_dead_delivery();
-            None
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_alias_routed(
-        &mut self,
-        owner: DreamPid,
-        alias: DreamRef,
-        message: Term,
-        token: MsgToken,
-        wake_target: bool,
-        priority: bool,
-    ) -> Option<DreamPid> {
-        if owner.local_parts(self.state.identity_domain()).is_none() {
-            self.record_resident_alias_delivery(false);
-            return None;
-        }
-        if self.read_process(&owner, |process| process.is_some()) {
-            if self.state.inbox_directory_installed() {
-                self.ingest(&owner);
-            }
-            let kind = self
-                .residents
-                .resident_execution_kind(&owner)
-                .expect("alias delivery observes coherent resident execution")?;
-            let admitted = if self.residents.is_current_pid(&owner) {
-                let admitted = self.write_process(&owner, |process| {
-                    let process = process?;
-                    let owner = process.pid.clone();
-                    process.push_signal(Signal::AliasMsg {
-                        alias,
-                        msg: message,
-                        token,
-                        priority,
-                    });
-                    let (wake, _disposition) =
-                        Self::classify_delivery_wake(kind, process, wake_target);
-                    Some((owner, wake))
-                });
-                admitted.map(|(owner, wake)| {
-                    match wake {
-                        #[cfg(feature = "beam")]
-                        ResidentDeliveryWake::BeamQueued(_) => self
-                            .current_disposition
-                            .set(CurrentLeaseDisposition::Queued),
-                        ResidentDeliveryWake::Owner => self.residents.queue_wakeup(owner.clone()),
-                        ResidentDeliveryWake::None => {}
-                    }
-                    owner
-                })
-            } else {
-                self.residents
-                    .with_noncurrent_process_mut(&owner, |_, process| {
-                        let owner = process.pid.clone();
-                        process.push_signal(Signal::AliasMsg {
-                            alias,
-                            msg: message,
-                            token,
-                            priority,
-                        });
-                        let (wake, disposition) =
-                            Self::classify_delivery_wake(kind, process, wake_target);
-                        ((owner, wake), disposition)
-                    })
-                    .expect("alias owner retains a coherent resident address")
-                    .map(|(owner, wake)| {
-                        if wake == ResidentDeliveryWake::Owner {
-                            self.residents.queue_wakeup(owner.clone());
-                        }
-                        owner
-                    })
-            };
-            #[cfg(feature = "test-observability")]
-            self.state
-                .record_resident_alias_delivery(admitted.is_some());
-            return admitted;
-        }
-        self.state
-            .try_stage_nonresident_alias(owner.clone(), alias, message, token, priority)
-            .then_some(owner)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_send(
-        &mut self,
-        caller: &DreamPid,
-        destination: &Term,
-        message: &Term,
-        wake_target: bool,
-    ) -> Result<Option<DreamPid>, dreamvm_process::SendError> {
-        self.deliver_send_prio(caller, destination, message, wake_target, false)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_send_prio(
-        &mut self,
-        caller: &DreamPid,
-        destination: &Term,
-        message: &Term,
-        wake_target: bool,
-        priority: bool,
-    ) -> Result<Option<DreamPid>, dreamvm_process::SendError> {
-        self.state.trace_send(caller, destination);
-        let (sender, sender_token) = self
-            .write_process(caller, |process| {
-                process.map(|process| (process.pid.clone(), process.advance_seq_trace_for_send()))
-            })
-            .expect("the executing sender retains its exact resident lease");
-        match destination.view() {
-            ReprView::Pid(target) => {
-                if target.local_parts(self.state.identity_domain()).is_some() {
-                    Ok(self.deliver_local_pid_routed(
-                        target.clone(),
-                        message,
-                        MsgToken::from_user_send(sender_token),
-                        wake_target,
-                        false,
-                    ))
-                } else {
-                    self.state
-                        .queue_dist_send(dreamvm_process::PendingDistSend::new(
-                            dreamvm_process::DistSendTarget::Pid {
-                                pid: target.clone(),
-                                priority,
-                            },
-                            sender,
-                            OffHeapTerm::detach(message),
-                            sender_token,
-                        ));
-                    Ok(None)
-                }
-            }
-            ReprView::Atom(name) => {
-                let Some(RegName::Pid(target)) = self.state.whereis_name(name) else {
-                    return Ok(None);
-                };
-                Ok(self.deliver_local_pid_routed(
-                    target,
-                    message,
-                    MsgToken::from_user_send(sender_token),
-                    wake_target,
-                    false,
-                ))
-            }
-            ReprView::Tuple(fields) if fields.len() == 2 => {
-                let (ReprView::Atom(name), ReprView::Atom(node)) =
-                    (fields[0].view(), fields[1].view())
-                else {
-                    return Err(dreamvm_process::SendError::BadTarget);
-                };
-                if self.state.is_local_node(node.atom()) {
-                    let Some(RegName::Pid(target)) = self.state.whereis_name(name) else {
-                        return Ok(None);
-                    };
-                    Ok(self.deliver_local_pid_routed(
-                        target,
-                        message,
-                        MsgToken::from_user_send(sender_token),
-                        wake_target,
-                        false,
-                    ))
-                } else {
-                    self.state
-                        .queue_dist_send(dreamvm_process::PendingDistSend::new(
-                            dreamvm_process::DistSendTarget::RegName {
-                                name: self.state.intern_for_dist(name),
-                                node: self.state.intern_for_dist(node),
-                                priority,
-                            },
-                            sender,
-                            OffHeapTerm::detach(message),
-                            sender_token,
-                        ));
-                    Ok(None)
-                }
-            }
-            ReprView::Ref(alias) => {
-                if alias.local_parts(self.state.identity_domain()).is_none() {
-                    self.state
-                        .queue_dist_send(dreamvm_process::PendingDistSend::new(
-                            dreamvm_process::DistSendTarget::AliasRef {
-                                alias: alias.clone(),
-                                priority,
-                            },
-                            sender,
-                            OffHeapTerm::detach(message),
-                            sender_token,
-                        ));
-                    return Ok(None);
-                }
-                if let Some(owner) = self.state.resolve_alias(alias) {
-                    let priority = priority && self.state.is_priority_alias(alias);
-                    return Ok(self.deliver_alias_routed(
-                        owner,
-                        alias.clone(),
-                        message.clone(),
-                        MsgToken::from_user_send(sender_token),
-                        wake_target,
-                        priority,
-                    ));
-                }
-                if let Some(channel) = self.state.take_channel_alias(alias) {
-                    channel.send(OffHeapTerm::detach(message).into_term());
-                }
-                Ok(None)
-            }
-            _ => Err(dreamvm_process::SendError::BadTarget),
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn send(&mut self, target: &DreamPid, message: Term) -> bool {
-        let Some(outcome) =
-            self.admit_resident_message(target, &message, MsgToken::Undefined, false, false)
-        else {
-            #[cfg(feature = "test-observability")]
-            self.state.record_fast_dead_delivery();
-            return false;
-        };
-        self.finish_resident_delivery(outcome, &message);
-        true
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_external(&mut self, target: &DreamPid, message: Term) -> bool {
-        let Some(outcome) =
-            self.admit_resident_message(target, &message, MsgToken::Undefined, false, true)
-        else {
-            return false;
-        };
-        self.finish_resident_delivery(outcome, &message);
-        true
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_routed(&mut self, target: &DreamPid, message: Term) -> bool {
-        self.deliver_local_pid_routed(target.clone(), &message, MsgToken::Undefined, true, false)
-            .is_some()
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_exit_reset(&mut self, target: &DreamPid, message: Term) -> Option<DreamPid> {
-        let outcome = self.admit_resident_message(target, &message, MsgToken::Nil, false, false)?;
-        Some(self.finish_resident_delivery(outcome, &message))
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn try_deliver_local_pid_user_fast(
-        &mut self,
-        caller: &DreamPid,
-        target: &DreamPid,
-        message: &Term,
-    ) -> dreamvm_process::FastSend {
-        // The fast lane is gated on the CALLER BEING RESIDENT, not on it being
-        // the current resident. The standalone
-        // `ProcessTable::try_deliver_local_pid_user_fast` asks only
-        // `get(caller).is_none()`, so requiring the lease's own pid
-        // here would fall back on every send this owner makes on behalf of a
-        // resident it is not currently running - which is every send made at a
-        // slot boundary, where no resident is leased at all.
-        let caller_blocks_fast_send = self.read_process(caller, |process| match process {
-            None => true,
-            Some(process) => process.flags.seq_trace_token.is_some(),
-        });
-        if self.state.inbox_directory_installed()
-            || self.state.has_cross_sched_outbox()
-            || caller_blocks_fast_send
-        {
-            return dreamvm_process::FastSend::Fallback;
-        }
-        if target.local_parts(self.state.identity_domain()).is_none() {
-            return dreamvm_process::FastSend::Fallback;
-        }
-        let needs_fallback = self.read_process(target, |process| {
-            process.is_some_and(|process| {
-                process
-                    .rare_opt()
-                    .is_some_and(|rare| !rare.io_reply_waiters.is_empty())
-            })
-        });
-        if needs_fallback {
-            return dreamvm_process::FastSend::Fallback;
-        }
-        let Some(outcome) = self.admit_resident_message(
-            target,
-            message,
-            MsgToken::from_user_send(None),
-            false,
-            true,
-        ) else {
-            #[cfg(feature = "test-observability")]
-            self.state.record_fast_dead_delivery();
-            return dreamvm_process::FastSend::DeadDrop;
-        };
-        let wake = outcome.wake;
-        let target = self.finish_resident_delivery(outcome, message);
-        match wake {
-            #[cfg(feature = "beam")]
-            ResidentDeliveryWake::BeamQueued(priority) => {
-                dreamvm_process::FastSend::DeliveredPreflipped(target, priority)
-            }
-            ResidentDeliveryWake::None | ResidentDeliveryWake::Owner => {
-                dreamvm_process::FastSend::DeliveredPlain(target)
-            }
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn prepare_nif_send(
-        &mut self,
-        caller: &DreamPid,
-        target: &DreamPid,
-    ) -> Option<dreamvm_process::PreparedNifSend> {
-        if target.local_parts(self.state.identity_domain()).is_none()
-            || !self.read_process(caller, |process| {
-                process.is_some_and(|process| {
-                    !matches!(
-                        process.status,
-                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                    )
-                })
-            })
-        {
-            return None;
-        }
-        if let Some(target) = self.read_process(target, |process| {
-            process.and_then(|process| {
-                (!matches!(
-                    process.status,
-                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                ))
-                .then(|| process.pid.clone())
-            })
-        }) {
-            if self.state.inbox_directory_installed() {
-                self.ingest(&target);
-            }
-            return Some(dreamvm_process::PreparedNifSend::resident(target));
-        }
-        self.state.prepare_nonresident_nif_send(target)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn prepare_nif_callback_send(
-        &mut self,
-        target: &DreamPid,
-    ) -> Option<dreamvm_process::PreparedNifSend> {
-        target.local_parts(self.state.identity_domain())?;
-        if let Some(target) = self.read_process(target, |process| {
-            process.and_then(|process| {
-                (!matches!(
-                    process.status,
-                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                ))
-                .then(|| process.pid.clone())
-            })
-        }) {
-            if self.state.inbox_directory_installed() {
-                self.ingest(&target);
-            }
-            return Some(dreamvm_process::PreparedNifSend::resident(target));
-        }
-        self.state.prepare_nonresident_nif_send(target)
-    }
-
     fn publish_runtime_mailbox(
         &mut self,
         pid: &DreamPid,
@@ -5527,57 +4589,6 @@ impl ResidentCallbackContext<'_, '_> {
     ) -> bool {
         self.residents
             .publish_runtime_mailbox(self.state, pid, reservation)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn commit_nif_send(&mut self, prepared: dreamvm_process::PreparedNifSend, message: &Term) {
-        if let Some(target) = prepared.resident_target().cloned() {
-            let outcome = self
-                .admit_resident_message(&target, message, MsgToken::Undefined, false, true)
-                .expect("a prepared resident NIF target cannot disappear under its owner lease");
-            self.finish_resident_delivery(outcome, message);
-            return;
-        }
-        self.state.commit_nonresident_nif_send(prepared, message);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn try_spawn_beam_from(
-        &mut self,
-        parent: &DreamPid,
-        opts: SpawnOpts,
-        intent: dreamvm_process::SpawnIntent,
-    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
-        #[cfg(feature = "beam")]
-        {
-            self.residents
-                .admit_beam_child(self.state, parent, opts, intent, false)?
-                .ok_or(dreamvm_process::SpawnLimitError)
-        }
-        #[cfg(not(feature = "beam"))]
-        {
-            let _ = (parent, opts, intent);
-            Err(dreamvm_process::SpawnLimitError)
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn try_spawn_beam_link(
-        &mut self,
-        parent: &DreamPid,
-        opts: SpawnOpts,
-        intent: dreamvm_process::SpawnIntent,
-    ) -> Result<Option<DreamPid>, dreamvm_process::SpawnLimitError> {
-        #[cfg(feature = "beam")]
-        {
-            self.residents
-                .admit_beam_child(self.state, parent, opts, intent, true)
-        }
-        #[cfg(not(feature = "beam"))]
-        {
-            let _ = (parent, opts, intent);
-            Err(dreamvm_process::SpawnLimitError)
-        }
     }
 
     fn link(&mut self, left: &DreamPid, right: &DreamPid) -> bool {
@@ -5816,216 +4827,13 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn demonitor(
-        &mut self,
-        observer: &DreamPid,
-        target: &DreamPid,
-        monitor_ref: &MonitorRef,
-        flush: bool,
-    ) -> bool {
-        if monitor_ref
-            .0
-            .local_parts(self.state.identity_domain())
-            .is_none()
-        {
-            return false;
-        }
-        if flush {
-            self.ingest(observer);
-        }
-        let current_is_observer = self.residents.is_current_pid(observer);
-        let current_is_target = self.residents.is_current_pid(target);
-        if observer == target {
-            let (accepted, _tag_on_current) = if current_is_observer {
-                (
-                    self.write_process(observer, |process| {
-                        let Some(process) = process else {
-                            return false;
-                        };
-                        let removed = process
-                            .rare_opt()
-                            .is_some_and(|rare| rare.monitors_out.contains_key(&monitor_ref.0));
-                        SignalDispatch::demonitor_observer(process, monitor_ref, flush);
-                        if removed {
-                            process.remove_incoming_monitor(&monitor_ref.0);
-                        }
-                        true
-                    }),
-                    true,
-                )
-            } else {
-                (
-                    self.residents
-                        .with_noncurrent_body_mut(observer, |_current, observer| {
-                            let removed = observer
-                                .process
-                                .rare_opt()
-                                .is_some_and(|rare| rare.monitors_out.contains_key(&monitor_ref.0));
-                            SignalDispatch::demonitor_observer(
-                                &mut observer.process,
-                                monitor_ref,
-                                flush,
-                            );
-                            if removed {
-                                observer.process.remove_incoming_monitor(&monitor_ref.0);
-                            }
-                            (true, crate::resident_store::PeerDisposition::Restore)
-                        })
-                        .expect("self-monitor observer retains a coherent resident address")
-                        .unwrap_or(false),
-                    false,
-                )
-            };
-            if accepted {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                self.retire_selected_monitor_tag(observer, &monitor_ref.0);
-                self.record_demonitor();
-            }
-            return accepted;
-        }
-        if !current_is_observer && !current_is_target {
-            // Neither endpoint is the leased resident. Retire both halves at
-            // once, and fall back to the observer half alone when the target
-            // has already gone - the same two answers the table backend gives.
-            let paired = self
-                .residents
-                .with_two_noncurrent_bodies_mut(observer, target, |_current, observer, target| {
-                    SignalDispatch::demonitor(
-                        &mut observer.process,
-                        &mut target.process,
-                        monitor_ref,
-                        flush,
-                    );
-                    true
-                })
-                .expect("demonitor endpoints retain coherent resident addresses");
-            let accepted = match paired {
-                Some(accepted) => accepted,
-                None => self
-                    .residents
-                    .with_noncurrent_body_mut(observer, |_current, observer| {
-                        SignalDispatch::demonitor_observer(
-                            &mut observer.process,
-                            monitor_ref,
-                            flush,
-                        );
-                        ((), crate::resident_store::PeerDisposition::Restore)
-                    })
-                    .expect("demonitor endpoints retain coherent resident addresses")
-                    .is_some(),
-            };
-            if accepted {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                self.retire_selected_monitor_tag(observer, &monitor_ref.0);
-                self.record_demonitor();
-            }
-            return accepted;
-        }
-        let (accepted, _tag_on_current) = if current_is_observer {
-            let peer = self
-                .residents
-                .with_noncurrent_process_mut(target, |observer, target| {
-                    let observer = observer.expect(
-                        "a branch selected by the current resident runs only under its lease",
-                    );
-                    SignalDispatch::demonitor(observer, target, monitor_ref, flush);
-                    (true, crate::resident_store::PeerDisposition::Restore)
-                })
-                .expect("demonitor endpoints retain coherent resident addresses");
-            (
-                peer.unwrap_or_else(|| {
-                    self.write_process(observer, |process| {
-                        let Some(process) = process else {
-                            return false;
-                        };
-                        SignalDispatch::demonitor_observer(process, monitor_ref, flush);
-                        true
-                    })
-                }),
-                true,
-            )
-        } else {
-            let accepted = self
-                .residents
-                .with_noncurrent_body_mut(observer, |target, observer| {
-                    let target = target.expect(
-                        "a branch selected by the current resident runs only under its lease",
-                    );
-                    SignalDispatch::demonitor(
-                        &mut observer.process,
-                        target.process,
-                        monitor_ref,
-                        flush,
-                    );
-                    (true, crate::resident_store::PeerDisposition::Restore)
-                })
-                .expect("demonitor endpoints retain coherent resident addresses")
-                .unwrap_or(false);
-            (accepted, false)
-        };
-        if accepted {
-            #[cfg(feature = "term-heap-kernel-migration")]
-            self.retire_selected_monitor_tag(observer, &monitor_ref.0);
-            self.record_demonitor();
-        }
-        accepted
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn demonitor_without_pid(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: &MonitorRef,
-        flush: bool,
-    ) -> bool {
-        if monitor_ref
-            .0
-            .local_parts(self.state.identity_domain())
-            .is_none()
-        {
-            return false;
-        }
-        if flush {
-            self.ingest(observer);
-        }
-        let (accepted, _tag_on_current) = if self.residents.is_current_pid(observer) {
-            (
-                self.write_process(observer, |process| {
-                    let Some(process) = process else {
-                        return false;
-                    };
-                    SignalDispatch::demonitor_observer(process, monitor_ref, flush);
-                    true
-                }),
-                true,
-            )
-        } else {
-            let accepted = self
-                .residents
-                .with_noncurrent_body_mut(observer, |_, observer| {
-                    SignalDispatch::demonitor_observer(&mut observer.process, monitor_ref, flush);
-                    (true, crate::resident_store::PeerDisposition::Restore)
-                })
-                .expect("demonitor observer retains a coherent resident address")
-                .unwrap_or(false);
-            (accepted, false)
-        };
-        if accepted {
-            #[cfg(feature = "term-heap-kernel-migration")]
-            self.retire_selected_monitor_tag(observer, &monitor_ref.0);
-            self.record_demonitor();
-        }
-        accepted
-    }
-
     /// Commit one selected process-monitor origin after its target teardown.
     ///
     /// Every selected caller has already reserved and published the sibling or
     /// distributed demonitor before entering this allocation-free terminal.
     /// A same-home target is removed directly first. Passing no target records
     /// that the remote, sibling, or dead-target half has already settled.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn commit_selected_process_demonitor(
         &mut self,
         observer: &DreamPid,
@@ -6092,118 +4900,12 @@ impl ResidentCallbackContext<'_, '_> {
         active
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn flush_down(&mut self, observer: &DreamPid, monitor_ref: &DreamRef) {
-        if monitor_ref
-            .local_parts(self.state.identity_domain())
-            .is_none()
-        {
-            return;
-        }
-        self.ingest(observer);
-        self.write_process(observer, |process| {
-            if let Some(process) = process {
-                SignalDispatch::flush_down(process, monitor_ref);
-            }
-        });
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_immediate_named_down(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: &DreamRef,
-        name: &AtomIndex,
-        reason: &str,
-    ) {
-        let reason = erly_symbols::Atom::from_utf8(reason.as_bytes())
-            .expect("monitor DOWN reason must be a valid atom");
-        let reason = Term::atom_indexed(AtomIndex::pack(reason, 0, 0));
-        let object =
-            dreamvm_process::signal_queue::name_node_object(name, &self.state.local_node());
-        let down = down_message_with_object(monitor_ref, object, reason, self.state.atom_table());
-        let Some(outcome) =
-            self.admit_resident_message(observer, &down, MsgToken::Undefined, false, true)
-        else {
-            return;
-        };
-        self.finish_resident_delivery(outcome, &down);
-    }
-
-
-
     fn subscribe_signal(&mut self, pid: DreamPid, signal: &str) {
         self.state.subscribe_signal(pid, signal);
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn arm_native_timer(
-        &mut self,
-        destination: &Term,
-        delay_ms: u64,
-        message: Term,
-        wrapped: bool,
-    ) -> Result<DreamRef, dreamvm_process::SendError> {
-        self.state
-            .arm_native_timer(destination, delay_ms, message, wrapped)
-    }
-
     fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
         self.state.access_native_timer(timer_ref, cancel)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_port_badsig(
-        &mut self,
-        port: &dreamvm_term::Port,
-        owner: &DreamPid,
-        sender: &DreamPid,
-    ) {
-        let badsig = erly_symbols::Atom::from_utf8(b"badsig").expect("badsig atom");
-        let reason = ExitReason::Abnormal(Term::atom_indexed(AtomIndex::pack(badsig, 0, 0)));
-        let wake = self.write_process(owner, |process| {
-            let process = process?;
-            process.push_signal(Signal::PortExit {
-                from: port.clone(),
-                reason,
-            });
-            Some(process.pid.clone())
-        });
-        if let Some(wake) = wake {
-            self.residents.queue_wakeup(wake);
-            if owner == sender {
-                self.residents.request_self_signal_drain();
-            }
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn trace_message_enqueued(&mut self, target: &DreamPid, message: &Term) {
-        let Some(hook) = self.state.receive_trace_hook() else {
-            return;
-        };
-        let Some(target) = self.read_process(target, |process| process.map(|p| p.pid.clone()))
-        else {
-            return;
-        };
-        // The re-entered hook keeps whatever current resident this context
-        // has. A boundary context has none, which is the same current the
-        // table backend passes its own trace hook.
-        let current = self
-            .residents
-            .current_process()
-            .map(|process| process.pid.clone());
-        let key = current.as_ref().map(|current| {
-            LocalPidKey::validated(self.state.identity_domain(), current)
-                .expect("a leased resident has local VM provenance")
-        });
-        let current = current
-            .as_ref()
-            .zip(key.as_ref())
-            .map(|(pid, key)| CurrentResident::new(pid, key));
-        ResidentOps::with_callbacks(self, &Self::CALLBACKS, current, |residents| {
-            hook(residents, &target, message)
-        });
     }
 
     fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
@@ -6222,11 +4924,6 @@ impl ResidentCallbackContext<'_, '_> {
         self.residents.take_self_signal_drain()
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
-        self.residents.take_pending_wakeups()
-    }
-
     fn arm_pending_self_gc(&mut self) {
         self.residents.request_self_gc();
     }
@@ -6237,13 +4934,6 @@ impl ResidentCallbackContext<'_, '_> {
 
     fn arm_pending_self_signal_drain(&mut self) {
         self.residents.request_self_signal_drain();
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn queue_wakeups(&mut self, wakeups: &mut dyn Iterator<Item = DreamPid>) {
-        for pid in wakeups {
-            self.residents.queue_wakeup(pid);
-        }
     }
 
     fn queue_dist_monitor(&mut self, pending: dreamvm_process::PendingDistMonitor) {
@@ -6280,33 +4970,6 @@ impl ResidentCallbackContext<'_, '_> {
             self.state.timers().read(timer_ref, now)
         }
     }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn start_timer(
-        &mut self,
-        now: u64,
-        delay: u64,
-        destination: OffHeapTerm,
-        message: OffHeapTerm,
-        delivery: dreamvm_timer::DeliveryKind,
-    ) -> DreamRef {
-        self.state
-            .timers_mut()
-            .start(now, delay, destination, message, delivery)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn start_timer_abs(
-        &mut self,
-        deadline: u64,
-        destination: OffHeapTerm,
-        message: OffHeapTerm,
-        delivery: dreamvm_timer::DeliveryKind,
-    ) -> DreamRef {
-        self.state
-            .timers_mut()
-            .start_abs(deadline, destination, message, delivery)
-    }
 }
 
 /// The store-backed half of the resident-owner seam.
@@ -6324,7 +4987,6 @@ impl ResidentCallbackContext<'_, '_> {
 /// residents together, and a value that borrowed only the resident fields
 /// could not produce them at all.
 impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
-    #[cfg(feature = "term-heap-kernel-migration")]
     type PreparedPostleaseReconcile = crate::resident_store::PreparedResidentReconcile;
 
     fn state(&self) -> &ProcessState {
@@ -6351,16 +5013,10 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.write_process_by_status(pid, visit)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn queue_wakeup(&mut self, pid: DreamPid) {
-        self.residents.queue_wakeup(pid);
-    }
-
     fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
         self.residents.queue_fiber_apply_cancel(runner);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_fiber_apply_cancels(
         &mut self,
         runners: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
@@ -6368,7 +5024,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.residents.commit_prepared_fiber_apply_cancels(runners);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_postlease_reconcile(
         &mut self,
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
@@ -6377,7 +5032,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.residents.prepare_postlease_reconcile(request)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_postlease_reconcile(&mut self, prepared: Self::PreparedPostleaseReconcile) {
         use crate::resident_store::PreparedResidentReconcile;
         use dreamvm_process::ResidentPostleaseReconcileCause;
@@ -6434,7 +5088,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_arrival_owner_claim(&mut self, claim: dreamvm_process::RoutedArrivalOwnerClaim) {
         let target = claim.route().key().pid().clone();
         assert_eq!(
@@ -6459,7 +5112,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.residents.commit_pending(prepared);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_owner_local_arrival(
         &mut self,
         target: &DreamPid,
@@ -6504,48 +5156,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
 
     fn home_is_local(&self, target: &DreamPid) -> bool {
         Self::target_is_home_local(self, target)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
-        Self::route_cross_sched(self, signal)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_send(
-        &mut self,
-        caller: &DreamPid,
-        to: &Term,
-        msg: &Term,
-        wake_target_on_success: bool,
-    ) -> Result<Option<DreamPid>, dreamvm_process::SendError> {
-        Self::deliver_send(self, caller, to, msg, wake_target_on_success)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn ingest(&mut self, pid: &DreamPid) {
-        Self::ingest(self, pid);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn close_inbox_and_ingest(&mut self, pid: &DreamPid) -> bool {
-        Self::seal_ingress_and_ingest(self, pid)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn trace_message_enqueued(&mut self, target: &DreamPid, msg: &Term) {
-        Self::trace_message_enqueued(self, target, msg);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn route_or_deliver_introspect_reply(
-        &self,
-        requester: &DreamPid,
-        req_ref: &DreamRef,
-        result: Term,
-        cell: &dreamvm_resources::cross_sched::IntrospectReply,
-    ) {
-        Self::route_or_deliver_introspect_reply(self, requester, req_ref, result, cell);
     }
 
     fn install_pending_trap(
@@ -6599,114 +5209,8 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             .pending_pids(crate::resident_store::PendingResidentKind::Spawn)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn route_local_delivery(
-        &mut self,
-        target: DreamPid,
-        message: &Term,
-        token: MsgToken,
-        wake_target: bool,
-        priority: bool,
-    ) -> Option<DreamPid> {
-        self.deliver_local_pid_routed(target, message, token, wake_target, priority)
-    }
-
     fn publish_pending_trap(&mut self, pid: &DreamPid) -> bool {
         Self::publish_pending_trap(self, pid)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn admit_boundary_beam_child(
-        &mut self,
-        opts: SpawnOpts,
-        intent: dreamvm_process::SpawnIntent,
-    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
-        #[cfg(feature = "beam")]
-        {
-            let Self {
-                state, residents, ..
-            } = self;
-            residents.admit_boundary_beam_child(state, opts, intent)
-        }
-        #[cfg(not(feature = "beam"))]
-        {
-            // A native-only kernel runs no BEAM code and terminates no
-            // distribution, so no inbound spawn request can reach it.
-            let _ = (opts, intent);
-            Err(dreamvm_process::SpawnLimitError)
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_external(&mut self, target: &DreamPid, msg: Term) -> bool {
-        Self::deliver_external(self, target, msg)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn send_msg_token_prio(
-        &mut self,
-        target: &DreamPid,
-        msg: &Term,
-        token: MsgToken,
-        priority: bool,
-    ) -> bool {
-        let Some(outcome) = self.admit_resident_message(target, msg, token, priority, false) else {
-            return false;
-        };
-        self.finish_resident_delivery(outcome, msg);
-        true
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_external_user(
-        &mut self,
-        target: &DreamPid,
-        msg: Term,
-        wire_token: Option<Term>,
-    ) -> bool {
-        let decoded = wire_token
-            .as_ref()
-            .and_then(dreamvm_process::SeqTraceToken::try_from_dist_term);
-        if !Self::send_msg_token_prio(self, target, &msg, MsgToken::from_user_send(decoded), false)
-        {
-            return false;
-        }
-        self.wake_external_delivery(target);
-        true
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_external_alias(
-        &mut self,
-        alias: &DreamRef,
-        msg: Term,
-        wire_token: Option<Term>,
-        priority: bool,
-    ) -> bool {
-        if alias.local_parts(self.state.identity_domain()).is_none() {
-            return false;
-        }
-        if let Some(owner) = self.state.resolve_alias(alias) {
-            let is_prio = priority && self.state.is_priority_alias(alias);
-            let decoded = wire_token
-                .as_ref()
-                .and_then(dreamvm_process::SeqTraceToken::try_from_dist_term);
-            return self
-                .deliver_alias_routed(
-                    owner,
-                    alias.clone(),
-                    msg,
-                    MsgToken::from_user_send(decoded),
-                    true,
-                    is_prio,
-                )
-                .is_some();
-        }
-        if let Some(sender) = self.state.take_channel_alias(alias) {
-            sender.send(msg);
-            return true;
-        }
-        false
     }
 
     fn monitor_by_name(
@@ -6819,18 +5323,15 @@ pub(crate) struct NativePlacementCapacity;
 #[cfg(feature = "beam")]
 #[doc(hidden)]
 pub struct FileDeviceServiceContext<'a, 'scope> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    residents: &'a mut ResidentOps<'scope>,
-    #[cfg(feature = "term-heap-kernel-migration")]
     state: &'a mut ProcessState,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     residents: &'a mut ResidentStore,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     _scope: std::marker::PhantomData<&'scope mut ()>,
 }
 
 /// Why a selected file-device mailbox source remains installed for retry.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum SelectedFileDeviceMailboxTakeFailure {
@@ -6841,14 +5342,14 @@ pub enum SelectedFileDeviceMailboxTakeFailure {
 }
 
 /// One selected file-device receive event retained before host dispatch.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[doc(hidden)]
 pub struct SelectedFileDeviceReceiveSettlement {
     receiver: DreamPid,
     state: SelectedFileDeviceReceiveSettlementState,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedFileDeviceReceiveSettlementState {
     Native {
         message: OwnedTerm,
@@ -6860,7 +5361,7 @@ enum SelectedFileDeviceReceiveSettlementState {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl SelectedFileDeviceReceiveSettlement {
     /// Retain the immutable receive roles without exposing a resident word.
     #[doc(hidden)]
@@ -6893,31 +5394,14 @@ impl FileDeviceServiceContext<'_, '_> {
         pid: &DreamPid,
         reservation: dreamvm_process::FreshPidReservation,
     ) -> bool {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            self.residents.publish_runtime_mailbox(pid, reservation)
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             self.residents
                 .publish_runtime_mailbox(self.state, pid, reservation)
         }
     }
 
-    /// Classify whether this scheduler still owns the device mailbox.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn mailbox_is_resident(&self, pid: &DreamPid) -> bool {
-        self.residents.resident_pid(pid).is_some()
-    }
-
-    /// Consume one device message with the native receive trace semantics.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn take_mailbox_message(&mut self, pid: &DreamPid) -> Option<Term> {
-        dreamvm_rust_process::take_native_message_with_residents(self.residents, pid)
-    }
-
     /// Classify one selected file-device mailbox without lending raw authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn mailbox_is_resident(
         &self,
         pid: &DreamPid,
@@ -6933,7 +5417,7 @@ impl FileDeviceServiceContext<'_, '_> {
     /// A rejected Store lease or cohort detach leaves the mailbox entry
     /// installed. A successful take returns the immutable message plus the
     /// optional receive-trace label that must settle before host dispatch.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn take_mailbox_message(
         &mut self,
         pid: &DreamPid,
@@ -6990,13 +5474,13 @@ pub trait FileDeviceServiceDriver: Send {
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32;
 
     /// Move pending selected receive settlement to the scheduler owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn take_pending_receive_settlement(&mut self) -> Option<SelectedFileDeviceReceiveSettlement> {
         None
     }
 
     /// Restore exact selected receive work after an admission retry.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn restore_pending_receive_settlement(
         &mut self,
         _settlement: SelectedFileDeviceReceiveSettlement,
@@ -7005,7 +5489,7 @@ pub trait FileDeviceServiceDriver: Send {
     }
 
     /// Release retained callback dispatch after receive settlement commits.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn commit_pending_receive_settlement(&mut self) {
         panic!("a file-device driver must commit the settlement it produced")
     }
@@ -7116,7 +5600,6 @@ impl NativeFiber {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl NativeFiber {
     fn assert_selected_gc_field_contract(&self) {
         let Self {
@@ -7132,7 +5615,6 @@ impl NativeFiber {
     }
 }
 
-#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl NativeFiber {
     /// Compile-time tripwire for native-fiber execution storage.
     ///
@@ -7147,9 +5629,7 @@ impl NativeFiber {
             #[cfg(test)]
                 terminal_drop_probe: _terminal_drop_probe,
         } = self;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        resume.visit_term_roots_mut(|_slot| {});
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: &mut dreamvm_fiber::Resume = resume;
         let _: fn(&NativeFiberPark) = NativeFiberPark::assert_gc_field_contract;
     }
@@ -7165,7 +5645,6 @@ struct NativeFiberEntry {
     fiber: NativeFiber,
 }
 
-#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl NativeFiberEntry {
     fn assert_gc_field_contract(&mut self) {
         let Self {
@@ -7353,7 +5832,6 @@ struct NativeFiberRegistry {
     next_attachment: FiberAttachmentGeneration,
 }
 
-#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl NativeFiberRegistry {
     /// Compile-time tripwire for the registry owner shape.
     fn assert_gc_field_contract(&mut self) {
@@ -7547,13 +6025,11 @@ impl NativeFiberRegistry {
         self.entries.values().map(|entry| &entry.pid)
     }
 
-    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn contains(&self, pid: &DreamPid) -> bool {
         self.key(pid)
             .is_some_and(|key| self.entries.contains_key(&key))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn exact_selected_root_authority(
         &self,
         pid: &DreamPid,
@@ -7581,23 +6057,23 @@ struct PreparedResidentTerminal {
     directory: dreamvm_process::DirectoryGeneration,
     attachment: PreparedTerminalAttachment,
     startup_selected: bool,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     force_immediate: bool,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     holder_drop_panic: Option<crate::host_attachment::HostPanic>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     absorb_holder_drop_panic: bool,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     active_completion: Option<crate::run_loop::PendingActiveBeamCompletion>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     active_reason_replacement: Option<OwnedTerm>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     active_status_replacement: Option<ExitStatusReason>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     exit_traces: Vec<dreamvm_process::SelectedExitTraceRequest>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     exit_trace_snapshot_pending: bool,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     selected_prefix_drained: bool,
 }
 
@@ -7608,7 +6084,7 @@ enum ResidentExitMode<'ticket> {
         kind: crate::spawn_child::ChildExecutionKind,
         ticket: &'ticket Arc<crate::spawn_child::StartupCloseTicket>,
     },
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ClaimedStartupClose {
         generation: dreamvm_process::DirectoryGeneration,
         ticket: &'ticket Arc<crate::spawn_child::StartupCloseTicket>,
@@ -7616,13 +6092,13 @@ enum ResidentExitMode<'ticket> {
 }
 
 /// Heap-independent reason selected by one active BEAM terminal.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum ActiveSelectedExitReason {
     Normal,
     Abnormal(OwnedTerm),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl ActiveSelectedExitReason {
     pub(crate) fn from_owned(reason: OwnedTerm) -> Self {
         if reason
@@ -7636,7 +6112,7 @@ impl ActiveSelectedExitReason {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn snapshot_selected_exit_trace(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     process: &dreamvm_process::Process,
@@ -7720,7 +6196,7 @@ impl ResidentExitMode<'_> {
         match self {
             Self::Ordinary => false,
             Self::StartupClose { .. } => true,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::ClaimedStartupClose { .. } => true,
         }
     }
@@ -7740,7 +6216,7 @@ pub(crate) enum ResidentTerminalPrepareError {
     HostTerminalNotRustHost,
     HostTerminalChanged,
     StartupTerminalChanged,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     StartupOwnedReasonRequired,
 }
 
@@ -7752,7 +6228,7 @@ pub(crate) enum ResidentTerminalSelection {
 }
 
 /// Rootless selected watcher classification before any deferred claim moves.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug, Eq, PartialEq)]
 enum SelectedSupervisedHostStop {
     /// A live callback owner stopped by panicking.
@@ -7768,7 +6244,7 @@ enum SelectedSupervisedHostStop {
 }
 
 /// Why one running process value could not become heap-independent.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug)]
 pub(crate) enum RunningOwnedTermDetachFailure {
     RootInventory,
@@ -7776,7 +6252,7 @@ pub(crate) enum RunningOwnedTermDetachFailure {
 }
 
 /// Why one root-free terminal plan could not become a heap-independent value.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug)]
 pub(crate) enum RunningOwnedTermBuildFailure {
     BuildPlan,
@@ -7792,7 +6268,7 @@ pub(crate) enum RunningOwnedTermBuildFailure {
 /// Every failure occurs before the inbox publication terminal. A reservation
 /// is cancelled while it is still current, and the destination process keeps
 /// its exact Store membership.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[derive(Debug)]
 pub(crate) enum ResidentMailboxPublicationFailure {
     Resident(ResidentSeatError),
@@ -7812,7 +6288,7 @@ pub(crate) enum ResidentMailboxPublicationFailure {
 }
 
 /// Owner-side result of one selected mailbox publication.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[derive(Debug)]
 pub(crate) struct ResidentMailboxPublicationOutcome {
     pub(crate) target: DreamPid,
@@ -7820,7 +6296,7 @@ pub(crate) struct ResidentMailboxPublicationOutcome {
 }
 
 /// Phase-aware result of one selected file-device apply-result publication.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedDeviceApplyPublication {
     /// Destination admission or allocation refused before source consumption.
     Retry,
@@ -7846,7 +6322,7 @@ pub(crate) enum SelectedDeviceApplyPublication {
 }
 
 /// Result of one reservation-held off-VM channel-alias publication.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedInboundChannelAliasPublication {
     /// The alias disappeared before its exact route could be reserved.
     Missing,
@@ -7867,7 +6343,7 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
 }
 
 /// Owner-side result of consuming one selected arrival front.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum ResidentStagedDrainOutcome {
     /// The exact resident no longer exists.
     Missing,
@@ -7892,7 +6368,7 @@ pub(crate) enum ResidentStagedDrainOutcome {
     Fatal(ResidentRootlessStagedFatalContainment),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum ResidentStagedDrainTransaction {
     Drained {
         retirement_incident: bool,
@@ -7912,20 +6388,20 @@ enum ResidentStagedDrainTransaction {
 
 /// One visible receiver event whose ordered trace cohort is still private.
 /// Its process-owned bookmark remains installed until every route commits.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct PendingSelectedReceiveTraceBatch {
     bookmark: dreamvm_process::inbox::SelectedInboxMessageBookmark,
     routes: Vec<PendingSelectedReceiveTraceRoute>,
     port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum PendingSelectedReceiveTraceRoute {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedReceiveTraceService {
     None,
     Completed,
@@ -7933,7 +6409,7 @@ enum SelectedReceiveTraceService {
     Fatal(ResidentRootlessStagedFatalContainment),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedReceiveTracePreparation {
     Pending,
     Ready(PendingSelectedReceiveTraceBatch),
@@ -7943,7 +6419,7 @@ enum SelectedReceiveTracePreparation {
 /// Prepare one visible event under its resident heap owner. This works for
 /// BEAM, taskless, and RustHost residents without lending a heap word beyond
 /// the scope or publishing a trace before the complete cohort is admitted.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn prepare_selected_receive_trace_batch(
     state: &ProcessState,
     process: &mut dreamvm_process::Process,
@@ -8060,7 +6536,7 @@ fn prepare_selected_receive_trace_batch(
     })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum ResidentRootedStagedDrainStep {
     Published {
         retirement_incident: bool,
@@ -8069,20 +6545,20 @@ enum ResidentRootedStagedDrainStep {
     Terminal(ResidentStagedDrainTransaction),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedSystemTaskService {
     Completed,
     Retry,
     Contained(crate::host_attachment::HostPanic),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) struct SelectedSystemCodeCheckCompletion {
     pub(crate) reductions: u32,
     pub(crate) publication_incident: Option<crate::host_attachment::HostPanic>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedIntrospectTargetBuildFailure {
     Retry,
     Fatal,
@@ -8091,13 +6567,13 @@ pub(crate) enum SelectedIntrospectTargetBuildFailure {
 
 /// Successful live service whose source and reply settle after resident
 /// authority has returned to the store.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) struct SelectedIntrospectCompletion {
     reply: dreamvm_process::PreparedResidentSignalDelivery,
     source: dreamvm_process::SelectedIntrospectSourceRetirement,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl SelectedIntrospectCompletion {
     fn new(
         reply: dreamvm_process::PreparedResidentSignalDelivery,
@@ -8107,12 +6583,10 @@ impl SelectedIntrospectCompletion {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ResidentStagedProducerClosed;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct ResidentStagedSourceRetired;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct ResidentRootlessStagedFatalContainment {
     _producer_closed: ResidentStagedProducerClosed,
     _source_retired: ResidentStagedSourceRetired,
@@ -8122,7 +6596,7 @@ pub(crate) struct ResidentRootlessStagedFatalContainment {
     reason: ExitReason,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum ActiveSelectedStagingDrain {
     Drained {
         preclose_panic: Option<Box<dyn std::any::Any + Send>>,
@@ -8136,7 +6610,7 @@ enum ActiveSelectedStagingDrain {
 /// Freeze the receiver's session order before one arrival becomes visible.
 /// The cold holder reservation is fallible while the guarded source is still
 /// recoverable. The returned routes move into ProcessRareState after commit.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn prepare_selected_receive_trace_routes(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     process: &mut dreamvm_process::Process,
@@ -8164,7 +6638,7 @@ fn prepare_selected_receive_trace_routes(
 }
 
 /// Pair the immutable route snapshot with the exact postcommit inbox entry.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_receive_trace_after_install(
     postcommit: &dreamvm_process::inbox::SchedulerResidentInboxPostcommitPublication,
     routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
@@ -8186,7 +6660,6 @@ fn selected_receive_trace_after_install(
         )
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn contain_failed_resident_staged_front(
     retired: Vec<StagedEntry>,
     current_system_task_failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -8201,7 +6674,6 @@ pub(crate) fn contain_failed_resident_staged_front(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn commit_contained_staged_failures(
     owner: &mut impl dreamvm_process::ResidentOwner,
     containment: &mut ResidentRootlessStagedFatalContainment,
@@ -8216,9 +6688,17 @@ pub(crate) fn commit_contained_staged_failures(
         let entry = match entry.retire_selected_process_suspension_request() {
             Ok((tag, reply)) => {
                 if let Some(tag) = tag {
-                    retain_first_panic(dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag).map(|_| ()), &mut first);
+                    retain_first_panic(
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag)
+                            .map(|_| ()),
+                        &mut first,
+                    );
                 }
-                retain_first_panic(dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply).map(|_| ()), &mut first);
+                retain_first_panic(
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                        .map(|_| ()),
+                    &mut first,
+                );
                 continue;
             }
             Err(entry) => entry,
@@ -8268,7 +6748,6 @@ pub(crate) fn commit_contained_staged_failures(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_retired_system_task_request(
     owner: &mut impl dreamvm_process::ResidentOwner,
     retired: dreamvm_process::RetiredSelectedSystemTaskRequest,
@@ -8286,7 +6765,7 @@ fn commit_retired_system_task_request(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn commit_retired_introspect_request(
     owner: &mut impl dreamvm_process::ResidentOwner,
     retired: dreamvm_process::RetiredSelectedIntrospectRequest,
@@ -8309,7 +6788,7 @@ fn commit_retired_introspect_request(
 /// producer lock has been restored. A hostile source destructor cannot skip
 /// the reply, and a later publication incident is retired without replacing
 /// the chronological first payload.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) fn commit_selected_introspect_completion(
     owner: &mut impl dreamvm_process::ResidentOwner,
     completion: SelectedIntrospectCompletion,
@@ -8326,7 +6805,7 @@ pub(crate) fn commit_selected_introspect_completion(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedMailboxPayload {
     Owned(OwnedTerm),
     OwnedPair(Vec<OwnedTerm>),
@@ -8338,7 +6817,7 @@ enum SelectedMailboxPayload {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_prim_file_filename_warning_plan(
     warning: &dreamvm_error::FilenameWarning,
     group_leader: DreamPid,
@@ -8382,7 +6861,7 @@ fn selected_prim_file_filename_warning_plan(
     })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_loader_file_error_report(
     error: &dreamvm_error::LoaderFileError,
     registered_name: Option<&erly_symbols::Atom>,
@@ -8401,7 +6880,7 @@ fn selected_loader_file_error_report(
     report
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_loader_file_display_fallback(report: &str) {
     use std::io::Write as _;
 
@@ -8444,7 +6923,7 @@ fn selected_loader_file_display_fallback(report: &str) {
     let _ = stdout.flush();
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_loader_file_error_plan(
     error: &dreamvm_error::LoaderFileError,
     group_leader: DreamPid,
@@ -8492,14 +6971,14 @@ fn selected_loader_file_error_plan(
     })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedInboundExitRoleBuildFailure {
     Retry,
     Fatal,
 }
 
 /// Receiver-qualified target class for one selected inbound exit.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedInboundExitTargetKind {
     /// A pid target or a registered name already resolved to one pid.
@@ -8509,7 +6988,7 @@ pub(crate) enum SelectedInboundExitTargetKind {
 }
 
 /// Result of one selected inbound pid-targeted `EXIT` or `EXIT2` publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum SelectedInboundExitPublication {
     /// The destination disappeared or the complete signal was published.
     Settled {
@@ -8530,7 +7009,7 @@ pub(crate) enum SelectedInboundExitPublication {
 }
 
 /// Result of one selected inbound distribution monitor completion.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum SelectedInboundMonitorExitPublication {
     /// The relationship was absent or its complete terminal was published.
     Settled {
@@ -8551,7 +7030,7 @@ pub(crate) enum SelectedInboundMonitorExitPublication {
 }
 
 /// Result of one selected inbound distribution relationship publication.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedInboundRelationshipPublication {
     /// The signal or its required `noproc` response is durably published.
     Settled {
@@ -8563,7 +7042,7 @@ pub(crate) enum SelectedInboundRelationshipPublication {
 }
 
 /// Result of one selected initiator-side distributed-spawn reply.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedDistSpawnReplyPublication {
     /// The reply state was absent or its relationship and message effects
     /// committed exactly once.
@@ -8585,14 +7064,14 @@ pub(crate) enum SelectedDistSpawnReplyPublication {
 }
 
 /// Move-only completion of one installed selected arrival front.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct InstalledRunningResidentInboxPublication<'roots> {
     postcommit: SchedulerResidentInboxPostcommitPublication,
     retained_zero_roots: crate::root_inventory::RetainedZeroRoots<'roots>,
     system_task_failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 trait ResidentInboxRootInventory<'roots> {
     fn admit(
         self,
@@ -8600,7 +7079,7 @@ trait ResidentInboxRootInventory<'roots> {
     ) -> Result<RootInventory<'roots>, crate::root_inventory::RootInventoryAdmissionError>;
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl<'roots> ResidentInboxRootInventory<'roots> for RunningRootInventory<'roots> {
     fn admit(
         self,
@@ -8610,7 +7089,7 @@ impl<'roots> ResidentInboxRootInventory<'roots> for RunningRootInventory<'roots>
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl<'roots> ResidentInboxRootInventory<'roots> for RustHostRootInventory<'roots> {
     fn admit(
         self,
@@ -8620,7 +7099,7 @@ impl<'roots> ResidentInboxRootInventory<'roots> for RustHostRootInventory<'roots
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl InstalledRunningResidentInboxPublication<'_> {
     /// Release the completed heap transaction before its infallible process
     /// publication terminal.
@@ -8640,7 +7119,6 @@ impl InstalledRunningResidentInboxPublication<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_obsolete_system_task_failure(
     failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
 ) -> std::thread::Result<()> {
@@ -8654,7 +7132,7 @@ fn retire_obsolete_system_task_failure(
 /// install retains every root proof through its last fallible step; the
 /// withdrawn resident then binds and publishes the infallible postcommit
 /// carrier after those borrows are released.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn install_running_resident_inbox_publication<'roots, I>(
     publication: PrevalidatedResidentStagedPublication,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -8756,7 +7234,7 @@ where
 
 /// Install one native-only selected arrival against the exact process word
 /// census and its retained Store, state, and execution-owner proofs.
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 fn install_native_selected_resident_inbox_publication<'roots, 'owner>(
     publication: PrevalidatedResidentStagedPublication,
     process: &'roots mut dreamvm_process::Process,
@@ -8823,7 +7301,6 @@ fn install_native_selected_resident_inbox_publication<'roots, 'owner>(
     Ok((postcommit, system_task_failure))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn recover_running_resident_inbox_front<InventoryError>(
     failure: ResidentInboxPublicationInstallFailure<InventoryError>,
 ) -> Result<StagedEntry, ()> {
@@ -8871,7 +7348,7 @@ fn recover_running_resident_inbox_front<InventoryError>(
 /// `scope` is the complete destination inventory for the resident lifecycle.
 /// The output word remains private until the caller consumes its opaque inbox
 /// reservation after this function returns.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn install_selected_owned_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -8920,7 +7397,7 @@ where
 }
 
 /// Import one owned message and its sequence-token label atomically.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn install_selected_owned_mailbox_pair<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -8972,7 +7449,7 @@ where
 }
 
 /// Build one native message recipe under the destination's complete roots.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn install_selected_built_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -9032,7 +7509,7 @@ where
 /// The direct heap transaction has one private tuple result. Both children
 /// enter fixed destination slots before the caller publishes its mailbox
 /// reservation, so no payload can become visible without its exact label.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn install_selected_built_mailbox_pair<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -9093,7 +7570,7 @@ where
 }
 
 /// Import owned source roles and build one mailbox value in a single install.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn install_selected_owned_built_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -9145,7 +7622,7 @@ where
 }
 
 /// Install one mailbox payload under any complete selected resident inventory.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn install_selected_mailbox_payload<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -9180,7 +7657,7 @@ where
 
 /// Install one file-device apply-result attempt while its source stays
 /// recoverable until complete destination-root admission.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedDeviceApplyInstallFailure {
     Retry {
         failure: ResidentMailboxPublicationFailure,
@@ -9191,7 +7668,7 @@ enum SelectedDeviceApplyInstallFailure {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn install_selected_device_apply_mailbox_message<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -9283,7 +7760,7 @@ pub(crate) enum ResidentTerminalStart {
     Missing,
     Deferred,
     Ready(SelectedResidentTerminal),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Prepared(PreparedSelectedResidentTerminal),
 }
 
@@ -9296,20 +7773,19 @@ pub(crate) struct SelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
     reason: ExitReason,
     halted: bool,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     retry: Option<PreparedPendingResident>,
 }
 
 /// Rootless source retained until its exact resident heap can build the
 /// canonical pending-work overflow reason.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingWorkOverflowReason {
     kind: dreamvm_process::PendingWorkKind,
     limit: dreamvm_process::PendingWorkLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn pending_work_overflow_plan(
     source: PendingWorkOverflowReason,
 ) -> Result<PreparedTermBuildPlan, ()> {
@@ -9327,7 +7803,7 @@ fn pending_work_overflow_plan(
     .map_err(|_| ())
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn build_pending_work_overflow_reason<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -9381,7 +7857,7 @@ fn build_pending_work_overflow_reason<'roots>(
 /// deferred terminal override instead retains the fully prepared close and a
 /// rootless watcher DTO here, so it adds no process root and cannot alias the
 /// ordinary preparation holder.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum PendingSelectedResidentTerminal {
     Prepare {
         prepared: PreparedResidentTerminal,
@@ -9410,7 +7886,6 @@ pub(crate) enum PendingSelectedResidentTerminal {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PendingSelectedResidentTerminal {
     pub(crate) fn prepared_closing(&self) -> Option<&PreparedSelectedResidentTerminal> {
         match self {
@@ -9421,7 +7896,6 @@ impl PendingSelectedResidentTerminal {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum LivePanicOwnerExitPayload {
     Rootless(RustPanicMessage),
     Owned { reason: Option<OwnedTerm> },
@@ -9434,14 +7908,14 @@ enum LivePanicOwnerExitPayload {
 /// scheduler-term builder can retain it in place until the immutable owner is
 /// ready. `Owned` adds no process root and retains that immutable source until
 /// fanout replacement succeeds.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum DeferredOwnerExitOverride {
     Rootless { message: RustPanicMessage },
     Owned { reason: Option<OwnedTerm> },
 }
 
 /// One bounded result from the shared pending owner-exit FIFO.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum PendingSelectedOwnerExitDrive {
     Prepared(PreparedSelectedResidentTerminal),
     /// A structurally invalid prepared transaction must still retire its exact
@@ -9454,25 +7928,22 @@ pub(crate) enum PendingSelectedOwnerExitDrive {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PendingWorkOverflowReasonBuild {
     Absent,
     Ready { retirement_incident: bool },
     Retry,
 }
 
-#[cfg(all(test, feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(all(test, feature = "beam"))]
 thread_local! {
     static FAIL_NEXT_PENDING_WORK_OVERFLOW_INVENTORY: Cell<bool> = const { Cell::new(false) };
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum DeferredOwnerExitOverrideFailure {
     Retry,
     Invariant,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_live_panic_reason(
     term_lease: &SchedulerTermLease,
     message: RustPanicMessage,
@@ -9522,12 +7993,10 @@ fn build_live_panic_reason(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_owner_exit_retry_delay_ms(attempt: u8) -> u64 {
     1u64 << u32::from(attempt.min(10))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PendingSelectedResidentTerminal {
     pub(crate) const fn retry_not_before_ms(&self) -> u64 {
         match self {
@@ -9577,7 +8046,7 @@ impl PendingSelectedResidentTerminal {
 /// Drop restores the exact reason, attachment, and reserved index entry before
 /// returning the resident to parked membership. No move-only terminal half can
 /// disappear if a retry driver unwinds between withdrawal and reconstruction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use = "a pending owner-exit claim must commit or restore on drop"]
 pub(crate) struct PendingSelectedOwnerExitClaim<'store> {
     lease: Option<crate::resident_store::RunLease<'store>>,
@@ -9589,14 +8058,12 @@ pub(crate) struct PendingSelectedOwnerExitClaim<'store> {
     post_prepared: Option<PreparedSelectedResidentTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitPostClose {
     owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
     closing: PreparedClosingResident,
     was_application_controller: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum ClaimedSelectedOwnerExitWork {
     Prepare {
         selected: Option<SelectedResidentTerminal>,
@@ -9629,14 +8096,13 @@ enum ClaimedSelectedOwnerExitWork {
 /// detached reason cohort. Drop restores it to the same resident before the
 /// withdrawn lease returns to parked membership, so a completion-path unwind
 /// cannot discard a frozen terminal transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use = "a deferred owner-exit claim must commit or restore on drop"]
 pub(crate) struct DeferredSelectedOwnerExitClaim<'store> {
     lease: Option<crate::resident_store::RunLease<'store>>,
     prepared: Option<PreparedSelectedResidentTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'store> DeferredSelectedOwnerExitClaim<'store> {
     fn into_parts(
         mut self,
@@ -9710,7 +8176,6 @@ impl<'store> DeferredSelectedOwnerExitClaim<'store> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for DeferredSelectedOwnerExitClaim<'_> {
     fn drop(&mut self) {
         if self.lease.is_some() {
@@ -9740,7 +8205,6 @@ impl Drop for DeferredSelectedOwnerExitClaim<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn claim_deferred_selected_owner_exit<'store>(
     residents: &'store mut ResidentStore,
     pid: &DreamPid,
@@ -9765,7 +8229,7 @@ fn claim_deferred_selected_owner_exit<'store>(
 }
 
 /// Park one fully prepared close after its live host selected deferral.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn park_deferred_selected_owner_exit_on_lease(
     mut lease: RunLease<'_>,
     prepared: PreparedSelectedResidentTerminal,
@@ -9782,7 +8246,7 @@ fn park_deferred_selected_owner_exit_on_lease(
 
 /// Park one already-selected active terminal while its outer run lease is
 /// still withdrawn.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn park_selected_owner_exit_on_lease(
     mut lease: RunLease<'_>,
     selected: SelectedResidentTerminal,
@@ -9838,7 +8302,7 @@ fn park_selected_owner_exit_on_lease(
 /// Prepare selected owner-exit fanout while the caller's exact lease remains
 /// withdrawn. The active BEAM path has already sealed and folded its stable
 /// prefix under the running task inventory before entering this function.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn prepare_selected_owner_exit_close_on_lease(
     state: &mut ProcessState,
     lease: &mut RunLease<'_>,
@@ -9937,7 +8401,6 @@ fn prepare_selected_owner_exit_close_on_lease(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn assemble_selected_owner_exit_post_close(
     selected: &mut Option<SelectedResidentTerminal>,
     post_close: &mut Option<SelectedOwnerExitPostClose>,
@@ -9990,7 +8453,6 @@ fn assemble_selected_owner_exit_post_close(
     drop(retry);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PendingSelectedOwnerExitClaim<'_> {
     fn repark_selected(&mut self, attempt: u8, retry_not_before_ms: u64) {
         let work = self
@@ -10183,7 +8645,6 @@ impl PendingSelectedOwnerExitClaim<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PendingSelectedOwnerExitClaim<'_> {
     fn drop(&mut self) {
         let Some(mut lease) = self.lease.take() else {
@@ -10379,7 +8840,6 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn claim_due_pending_owner_exit_from_store(
     residents: &mut ResidentStore,
     now_ms: u64,
@@ -10542,7 +9002,6 @@ fn claim_due_pending_owner_exit_from_store(
     None
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn due_pending_owner_exit_pid(residents: &mut ResidentStore, now_ms: u64) -> Option<DreamPid> {
     let candidates = residents.pending_len(PendingResidentKind::OwnerExit);
     for _ in 0..candidates {
@@ -10557,7 +9016,6 @@ fn due_pending_owner_exit_pid(residents: &mut ResidentStore, now_ms: u64) -> Opt
     None
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum ClaimedSelectedOwnerExitAdvance {
     Prepared,
     Deferred,
@@ -10571,7 +9029,7 @@ enum ClaimedSelectedOwnerExitAdvance {
 /// purpose to prepared containment before invoking startup or host selection,
 /// so unwind on either side of the directory close claim leaves one restorable
 /// persistent state rather than an empty retry index.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn advance_claimed_selected_owner_exit(
     state: &mut ProcessState,
     host_attachments: &mut HostAttachmentStore,
@@ -10950,7 +9408,7 @@ fn advance_claimed_selected_owner_exit(
 /// The payload moves through rootless, resident-rooted, and immutable-owned
 /// stages. Every fallible boundary precedes the next ownership transition, so
 /// dropping `claim` always restores one complete retry state.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn advance_deferred_owner_exit_override(
     state: &ProcessState,
     host_attachments: &mut HostAttachmentStore,
@@ -11091,7 +9549,7 @@ fn advance_deferred_owner_exit_override(
 }
 
 /// Selected owner-exit carriers prepared before external cleanup.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 enum SelectedScheduledExitTrace {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
@@ -11099,7 +9557,7 @@ enum SelectedScheduledExitTrace {
 }
 
 /// Selected owner-exit carriers prepared before external cleanup.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
     owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
@@ -11116,7 +9574,6 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     exit_port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedResidentTerminal {
     pub(crate) fn closing_resident(&self) -> &PreparedClosingResident {
         &self.closing
@@ -11297,7 +9754,7 @@ impl PreparedSelectedResidentTerminal {
 }
 
 /// Recoverable selected owner-exit preparation rejection.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedResidentTerminalPrepareFailure {
     terminal: SelectedResidentTerminal,
     lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
@@ -11306,13 +9763,12 @@ pub(crate) struct SelectedResidentTerminalPrepareFailure {
 }
 
 /// Failure metadata produced while an outer guard still owns the terminal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct ArmedSelectedResidentTerminalPrepareFailure {
     lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
     forced_disposition: Option<SelectedOwnerExitPrepareDisposition>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ArmedSelectedResidentTerminalPrepareFailure {
     fn attach(
         self,
@@ -11333,7 +9789,7 @@ impl ArmedSelectedResidentTerminalPrepareFailure {
 }
 
 /// Scheduler action for one selected owner-exit preparation rejection.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedOwnerExitPrepareDisposition {
     /// Allocation-backed storage may become available on a later timer turn.
@@ -11344,7 +9800,6 @@ pub(crate) enum SelectedOwnerExitPrepareDisposition {
     Invariant,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedResidentTerminalPrepareFailure {
     pub(crate) fn into_terminal(self) -> SelectedResidentTerminal {
         assert!(
@@ -11369,7 +9824,6 @@ impl SelectedResidentTerminalPrepareFailure {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_owner_exit_prepare_disposition(
     lower: Option<&dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
     forced_disposition: Option<SelectedOwnerExitPrepareDisposition>,
@@ -11414,12 +9868,10 @@ fn selected_owner_exit_prepare_disposition(
 }
 
 impl SelectedResidentTerminal {
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn pid(&self) -> &DreamPid {
         &self.prepared.pid
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn replace_reason(&mut self, reason: ExitReason) {
         self.reason = reason;
         #[cfg(feature = "beam")]
@@ -11435,7 +9887,7 @@ impl SelectedResidentTerminal {
     /// chronological first payload. Any later snapshot incident is retired
     /// under containment now, while this exact payload remains attached to the
     /// ordinary owner-exit and physical-close transaction across retries.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn retain_contained_publication_incident(
         &mut self,
         incident: crate::host_attachment::HostPanic,
@@ -11531,23 +9983,23 @@ fn prepare_resident_terminal(
         directory,
         attachment,
         startup_selected: false,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         force_immediate: false,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         holder_drop_panic: None,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         absorb_holder_drop_panic: false,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         active_completion: None,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         active_reason_replacement: None,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         active_status_replacement: None,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         exit_traces: Vec::new(),
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         exit_trace_snapshot_pending: false,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         selected_prefix_drained: true,
     })
 }
@@ -11602,23 +10054,23 @@ fn prepare_active_resident_terminal(
         directory,
         attachment,
         startup_selected: false,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         force_immediate: false,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         holder_drop_panic: None,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         absorb_holder_drop_panic: false,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         active_completion: None,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         active_reason_replacement: None,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         active_status_replacement: None,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         exit_traces: Vec::new(),
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         exit_trace_snapshot_pending: false,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         selected_prefix_drained: true,
     })
 }
@@ -11629,7 +10081,7 @@ impl PreparedResidentTerminal {
     /// In particular, a deferred terminal-producer panic remains an owned
     /// rootless payload here. The later replacement transaction must prove its
     /// retry carrier before it may claim the parked prepared owner exit.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn classify_selected_supervised_host_stop(
         &self,
         role: SupervisedHostTaskRole,
@@ -11657,7 +10109,6 @@ impl PreparedResidentTerminal {
         })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn refresh_selected_host_phase(
         &mut self,
         hosts: &HostAttachmentStore,
@@ -11679,7 +10130,7 @@ impl PreparedResidentTerminal {
     /// exact registry before the execution union is rewritten. A pending BEAM
     /// or fiber plan lives in the execution union itself, so every destructor
     /// is caught here and resumed only after physical resident close.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn reproject_selected_holder(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -11733,62 +10184,13 @@ impl PreparedResidentTerminal {
         Ok(())
     }
 
-    /// Select one ordinary exit before the common relationship walk claims the
-    /// directory close. The host callback observes `Exiting`; a deferred host
-    /// leaves the lease armed for an ordinary parked disposition.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn select_exit(
-        &mut self,
-        lease: &mut RunLease<'_>,
-        hosts: &mut HostAttachmentStore,
-        reason: ExitReason,
-        force_immediate: bool,
-        atom_table: &AtomTable,
-    ) -> Result<ResidentTerminalSelection, ResidentTerminalPrepareError> {
-        debug_assert_eq!(lease.process().pid, self.pid);
-        let status = ExitStatusReason {
-            is_normal: reason.is_normal(),
-        };
-        let selection = match &self.attachment {
-            PreparedTerminalAttachment::RustHost(host) if host.is_live() => hosts
-                .select_terminal_exit(
-                    host,
-                    reason.term_clone(atom_table),
-                    reason.is_kill() || force_immediate,
-                    || lease.process_mut().transition_to_exiting(status),
-                )
-                .map_err(|()| ResidentTerminalPrepareError::HostTerminalChanged)?,
-            PreparedTerminalAttachment::RustHost(host) if host.is_deferred() => {
-                if !reason.is_kill() && !force_immediate {
-                    return Err(ResidentTerminalPrepareError::HostTerminalAlreadyDeferred);
-                }
-                lease.process_mut().transition_to_exiting(status);
-                HostTerminalSelection::Immediate
-            }
-            PreparedTerminalAttachment::RustHost(host) => {
-                debug_assert!(host.is_terminal_pending());
-                lease.process_mut().transition_to_exiting(status);
-                HostTerminalSelection::Immediate
-            }
-            PreparedTerminalAttachment::None | PreparedTerminalAttachment::Fiber(_) => {
-                lease.process_mut().transition_to_exiting(status);
-                HostTerminalSelection::Immediate
-            }
-        };
-        if selection == HostTerminalSelection::Deferred {
-            return Ok(ResidentTerminalSelection::Deferred);
-        }
-        self.select_startup(lease, reason)?;
-        Ok(ResidentTerminalSelection::Continue)
-    }
-
     /// Select a non-host selected terminal without duplicating its reason.
     ///
     /// Native fibers and taskless residents have no callback which can defer.
     /// Their startup runtime must already have won readiness; a non-ready
     /// startup and a live Rust host require the supplemental owned-reason
     /// fanout and are rejected before either status or terminal state changes.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn select_exit_selected(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -11807,153 +10209,13 @@ impl PreparedResidentTerminal {
         Ok(reason)
     }
 
-    /// Resume a previously deferred host terminal without calling it again.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn select_deferred_completion(
-        &mut self,
-        lease: &mut RunLease<'_>,
-        hosts: &HostAttachmentStore,
-    ) -> Result<ExitReason, ResidentTerminalPrepareError> {
-        let PreparedTerminalAttachment::RustHost(host) = &self.attachment else {
-            return Err(ResidentTerminalPrepareError::HostTerminalNotDeferred);
-        };
-        let reason = hosts
-            .prepared_deferred_reason(host)
-            .ok_or(ResidentTerminalPrepareError::HostTerminalNotDeferred)?;
-        let reason = ExitReason::from_exit_term(reason);
-        self.select_startup(lease, reason.clone())?;
-        Ok(reason)
-    }
-
-    /// Select terminal handling for a supervised host task which stopped
-    /// without publishing its ordinary completion fence.
-    ///
-    /// A live host still owns its ordinary terminal callback: the stopped task
-    /// may be an auxiliary deferred reply rather than the primary driver. The
-    /// callback may therefore defer exactly once. Cancellation uses `normal`
-    /// for a live host and the exact retained begin reason for an already
-    /// deferred or terminal-pending host. Once non-live, only the terminal
-    /// producer may close: its panic overrides the retained reason, while an
-    /// auxiliary outcome leaves the existing terminal producer in control.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn select_supervised_host_task_stopped(
-        &mut self,
-        lease: &mut RunLease<'_>,
-        hosts: &mut HostAttachmentStore,
-        role: SupervisedHostTaskRole,
-        outcome: SupervisedHostTaskOutcome,
-        atom_table: &AtomTable,
-    ) -> Result<(ExitReason, ResidentTerminalSelection), ResidentTerminalPrepareError> {
-        let PreparedTerminalAttachment::RustHost(host) = &self.attachment else {
-            return Err(ResidentTerminalPrepareError::HostTerminalNotRustHost);
-        };
-        if host.is_live() {
-            let reason = match outcome {
-                SupervisedHostTaskOutcome::Panicked { reason } => {
-                    ExitReason::from_exit_term(reason.into_term())
-                }
-                SupervisedHostTaskOutcome::Cancelled => ExitReason::Normal,
-            };
-            let selection = self.select_exit(lease, hosts, reason.clone(), false, atom_table)?;
-            return Ok((reason, selection));
-        }
-        let retained_reason = hosts
-            .prepared_terminal_reason(host)
-            .map(ExitReason::from_exit_term)
-            .ok_or(ResidentTerminalPrepareError::HostTerminalChanged)?;
-        if role == SupervisedHostTaskRole::Auxiliary {
-            return Ok((retained_reason, ResidentTerminalSelection::Deferred));
-        }
-        let reason = match outcome {
-            SupervisedHostTaskOutcome::Panicked { reason } => {
-                ExitReason::from_exit_term(reason.into_term())
-            }
-            SupervisedHostTaskOutcome::Cancelled => retained_reason,
-        };
-        lease.process_mut().transition_to_exiting(ExitStatusReason {
-            is_normal: reason.is_normal(),
-        });
-        self.select_startup(lease, reason.clone())?;
-        Ok((reason, ResidentTerminalSelection::Continue))
-    }
-
-    /// Select startup cleanup for VM halt without running a host callback.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn select_halt(
-        &mut self,
-        lease: &mut RunLease<'_>,
-    ) -> Result<(), ResidentTerminalPrepareError> {
-        self.select_startup(lease, ExitReason::Normal)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn select_startup(
-        &mut self,
-        lease: &mut RunLease<'_>,
-        reason: ExitReason,
-    ) -> Result<(), ResidentTerminalPrepareError> {
-        if self.startup_selected {
-            return Ok(());
-        }
-        if !lease.select_startup_terminal(reason) {
-            return Err(ResidentTerminalPrepareError::StartupTerminalChanged);
-        }
-        self.startup_selected = true;
-        Ok(())
-    }
-
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn select_active_exit(
-        &mut self,
-        resident: &mut ActiveBeamResidentScope<'_>,
-        hosts: &mut HostAttachmentStore,
-        reason: ExitReason,
-        atom_table: &AtomTable,
-    ) -> Result<ResidentTerminalSelection, ResidentTerminalPrepareError> {
-        debug_assert_eq!(resident.process().pid, self.pid);
-        let status = ExitStatusReason {
-            is_normal: reason.is_normal(),
-        };
-        let selection = match &self.attachment {
-            PreparedTerminalAttachment::RustHost(host) if host.is_live() => hosts
-                .select_terminal_exit(
-                    host,
-                    reason.term_clone(atom_table),
-                    reason.is_kill(),
-                    || resident.process_mut().transition_to_exiting(status),
-                )
-                .map_err(|()| ResidentTerminalPrepareError::HostTerminalChanged)?,
-            PreparedTerminalAttachment::RustHost(host) if host.is_deferred() => {
-                if !reason.is_kill() {
-                    return Err(ResidentTerminalPrepareError::HostTerminalAlreadyDeferred);
-                }
-                resident.process_mut().transition_to_exiting(status);
-                HostTerminalSelection::Immediate
-            }
-            PreparedTerminalAttachment::RustHost(host) => {
-                debug_assert!(host.is_terminal_pending());
-                resident.process_mut().transition_to_exiting(status);
-                HostTerminalSelection::Immediate
-            }
-            PreparedTerminalAttachment::None | PreparedTerminalAttachment::Fiber(_) => {
-                resident.process_mut().transition_to_exiting(status);
-                HostTerminalSelection::Immediate
-            }
-        };
-        if selection == HostTerminalSelection::Deferred {
-            return Ok(ResidentTerminalSelection::Deferred);
-        }
-        self.select_active_startup(resident, reason)?;
-        Ok(ResidentTerminalSelection::Continue)
-    }
-
     /// Select an active BEAM exit without cloning or projecting its reason.
     ///
     /// A running BEAM holder cannot also be a Rust host or native fiber. Its
     /// startup runtime has already won readiness, so that terminal consumes no
     /// reason. The non-ready startup and live-host roles are prepared by the
     /// supplemental owned fanout path rather than being fabricated here.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn select_active_exit_selected(
         &mut self,
         resident: &mut ActiveBeamResidentScope<'_>,
@@ -11970,30 +10232,6 @@ impl PreparedResidentTerminal {
         resident.process_mut().transition_to_exiting(status);
         self.startup_selected = true;
         Ok(reason)
-    }
-
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn select_active_halt(
-        &mut self,
-        resident: &mut ActiveBeamResidentScope<'_>,
-    ) -> Result<(), ResidentTerminalPrepareError> {
-        self.select_active_startup(resident, ExitReason::Normal)
-    }
-
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn select_active_startup(
-        &mut self,
-        resident: &mut ActiveBeamResidentScope<'_>,
-        reason: ExitReason,
-    ) -> Result<(), ResidentTerminalPrepareError> {
-        if self.startup_selected {
-            return Ok(());
-        }
-        if !resident.select_startup_terminal(reason) {
-            return Err(ResidentTerminalPrepareError::StartupTerminalChanged);
-        }
-        self.startup_selected = true;
-        Ok(())
     }
 }
 
@@ -12031,7 +10269,6 @@ fn finish_prepared_resident_terminal_with_claim(
     finish_prepared_resident_close(close, prepared, hosts, fibers)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn finish_prepared_closing_resident_terminal(
     lease: RunLease<'_>,
     closing: PreparedClosingResident,
@@ -12055,19 +10292,16 @@ fn finish_prepared_resident_close(
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
 ) -> std::thread::Result<()> {
-    #[cfg(feature = "term-heap-kernel-migration")]
     let mut prepared = prepared;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
     assert!(
         prepared.startup_selected,
         "startup cleanup is selected before the common walk claims close"
     );
     let mut startup_cleanup = close.take_startup_cleanup();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let mut first = prepared.holder_drop_panic.take();
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let mut first = None;
 
     let detached =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match prepared.attachment {
@@ -12093,7 +10327,7 @@ fn finish_prepared_resident_close(
     if let Some(cleanup) = startup_cleanup {
         cleanup.complete();
     }
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     if absorb_holder_drop_panic {
         if let Some(payload) = first {
             crate::host_attachment::retire_panic_contained(payload);
@@ -12139,9 +10373,6 @@ fn retain_first_panic(
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type RoutedHostOpSender = std::sync::mpsc::Sender<HostOp>;
-#[cfg(feature = "term-heap-kernel-migration")]
 type RoutedHostOpSender = dreamvm_node_substrate::HostOpSender;
 
 struct HostOpRouter {
@@ -12163,36 +10394,35 @@ enum NativeFiberPark {
     Sleep(u64),
     #[cfg(not(feature = "beam"))]
     RecvAny(Option<u64>),
-    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-    RecvRefs,
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+
+    #[cfg(not(feature = "beam"))]
     RecvRefs {
         refs: Vec<DreamRef>,
         deadline: Option<u64>,
     },
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     Send(PendingNativeFiberSend),
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     Exit(PendingNativeFiberExit),
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     SelfExitAwaitSignal,
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     RelationshipAck {
         effect: NativeFiberRelationshipEffect,
         receiver: tokio::sync::oneshot::Receiver<Result<ProcessEffectOutcome, ProcessEffectError>>,
     },
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     TimerArm(crate::selected_timer_arm::PendingResidentFiberTimerArm),
     #[cfg(not(feature = "beam"))]
     GenCall {
         reply_ref: DreamRef,
         server: DreamPid,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         deadline: Option<u64>,
     },
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     GenCallAdmission(PendingNativeGenCallAdmission),
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     GenCallCleanup {
         server: DreamPid,
         reply_ref: DreamRef,
@@ -12200,24 +10430,24 @@ enum NativeFiberPark {
         flush: bool,
         delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     },
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     GenCallMatched {
         reply_ref: DreamRef,
         server: DreamPid,
         message: SelectedNativeMatchedMessage,
         kind: dreamvm_process::ResidentFiberReceiveMatchKind,
     },
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     MultiCallStart {
         servers: Vec<dreamvm_messaging::Dest>,
         request: dreamvm_nif::SelectedEncodeRecipe,
         deadline: Option<u64>,
     },
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     MultiCallPrepare(SelectedNativeMultiCall),
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     MultiCallGather(SelectedNativeMultiCall),
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     MultiCallMatched {
         scatter: SelectedNativeMultiCall,
         watched_index: usize,
@@ -12226,7 +10456,7 @@ enum NativeFiberPark {
     },
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct SelectedNativeMultiCall {
     outcomes: Vec<(DreamPid, dreamvm_fiber::channel::MultiCallCompletion)>,
     pending: Vec<(usize, DreamRef, DreamPid)>,
@@ -12238,10 +10468,10 @@ struct SelectedNativeMultiCall {
 
 /// One detached mailbox result can outlive its fiber when outcome selection
 /// retries. Its final drop is contained even if the fiber exits first.
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct SelectedNativeMatchedMessage(Option<OwnedTerm>);
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl SelectedNativeMatchedMessage {
     fn new(message: OwnedTerm) -> Self {
         Self(Some(message))
@@ -12254,7 +10484,7 @@ impl SelectedNativeMatchedMessage {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl Drop for SelectedNativeMatchedMessage {
     fn drop(&mut self) {
         if let Some(incident) = retire_selected_send_values(self.0.take()) {
@@ -12263,7 +10493,7 @@ impl Drop for SelectedNativeMatchedMessage {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum SelectedNativeMultiCallRequest {
     Recipe(dreamvm_nif::SelectedEncodeRecipe),
     Build {
@@ -12273,7 +10503,7 @@ enum SelectedNativeMultiCallRequest {
     Owned(OwnedTerm),
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl Drop for SelectedNativeMultiCall {
     fn drop(&mut self) {
         if let Some(request) = self.request.take() {
@@ -12287,7 +10517,7 @@ impl Drop for SelectedNativeMultiCall {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 fn retire_selected_native_multi_call_request(request: SelectedNativeMultiCallRequest) -> bool {
     let mut failed = false;
     let (owned, plan) = match request {
@@ -12314,13 +10544,13 @@ fn retire_selected_native_multi_call_request(request: SelectedNativeMultiCallReq
     failed
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum NativeCallAdmissionContinuation {
     Single,
     Multi(SelectedNativeMultiCall),
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum NativeCallCleanupContinuation {
     Single(Resume),
     Multi {
@@ -12333,10 +10563,10 @@ enum NativeCallCleanupContinuation {
 /// A matched reply remains independently owned while a routed demonitor
 /// retries. Fiber cancellation and fatal route publication retire it in a
 /// contained terminal, including resource-bearing reply values.
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct SelectedNativeMultiCallCompletion(Option<dreamvm_fiber::channel::MultiCallCompletion>);
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl SelectedNativeMultiCallCompletion {
     fn new(completion: dreamvm_fiber::channel::MultiCallCompletion) -> Self {
         Self(Some(completion))
@@ -12349,7 +10579,7 @@ impl SelectedNativeMultiCallCompletion {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl Drop for SelectedNativeMultiCallCompletion {
     fn drop(&mut self) {
         if let Some(incident) = retire_selected_send_values(self.0.take()) {
@@ -12361,7 +10591,7 @@ impl Drop for SelectedNativeMultiCallCompletion {
 /// The native fiber keeps the same reply identity through every prepublication
 /// refusal. A prepared message is never rebuilt from an already consumed
 /// request, and no monitor is visible while this source can still refuse.
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct PendingNativeGenCallAdmission {
     server: DreamPid,
     reply_ref: DreamRef,
@@ -12370,19 +10600,19 @@ struct PendingNativeGenCallAdmission {
     continuation: NativeCallAdmissionContinuation,
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct PendingNativeFiberSend {
     dest: dreamvm_messaging::Dest,
     source: Option<PendingNativeFiberSendSource>,
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct PendingNativeFiberExit {
     target: DreamPid,
     source: Option<PendingNativeFiberSendSource>,
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl Drop for PendingNativeFiberExit {
     fn drop(&mut self) {
         if let Some(incident) = retire_selected_send_values(self.source.take()) {
@@ -12391,7 +10621,7 @@ impl Drop for PendingNativeFiberExit {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl Drop for PendingNativeFiberSend {
     fn drop(&mut self) {
         if let Some(incident) = retire_selected_send_values(self.source.take()) {
@@ -12400,7 +10630,7 @@ impl Drop for PendingNativeFiberSend {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum PendingNativeFiberSendSource {
     Recipe(dreamvm_nif::SelectedEncodeRecipe),
     Build {
@@ -12410,7 +10640,7 @@ enum PendingNativeFiberSendSource {
     Owned(OwnedTerm),
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum NativeFiberRelationshipEffect {
     Link,
     Unlink,
@@ -12418,7 +10648,7 @@ enum NativeFiberRelationshipEffect {
     Demonitor,
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum PendingNativeGenCallSource {
     Empty,
     Request(dreamvm_nif::SelectedEncodeRecipe),
@@ -12448,14 +10678,14 @@ enum NativeFiberPoll {
 
 /// The fiber recipe gets one destination attempt. Its result becomes an exit
 /// reason only after the complete native process inventory admits the build.
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct NativeFiberExitResumeDestination<F> {
     install: Option<F>,
     reason: Option<ExitReason>,
     retirement_incident: bool,
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl<F> NativeFiberExitResumeDestination<F>
 where
     F: FnOnce(
@@ -12478,7 +10708,7 @@ where
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl<F> dreamvm_error::ResumeDestination for NativeFiberExitResumeDestination<F>
 where
     F: FnOnce(
@@ -12512,7 +10742,7 @@ where
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 fn build_native_selected_process_exit_reason<'roots, 'owner>(
     process: &'roots mut dreamvm_process::Process,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -12578,51 +10808,45 @@ fn build_native_selected_process_exit_reason<'roots, 'owner>(
     Ok((reason, retirement_incident))
 }
 
-#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl NativeFiberPark {
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Ready => {}
             #[cfg(not(feature = "beam"))]
             Self::StartupWaiting | Self::StartupReleased => {}
-            #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-            Self::RecvRefs => {}
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+
+            #[cfg(not(feature = "beam"))]
             Self::RecvRefs { refs, deadline } => {
                 let _: &Vec<DreamRef> = refs;
                 let _: &Option<u64> = deadline;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::Send(pending) => {
                 let _: &dreamvm_messaging::Dest = &pending.dest;
                 let _: &Option<PendingNativeFiberSendSource> = &pending.source;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::Exit(pending) => {
                 let _: &DreamPid = &pending.target;
                 let _: &Option<PendingNativeFiberSendSource> = &pending.source;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::SelfExitAwaitSignal => {}
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::RelationshipAck { effect, receiver } => {
                 let _: &NativeFiberRelationshipEffect = effect;
                 let _: &tokio::sync::oneshot::Receiver<
                     Result<ProcessEffectOutcome, ProcessEffectError>,
                 > = receiver;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::TimerArm(pending) => {
                 let _: &crate::selected_timer_arm::PendingResidentFiberTimerArm = pending;
             }
             #[cfg(not(feature = "beam"))]
             Self::Sleep(_) | Self::RecvAny(_) => {}
-            #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-            Self::GenCall { reply_ref, server } => {
-                let _: &DreamRef = reply_ref;
-                let _: &DreamPid = server;
-            }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+
+            #[cfg(not(feature = "beam"))]
             Self::GenCall {
                 reply_ref,
                 server,
@@ -12632,14 +10856,14 @@ impl NativeFiberPark {
                 let _: &DreamPid = server;
                 let _: &Option<u64> = deadline;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::GenCallAdmission(pending) => {
                 let _: &DreamPid = &pending.server;
                 let _: &DreamRef = &pending.reply_ref;
                 let _: &Option<u64> = &pending.deadline;
                 let _: &PendingNativeGenCallSource = &pending.source;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::GenCallCleanup {
                 server,
                 reply_ref,
@@ -12653,7 +10877,7 @@ impl NativeFiberPark {
                 let _: &bool = flush;
                 let _: &Option<dreamvm_process::PreparedResidentSignalDelivery> = delivery;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::GenCallMatched {
                 reply_ref,
                 server,
@@ -12665,7 +10889,7 @@ impl NativeFiberPark {
                 let _: &SelectedNativeMatchedMessage = message;
                 let _: &dreamvm_process::ResidentFiberReceiveMatchKind = kind;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::MultiCallStart {
                 servers,
                 request,
@@ -12675,11 +10899,11 @@ impl NativeFiberPark {
                 let _: &dreamvm_nif::SelectedEncodeRecipe = request;
                 let _: &Option<u64> = deadline;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::MultiCallPrepare(scatter) | Self::MultiCallGather(scatter) => {
                 let _: &SelectedNativeMultiCall = scatter;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             Self::MultiCallMatched {
                 scatter,
                 watched_index,
@@ -12718,7 +10942,6 @@ impl NativeOwnerAbsence<'_> {
         let _: &NativeFiberRegistry = fibers;
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn reborrow(&self) -> NativeOwnerAbsence<'_> {
         NativeOwnerAbsence {
             host_attachments: self.host_attachments,
@@ -12730,7 +10953,7 @@ impl NativeOwnerAbsence<'_> {
 /// Exact native execution owner held while one selected process root set is
 /// admitted. Opaque Rust state retains independently owned values; the only
 /// movable process words are visited through `Process` below.
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum NativeSelectedHolderRootAuthority<'owner> {
     Taskless {
         hosts: &'owner HostAttachmentStore,
@@ -12749,7 +10972,7 @@ enum NativeSelectedHolderRootAuthority<'owner> {
     },
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl NativeSelectedHolderRootAuthority<'_> {
     fn retain(&self) {
         match self {
@@ -12772,7 +10995,7 @@ impl NativeSelectedHolderRootAuthority<'_> {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 fn native_selected_holder_root_authority<'owner>(
     kind: ResidentExecutionKind,
     pid: &'owner DreamPid,
@@ -12800,7 +11023,7 @@ fn native_selected_holder_root_authority<'owner>(
 
 /// Zero-root proofs retained beside the exact mutable process-word slots
 /// until the selected destination publication finishes.
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct NativeSelectedZeroRoots<'roots, 'owner> {
     detached: dreamvm_process::ProcessStateDetachedRootAuthority,
     distribution: dreamvm_process::OutboundDistributionRootAuthority,
@@ -12810,7 +11033,7 @@ struct NativeSelectedZeroRoots<'roots, 'owner> {
     census: dreamvm_process::ProcessSelectedExecutionRootCensus,
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl NativeSelectedZeroRoots<'_, '_> {
     fn retain(&self) {
         self.detached.retain();
@@ -12822,7 +11045,7 @@ impl NativeSelectedZeroRoots<'_, '_> {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 fn admit_native_selected_process_roots<'roots, 'owner>(
     process: &'roots mut dreamvm_process::Process,
     state: ProcessStateRootAuthorities,
@@ -12887,14 +11110,14 @@ impl TasklessNativeOwnerAuthority<'_> {
 /// The attachment proof binds the active host key and directory generation.
 /// The fiber-registry borrow proves that no stackful native owner shares this
 /// resident while the process heap and mailbox are admitted.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) struct RustHostNativeOwnerAuthority<'owner> {
     attachment: RustHostAttachmentRootAuthority<'owner>,
     fibers: &'owner NativeFiberRegistry,
     pid: &'owner DreamPid,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl RustHostNativeOwnerAuthority<'_> {
     pub(crate) fn retain(&self) {
         self.attachment.retain();
@@ -12949,7 +11172,7 @@ pub(crate) enum TasklessGcBlock {
     NotTaskless,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RustHostGcBlock {
     MissingAttachment,
@@ -12968,7 +11191,7 @@ pub(crate) struct TasklessResidentRootAuthorities<'scope> {
     pub(crate) store: TasklessResidentStoreRootAuthority<'scope>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) struct RustHostResidentRootAuthorities<'scope> {
     pub(crate) state: ProcessStateRootAuthorities,
     pub(crate) store: RustHostResidentStoreRootAuthority<'scope>,
@@ -12981,12 +11204,12 @@ pub(crate) struct RustHostResidentRootAuthorities<'scope> {
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamKernelScope<'scope> {
     task: &'scope mut crate::Task<crate::LatencyPolicy>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     heap_scope: dreamvm_gc::ProcessTermScope<'scope>,
     resident: ActiveBeamKernelResidentScope<'scope>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RustlerWorkerProcessEnv {
     caller: dreamvm_term::Pid,
     services: ProcessServices,
@@ -12996,9 +11219,12 @@ struct RustlerWorkerProcessEnv {
     wake: Arc<tokio::sync::Notify>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl RustlerWorkerProcessEnv {
-    fn query<T>(&self, request: impl FnOnce(std::sync::mpsc::Sender<T>) -> SubstrateQuery) -> Option<T> {
+    fn query<T>(
+        &self,
+        request: impl FnOnce(std::sync::mpsc::Sender<T>) -> SubstrateQuery,
+    ) -> Option<T> {
         let (reply, receipt) = std::sync::mpsc::channel();
         self.sender.send(request(reply)).ok()?;
         self.wake.notify_one();
@@ -13006,59 +11232,103 @@ impl RustlerWorkerProcessEnv {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerWorkerProcessEnv {
-    fn make_ref(&mut self) -> dreamvm_term::Ref { self.services.mint_ref() }
-    fn self_pid(&self) -> dreamvm_term::Pid { self.caller.clone() }
+    fn make_ref(&mut self) -> dreamvm_term::Ref {
+        self.services.mint_ref()
+    }
+    fn self_pid(&self) -> dreamvm_term::Pid {
+        self.caller.clone()
+    }
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
         self.services.local_pid_domain()
     }
-    fn decode_nif_external_term_selected(&mut self, data: &[u8], safe: bool)
-        -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
-        dreamvm_bif_erlang::decode_nif_external_term_selected(data, safe, &self.atoms,
-            self.exports.as_deref(), self.services.identity_domain())
+    fn decode_nif_external_term_selected(
+        &mut self,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
+        dreamvm_bif_erlang::decode_nif_external_term_selected(
+            data,
+            safe,
+            &self.atoms,
+            self.exports.as_deref(),
+            self.services.identity_domain(),
+        )
     }
-    fn intern_atom_utf8(&mut self, name: &str)
-        -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
-        self.atoms.intern(name).map(|atom| atom.atom().clone())
+    fn intern_atom_utf8(
+        &mut self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
+        self.atoms
+            .intern(name)
+            .map(|atom| atom.atom().clone())
             .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
-    fn intern_atom_latin1(&mut self, bytes: &[u8])
-        -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
-        self.atoms.intern_latin1(bytes).map(|atom| atom.atom().clone())
+    fn intern_atom_latin1(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
+        self.atoms
+            .intern_latin1(bytes)
+            .map(|atom| atom.atom().clone())
             .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
     fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
-        self.atoms.existing_latin1(bytes).map(|atom| atom.atom().clone())
+        self.atoms
+            .existing_latin1(bytes)
+            .map(|atom| atom.atom().clone())
     }
     fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
         pid.local_parts(self.services.identity_domain())?;
-        self.query(|reply| SubstrateQuery::CanonicalLocalPid { pid: pid.clone(), reply })
-            .expect("an admitted dirty PID query retains its exact scheduler route")
+        self.query(|reply| SubstrateQuery::CanonicalLocalPid {
+            pid: pid.clone(),
+            reply,
+        })
+        .expect("an admitted dirty PID query retains its exact scheduler route")
     }
     fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
-        if pid.local_parts(self.services.identity_domain()).is_none() { return false; }
-        self.query(|reply| SubstrateQuery::IsProcessAlive { pid: pid.clone(), reply })
-            .expect("an admitted dirty liveness query retains its exact scheduler route")
+        if pid.local_parts(self.services.identity_domain()).is_none() {
+            return false;
+        }
+        self.query(|reply| SubstrateQuery::IsProcessAlive {
+            pid: pid.clone(),
+            reply,
+        })
+        .expect("an admitted dirty liveness query retains its exact scheduler route")
     }
     fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
-        self.query(|reply| SubstrateQuery::Whereis { name: name.clone(), reply })
-            .expect("an admitted dirty name query retains its exact scheduler route")
+        self.query(|reply| SubstrateQuery::Whereis {
+            name: name.clone(),
+            reply,
+        })
+        .expect("an admitted dirty name query retains its exact scheduler route")
     }
-    fn nif_send_selected(&mut self, target: &dreamvm_term::Pid,
-        source: Arc<dreamvm_bif_traits::NifCallTermDocument>) -> bool {
-        if target.local_parts(self.services.identity_domain()).is_none() { return false; }
+    fn nif_send_selected(
+        &mut self,
+        target: &dreamvm_term::Pid,
+        source: Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
+        if target
+            .local_parts(self.services.identity_domain())
+            .is_none()
+        {
+            return false;
+        }
         self.query(|reply| SubstrateQuery::RustlerNifSend {
-            caller: self.caller.clone(), target: target.clone(),
-            msg: dreamvm_nif::SelectedEncodeSource::from_owned(source), reply,
-        }).unwrap_or(false)
+            caller: self.caller.clone(),
+            target: target.clone(),
+            msg: dreamvm_nif::SelectedEncodeSource::from_owned(source),
+            reply,
+        })
+        .unwrap_or(false)
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RustlerWorkerTimeslice;
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_resources::NativeLoadTimeslice for RustlerWorkerTimeslice {
     fn consume_timeslice(&mut self, _percent: i32) -> bool {
         // OTP erl_nif.c enif_consume_timeslice returns zero on dirty schedulers.
@@ -13066,23 +11336,25 @@ impl dreamvm_resources::NativeLoadTimeslice for RustlerWorkerTimeslice {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RustlerWorkerResume(dreamvm_error::RustlerCallResumeRequest);
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_error::ResumeRecipe for RustlerWorkerResume {
-    fn resume(self: Box<Self>, context: &mut dreamvm_error::ResumeContext<'_>)
-        -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
         context.resume_rustler_call(self.0)
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct ResidentNifInitTimeslice<'borrow> {
     interp: &'borrow mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_resources::NativeLoadTimeslice for ResidentNifInitTimeslice<'_> {
     fn consume_timeslice(&mut self, percent: i32) -> bool {
         let reductions = 40u32.saturating_mul(percent.clamp(1, 100) as u32);
@@ -13091,21 +11363,21 @@ impl dreamvm_resources::NativeLoadTimeslice for ResidentNifInitTimeslice<'_> {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct ResidentNifInitProcessEnv<'borrow, 'scope> {
     caller: dreamvm_term::Pid,
     resident: &'borrow mut ActiveBeamKernelResidentScope<'scope>,
     effects: Vec<dreamvm_interp::ResidentNifInitEffect>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl ResidentNifInitProcessEnv<'_, '_> {
     fn into_effects(self) -> Vec<dreamvm_interp::ResidentNifInitEffect> {
         self.effects
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.resident.services().mint_ref()
@@ -13223,7 +11495,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_>
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RustlerNormalProcessEnv<'borrow, 'task, 'heap, 'scope> {
     base: ResidentNifInitProcessEnv<'borrow, 'scope>,
     task: &'borrow std::cell::RefCell<&'task mut crate::Task<crate::LatencyPolicy>>,
@@ -13232,74 +11504,116 @@ struct RustlerNormalProcessEnv<'borrow, 'task, 'heap, 'scope> {
     failure: Option<dreamvm_interp::SelectedSendFailure>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RustlerNormalTimeslice<'borrow, 'task> {
     task: &'borrow std::cell::RefCell<&'task mut crate::Task<crate::LatencyPolicy>>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_resources::NativeLoadTimeslice for RustlerNormalTimeslice<'_, '_> {
     fn consume_timeslice(&mut self, percent: i32) -> bool {
         let mut task = self.task.borrow_mut();
-        task.interp.charge_resident_nif_init_reductions(percent.clamp(1, 100) as u32 * 40);
+        task.interp
+            .charge_resident_nif_init_reductions(percent.clamp(1, 100) as u32 * 40);
         task.interp.fcalls <= 0
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '_, '_> {
-    fn make_ref(&mut self) -> dreamvm_term::Ref { self.base.make_ref() }
-    fn decode_nif_external_term_selected(&mut self, data: &[u8], safe: bool)
-        -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)>
-    { self.base.decode_nif_external_term_selected(data, safe) }
-    fn self_pid(&self) -> dreamvm_term::Pid { self.base.self_pid() }
-    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain { self.base.local_pid_domain() }
-    fn intern_atom_utf8(&mut self, name: &str)
-        -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
-    { self.base.intern_atom_utf8(name) }
-    fn intern_atom_latin1(&mut self, bytes: &[u8])
-        -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
-    { self.base.intern_atom_latin1(bytes) }
-    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom>
-    { self.base.existing_atom_latin1(bytes) }
-    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid>
-    { self.base.canonical_local_pid(pid) }
-    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool
-    { self.base.is_process_alive(pid) }
-    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid>
-    { self.base.whereis(name) }
-    fn nif_send_selected(&mut self, target: &dreamvm_term::Pid,
-        source: Arc<dreamvm_bif_traits::NifCallTermDocument>) -> bool
-    {
-        if self.failure.is_some() || self.base.resident.process().has_pending_fatal_exit()
+    fn make_ref(&mut self) -> dreamvm_term::Ref {
+        self.base.make_ref()
+    }
+    fn decode_nif_external_term_selected(
+        &mut self,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
+        self.base.decode_nif_external_term_selected(data, safe)
+    }
+    fn self_pid(&self) -> dreamvm_term::Pid {
+        self.base.self_pid()
+    }
+    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.base.local_pid_domain()
+    }
+    fn intern_atom_utf8(
+        &mut self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
+        self.base.intern_atom_utf8(name)
+    }
+    fn intern_atom_latin1(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
+        self.base.intern_atom_latin1(bytes)
+    }
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.base.existing_atom_latin1(bytes)
+    }
+    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+        self.base.canonical_local_pid(pid)
+    }
+    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
+        self.base.is_process_alive(pid)
+    }
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
+        self.base.whereis(name)
+    }
+    fn nif_send_selected(
+        &mut self,
+        target: &dreamvm_term::Pid,
+        source: Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
+        if self.failure.is_some()
+            || self.base.resident.process().has_pending_fatal_exit()
             || self.base.canonical_local_pid(target).is_none()
-        { return false; }
+        {
+            return false;
+        }
         let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&source) {
             Ok(recipe) => recipe,
             Err(failure) => {
                 let (owned, rejection, incident) = failure.into_parts();
-                let resource = incident.is_none() && matches!(rejection,
-                    Some(dreamvm_nif::SelectedEncodeRejection::Storage)
-                    | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
-                        dreamvm_term::RegionSetTermBuildRejection::Allocation
-                        | dreamvm_term::RegionSetTermBuildRejection::Capacity)));
+                let resource = incident.is_none()
+                    && matches!(
+                        rejection,
+                        Some(dreamvm_nif::SelectedEncodeRejection::Storage)
+                            | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                                dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                    | dreamvm_term::RegionSetTermBuildRejection::Capacity
+                            ))
+                    );
                 drop(owned);
                 drop(incident);
-                if !resource { self.failure = Some(dreamvm_interp::SelectedSendFailure::Detach); }
+                if !resource {
+                    self.failure = Some(dreamvm_interp::SelectedSendFailure::Detach);
+                }
                 return false;
             }
         };
         let (reply, receipt) = std::sync::mpsc::channel();
-        let mut pending = crate::task::PendingResidentSend::rustler_nif(target.clone(), recipe, reply);
+        let mut pending =
+            crate::task::PendingResidentSend::rustler_nif(target.clone(), recipe, reply);
         loop {
             let mut disposition = crate::task::SelectedPortTracePending::ResourceRefusal;
             let settled = {
                 let mut task = self.task.borrow_mut();
-                self.base.resident.settle_running_selected_send_with_progress(
-                    &mut **task, self.heap, self.ports, pending, &mut disposition)
+                self.base
+                    .resident
+                    .settle_running_selected_send_with_progress(
+                        &mut **task,
+                        self.heap,
+                        self.ports,
+                        pending,
+                        &mut disposition,
+                    )
             };
             match settled {
-                RunningResidentSendSettlement::Installed(crate::task::PendingResidentSendOutcome::RustlerNifComplete) => {
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::RustlerNifComplete,
+                ) => {
                     return match receipt.try_recv() {
                         Ok(sent) => sent,
                         Err(_) => {
@@ -13330,7 +11644,6 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelScope<'scope> {
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -13345,27 +11658,15 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
         } = self;
         (task, heap_scope, resident)
     }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        &'scope mut crate::Task<crate::LatencyPolicy>,
-        ActiveBeamKernelResidentScope<'scope>,
-    ) {
-        let Self { task, resident } = self;
-        (task, resident)
-    }
 }
 
 /// Callback-backed resident half of one exact BEAM production lease.
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
-    #[cfg(feature = "term-heap-kernel-migration")]
     query_router: Option<&'scope SubstrateQueryRouter>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     query_sender: &'scope std::sync::mpsc::Sender<SubstrateQuery>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     query_wake: &'scope Arc<tokio::sync::Notify>,
     context: ResidentCallbackContext<'scope, 'scope>,
     store_roots: BeamResidentStoreRootAuthority<'scope>,
@@ -13373,9 +11674,9 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     hosts: &'scope mut HostAttachmentStore,
     fibers: &'scope mut NativeFiberRegistry,
     resource_owners: &'scope ResourceOwnerRegistry,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     vm_registries: Option<&'scope dreamvm_bif_erlang::VmRegistries>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     persistent_term_table: Option<&'scope dreamvm_persistent_term::PersistentTermTable>,
     terminal: &'scope mut Option<PreparedBeamTerminal>,
 }
@@ -13393,7 +11694,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Resume one selected CPU continuation while its process remains
     /// withdrawn under this exact active resident lease.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resume_running_yielding_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -13540,7 +11841,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// are reserved while the current resident remains withdrawn. Only after
     /// both reservations succeed are the detached argument, option, reply-tag,
     /// and monitor-tag roles split from their source-conserving holder.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_selected_dist_spawn(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -13780,7 +12081,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn has_current_resident_action(&self) -> bool {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.has_current_pending_action(),
@@ -13788,7 +12088,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn complete_current_resident_action(&mut self) {
         let ResidentAccess::Current(resident) = &mut self.context.residents else {
             unreachable!("an active resident action owns the current lease")
@@ -13797,7 +12096,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Whether this active resident is retained by the Service retry lane.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn has_pending_resident_service(&self) -> bool {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.has_pending_service(),
@@ -13808,7 +12107,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Current allocation retry attempt for this Task's semantic Service.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.lexical_semantic_service_attempt(),
@@ -13819,7 +12118,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Current allocation retry attempt for this Task's receive removal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn receive_removal_service_attempt(&self) -> Option<u8> {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.receive_removal_service_attempt(),
@@ -13830,7 +12129,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Retire the semantic Service cutoff after the instruction settles.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn complete_lexical_semantic_service(&mut self) -> bool {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident.complete_lexical_semantic_service(),
@@ -13841,7 +12140,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Retire the receive-removal cutoff after exact commit or contained abort.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn complete_receive_removal_service(&mut self) -> bool {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident.complete_receive_removal_service(),
@@ -13934,7 +12233,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Refusal returns the future intact so the caller can retire the
     /// continuation first. Generic native and fiber traps keep using the
     /// ordinary consuming trap seat.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_pending_direct_process_bif_trap(
         &mut self,
         pid: &DreamPid,
@@ -13944,24 +12243,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .install_pending_direct_process_bif_trap(pid, future)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn with_resident_ops<R>(
-        &mut self,
-        run: impl for<'call> FnOnce(&mut ResidentOps<'call>) -> R,
-    ) -> R {
-        let pid = self.process().pid.clone();
-        let key = LocalPidKey::validated(self.context.state.identity_domain(), &pid)
-            .expect("an active BEAM resident retains exact local identity");
-        ResidentOps::with_callbacks(
-            &mut self.context,
-            &ResidentCallbackContext::CALLBACKS,
-            Some(CurrentResident::new(&pid, &key)),
-            run,
-        )
-    }
-
     /// Bind current-resident semantics beside this lease's exact heap scope.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn with_resident_ops<R>(
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -13995,72 +12278,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn with_running_root_inventory<R>(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        x_extent: usize,
-        y_extent: usize,
-        plan: RootCountPlan,
-        run: impl for<'roots> FnOnce(
-            &'roots mut dreamvm_gc::ProcessHeap,
-            &mut RootInventory<'roots>,
-        ) -> R,
-    ) -> Result<R, TasklessGcBlock> {
-        let Self {
-            context,
-            store_roots,
-            services: _,
-            hosts,
-            fibers,
-            resource_owners: _,
-            terminal: _,
-            query_router: _,
-            query_sender: _,
-            query_wake: _,
-        } = self;
-        let ResidentAccess::Current(resident) = &mut context.residents else {
-            unreachable!("an active BEAM root inventory owns its current resident")
-        };
-        let pid = resident.process().pid.clone();
-        if fibers.contains(&pid) {
-            return Err(TasklessGcBlock::NativeFiber);
-        }
-        if hosts.contains(&pid) {
-            return Err(TasklessGcBlock::RustHost);
-        }
-        let native_owner = TaskNativeOwnerAuthority {
-            absence: NativeOwnerAbsence {
-                host_attachments: hosts,
-                fibers,
-            },
-        };
-        let authorities = BeamResidentRootAuthorities {
-            state: context.state.gc_root_authorities(),
-            store: store_roots.reborrow(),
-        };
-        let mut task = task.split_gc_roots();
-        let root_plan = plan;
-        let (heap, scope) = RootScope::split_running(
-            resident.process_mut(),
-            &mut task,
-            native_owner,
-            x_extent,
-            y_extent,
-            authorities,
-        );
-        let mut inventory = RootInventory::collect(scope, root_plan)
-            .expect("an exact running root plan matches its inventory");
-        Ok(run(heap, &mut inventory))
-    }
-
     /// Lend one complete selected running holder scope to a heap transaction.
     ///
     /// The callback receives only the scheduler lease and an unadmitted scope.
     /// Its heap transaction must consume the scope through
     /// [`RunningRootInventory::admit`], which couples every category placement
     /// to the heap's narrow owner-bound validator.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn with_running_root_inventory<R>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -14126,7 +12350,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// selected terminal is then parked and retries through the ordinary
     /// task-owning BEAM holder. Permanent source failure retires the sealed
     /// suffix and asks the caller to replace the terminal with `system_limit`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn service_current_selected_receive_trace(
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -14236,7 +12460,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(true)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn drain_current_selected_staging(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -14415,7 +12638,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ///
     /// The returned owner contains no process word or heap coordinate. The
     /// source remains rooted and valid until the caller commits a terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn detach_running_owned_term(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -14446,7 +12669,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// next inventory recounts its live roots. Every later pass refreshes and
     /// advances that same session. Only the completed immutable source enters
     /// the compiler; every terminal path clears the interpreter holder.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_selected_trace_pattern_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -14529,7 +12752,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// recipe. The provider generation is checked again immediately before
     /// publication; a replacement or dead tracer retires this exact event and
     /// advances the caller's monotonic mark cursor.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_exception_from_event(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -14668,7 +12891,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_exception_port_event(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -14745,7 +12967,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// or generation-stale event advances the sequence once. Publication
     /// incidents are retained chronologically for the later owner terminal;
     /// they do not replay an already durable trace event.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_exception_from_sequence(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -14786,7 +13008,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The interpreter retains only a rootless destination recipe. A route or
     /// batch-capacity refusal restores that exact recipe and request, while a
     /// committed or dead-tracer outcome acknowledges the same-IP boundary.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn publish_running_selected_call_trace(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -15016,7 +13238,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Build one destination-neutral native encoding under the sender owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn build_running_native_send_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -15115,7 +13337,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The live fiber remains the sole process-heap owner for recipe builds.
     /// A completed pass exports canonical owners only. The private Eval child
     /// is admitted later, after this running scope and its RunLease have ended.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_running_selected_fiber_eval(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -15198,7 +13420,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The resolver name is completed before the retained send or call payload.
     /// Both builds run under the source fiber's complete root inventory. Only
     /// canonical owners may cross the later postlease child-admission gate.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_running_selected_fiber_resolver(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -15344,7 +13566,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// remote operations reserve their exact FIFO seat. A retry therefore
     /// returns the unchanged pid/ref request, while Ready is safe to expose on
     /// the fiber's later poll.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_selected_fiber_relationship(
         &mut self,
         pending: crate::task::PendingResidentFiberRelationship,
@@ -15963,7 +14185,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_selected_fiber_monitor_noproc(
         &mut self,
         observer: &DreamPid,
@@ -15981,7 +14202,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_selected_fiber_monitor_down(
         &mut self,
         observer: &DreamPid,
@@ -16021,7 +14241,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_fiber_monitor_noproc(
         &mut self,
         delivery: dreamvm_process::PreparedResidentSignalDelivery,
@@ -16039,7 +14258,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn retry_selected_fiber_relationship_after_retirement<T>(
         &mut self,
         pending: crate::task::PendingResidentFiberRelationship,
@@ -16053,7 +14271,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_selected_fiber_relationship_after_retirement<T>(
         &mut self,
         deliver: dreamvm_process::FiberDeliver,
@@ -16076,7 +14293,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// sequential SEND event followed by the local signal or remote outbox
     /// entry. A retry therefore retains only move-owned carriers and never
     /// advances the token or publishes the exit twice.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_selected_fiber_exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -16457,7 +14674,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// `{timeout, Ref, Msg}` recipe on a later pass, and reserves wheel storage
     /// before the final envelope build. Every retry therefore performs at most
     /// one process-heap build and leaves the wheel unchanged.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_running_selected_fiber_timer(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -16623,7 +14840,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// deadline are admitted before the monitor becomes visible. The common
     /// send then retains the exact wait continuation through destination,
     /// trace, and payload retries, and installs it only after payload commit.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_running_selected_fiber_gen_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -16764,7 +14981,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Admit one selected `dreamvm_native:get_state` mailbox await before its
     /// common send becomes visible. Every refusal reconstructs the seed with
     /// the same lexical call, recipe, alias, monitor, and timeout identities.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_running_selected_mailbox_await_start(
         &mut self,
         pending: crate::task::PendingResidentMailboxAwaitSeed,
@@ -17028,7 +15245,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Freeze every protocol identity for one selected mailbox await before
     /// the first fallible admission pass.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn seed_running_selected_mailbox_await_start(
         &mut self,
         call: dreamvm_interp::ResidentProcessBifCall,
@@ -17052,7 +15269,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_fiber_gen_call(
         &mut self,
         target: crate::task::PendingResidentFiberGenCallTarget,
@@ -17225,7 +15441,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         ))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_fiber_remote_name_gen_call(
         &mut self,
         name: erly_symbols::Atom,
@@ -17355,7 +15570,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Advance one allocation-complete selected multi-call scatter target.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_running_selected_fiber_multi_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -17625,7 +15840,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Resolve and reserve one selected send destination before source build.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_selected_send_destination(
         &mut self,
         sender: &DreamPid,
@@ -17641,7 +15856,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// its exact RustHost inventory builds and detaches the encoding, then
     /// pair it with the resulting [`dreamvm_process::ResidentSendSources`]
     /// through [`crate::task::PendingResidentSend::rust_host_prepared`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_rust_host_selected_send_preflight(
         &mut self,
         target: dreamvm_messaging::runtime::ReplyTarget,
@@ -17714,7 +15929,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// queued TCP closed notification was forwarded during the scan, in which
     /// case the old owner finishes passively after the complete matching
     /// prefix has been forwarded.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drive_running_selected_inet_control(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -17904,7 +16119,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the acknowledgement or publish/drop the target grant. The caller's
     /// task still retains the running root inventory, so no later seat lookup
     /// can reject after the provider owner became externally visible.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_inet_control_final_wait(
         &mut self,
         future: dreamvm_process::TrapFuture,
@@ -17917,7 +16132,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.process_mut().status = ProcessStatus::TrapWaiting;
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn rollback_running_resident_nif_init(
         task: &mut crate::Task<crate::LatencyPolicy>,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
@@ -17936,7 +16150,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Advance one selected Rustler module initialization without replaying
     /// either the calling opcode or its linked callback.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_resident_nif_init(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -18324,7 +16538,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Build one synthetic Args list in the existing process owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_running_selected_call_trace_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -18342,7 +16556,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let plan = match PreparedTermBuildPlan::build(arity, |builder, roots| {
             let mut tail = builder.nil()?;
             for index in (0..roots.len()).rev() {
-                let root = roots.get(index).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let root = roots
+                    .get(index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 let argument = builder.existing(root)?;
                 tail = builder.cons(argument, tail)?;
             }
@@ -18413,7 +16629,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(true)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_call_trace_primitive(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -18850,7 +17065,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Advance argument preparation before matching or publishing any route.
     /// `Some` reports whether a retry needs allocation; `None` is ready.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_selected_call_trace_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -18982,7 +17197,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Prepare the exact synthetic `erlang:send/2` badarg without publishing
     /// an ordinary trace. A rejected heap transaction changes no send state,
     /// so the same request can retry without replaying classification.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_running_selected_send_badarg(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -19113,7 +17328,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// pass commits ordinary trace, sequential SEND, and payload in that
     /// order, so retry can neither replay an event nor expose the message
     /// before its traces.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_selected_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -19122,10 +17337,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         pending: crate::task::PendingResidentSend,
     ) -> RunningResidentSendSettlement {
         let mut disposition = crate::task::SelectedPortTracePending::ResourceRefusal;
-        self.settle_running_selected_send_with_progress(task, heap_scope, port_table, pending, &mut disposition)
+        self.settle_running_selected_send_with_progress(
+            task,
+            heap_scope,
+            port_table,
+            pending,
+            &mut disposition,
+        )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_send_with_progress(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -20518,7 +18738,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn advance_selected_ordinary_send_trace(
         context: &mut ResidentCallbackContext<'_, '_>,
         port_table: Option<&dreamvm_port::PortTable>,
@@ -20586,7 +18805,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn advance_selected_ordinary_port_trace(
         mut event: crate::task::PendingSelectedPortTrace,
     ) -> RunningOrdinarySendTraceAdvance {
@@ -20595,9 +18813,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             SelectedPortTraceAdvance::Ready { work_charged } => {
                 RunningOrdinarySendTraceAdvance::Ready(Trace::Port(event), work_charged)
             }
-            SelectedPortTraceAdvance::Pending { work_charged, disposition } => {
-                RunningOrdinarySendTraceAdvance::Retry(Trace::Port(event), work_charged, disposition)
-            }
+            SelectedPortTraceAdvance::Pending {
+                work_charged,
+                disposition,
+            } => RunningOrdinarySendTraceAdvance::Retry(
+                Trace::Port(event),
+                work_charged,
+                disposition,
+            ),
             SelectedPortTraceAdvance::Fatal { .. } => RunningOrdinarySendTraceAdvance::Unsupported,
         }
     }
@@ -20605,7 +18828,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Reserve all ordinary IP trace frames without publishing a prefix.
     /// The first port event retains the owned batch through any later payload
     /// or containment retry; every other port event retains its exact source.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_selected_send_port_trace_batch(
         port_table: &mut dreamvm_port::PortTable,
         ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
@@ -20678,7 +18901,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// inventory. This terminal consumes only the source-free destination
     /// preflight and owned send roles, then preserves OTP's ordinary trace,
     /// sequential SEND, and payload publication order.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_rust_host_selected_send_in(
         context: &mut ResidentCallbackContext<'_, '_>,
         mut port_table: Option<&mut dreamvm_port::PortTable>,
@@ -21059,7 +19282,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         RustHostResidentSendSettlement::Installed
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_selected_send_traces_in(
         context: &mut ResidentCallbackContext<'_, '_>,
         mut port_table: Option<&mut dreamvm_port::PortTable>,
@@ -21076,7 +19298,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_selected_send_traces_with_authority(
         context: &mut ResidentCallbackContext<'_, '_>,
         mut port_authority: Option<dreamvm_port::SelectedTracePortCommit<'_>>,
@@ -21154,7 +19375,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(())
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_selected_send_traces(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -21169,7 +19389,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_selected_beam_send_after_publication(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -21254,7 +19473,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn finish_prepared_selected_port_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -21499,12 +19718,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     };
                 match port_table.prepare_ram_file_command(&port, &data) {
                     Ok(Some(mut prepared)) => {
-                        if let Err(incident) = Self::commit_prepared_selected_send_traces_with_authority(
-                            &mut self.context,
-                            Some(prepared.trace_commit_authority()),
-                            ordinary,
-                            seq_trace,
-                        )
+                        if let Err(incident) =
+                            Self::commit_prepared_selected_send_traces_with_authority(
+                                &mut self.context,
+                                Some(prepared.trace_commit_authority()),
+                                ordinary,
+                                seq_trace,
+                            )
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop((prepared, return_message));
@@ -21644,12 +19864,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
                         task.interp.complete_selected_send_trap(request);
-                        if let Err(incident) = Self::commit_prepared_selected_send_traces_with_authority(
-                            &mut self.context,
-                            Some(prepared.trace_commit_authority()),
-                            ordinary,
-                            seq_trace,
-                        )
+                        if let Err(incident) =
+                            Self::commit_prepared_selected_send_traces_with_authority(
+                                &mut self.context,
+                                Some(prepared.trace_commit_authority()),
+                                ordinary,
+                                seq_trace,
+                            )
                         {
                             retain_first_panic(
                                 Err(incident),
@@ -21875,7 +20096,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_prepared_selected_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22234,7 +20454,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_selected_native_fiber_send_prepublication(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22299,7 +20518,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_selected_mailbox_await_prepublication(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22464,7 +20682,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         SelectedNativeFiberPrepublication::Continue
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_selected_fiber_monitor_prepublication(
         &mut self,
         deadline_abs: Option<u64>,
@@ -22554,7 +20771,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         SelectedNativeFiberPrepublication::Continue
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn cleanup_selected_fiber_gen_call_monitor(
         &mut self,
         reply_ref: &DreamRef,
@@ -22615,7 +20831,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn rollback_nif_init_send_completion(
         task: &mut crate::Task<crate::LatencyPolicy>,
         completion: &mut crate::task::PendingResidentSendCompletion,
@@ -22633,7 +20848,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let _ = server.finalize_module_nif_load(attempt, None);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn abort_pending_nif_init_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22656,7 +20870,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         failure
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn abort_selected_send_completion(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22730,7 +20943,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn abort_selected_mailbox_await_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22796,7 +21008,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let _ = task.interp.abort_parked_direct_process_bif_trap();
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_mailbox_await_demonitor(
         &mut self,
         cleanup: &dreamvm_process::SelectedMailboxAwaitCleanupSnapshot,
@@ -22847,7 +21058,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(PreparedSelectedMailboxAwaitDemonitor::Routed(delivery))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_selected_mailbox_await_cleanup(
         &mut self,
         cleanup: dreamvm_process::SelectedMailboxAwaitCleanup,
@@ -22914,7 +21124,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_mailbox_await_return(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -23005,7 +21214,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn install_selected_mailbox_await_return(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -23155,7 +21363,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Advance one selected native mailbox await under this exact run lease.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drive_selected_mailbox_await(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -23312,7 +21520,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.finish_selected_mailbox_await_resume(task, generation, outcome, terminal)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_selected_mailbox_await_resume(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -23382,7 +21589,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// commits the allocation-free mailbox/token/timer transition. A route or
     /// destination-capacity refusal retains only the owned recipe and rootless
     /// removal proof; it never reopens the source heap.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_resident_receive_removal(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -23539,7 +21746,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// allocation-free mailbox, token, and fiber-timer commit. A successful
     /// pass installs only a later-poll resume payload; it never calls the fiber
     /// body while this lease remains active.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drive_selected_fiber_receive(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24179,7 +22386,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// admits the complete running root inventory, and the resulting private
     /// word is detached under the same term-domain lease before it can escape
     /// this method.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn build_running_owned_terminal(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24240,7 +22447,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// interpreter's one-shot private cohort partition. The terminal only
     /// marks the holder ready. The same-IP Move consumer performs the reserved
     /// write, advances once, and retires the holder without scheduler fairness.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_operand_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24345,7 +22552,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// root, projects both children into unpublished local slots, then consumes
     /// the prepared target in an infallible register/IP commit. Root-inventory
     /// refusal retains the exact request for a later service slot.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_list_deconstruction(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24461,7 +22668,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Root-inventory refusal retains the exact request. Once the qualified
     /// literal installs, projection into unpublished scratch and the final
     /// register/IP publication have no failure edge.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_tuple_element_projection(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24574,7 +22781,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Drive one interpreter-owned map-update semantic action.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_map_update(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24632,33 +22839,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Action::TakeWrap => {
                 use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
-                let plan = match dreamvm_term::PreparedTermBuildPlan::build(2, |builder, roots| {
-                    let value = builder.existing(
-                        roots
-                            .get(0)
-                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let map = builder.existing(
-                        roots
-                            .get(1)
-                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let result = builder.tuple(&[value, map])?;
-                    builder.select_result(result)
-                }) {
-                    Ok(plan) => plan,
-                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
-                        return RunningMapUpdateSettlement::Retry {
-                            allocation_retry: true,
-                        };
-                    }
-                    Err(_) => {
-                        return match task.interp.abort_map_update_settlement(request) {
-                            Ok(()) => RunningMapUpdateSettlement::Fatal(Failure::InvalidInstruction),
-                            Err(failure) => RunningMapUpdateSettlement::Fatal(failure),
-                        };
-                    }
-                };
+                let plan =
+                    match dreamvm_term::PreparedTermBuildPlan::build(2, |builder, roots| {
+                        let value = builder.existing(roots.get(0).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                        let map = builder.existing(roots.get(1).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                        let result = builder.tuple(&[value, map])?;
+                        builder.select_result(result)
+                    }) {
+                        Ok(plan) => plan,
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                            return RunningMapUpdateSettlement::Retry {
+                                allocation_retry: true,
+                            };
+                        }
+                        Err(_) => {
+                            return match task.interp.abort_map_update_settlement(request) {
+                                Ok(()) => {
+                                    RunningMapUpdateSettlement::Fatal(Failure::InvalidInstruction)
+                                }
+                                Err(failure) => RunningMapUpdateSettlement::Fatal(failure),
+                            };
+                        }
+                    };
                 let local = match task.interp.map_take_result_root_ordinals(&request) {
                     Ok(local) => local,
                     Err(failure) => return RunningMapUpdateSettlement::Fatal(failure),
@@ -24699,7 +22905,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     let (roots, zero_roots) =
                                         inventory.into_process_region_install_parts();
                                     retained_zero_roots = Some(zero_roots);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
                                 },
                             );
                             let prepared = match prepared {
@@ -24725,7 +22933,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 _ => Failure::InvalidInstruction,
                             })?;
-                            let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                            let (built, _objects, _words, retirement_incident) =
+                                commit.into_parts();
                             drop(retained_zero_roots);
                             if retirement_incident {
                                 return Err(Failure::InvalidInstruction);
@@ -25302,7 +23511,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Install and publish the current GetMapElements pair.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_get_map_elements_settlement(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -25783,7 +23992,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// prepublication rejection restores the exact payload; success first
     /// publishes the writer into its dedicated holder root and only then
     /// latches copied-bit reductions in the interpreter.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_writable_construction_phase_one(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26151,7 +24360,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The request contains only frozen scalar geometry. X0 remains part of
     /// the exact running inventory until the heap transaction commits, and
     /// publication plus IP advance occur only after every fallible step.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_writable_initialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26318,7 +24527,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Stream and settle one committed writable construction without replay.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn finish_running_writable_construction_postappend(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26350,7 +24559,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// therefore rebuilds only exception roles, never phase one or an ordered
     /// put. Fatal request preparation explicitly retires the holder; fatal
     /// heap settlement has already done so through the exception terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_writable_construction_exception(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26399,7 +24608,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Settle the reversible phase, non-yielding puts, and final terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_writable_construction(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26474,7 +24683,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// exact register-root map, and activated-source qualification all precede
     /// RegionSet mutation. Capacity refusal retains the rootless request. Once
     /// the fused build commits, register and IP publication are infallible.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_update_record_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26586,7 +24795,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// before the complete inventory is admitted. The heap transaction builds
     /// the old-value result before the exact BIF row is charged and the final
     /// allocation-free dictionary mutation arms the generic holder terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_resident_process_dictionary(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26669,7 +24878,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Settle one selected persistent-term call without exposing resident words.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_persistent_term_settlement(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27082,7 +25291,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Settle one selected ETS lookup or membership without exposing roots.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_ets_settlement(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27616,15 +25825,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => abort(task, request, failure),
                 }
             }
-            Action::AdvanceSelectDelete => {
-                match task.interp.advance_ets_select_delete(&request) {
-                    Ok(()) => RunningResidentMaterialization::Installed,
-                    Err(Failure::Allocation | Failure::RootInventory | Failure::Retry) => {
-                        RunningResidentMaterialization::Retry(request)
-                    }
-                    Err(failure) => abort(task, request, failure),
+            Action::AdvanceSelectDelete => match task.interp.advance_ets_select_delete(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory | Failure::Retry) => {
+                    RunningResidentMaterialization::Retry(request)
                 }
-            }
+                Err(failure) => abort(task, request, failure),
+            },
             Action::AdvanceMatchCandidate => {
                 match task.interp.advance_ets_match_candidate(&request) {
                     Ok(()) => RunningResidentMaterialization::Installed,
@@ -27651,36 +25858,49 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Action::ProjectInsertKey => {
                 match task.interp.reserve_ets_insert_member(&request) {
                     Ok(()) => {}
-                    Err(Failure::Allocation) => return RunningResidentMaterialization::Retry(request),
+                    Err(Failure::Allocation) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
                     Err(failure) => return abort(task, request, failure),
                 }
-                let (source, index, list_tail) = match task.interp.ets_insert_key_projection(&request) {
-                    Ok(projection) => projection,
-                    Err(failure) => return abort(task, request, failure),
-                };
+                let (source, index, list_tail) =
+                    match task.interp.ets_insert_key_projection(&request) {
+                        Ok(projection) => projection,
+                        Err(failure) => return abort(task, request, failure),
+                    };
                 let mut object = source;
                 let mut key = heap_scope.nil();
-                let tuple = if list_tail { Ok(false) } else { heap_scope.project_tuple_element_into(source, index, &mut key) };
+                let tuple = if list_tail {
+                    Ok(false)
+                } else {
+                    heap_scope.project_tuple_element_into(source, index, &mut key)
+                };
                 let (projection, tail) = match tuple {
                     Ok(true) => (Some((object, key)), None),
                     Ok(false) => {
                         let mut cursor = source;
                         match heap_scope.project_list_cell_into(&mut cursor, &mut object) {
                             Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {
-                                match heap_scope.project_tuple_element_into(object, index, &mut key) {
+                                match heap_scope.project_tuple_element_into(object, index, &mut key)
+                                {
                                     Ok(true) => (Some((object, key)), Some(cursor)),
                                     Ok(false) => (None, Some(cursor)),
                                     Err(_) => return abort(task, request, Failure::Projection),
                                 }
                             }
                             Ok(dreamvm_term::RegionSetResidentListCell::Nil) => (None, None),
-                            Ok(dreamvm_term::RegionSetResidentListCell::Improper) => (None, Some(cursor)),
+                            Ok(dreamvm_term::RegionSetResidentListCell::Improper) => {
+                                (None, Some(cursor))
+                            }
                             Err(_) => return abort(task, request, Failure::Projection),
                         }
                     }
                     Err(_) => return abort(task, request, Failure::Projection),
                 };
-                match task.interp.finish_ets_insert_key_projection(&request, projection, tail) {
+                match task
+                    .interp
+                    .finish_ets_insert_key_projection(&request, projection, tail)
+                {
                     Ok(()) => RunningResidentMaterialization::Installed,
                     Err(failure) => abort(task, request, failure),
                 }
@@ -27924,7 +26144,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// under the complete running inventory. It then performs the scalar
     /// comparison under the sole process term scope and marks only the scalar
     /// branch target ready for same-IP replay.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_select_val_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28031,7 +26251,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Build one fresh native record or its OTP semantic exception atomically.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_put_record_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28148,7 +26368,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// values. The fused lower imports zero, one, or two exact-generation
     /// literal roles and constructs the enclosing answer while the complete
     /// running inventory is withdrawn.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_module_info_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28257,7 +26477,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// one fused owned-term build publishes into the private interpreter
     /// holder. Any precommit rejection clears only the placeholder, leaving
     /// the original request available for retry.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn import_running_selected_introspect_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28349,7 +26569,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn build_running_resident_stateless_term(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28415,7 +26634,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Build one callback-complete zero-pin terminal without losing its plan
     /// when the complete execution-root inventory requests a retry.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn build_running_resident_once_rootless_term(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28493,7 +26712,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Import one immutable owned source and publish it only as
     /// the direct call's private destination build.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn build_running_owned_value(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28574,7 +26793,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Detach, decode, invoke, and build one selected `port_control/3`
     /// transaction under the running slot's single root inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn build_running_selected_port_control<'table>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28726,7 +26945,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Build a private inet control reply that requires no host effect.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn build_running_selected_inet_control_reply(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28753,7 +26972,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Detach and decode one selected port command after the lexical resident
     /// read has ended, while retaining the running process's sole inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn decode_running_selected_port_command(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28819,7 +27038,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Decode one private port-command argument under the running inventory.
     /// A valid source with invalid content stays distinct from installation
     /// refusal, so the caller can return OTP's raw sentinel atom in order.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn decode_running_selected_port_argument<T>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28861,7 +27080,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_running_selected_port_error(
         &self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28878,7 +27096,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         finish_running_selected_port_atom(task, heap_scope, pending_request, &atom)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn build_running_selected_introspect_result(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28949,7 +27166,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The request remains parked until a detached result has been built. Only
     /// then is its retained default reply selected, the imported request holder
     /// cleared, and the stable requester delivery committed.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn complete_running_selected_introspect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29039,20 +27256,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Assemble a launch map into the same VM's immutable cache ownership.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn build_config_fd_launch_map(
         &self,
         owned: &mut Option<Vec<OwnedTerm>>,
         plan: &mut Option<PreparedTermBuildPlan>,
     ) -> Result<(OwnedTerm, bool), dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_gc::{ProcessRegionOwnedTermTermBuildPreparationFailure as Preparation,
-            ProcessRecoverableOwnedTermBuildFailure as Build};
+        use dreamvm_gc::{
+            ProcessRecoverableOwnedTermBuildFailure as Build,
+            ProcessRegionOwnedTermTermBuildPreparationFailure as Preparation,
+        };
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let lease = self.context.state.term_domain_lease();
-        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).map_err(|failure| match failure {
-            dreamvm_term::RegionSetOwnerBuildRejection::AllocationFailure => Failure::HolderAllocation,
-            _ => Failure::TerminalInstall,
-        })?;
+        let mut heap =
+            dreamvm_gc::ProcessHeap::new_in_term_domain(lease).map_err(
+                |failure| match failure {
+                    dreamvm_term::RegionSetOwnerBuildRejection::AllocationFailure => {
+                        Failure::HolderAllocation
+                    }
+                    _ => Failure::TerminalInstall,
+                },
+            )?;
         let atoms = self.context.state.arc_atom_table();
         heap.with_term_scope(|mut scope| {
             let installer = scope.prepare_guarded_owned_term_term_build(lease, owned, plan,
@@ -29084,7 +27308,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Install one retained source-role recipe under the caller's full root inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn build_running_retained_owned_plan(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29137,7 +27361,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Materialize, invoke, and settle one selected stateless BIF while its
     /// process remains withdrawn from the scheduler store.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_resident_stateless_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29155,7 +27379,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifOnceTerminal, ResidentStatelessBifStagedTerminal,
         };
 
-        if matches!(request.target(), dreamvm_interp::ResidentBifTarget::InitConfigFd { .. }) {
+        if matches!(
+            request.target(),
+            dreamvm_interp::ResidentBifTarget::InitConfigFd { .. }
+        ) {
             let target = match task.interp.prepare_resident_stateless_bif(&request) {
                 Ok(target) => target,
                 Err(failure) => return RunningResidentMaterialization::Fatal(failure),
@@ -29165,7 +27392,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(failure) => return RunningResidentMaterialization::Fatal(failure),
             };
             if matches!(status, dreamvm_interp::InitConfigFdStatus::Snapshot) {
-                return match task.interp.capture_init_config_fd_snapshot(target, self.context.state.identity_domain()) {
+                return match task
+                    .interp
+                    .capture_init_config_fd_snapshot(target, self.context.state.identity_domain())
+                {
                     Ok(()) => RunningResidentMaterialization::Retry(request),
                     Err(ResidentStatelessBifFailure::HolderAllocation) => {
                         match task.interp.init_config_fd_system_limit(target) {
@@ -29185,7 +27415,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Err(failure) => RunningResidentMaterialization::Fatal(failure),
                         };
                     }
-                    Err(_) => return RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch),
+                    Err(_) => {
+                        return RunningResidentMaterialization::Fatal(
+                            ResidentStatelessBifFailure::Dispatch,
+                        );
+                    }
                 };
                 let source = match task.interp.take_init_config_fd_map_source(target) {
                     Ok(source) => source,
@@ -29194,18 +27428,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some((values, recipe)) = source {
                     let mut owned = Some(values);
                     let mut plan = Some(recipe);
-                    match self.build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan) {
+                    match self
+                        .build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan)
+                    {
                         Ok(build) => {
-                            report_running_resident_stateless_build_retirement(build.retirement_incident, "configuration map source");
-                            if let Err(failure) = task.interp.install_init_config_fd_map_source(target, heap_scope, build.built) {
+                            report_running_resident_stateless_build_retirement(
+                                build.retirement_incident,
+                                "configuration map source",
+                            );
+                            if let Err(failure) = task.interp.install_init_config_fd_map_source(
+                                target,
+                                heap_scope,
+                                build.built,
+                            ) {
                                 return RunningResidentMaterialization::Fatal(failure);
                             }
                         }
                         Err(ResidentStatelessBifFailure::HolderAllocation) => {
-                            let restored = task.interp.restore_init_config_fd_map_source(target,
-                                owned.take().expect("configuration map refusal retains roles"),
-                                plan.take().expect("configuration map refusal retains plan"));
-                            return match restored.and_then(|()| task.interp.init_config_fd_system_limit(target)) {
+                            let restored = task.interp.restore_init_config_fd_map_source(
+                                target,
+                                owned
+                                    .take()
+                                    .expect("configuration map refusal retains roles"),
+                                plan.take().expect("configuration map refusal retains plan"),
+                            );
+                            return match restored
+                                .and_then(|()| task.interp.init_config_fd_system_limit(target))
+                            {
                                 Ok(()) => RunningResidentMaterialization::Retry(request),
                                 Err(failure) => RunningResidentMaterialization::Fatal(failure),
                             };
@@ -29214,16 +27463,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 return match self.settle_running_map_update(task, heap_scope, map_request) {
-                    RunningMapUpdateSettlement::Continue | RunningMapUpdateSettlement::Completed
-                    | RunningMapUpdateSettlement::Retry { allocation_retry: false } => RunningResidentMaterialization::Retry(request),
-                    RunningMapUpdateSettlement::Retry { allocation_retry: true }
-                    | RunningMapUpdateSettlement::Fatal(dreamvm_interp::MapUpdateSettlementFailure::Allocation) => {
-                        match task.interp.init_config_fd_system_limit(target) {
-                            Ok(()) => RunningResidentMaterialization::Retry(request),
-                            Err(failure) => RunningResidentMaterialization::Fatal(failure),
-                        }
+                    RunningMapUpdateSettlement::Continue
+                    | RunningMapUpdateSettlement::Completed
+                    | RunningMapUpdateSettlement::Retry {
+                        allocation_retry: false,
+                    } => RunningResidentMaterialization::Retry(request),
+                    RunningMapUpdateSettlement::Retry {
+                        allocation_retry: true,
                     }
-                    _ => RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch),
+                    | RunningMapUpdateSettlement::Fatal(
+                        dreamvm_interp::MapUpdateSettlementFailure::Allocation,
+                    ) => match task.interp.init_config_fd_system_limit(target) {
+                        Ok(()) => RunningResidentMaterialization::Retry(request),
+                        Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                    },
+                    _ => {
+                        RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch)
+                    }
                 };
             }
             if matches!(status, dreamvm_interp::InitConfigFdStatus::Publish) {
@@ -29232,24 +27488,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => return RunningResidentMaterialization::Fatal(failure),
                 };
                 let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-                    let value = builder.existing(roots.first().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+                    let value = builder.existing(
+                        roots
+                            .first()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
                     builder.select_result(value)
                 });
                 let mut values = Vec::new();
                 let plan = match plan {
                     Ok(plan) if values.try_reserve_exact(1).is_ok() => plan,
-                    Ok(_) | Err(RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity) => {
+                    Ok(_)
+                    | Err(
+                        RegionSetTermBuildRejection::Allocation
+                        | RegionSetTermBuildRejection::Capacity,
+                    ) => {
                         return match task.interp.init_config_fd_system_limit(target) {
                             Ok(()) => RunningResidentMaterialization::Retry(request),
                             Err(failure) => RunningResidentMaterialization::Fatal(failure),
                         };
                     }
-                    Err(_) => return RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::TerminalInstall),
+                    Err(_) => {
+                        return RunningResidentMaterialization::Fatal(
+                            ResidentStatelessBifFailure::TerminalInstall,
+                        );
+                    }
                 };
                 values.push(source);
                 let mut owned = Some(values);
                 let mut plan = Some(plan);
-                let built = match self.build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan) {
+                let built = match self
+                    .build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan)
+                {
                     Ok(built) => built,
                     Err(ResidentStatelessBifFailure::HolderAllocation) => {
                         return match task.interp.init_config_fd_system_limit(target) {
@@ -29259,10 +27529,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     Err(failure) => return RunningResidentMaterialization::Fatal(failure),
                 };
-                report_running_resident_stateless_build_retirement(built.retirement_incident, "configuration terminal");
+                report_running_resident_stateless_build_retirement(
+                    built.retirement_incident,
+                    "configuration terminal",
+                );
                 return match task.interp.publish_init_config_fd(target, built.built) {
                     Ok((true, retired)) => {
-                        report_running_resident_stateless_build_retirement(retired, "configuration cache replacement");
+                        report_running_resident_stateless_build_retirement(
+                            retired,
+                            "configuration cache replacement",
+                        );
                         RunningResidentMaterialization::Installed
                     }
                     Ok((false, _)) => RunningResidentMaterialization::Retry(request),
@@ -29294,42 +27570,71 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     Action::Ready => Ok(()),
                     Action::Artifact { plan, work_charged } => {
-                        use dreamvm_gc::{OffVmOwnedTermBuildFailure as Build, ProcessRegionTermBuildPreparationFailure as Preparation};
+                        use dreamvm_gc::{
+                            OffVmOwnedTermBuildFailure as Build,
+                            ProcessRegionTermBuildPreparationFailure as Preparation,
+                        };
                         task.interp.charge_init_config_fd_work(work_charged);
                         let atoms = self.context.state.arc_atom_table();
                         match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-                            self.context.state.term_domain_lease(), plan,
-                            |atom: erly_symbols::Atom| atoms.intern(atom.as_str())) {
+                            self.context.state.term_domain_lease(),
+                            plan,
+                            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        ) {
                             Ok((value, retired)) => {
-                                report_running_resident_stateless_build_retirement(retired, "configuration launch value");
+                                report_running_resident_stateless_build_retirement(
+                                    retired,
+                                    "configuration launch value",
+                                );
                                 task.interp.complete_init_config_fd_artifact(target, value)
                             }
-                            Err(Build::Owner(dreamvm_term::RegionSetOwnerBuildRejection::AllocationFailure)
-                                | Build::Preparation(Preparation::Plan(dreamvm_term::TermBuildPlanPreparationRejection::Allocation))
+                            Err(
+                                Build::Owner(
+                                    dreamvm_term::RegionSetOwnerBuildRejection::AllocationFailure,
+                                )
+                                | Build::Preparation(Preparation::Plan(
+                                    dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                                ))
                                 | Build::Preparation(Preparation::RootScratchAllocationFailure)
-                                | Build::Build(dreamvm_term::RegionSetTermBuildRejection::Allocation
-                                    | dreamvm_term::RegionSetTermBuildRejection::Capacity)) => {
-                                    task.interp.retry_init_config_fd_artifact(target)
-                                        .and_then(|()| task.interp.init_config_fd_system_limit(target))
-                                }
+                                | Build::Build(
+                                    dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                    | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                                ),
+                            ) => task
+                                .interp
+                                .retry_init_config_fd_artifact(target)
+                                .and_then(|()| task.interp.init_config_fd_system_limit(target)),
                             Err(_) => Err(ResidentStatelessBifFailure::TerminalInstall),
                         }
                     }
-                    Action::LaunchMap { plan, values, work_charged } => {
+                    Action::LaunchMap {
+                        plan,
+                        values,
+                        work_charged,
+                    } => {
                         task.interp.charge_init_config_fd_work(work_charged);
                         let mut owned = Some(values);
                         let mut recipe = Some(plan);
                         match self.build_config_fd_launch_map(&mut owned, &mut recipe) {
                             Ok((map, retired)) => {
-                                report_running_resident_stateless_build_retirement(retired, "configuration launch map");
+                                report_running_resident_stateless_build_retirement(
+                                    retired,
+                                    "configuration launch map",
+                                );
                                 task.interp.complete_init_config_fd_launch_map(target, map)
                             }
-                            Err(ResidentStatelessBifFailure::HolderAllocation) => {
-                                task.interp.restore_init_config_fd_launch_map(target,
-                                    recipe.take().expect("precommit refusal retains configuration map plan"),
-                                    owned.take().expect("precommit refusal retains configuration map roles"))
-                                    .and_then(|()| task.interp.init_config_fd_system_limit(target))
-                            }
+                            Err(ResidentStatelessBifFailure::HolderAllocation) => task
+                                .interp
+                                .restore_init_config_fd_launch_map(
+                                    target,
+                                    recipe
+                                        .take()
+                                        .expect("precommit refusal retains configuration map plan"),
+                                    owned.take().expect(
+                                        "precommit refusal retains configuration map roles",
+                                    ),
+                                )
+                                .and_then(|()| task.interp.init_config_fd_system_limit(target)),
                             Err(failure) => Err(failure),
                         }
                     }
@@ -29340,7 +27645,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
             }
             if matches!(status, dreamvm_interp::InitConfigFdStatus::Lookup) {
-                let progress = task.interp.advance_init_config_fd_lookup(target, self.context.state.term_domain_lease());
+                let progress = task
+                    .interp
+                    .advance_init_config_fd_lookup(target, self.context.state.term_domain_lease());
                 return match progress {
                     Ok((_ready, work)) => {
                         task.interp.charge_init_config_fd_work(work);
@@ -29353,25 +27660,52 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 Ok(()) => RunningResidentMaterialization::Retry(request),
                                 Err(failure) => RunningResidentMaterialization::Fatal(failure),
                             }
-                        } else { RunningResidentMaterialization::Fatal(failure) }
+                        } else {
+                            RunningResidentMaterialization::Fatal(failure)
+                        }
                     }
                 };
             }
-            if matches!(status, dreamvm_interp::InitConfigFdStatus::Detach | dreamvm_interp::InitConfigFdStatus::UpdatedMapDetach) {
-                use crate::root_inventory::{RunningResidentConfigFdDetachFailure as Failure, RunningResidentConfigFdDetachOutcome as Outcome};
+            if matches!(
+                status,
+                dreamvm_interp::InitConfigFdStatus::Detach
+                    | dreamvm_interp::InitConfigFdStatus::UpdatedMapDetach
+            ) {
+                use crate::root_inventory::{
+                    RunningResidentConfigFdDetachFailure as Failure,
+                    RunningResidentConfigFdDetachOutcome as Outcome,
+                };
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let progress = self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
-                    inventory.advance_resident_init_config_fd_detach(heap_scope, lease, target,
-                        matches!(status, dreamvm_interp::InitConfigFdStatus::UpdatedMapDetach))
-                });
+                let progress = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    plan,
+                    |lease, inventory| {
+                        inventory.advance_resident_init_config_fd_detach(
+                            heap_scope,
+                            lease,
+                            target,
+                            matches!(status, dreamvm_interp::InitConfigFdStatus::UpdatedMapDetach),
+                        )
+                    },
+                );
                 return match progress {
-                    Ok(Ok(Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged })) => {
+                    Ok(Ok(
+                        Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged },
+                    )) => {
                         task.interp.charge_init_config_fd_work(work_charged);
                         RunningResidentMaterialization::Retry(request)
                     }
-                    Ok(Err(Failure::Request(failure))) => RunningResidentMaterialization::Fatal(failure),
-                    Ok(Err(Failure::Source { failure, work_charged, retry_safe })) => {
+                    Ok(Err(Failure::Request(failure))) => {
+                        RunningResidentMaterialization::Fatal(failure)
+                    }
+                    Ok(Err(Failure::Source {
+                        failure,
+                        work_charged,
+                        retry_safe,
+                    })) => {
                         task.interp.charge_init_config_fd_work(work_charged);
                         drop(failure);
                         if retry_safe {
@@ -29380,7 +27714,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 Err(failure) => RunningResidentMaterialization::Fatal(failure),
                             }
                         } else {
-                            RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch)
+                            RunningResidentMaterialization::Fatal(
+                                ResidentStatelessBifFailure::Dispatch,
+                            )
                         }
                     }
                     Err(_) => RunningResidentMaterialization::Retry(request),
@@ -30047,13 +28383,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         let (entry_module, entry_function, entry_arity) = match request.target() {
                             dreamvm_interp::ResidentBifTarget::Stateless(bif) => {
-                                let entry = table.entry_view(bif)
+                                let entry = table
+                                    .entry_view(bif)
                                     .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                                 (entry.module, entry.function, entry.arity)
                             }
-                            dreamvm_interp::ResidentBifTarget::InitConfigFd { set } => {
-                                ("init", if set { "set_configfd" } else { "get_configfd" }, if set { 2 } else { 1 })
-                            }
+                            dreamvm_interp::ResidentBifTarget::InitConfigFd { set } => (
+                                "init",
+                                if set { "set_configfd" } else { "get_configfd" },
+                                if set { 2 } else { 1 },
+                            ),
                             dreamvm_interp::ResidentBifTarget::InlineProcessBif(_)
                             | dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
                             | dreamvm_interp::ResidentBifTarget::InitGetArgument
@@ -30352,7 +28691,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     || (!region_published
                         && (matches!(&failure, ResidentStatelessBifFailure::RootInventory)
                             || init_fetch_loaded
-                                && matches!(&failure, ResidentStatelessBifFailure::HolderAllocation)
+                                && matches!(
+                                    &failure,
+                                    ResidentStatelessBifFailure::HolderAllocation
+                                )
                             || process_dictionary
                                 && matches!(
                                 &failure,
@@ -30371,7 +28713,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Settle one already invoked selected process BIF without replaying its
     /// lexical instruction or constructing a shadow stateless request.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_running_selected_process_flag(
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -30680,7 +29022,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         ))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_process_flag(
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -30760,7 +29101,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Replace a local timer-access placeholder with its exact synchronous
     /// wheel result. The same scheduler owns the wheel throughout the build,
     /// so cancellation can follow a prepared return without racing expiry.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_local_timer_access(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -30810,7 +29151,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// roots before any wheel mutation. A sibling-home request carries only
     /// canonical reference identity and returns before its owner reads the
     /// wheel, as in OTP `access_bif_timer`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_async_timer_access(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -30953,7 +29294,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Replace the lexical timer placeholder with one wheel-owned message and
     /// its exact caller-visible reference. The wheel reservation precedes
     /// detachment; the no-fallible publication tail follows the return build.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_start_timer(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31040,7 +29381,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Replace the lexical local-spawn placeholder with one exact private
     /// child, caller result, and parent relationship transaction.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_local_spawn(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31203,7 +29544,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit one direct BEAM exit without advancing a sequential token.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_direct_exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31213,7 +29554,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         target: dreamvm_process::process_bif::SelectedProcessExitTarget,
         exit2: bool,
         priority: bool,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::process_bif::SelectedProcessExitTarget as Target;
         enum Destination {
@@ -31228,79 +29570,153 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let sender = self.process().pid.clone();
         let local = match &target {
-            Target::Pid(pid) if pid.local_parts(self.context.state.identity_domain()).is_some() => {
+            Target::Pid(pid)
+                if pid
+                    .local_parts(self.context.state.identity_domain())
+                    .is_some() =>
+            {
                 Some((pid.clone(), None))
             }
-            Target::Alias(alias) if alias.local_parts(self.context.state.identity_domain()).is_some() => {
-                self.context.state.resolve_selected_inbound_alias_exit(alias, priority)
+            Target::Alias(alias)
+                if alias
+                    .local_parts(self.context.state.identity_domain())
+                    .is_some() =>
+            {
+                self.context
+                    .state
+                    .resolve_selected_inbound_alias_exit(alias, priority)
                     .map(|target| (target.into_parts().0, Some(alias.clone())))
             }
             _ => None,
         };
         let destination = if let Some((pid, alias)) = local {
-            match self.context.state.prepare_resident_delivery_route(&pid)
-                .map_err(|_| Failure::TerminalInstall)? {
+            match self
+                .context
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .map_err(|_| Failure::TerminalInstall)?
+            {
                 Some(route) => {
                     let mut roots = Vec::new();
-                    roots.try_reserve_exact(1).map_err(|_| Failure::TerminalInstall)?;
-                    Destination::Local { route, alias, self_target: pid == sender, roots }
+                    roots
+                        .try_reserve_exact(1)
+                        .map_err(|_| Failure::TerminalInstall)?;
+                    Destination::Local {
+                        route,
+                        alias,
+                        self_target: pid == sender,
+                        roots,
+                    }
                 }
                 None => Destination::Noop,
             }
         } else {
             let remote = match target {
-                Target::Pid(pid) if pid.local_parts(self.context.state.identity_domain()).is_none() => {
-                    Some((pid.node_atom().clone(), dreamvm_process::DistExitTarget::Pid(pid), priority))
+                Target::Pid(pid)
+                    if pid
+                        .local_parts(self.context.state.identity_domain())
+                        .is_none() =>
+                {
+                    Some((
+                        pid.node_atom().clone(),
+                        dreamvm_process::DistExitTarget::Pid(pid),
+                        priority,
+                    ))
                 }
-                Target::Alias(alias) if alias.local_parts(self.context.state.identity_domain()).is_none() => {
-                    Some((alias.node_atom().clone(), dreamvm_process::DistExitTarget::Alias(alias), priority))
+                Target::Alias(alias)
+                    if alias
+                        .local_parts(self.context.state.identity_domain())
+                        .is_none() =>
+                {
+                    Some((
+                        alias.node_atom().clone(),
+                        dreamvm_process::DistExitTarget::Alias(alias),
+                        priority,
+                    ))
                 }
                 Target::Port(port) => {
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                    let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                    let reason = self.with_running_root_inventory(task, x_extent, y_extent, plan,
-                        |lease, inventory| inventory.detach_direct_process_bif_argument(heap_scope, lease, &call, 1))
+                    let plan =
+                        RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                    let reason = self
+                        .with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            plan,
+                            |lease, inventory| {
+                                inventory
+                                    .detach_direct_process_bif_argument(heap_scope, lease, &call, 1)
+                            },
+                        )
                         .map_err(|_| Failure::RootInventory)??;
-                    return self.settle_running_selected_direct_port_exit(task, heap_scope, port_table, call, port, reason);
+                    return self.settle_running_selected_direct_port_exit(
+                        task, heap_scope, port_table, call, port, reason,
+                    );
                 }
                 _ => None,
             };
             if let Some((node, target, wire_priority)) = remote {
-                if !self.context.state.has_distribution_identity() || self.context.state.is_local_node(&node) {
+                if !self.context.state.has_distribution_identity()
+                    || self.context.state.is_local_node(&node)
+                {
                     Destination::Noop
                 } else if let Ok(node) = erly_symbols::NodeName::parse(node.as_str()) {
-                    Destination::Remote(self.context.state_mut()
-                        .prepare_owned_dist_exit(node, sender.clone(), target, wire_priority)
-                        .map_err(|_| Failure::TerminalInstall)?)
+                    Destination::Remote(
+                        self.context
+                            .state_mut()
+                            .prepare_owned_dist_exit(node, sender.clone(), target, wire_priority)
+                            .map_err(|_| Failure::TerminalInstall)?,
+                    )
                 } else {
                     // An external identity with an unconnectable node remains
                     // a successful send to an absent destination in OTP.
                     Destination::Noop
                 }
-            } else { Destination::Noop }
+            } else {
+                Destination::Noop
+            }
         };
-        let result = self.context.state.atom_table().intern("true")
+        let result = self
+            .context
+            .state
+            .atom_table()
+            .intern("true")
             .map_err(|_| Failure::TerminalInstall)?;
-        task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
+        task.interp
+            .prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
         let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
         if matches!(destination, Destination::Noop) {
-            task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &result)?;
+            task.interp
+                .finish_direct_process_bif_return_atom(heap_scope, call, &result)?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        let reason = self.with_running_root_inventory(task, x_extent, y_extent, plan,
-            |lease, inventory| inventory.detach_direct_process_bif_argument(heap_scope, lease, &call, 1))
+        let reason = self
+            .with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
+                inventory.detach_direct_process_bif_argument(heap_scope, lease, &call, 1)
+            })
             .map_err(|_| Failure::RootInventory)??;
         enum Receipt {
             Local(dreamvm_process::PreparedResidentSignalDelivery, bool),
-            Remote(dreamvm_process::PreparedOwnedDistExitAdmission, dreamvm_process::ResidentOwnedSendPayload),
+            Remote(
+                dreamvm_process::PreparedOwnedDistExitAdmission,
+                dreamvm_process::ResidentOwnedSendPayload,
+            ),
         }
         let receipt = match destination {
-            Destination::Local { route, alias, self_target, roots } => {
+            Destination::Local {
+                route,
+                alias,
+                self_target,
+                roots,
+            } => {
                 let recipe = if let Some(alias) = alias {
                     let kind = match reason.as_portable_atom().map(|atom| atom.as_str()) {
-                        Some("normal") => dreamvm_process::SelectedInboundDistExitReasonKind::Normal,
+                        Some("normal") => {
+                            dreamvm_process::SelectedInboundDistExitReasonKind::Normal
+                        }
                         Some("kill") => dreamvm_process::SelectedInboundDistExitReasonKind::Kill,
                         _ => dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
                     };
@@ -31312,8 +29728,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(Failure::TerminalInstall);
                     }
                     dreamvm_process::ResidentSignalPublicationRecipe::selected_local_alias_exit(
-                        sender, alias, kind, roots, priority)
-                        .expect("an admitted alias exit binds its exact reason role")
+                        sender, alias, kind, roots, priority,
+                    )
+                    .expect("an admitted alias exit binds its exact reason role")
                 } else {
                     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         dreamvm_process::ResidentOwnedSendPayload::from_owned_message(reason)
@@ -31337,11 +29754,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
-            Destination::Remote(admission) => Receipt::Remote(admission,
-                dreamvm_process::ResidentOwnedSendPayload::from_owned_message(reason)),
+            Destination::Remote(admission) => Receipt::Remote(
+                admission,
+                dreamvm_process::ResidentOwnedSendPayload::from_owned_message(reason),
+            ),
             Destination::Noop => unreachable!("only admitted destinations detach a reason"),
         };
-        if let Err(failure) = task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &result) {
+        if let Err(failure) = task
+            .interp
+            .finish_direct_process_bif_return_atom(heap_scope, call, &result)
+        {
             if let Some(incident) = retire_selected_send_values(receipt) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
@@ -31349,21 +29771,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         match receipt {
             Receipt::Local(delivery, self_target) => {
-                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery) {
+                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut self.context,
+                    delivery,
+                ) {
                     retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
                 }
-                if self_target { self.context.residents.request_self_signal_drain(); }
+                if self_target {
+                    self.context.residents.request_self_signal_drain();
+                }
             }
-            Receipt::Remote(admission, payload) => self.context.state_mut().commit_owned_dist_exit(admission, payload),
+            Receipt::Remote(admission, payload) => self
+                .context
+                .state_mut()
+                .commit_owned_dist_exit(admission, payload),
         }
         Ok(if containment.terminal.holder_drop_panic.is_some() {
             RunningSelectedProcessBifSettlement::PostpublicationIncident(containment)
-        } else { RunningSelectedProcessBifSettlement::Continue })
+        } else {
+            RunningSelectedProcessBifSettlement::Continue
+        })
     }
 
     /// Install the private terminal before publishing OTP's authored event.
     /// No BEAM continuation can run until this synchronous transaction returns.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_relationship(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31374,75 +29806,141 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         target: Result<DreamPid, dreamvm_bif_traits::ExceptionSpec>,
         priority: bool,
         unlink: bool,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_interp::{ResidentStatelessBifFailure as Failure,
-            ResidentStatelessBifInvocation, ResidentStatelessBifStagedTerminal};
-        use dreamvm_process::inbox::ResidentRelationshipTraceOperation as Operation;
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use PreparedSelectedCallerRelationship as Prepared;
+        use dreamvm_interp::{
+            ResidentStatelessBifFailure as Failure, ResidentStatelessBifInvocation,
+            ResidentStatelessBifStagedTerminal,
+        };
+        use dreamvm_process::inbox::ResidentRelationshipTraceOperation as Operation;
         let observer = self.process().pid.clone();
-        let event_target = target.as_ref().ok().cloned().unwrap_or_else(|| observer.clone());
+        let event_target = target
+            .as_ref()
+            .ok()
+            .cloned()
+            .unwrap_or_else(|| observer.clone());
         let vm = self.vm_registries;
-        let mut sessions = vm.map(|vm| vm.trace.write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut sessions = vm.map(|vm| {
+            vm.trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         let routes = match sessions.as_ref() {
-            Some(sessions) => sessions.selected_proc_routes(&observer)
+            Some(sessions) => sessions
+                .selected_proc_routes(&observer)
                 .map_err(|_| Failure::TerminalInstall)?,
             None => Vec::new(),
         };
         let authored = if target.is_err() && !routes.is_empty() {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-            Some(self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
-                |term_lease, inventory| inventory.detach_direct_process_bif_argument(
-                    heap_scope, term_lease, &call, 0,
-                )).map_err(|_| Failure::RootInventory)??)
-        } else { None };
-        let prepared = self.prepare_running_selected_relationship(target, priority, unlink,
-            sessions.as_deref())?;
-        let trace = prepare_selected_relationship_trace(self.context.state, Some(port_table),
-            &observer, &routes, if unlink { Operation::Unlink } else { Operation::Link },
-            &event_target, authored.as_ref()).map_err(|_| Failure::TerminalInstall)?;
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            Some(
+                self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory
+                            .detach_direct_process_bif_argument(heap_scope, term_lease, &call, 0)
+                    },
+                )
+                .map_err(|_| Failure::RootInventory)??,
+            )
+        } else {
+            None
+        };
+        let prepared = self.prepare_running_selected_relationship(
+            target,
+            priority,
+            unlink,
+            sessions.as_deref(),
+        )?;
+        let trace = prepare_selected_relationship_trace(
+            self.context.state,
+            Some(port_table),
+            &observer,
+            &routes,
+            if unlink {
+                Operation::Unlink
+            } else {
+                Operation::Link
+            },
+            &event_target,
+            authored.as_ref(),
+        )
+        .map_err(|_| Failure::TerminalInstall)?;
         let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
-        task.interp.charge_reductions(u32::try_from(trace.work_charged).unwrap_or(u32::MAX));
+        task.interp
+            .charge_reductions(u32::try_from(trace.work_charged).unwrap_or(u32::MAX));
         let prepared = match prepared {
             Prepared::Exception(spec) => {
-                let settlement = self.settle_running_direct_process_bif(task, heap_scope,
-                    process_table, port_table, call,
+                let settlement = self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
                     ResidentStatelessBifInvocation::Synchronous {
-                        terminal: ResidentStatelessBifStagedTerminal::Exception { spec, value: None },
+                        terminal: ResidentStatelessBifStagedTerminal::Exception {
+                            spec,
+                            value: None,
+                        },
                         retained_pins: Vec::new(),
-                    }, None)?;
+                    },
+                    None,
+                )?;
                 if !matches!(settlement, RunningSelectedProcessBifSettlement::Continue) {
                     return Ok(settlement);
                 }
                 Prepared::Noop
             }
             prepared => {
-                let result = self.context.state.atom_table().intern("true").map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
-                task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
-                task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &result)?;
+                let result = self
+                    .context
+                    .state
+                    .atom_table()
+                    .intern("true")
+                    .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
+                task.interp
+                    .prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
+                task.interp
+                    .finish_direct_process_bif_return_atom(heap_scope, call, &result)?;
                 prepared
             }
         };
         let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)
-        })).and_then(|publication| publication);
+        }))
+        .and_then(|publication| publication);
         if let Err(incident) = publication {
             retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
-            retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(prepared);
-            })), &mut containment.terminal.holder_drop_panic);
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(prepared);
+                })),
+                &mut containment.terminal.holder_drop_panic,
+            );
         } else {
             let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.commit_running_selected_relationship(prepared, &observer,
-                    sessions.as_deref_mut())
-            })).and_then(|publication| publication);
+                self.commit_running_selected_relationship(
+                    prepared,
+                    &observer,
+                    sessions.as_deref_mut(),
+                )
+            }))
+            .and_then(|publication| publication);
             retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
         }
         drop(sessions);
-        retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop((authored, routes));
-        })), &mut containment.terminal.holder_drop_panic);
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop((authored, routes));
+            })),
+            &mut containment.terminal.holder_drop_panic,
+        );
         if containment.terminal.holder_drop_panic.is_some() {
             Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
         } else {
@@ -31450,7 +29948,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_relationship(
         &mut self,
         prepared: PreparedSelectedCallerRelationship,
@@ -31460,17 +29957,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use PreparedSelectedCallerRelationship as Prepared;
         match prepared {
             Prepared::Noop => {}
-            Prepared::Exception(_) => unreachable!("relationship errors install before publication"),
+            Prepared::Exception(_) => {
+                unreachable!("relationship errors install before publication")
+            }
             Prepared::Priority { target, priority } => {
-                self.process_mut().commit_selected_process_link_options(target, priority);
+                self.process_mut()
+                    .commit_selected_process_link_options(target, priority);
             }
             Prepared::Remove { target } => {
                 self.process_mut().take_selected_process_link(&target);
             }
-            Prepared::Unlink { target, id, delivery, distribution } => {
-                self.process_mut().commit_selected_process_unlink(target.clone(), id);
+            Prepared::Unlink {
+                target,
+                id,
+                delivery,
+                distribution,
+            } => {
+                self.process_mut()
+                    .commit_selected_process_unlink(target.clone(), id);
                 if let Some(delivery) = delivery {
-                    if !dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)? {
+                    if !dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut self.context,
+                        delivery,
+                    )? {
                         self.process_mut().take_selected_process_link(&target);
                     }
                 }
@@ -31478,24 +29987,43 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     self.context.state.commit_selected_dist_unlink(distribution);
                 }
             }
-            Prepared::Link { target, priority, route } => {
-                self.process_mut().commit_selected_process_link_options(target, priority);
+            Prepared::Link {
+                target,
+                priority,
+                route,
+            } => {
+                self.process_mut()
+                    .commit_selected_process_link_options(target, priority);
                 match route {
                     PreparedSelectedCallerLinkRoute::Remote(admission) => {
                         self.context.state.commit_selected_dist_link(admission);
                     }
                     PreparedSelectedCallerLinkRoute::Immediate(delivery) => {
-                        dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)?;
+                        dreamvm_process::commit_prepared_resident_signal_delivery(
+                            &mut self.context,
+                            delivery,
+                        )?;
                     }
-                    PreparedSelectedCallerLinkRoute::Local { delivery, fallback, inheritance } => {
-                        if dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)? {
+                    PreparedSelectedCallerLinkRoute::Local {
+                        delivery,
+                        fallback,
+                        inheritance,
+                    } => {
+                        if dreamvm_process::commit_prepared_resident_signal_delivery(
+                            &mut self.context,
+                            delivery,
+                        )? {
                             if let Some(inheritance) = inheritance.as_ref() {
-                                let flags = sessions.expect("the source guard retains inherited sessions")
+                                let flags = sessions
+                                    .expect("the source guard retains inherited sessions")
                                     .commit_selected_link_trace_source(observer, inheritance);
                                 self.process_mut().flags.trace_flags = flags;
                             }
                         } else {
-                            dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, fallback)?;
+                            dreamvm_process::commit_prepared_resident_signal_delivery(
+                                &mut self.context,
+                                fallback,
+                            )?;
                         }
                     }
                 }
@@ -31506,17 +30034,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Admit the complete caller relationship without publishing a signal.
     /// The caller retains any source-session write guard through publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_running_selected_relationship(
         &mut self,
         target: Result<DreamPid, dreamvm_bif_traits::ExceptionSpec>,
         priority: bool,
         unlink: bool,
         sessions: Option<&dreamvm_trace::registry::SessionMap>,
-    ) -> Result<PreparedSelectedCallerRelationship, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<PreparedSelectedCallerRelationship, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use PreparedSelectedCallerRelationship as Prepared;
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::{PendingDistLink, PendingDistUnlink};
-        use PreparedSelectedCallerRelationship as Prepared;
         let target = match target {
             Ok(target) => target,
             Err(spec) => return Ok(Prepared::Exception(spec)),
@@ -31530,7 +30059,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(Prepared::Noop);
         }
         if !unlink && linked && !unlinking {
-            self.process_mut().try_reserve_selected_process_link_change(&target, priority)
+            self.process_mut()
+                .try_reserve_selected_process_link_change(&target, priority)
                 .map_err(|_| Failure::TerminalInstall)?;
             return Ok(Prepared::Priority { target, priority });
         }
@@ -31541,37 +30071,69 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Ok(Prepared::Remove { target });
             }
             let route = if exact_local {
-                match self.context.state.prepare_resident_delivery_route(&target)
-                    .map_err(|_| Failure::TerminalInstall)? {
+                match self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&target)
+                    .map_err(|_| Failure::TerminalInstall)?
+                {
                     Some(route) => Some(route),
                     None => return Ok(Prepared::Remove { target }),
                 }
-            } else { None };
-            self.process_mut().try_reserve_selected_process_unlink()
+            } else {
+                None
+            };
+            self.process_mut()
+                .try_reserve_selected_process_unlink()
                 .map_err(|_| Failure::TerminalInstall)?;
             let id = self.process().next_unlink_id();
             let (delivery, distribution) = match route {
-                Some(route) => (Some(route.prepare_dist_unlink(observer, id)
-                    .map_err(|_| Failure::TerminalInstall)?), None),
+                Some(route) => (
+                    Some(
+                        route
+                            .prepare_dist_unlink(observer, id)
+                            .map_err(|_| Failure::TerminalInstall)?,
+                    ),
+                    None,
+                ),
                 None => {
                     let target_node = erly_symbols::NodeName::parse(target.node_atom().as_str())
                         .map_err(|_| Failure::TerminalInstall)?;
-                    let admission = self.context.state.prepare_selected_dist_unlink(PendingDistUnlink {
-                        target_node, id, local: observer, remote: target.clone(),
-                    }).map_err(|_| Failure::TerminalInstall)?;
+                    let admission = self
+                        .context
+                        .state
+                        .prepare_selected_dist_unlink(PendingDistUnlink {
+                            target_node,
+                            id,
+                            local: observer,
+                            remote: target.clone(),
+                        })
+                        .map_err(|_| Failure::TerminalInstall)?;
                     (None, Some(admission))
                 }
             };
-            return Ok(Prepared::Unlink { target, id, delivery, distribution });
+            return Ok(Prepared::Unlink {
+                target,
+                id,
+                delivery,
+                distribution,
+            });
         }
         let route = if exact_local {
-            self.context.state.prepare_resident_delivery_route(&target)
+            self.context
+                .state
+                .prepare_resident_delivery_route(&target)
                 .map_err(|_| Failure::TerminalInstall)?
-        } else { None };
+        } else {
+            None
+        };
         if (stale_local || (exact_local && route.is_none())) && !self.process().flags.trap_exit {
-            return Ok(Prepared::Exception(dreamvm_bif_traits::ExceptionSpec::ErrorName("noproc")));
+            return Ok(Prepared::Exception(
+                dreamvm_bif_traits::ExceptionSpec::ErrorName("noproc"),
+            ));
         }
-        self.process_mut().try_reserve_selected_process_link_change(&target, priority)
+        self.process_mut()
+            .try_reserve_selected_process_link_change(&target, priority)
             .map_err(|_| Failure::TerminalInstall)?;
         if let Some(route) = route {
             if dreamvm_process::ResidentOwner::home_is_local(&self.context, &target) {
@@ -31582,54 +30144,101 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(Failure::TerminalInstall);
                 }
             }
-            let inheritance = sessions.map(|sessions| sessions.prepare_selected_link_trace_source(&observer))
-                .transpose().map_err(|_| Failure::TerminalInstall)?;
+            let inheritance = sessions
+                .map(|sessions| sessions.prepare_selected_link_trace_source(&observer))
+                .transpose()
+                .map_err(|_| Failure::TerminalInstall)?;
             let delivery = match inheritance.as_ref() {
-                Some(inheritance) => route.prepare_selected_traced_link(observer.clone(),
-                    inheritance.try_clone().map_err(|_| Failure::TerminalInstall)?)
+                Some(inheritance) => route
+                    .prepare_selected_traced_link(
+                        observer.clone(),
+                        inheritance
+                            .try_clone()
+                            .map_err(|_| Failure::TerminalInstall)?,
+                    )
                     .map_err(|_| Failure::TerminalInstall)?,
-                None => route.prepare_dist_link(observer.clone()).map_err(|_| Failure::TerminalInstall)?,
+                None => route
+                    .prepare_dist_link(observer.clone())
+                    .map_err(|_| Failure::TerminalInstall)?,
             };
-            let fallback = self.prepare_running_selected_link_failure(&observer, &target, "noproc")?;
-            return Ok(Prepared::Link { target, priority, route: PreparedSelectedCallerLinkRoute::Local {
-                delivery, fallback, inheritance,
-            }});
+            let fallback =
+                self.prepare_running_selected_link_failure(&observer, &target, "noproc")?;
+            return Ok(Prepared::Link {
+                target,
+                priority,
+                route: PreparedSelectedCallerLinkRoute::Local {
+                    delivery,
+                    fallback,
+                    inheritance,
+                },
+            });
         }
         if stale_local || exact_local || !self.context.state.has_distribution_identity() {
-            let reason = if stale_local || exact_local { "noproc" } else { "noconnection" };
-            let delivery = self.prepare_running_selected_link_failure(&observer, &target, reason)?;
-            return Ok(Prepared::Link { target, priority,
-                route: PreparedSelectedCallerLinkRoute::Immediate(delivery) });
+            let reason = if stale_local || exact_local {
+                "noproc"
+            } else {
+                "noconnection"
+            };
+            let delivery =
+                self.prepare_running_selected_link_failure(&observer, &target, reason)?;
+            return Ok(Prepared::Link {
+                target,
+                priority,
+                route: PreparedSelectedCallerLinkRoute::Immediate(delivery),
+            });
         }
         let target_node = erly_symbols::NodeName::parse(target.node_atom().as_str())
             .map_err(|_| Failure::TerminalInstall)?;
-        let admission = self.context.state.prepare_selected_dist_link(PendingDistLink {
-            target_node, local: observer, remote: target.clone(),
-        }).map_err(|_| Failure::TerminalInstall)?;
-        Ok(Prepared::Link { target, priority, route: PreparedSelectedCallerLinkRoute::Remote(admission) })
+        let admission = self
+            .context
+            .state
+            .prepare_selected_dist_link(PendingDistLink {
+                target_node,
+                local: observer,
+                remote: target.clone(),
+            })
+            .map_err(|_| Failure::TerminalInstall)?;
+        Ok(Prepared::Link {
+            target,
+            priority,
+            route: PreparedSelectedCallerLinkRoute::Remote(admission),
+        })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_selected_link_failure(
         &mut self,
         observer: &DreamPid,
         target: &DreamPid,
         reason: &'static str,
-    ) -> Result<dreamvm_process::PreparedResidentSignalDelivery, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<
+        dreamvm_process::PreparedResidentSignalDelivery,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let mut roots = Vec::new();
-        roots.try_reserve_exact(1).map_err(|_| Failure::TerminalInstall)?;
-        roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)));
-        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_link_failure(target.clone(), roots)
+        roots
+            .try_reserve_exact(1)
             .map_err(|_| Failure::TerminalInstall)?;
-        let route = self.context.state.prepare_resident_delivery_route(observer)
-            .map_err(|_| Failure::TerminalInstall)?.ok_or(Failure::Dispatch)?;
-        route.prepare_signal_recipe(recipe).map_err(|_| Failure::TerminalInstall)
+        roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)));
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_link_failure(
+            target.clone(),
+            roots,
+        )
+        .map_err(|_| Failure::TerminalInstall)?;
+        let route = self
+            .context
+            .state
+            .prepare_resident_delivery_route(observer)
+            .map_err(|_| Failure::TerminalInstall)?
+            .ok_or(Failure::Dispatch)?;
+        route
+            .prepare_signal_recipe(recipe)
+            .map_err(|_| Failure::TerminalInstall)
     }
 
     /// Adjudicate once under the sole registry lock. All process routes and
     /// rootless port holders exist before the canonical mutation commits.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_name_registry(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31748,7 +30357,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_selected_name_registry_trace(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -31844,7 +30452,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Resume only frozen registration traces. The name operation never
     /// repeats, and a durable event advances before any retirement incident.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn publish_running_selected_name_registry(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31898,7 +30506,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit the exact print event before advancing its sole token counter.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_seq_trace_print(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32078,7 +30686,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Err(failure) => return Err(failure),
         };
-        let result = self.context.state.atom_table().intern(if admitted.is_some() { "true" } else { "false" }).map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
+        let result = self
+            .context
+            .state
+            .atom_table()
+            .intern(if admitted.is_some() { "true" } else { "false" })
+            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
         task.interp
             .prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
         task.interp
@@ -32111,7 +30724,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Install the prior token value before replacing the active label.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_seq_trace(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32229,7 +30842,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Share the existing prior-value and token commit across exact destinations.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_seq_trace_token(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32453,7 +31066,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit every owner fence before advancing the exact VM reset generation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_seq_trace_reset(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32461,7 +31074,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         let requester = self.process().pid.clone();
         let admitted = (|| -> Result<_, ()> {
             let targets = self.context.state.try_live_pids().map_err(|_| ())?;
@@ -32470,10 +31084,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             requests.try_reserve_exact(targets.len()).map_err(|_| ())?;
             waits.try_reserve_exact(targets.len()).map_err(|_| ())?;
             for target in targets {
-                let Some(route) = self.context.state.prepare_resident_delivery_route(&target)? else { continue; };
+                let Some(route) = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&target)?
+                else {
+                    continue;
+                };
                 let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
-                let reply = self.context.state.prepare_transferable_resident_delivery_route(&requester)?
-                    .ok_or(())?.prepare_process_liveness_reply(ack)?;
+                let reply = self
+                    .context
+                    .state
+                    .prepare_transferable_resident_delivery_route(&requester)?
+                    .ok_or(())?
+                    .prepare_process_liveness_reply(ack)?;
                 requests.push(route.prepare_reset_seq_trace_request(reply)?);
                 waits.push(wait);
             }
@@ -32481,78 +31105,125 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })();
         let (requests, waits) = match admitted {
             Ok(batch) => batch,
-            Err(()) => return self.settle_running_direct_process_bif(
-                task, heap_scope, process_table, port_table, call,
-                dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                    terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
-                        spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit, value: None,
-                    }, retained_pins: Vec::new(),
-                }, None),
+            Err(()) => {
+                return self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                        terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                            spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                );
+            }
         };
         let containment = self.prepare_running_process_bif_postpublication_containment()?;
         let activated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let recipe = Box::new(SelectedSeqTraceResetResumeRecipe { activated: activated.clone() });
+        let recipe = Box::new(SelectedSeqTraceResetResumeRecipe {
+            activated: activated.clone(),
+        });
         let future: dreamvm_error::TrapFuture = Box::pin(async move {
-            for wait in waits { let _ = wait.await; }
+            for wait in waits {
+                let _ = wait.await;
+            }
             dreamvm_error::TrapCompletion::Resume(recipe)
         });
         let effect = PreparedSelectedProcessBifEffect {
-            request: None, failure_reply: None, pg_request: None, trace_delivered: None,
+            request: None,
+            failure_reply: None,
+            pg_request: None,
+            trace_delivered: None,
             relationship: Some(PreparedSelectedProcessBifRelationship::ResetSeqTrace {
-                generation: self.context.state.seq_trace_generation(), activated, requests,
+                generation: self.context.state.seq_trace_generation(),
+                activated,
+                requests,
             }),
         };
         Ok(RunningSelectedProcessBifSettlement::Trap {
-            call, future, publication: Some(PreparedSelectedProcessBifPublication { effect, containment }),
+            call,
+            future,
+            publication: Some(PreparedSelectedProcessBifPublication {
+                effect,
+                containment,
+            }),
         })
     }
 
     /// Admit every canonical reply before any normal scheduler observes it.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_allocator(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::process_bif::SelectedAllocatorRequest,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let domain = self.context.state.identity_domain().clone();
-        if request.requester != self.process().pid || request.reference.local_parts(&domain).is_none()
-            || request.len == 0 || usize::from(request.len) > request.names.len()
-        { return Err(Failure::Dispatch); }
+        if request.requester != self.process().pid
+            || request.reference.local_parts(&domain).is_none()
+            || request.len == 0
+            || usize::from(request.len) > request.names.len()
+        {
+            return Err(Failure::Dispatch);
+        }
         let mut seen = 0u16;
         for index in &request.names[..usize::from(request.len)] {
             if usize::from(*index) >= dreamvm_process::process_bif::SELECTED_ALLOCATOR_NAMES.len()
-                || seen & (1 << *index) != 0 { return Err(Failure::Dispatch); }
+                || seen & (1 << *index) != 0
+            {
+                return Err(Failure::Dispatch);
+            }
             seen |= 1 << *index;
         }
         let router = self.query_router.ok_or(Failure::Dispatch)?;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
-        let count = vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed);
-        if count == 0 || router.senders.len() != count || router.notifies.len() != count
-            || router.home >= count { return Err(Failure::Dispatch); }
+        let count = vm
+            .total_schedulers
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if count == 0
+            || router.senders.len() != count
+            || router.notifies.len() != count
+            || router.home >= count
+        {
+            return Err(Failure::Dispatch);
+        }
         let mut requests = Vec::new();
         let mut waits = Vec::new();
-        requests.try_reserve_exact(count).map_err(|_| Failure::HolderAllocation)?;
-        waits.try_reserve_exact(count).map_err(|_| Failure::HolderAllocation)?;
+        requests
+            .try_reserve_exact(count)
+            .map_err(|_| Failure::HolderAllocation)?;
+        waits
+            .try_reserve_exact(count)
+            .map_err(|_| Failure::HolderAllocation)?;
         let requester = request.requester.clone();
         for home in 0..count {
             let global = home == router.home;
             let request = request.clone();
             let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-                if !roots.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
                 let mut rows = builder.nil()?;
                 if global {
                     for index in request.names[..usize::from(request.len)].iter().rev() {
-                        let name = dreamvm_process::process_bif::SELECTED_ALLOCATOR_NAMES[usize::from(*index)];
+                        let name = dreamvm_process::process_bif::SELECTED_ALLOCATOR_NAMES
+                            [usize::from(*index)];
                         let name_term = builder.atom(erly_symbols::Atom::known(name))?;
                         let row = if name == "sys_alloc" {
                             let mut info = builder.nil()?;
                             if !request.sizes {
                                 let key = builder.atom(erly_symbols::Atom::known("m"))?;
-                                let value = builder.atom(erly_symbols::Atom::known("rust_global"))?;
+                                let value =
+                                    builder.atom(erly_symbols::Atom::known("rust_global"))?;
                                 let pair = builder.tuple(&[key, value])?;
                                 let nil = builder.nil()?;
                                 let options = builder.cons(pair, nil)?;
@@ -32578,35 +31249,70 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let home = builder.unsigned_integer((home + 1) as u64)?;
                 let result = builder.tuple(&[reference, home, rows])?;
                 builder.select_result(result)
-            }).map_err(|error| match error {
-                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => Failure::HolderAllocation,
+            })
+            .map_err(|error| match error {
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => {
+                    Failure::HolderAllocation
+                }
                 _ => Failure::TerminalInstall,
             })?;
-            let (message, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                self.context.state.term_domain_lease(), Vec::new(), plan,
-                |atom: erly_symbols::Atom| self.context.state.atom_table().intern(atom.as_str()),
-            ).map_err(|error| match error {
-                OffVmRecoverableOwnedTermBuildFailure::Retry { .. } => Failure::HolderAllocation,
-                OffVmRecoverableOwnedTermBuildFailure::Fatal { .. } => Failure::TerminalInstall,
-            })?;
-            if retirement_incident { return Err(Failure::TerminalInstall); }
+            let (message, retirement_incident) =
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.context.state.term_domain_lease(),
+                    Vec::new(),
+                    plan,
+                    |atom: erly_symbols::Atom| {
+                        self.context.state.atom_table().intern(atom.as_str())
+                    },
+                )
+                .map_err(|error| match error {
+                    OffVmRecoverableOwnedTermBuildFailure::Retry { .. } => {
+                        Failure::HolderAllocation
+                    }
+                    OffVmRecoverableOwnedTermBuildFailure::Fatal { .. } => Failure::TerminalInstall,
+                })?;
+            if retirement_incident {
+                return Err(Failure::TerminalInstall);
+            }
             let mut roles = Vec::new();
-            roles.try_reserve_exact(1).map_err(|_| Failure::HolderAllocation)?;
+            roles
+                .try_reserve_exact(1)
+                .map_err(|_| Failure::HolderAllocation)?;
             let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message)
-                .into_local_message_with_storage(false,
-                    dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")), roles);
-            let route = self.context.state.prepare_transferable_resident_delivery_route(&requester)
-                .map_err(|_| Failure::HolderAllocation)?.ok_or(Failure::Dispatch)?;
-            let delivery = route.prepare_user_message(message).map_err(|_| Failure::HolderAllocation)?;
+                .into_local_message_with_storage(
+                    false,
+                    dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                        "system",
+                    )),
+                    roles,
+                );
+            let route = self
+                .context
+                .state
+                .prepare_transferable_resident_delivery_route(&requester)
+                .map_err(|_| Failure::HolderAllocation)?
+                .ok_or(Failure::Dispatch)?;
+            let delivery = route
+                .prepare_user_message(message)
+                .map_err(|_| Failure::HolderAllocation)?;
             let (reply, wait) = tokio::sync::oneshot::channel();
-            requests.push((router.senders[home].clone(), router.notifies[home].clone(),
-                SubstrateQuery::AllocatorObservation { domain: domain.clone(), home, delivery, reply: reply.into() }));
+            requests.push((
+                router.senders[home].clone(),
+                router.notifies[home].clone(),
+                SubstrateQuery::AllocatorObservation {
+                    domain: domain.clone(),
+                    home,
+                    delivery,
+                    reply: reply.into(),
+                },
+            ));
             waits.push((home, wait));
         }
         let containment = self.prepare_running_process_bif_postpublication_containment()?;
         let mut recipe = Box::new(SelectedAllocatorResumeRecipe {
             published: true,
-            observed_work: u32::try_from(count).unwrap_or(u32::MAX)
+            observed_work: u32::try_from(count)
+                .unwrap_or(u32::MAX)
                 .saturating_add(u32::from(request.len)),
         });
         let future: dreamvm_error::TrapFuture = Box::pin(async move {
@@ -32616,16 +31322,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_error::TrapCompletion::Resume(recipe)
         });
         let effect = PreparedSelectedProcessBifEffect {
-            request: None, failure_reply: None, pg_request: None, trace_delivered: None,
+            request: None,
+            failure_reply: None,
+            pg_request: None,
+            trace_delivered: None,
             relationship: Some(PreparedSelectedProcessBifRelationship::Allocator { requests }),
         };
         Ok(RunningSelectedProcessBifSettlement::Trap {
-            call, future, publication: Some(PreparedSelectedProcessBifPublication { effect, containment }),
+            call,
+            future,
+            publication: Some(PreparedSelectedProcessBifPublication {
+                effect,
+                containment,
+            }),
         })
     }
 
     /// Admit the complete scalar owner fanout before trapping and publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_native_info(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32635,14 +31349,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
         query: dreamvm_process::process_bif::SelectedNativeInfoQuery,
         code_service: dreamvm_interp::CodeServiceHandle,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_process::process_bif::{SelectedNativeInfoQuery as Query, SelectedNativeInfoReplyFence, SelectedNativeInfoSnapshot};
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_process::process_bif::{
+            SelectedNativeInfoQuery as Query, SelectedNativeInfoReplyFence,
+            SelectedNativeInfoSnapshot,
+        };
         match query {
             Query::Continue { snapshot, offset } => {
                 let future: dreamvm_error::TrapFuture = Box::pin(async move {
-                    dreamvm_error::TrapCompletion::Resume(dreamvm_interp::resume_selected_native_info_page(snapshot, offset, None))
+                    dreamvm_error::TrapCompletion::Resume(
+                        dreamvm_interp::resume_selected_native_info_page(snapshot, offset, None),
+                    )
                 });
-                Ok(RunningSelectedProcessBifSettlement::Trap { call, future, publication: None })
+                Ok(RunningSelectedProcessBifSettlement::Trap {
+                    call,
+                    future,
+                    publication: None,
+                })
             }
             Query::Enumerate => {
                 let requester = self.process().pid.clone();
@@ -32657,90 +31381,177 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     waits.try_reserve_exact(targets.len()).map_err(|_| ())?;
                     rows.try_reserve_exact(targets.len()).map_err(|_| ())?;
                     for target in targets {
-                        let Some(route) = self.context.state.prepare_resident_delivery_route(&target)? else { continue; };
+                        let Some(route) = self
+                            .context
+                            .state
+                            .prepare_resident_delivery_route(&target)?
+                        else {
+                            continue;
+                        };
                         let (fence, wait) = SelectedNativeInfoReplyFence::channel();
-                        let reply = self.context.state.prepare_transferable_resident_delivery_route(&requester)?
-                            .ok_or(())?.prepare_native_info_reply(fence)?;
+                        let reply = self
+                            .context
+                            .state
+                            .prepare_transferable_resident_delivery_route(&requester)?
+                            .ok_or(())?
+                            .prepare_native_info_reply(fence)?;
                         requests.push(route.prepare_native_info_request(reply)?);
                         waits.push(wait);
                     }
                     Ok((requests, waits, rows, visited))
                 })();
-                let (requests, waits, mut rows, visited) = match admitted {
-                    Ok(batch) => batch,
-                    Err(()) => return self.settle_running_direct_process_bif(
-                        task, heap_scope, process_table, port_table, call,
-                        dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                            terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
-                                spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit, value: None,
-                            }, retained_pins: Vec::new(),
-                        }, None),
-                };
+                let (requests, waits, mut rows, visited) =
+                    match admitted {
+                        Ok(batch) => batch,
+                        Err(()) => return self.settle_running_direct_process_bif(
+                            task,
+                            heap_scope,
+                            process_table,
+                            port_table,
+                            call,
+                            dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                                terminal:
+                                    dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                        spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                                        value: None,
+                                    },
+                                retained_pins: Vec::new(),
+                            },
+                            None,
+                        ),
+                    };
                 let containment = self.prepare_running_process_bif_postpublication_containment()?;
                 let future: dreamvm_error::TrapFuture = Box::pin(async move {
                     for wait in waits {
-                        if let Some(snapshot) = wait.await { rows.push((snapshot.pid, snapshot.type_name)); }
+                        if let Some(snapshot) = wait.await {
+                            rows.push((snapshot.pid, snapshot.type_name));
+                        }
                     }
-                    let snapshot = dreamvm_resources::Resource::new_unregistered(SelectedNativeInfoSnapshot::new(domain, rows));
-                    dreamvm_error::TrapCompletion::Resume(dreamvm_interp::resume_selected_native_info_page(snapshot, 0, Some(visited)))
+                    let snapshot = dreamvm_resources::Resource::new_unregistered(
+                        SelectedNativeInfoSnapshot::new(domain, rows),
+                    );
+                    dreamvm_error::TrapCompletion::Resume(
+                        dreamvm_interp::resume_selected_native_info_page(
+                            snapshot,
+                            0,
+                            Some(visited),
+                        ),
+                    )
                 });
                 let effect = PreparedSelectedProcessBifEffect {
-                    request: None, failure_reply: None, pg_request: None, trace_delivered: None,
-                    relationship: Some(PreparedSelectedProcessBifRelationship::NativeInfo { requests }),
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: Some(PreparedSelectedProcessBifRelationship::NativeInfo {
+                        requests,
+                    }),
                 };
                 Ok(RunningSelectedProcessBifSettlement::Trap {
-                    call, future, publication: Some(PreparedSelectedProcessBifPublication { effect, containment }),
+                    call,
+                    future,
+                    publication: Some(PreparedSelectedProcessBifPublication {
+                        effect,
+                        containment,
+                    }),
                 })
             }
             Query::Pid(target) => {
                 let requester = self.process().pid.clone();
                 let admitted = (|| -> Result<_, ()> {
-                    let Some(route) = self.context.state.prepare_resident_delivery_route(&target)? else { return Ok(None); };
+                    let Some(route) = self
+                        .context
+                        .state
+                        .prepare_resident_delivery_route(&target)?
+                    else {
+                        return Ok(None);
+                    };
                     let (fence, wait) = SelectedNativeInfoReplyFence::channel();
-                    let reply = self.context.state.prepare_transferable_resident_delivery_route(&requester)?
-                        .ok_or(())?.prepare_native_info_reply(fence)?;
+                    let reply = self
+                        .context
+                        .state
+                        .prepare_transferable_resident_delivery_route(&requester)?
+                        .ok_or(())?
+                        .prepare_native_info_reply(fence)?;
                     let request = route.prepare_native_info_request(reply)?;
                     let mut requests = Vec::new();
                     requests.try_reserve_exact(1).map_err(|_| ())?;
                     requests.push(request);
                     Ok(Some((requests, wait)))
                 })();
-                let admitted = match admitted {
-                    Ok(admitted) => admitted,
-                    Err(()) => return self.settle_running_direct_process_bif(
-                        task, heap_scope, process_table, port_table, call,
-                        dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                            terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
-                                spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit, value: None,
-                            }, retained_pins: Vec::new(),
-                        }, None),
-                };
+                let admitted =
+                    match admitted {
+                        Ok(admitted) => admitted,
+                        Err(()) => return self.settle_running_direct_process_bif(
+                            task,
+                            heap_scope,
+                            process_table,
+                            port_table,
+                            call,
+                            dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                                terminal:
+                                    dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                        spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                                        value: None,
+                                    },
+                                retained_pins: Vec::new(),
+                            },
+                            None,
+                        ),
+                    };
                 let (requests, wait) = match admitted {
                     Some((requests, wait)) => (requests, Some(wait)),
                     None => (Vec::new(), None),
                 };
                 let containment = self.prepare_running_process_bif_postpublication_containment()?;
                 let future: dreamvm_error::TrapFuture = Box::pin(async move {
-                    let resident = match wait { Some(wait) => wait.await, None => None };
+                    let resident = match wait {
+                        Some(wait) => wait.await,
+                        None => None,
+                    };
                     match resident {
-                        Some(resident) => code_service.submit(requester, dreamvm_interp::CodeServiceOperation::NativeInfo(resident)).await,
-                        None => dreamvm_error::TrapCompletion::Resume(dreamvm_interp::resume_selected_native_info_lens(None,
-                            dreamvm_interp::SelectedNativeInfoMetadata { dangling_imports: Vec::new(), nif_interceptions: Vec::new() })),
+                        Some(resident) => {
+                            code_service
+                                .submit(
+                                    requester,
+                                    dreamvm_interp::CodeServiceOperation::NativeInfo(resident),
+                                )
+                                .await
+                        }
+                        None => dreamvm_error::TrapCompletion::Resume(
+                            dreamvm_interp::resume_selected_native_info_lens(
+                                None,
+                                dreamvm_interp::SelectedNativeInfoMetadata {
+                                    dangling_imports: Vec::new(),
+                                    nif_interceptions: Vec::new(),
+                                },
+                            ),
+                        ),
                     }
                 });
                 let effect = PreparedSelectedProcessBifEffect {
-                    request: None, failure_reply: None, pg_request: None, trace_delivered: None,
-                    relationship: Some(PreparedSelectedProcessBifRelationship::NativeInfo { requests }),
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: Some(PreparedSelectedProcessBifRelationship::NativeInfo {
+                        requests,
+                    }),
                 };
                 Ok(RunningSelectedProcessBifSettlement::Trap {
-                    call, future, publication: Some(PreparedSelectedProcessBifPublication { effect, containment }),
+                    call,
+                    future,
+                    publication: Some(PreparedSelectedProcessBifPublication {
+                        effect,
+                        containment,
+                    }),
                 })
             }
         }
     }
 
     /// Install a static capability from the interpreter's compiled authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_system_info_build(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32748,12 +31559,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
         query: dreamvm_process::process_bif::SelectedSystemInfoQuery,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_process::process_bif::SelectedSystemInfoQuery as Query;
         if let Query::AuxWorkThreads = query {
             use dreamvm_interp::ResidentStatelessBifFailure as Failure;
             let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
-            let normal = vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed);
+            let normal = vm
+                .total_schedulers
+                .load(std::sync::atomic::Ordering::Relaxed);
             if normal == 0 {
                 return Err(Failure::Dispatch);
             }
@@ -32761,13 +31575,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
                 let value = builder.unsigned_integer(count as u64)?;
                 builder.select_result(value)
-            }).map_err(|error| match error {
-                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => Failure::HolderAllocation,
+            })
+            .map_err(|error| match error {
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => {
+                    Failure::HolderAllocation
+                }
                 _ => Failure::TerminalInstall,
             })?;
-            let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-            report_running_resident_stateless_build_retirement(built.retirement_incident, "aux-work-thread-count");
-            task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+            let built =
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "aux-work-thread-count",
+            );
+            task.interp
+                .finish_direct_process_bif_return_build(call, built.built)?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         if let Query::CpuTopology(query) = query {
@@ -32777,30 +31599,45 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let plan = dreamvm_interp::prepare_system_info_identity(query).map_err(|error| {
                 use dreamvm_term::RegionSetTermBuildRejection as Rejection;
                 match error {
-                    Rejection::Allocation | Rejection::Capacity => dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation,
+                    Rejection::Allocation | Rejection::Capacity => {
+                        dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
+                    }
                     _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
                 }
             })?;
-            let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-            report_running_resident_stateless_build_retirement(built.retirement_incident, "system-info-identity");
-            task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+            let built =
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "system-info-identity",
+            );
+            task.interp
+                .finish_direct_process_bif_return_build(call, built.built)?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         if let Query::Host(query) = query {
             let plan = dreamvm_interp::prepare_system_info_host(query).map_err(|error| {
                 use dreamvm_term::RegionSetTermBuildRejection as Rejection;
                 match error {
-                    Rejection::Allocation | Rejection::Capacity => dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation,
+                    Rejection::Allocation | Rejection::Capacity => {
+                        dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
+                    }
                     _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
                 }
             })?;
-            let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-            report_running_resident_stateless_build_retirement(built.retirement_incident, "system-info-host");
-            task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+            let built =
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "system-info-host",
+            );
+            task.interp
+                .finish_direct_process_bif_return_build(call, built.built)?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         if let Query::Vm(query) = query {
-            return self.settle_running_selected_system_info_vm(task, heap_scope, port_table, call, query);
+            return self
+                .settle_running_selected_system_info_vm(task, heap_scope, port_table, call, query);
         }
         // Resolve in the interpreter crate, whose assertions may differ from
         // this crate's assertions under a custom Cargo profile.
@@ -32808,21 +31645,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::AuxWorkThreads => unreachable!("auxiliary count settles through its exact VM"),
             Query::BuildType | Query::EmulatorType => dreamvm_interp::compiled_emulator_type(),
             Query::EmulatorFlavor => "emu",
-            Query::DebugCompiled => if dreamvm_interp::compiled_emulator_type() == "debug" { "true" } else { "false" },
+            Query::DebugCompiled => {
+                if dreamvm_interp::compiled_emulator_type() == "debug" {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
             Query::LockChecking => "false",
             Query::CpuTopology(_) => unreachable!("CPU topology settles through its owner"),
-            Query::Identity(_) => unreachable!("version metadata settles through its prepared plan"),
+            Query::Identity(_) => {
+                unreachable!("version metadata settles through its prepared plan")
+            }
             Query::Host(_) => unreachable!("host metadata settles through its prepared plan"),
             Query::Vm(_) => unreachable!("VM observations settle through their exact owners"),
         };
-        let atom = self.context.state.atom_table().intern(capability).map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
-        task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
-        task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
+        let atom = self
+            .context
+            .state
+            .atom_table()
+            .intern(capability)
+            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
+        task.interp
+            .prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
+        task.interp
+            .finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
     /// Read the calling VM's admitted identities, configuration, and defaults.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_system_info_vm(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32837,14 +31689,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use std::sync::atomic::Ordering;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         if matches!(query, Query::PortCount | Query::PortLimit)
-            && !port_table.identity_domain().same_vm(self.context.state.identity_domain()) {
+            && !port_table
+                .identity_domain()
+                .same_vm(self.context.state.identity_domain())
+        {
             return Err(Failure::Dispatch);
         }
         let scheduler_id = if matches!(query, Query::SchedulerId) {
             let router = self.query_router.ok_or(Failure::Dispatch)?;
-            if router.home >= router.senders.len() { return Err(Failure::Dispatch); }
+            if router.home >= router.senders.len() {
+                return Err(Failure::Dispatch);
+            }
             Some(router.home + 1)
-        } else { None };
+        } else {
+            None
+        };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
                 Query::SchedulerBindType => builder.atom(erly_symbols::Atom::known(vm.scheduler_bindings.policy()))?,
@@ -32993,7 +31852,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Render existing VM accounting into the exact caller's selected heap.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_statistics(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33080,7 +31939,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Normalize one exact retained topology through the sole CPU renderer.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_selected_cpu_topology_plan(
         value: dreamvm_term::OwnedTerm,
         use_detected_when_undefined: bool,
@@ -33091,7 +31950,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }));
         let normalized = match normalized {
             Ok(Ok(topology)) => topology,
-            Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation)) => return Err(Failure::TerminalInstall),
+            Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation)) => {
+                return Err(Failure::TerminalInstall);
+            }
             Ok(Err(_)) => return Err(Failure::Dispatch),
             Err(incident) => {
                 crate::host_attachment::retire_panic_contained(incident);
@@ -33099,41 +31960,53 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
         match normalized {
-            Some(topology) => topology.prepare_term_plan().map_err(|_| Failure::TerminalInstall),
-            None if use_detected_when_undefined => dreamvm_interp::prepare_detected_cpu_topology().map_err(|_| Failure::TerminalInstall),
+            Some(topology) => topology
+                .prepare_term_plan()
+                .map_err(|_| Failure::TerminalInstall),
+            None if use_detected_when_undefined => dreamvm_interp::prepare_detected_cpu_topology()
+                .map_err(|_| Failure::TerminalInstall),
             None => PreparedTermBuildPlan::build(0, |builder, _roots| {
                 let value = builder.atom(erly_symbols::Atom::known("undefined"))?;
                 builder.select_result(value)
-            }).map_err(|_| Failure::TerminalInstall),
+            })
+            .map_err(|_| Failure::TerminalInstall),
         }
     }
 
     /// Read one topology snapshot and install it before advancing the caller.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_cpu_topology(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         query: dreamvm_process::process_bif::SelectedCpuTopologyQuery,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_process::process_bif::SelectedCpuTopologyQuery as Query;
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::process_bif::SelectedCpuTopologyQuery as Query;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         let plan = match query {
-            Query::Detected => dreamvm_interp::prepare_detected_cpu_topology().map_err(|_| Failure::TerminalInstall)?,
+            Query::Detected => dreamvm_interp::prepare_detected_cpu_topology()
+                .map_err(|_| Failure::TerminalInstall)?,
             Query::Used | Query::Defined => Self::prepare_selected_cpu_topology_plan(
-                vm.system_flags.cpu_topology_snapshot(), matches!(query, Query::Used),
+                vm.system_flags.cpu_topology_snapshot(),
+                matches!(query, Query::Used),
             )?,
         };
-        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-        report_running_resident_stateless_build_retirement(built.retirement_incident, "cpu-topology-read");
-        task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+        let built =
+            self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        report_running_resident_stateless_build_retirement(
+            built.retirement_incident,
+            "cpu-topology-read",
+        );
+        task.interp
+            .finish_direct_process_bif_return_build(call, built.built)?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
     /// Admit every home control and the prior return before changing binding policy.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_scheduler_binding(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33333,7 +32206,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit the exact previous flag value before publishing its replacement.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_system_flag(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33890,7 +32763,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
     /// Commit the scalar fast-path result while the target owner lease is held.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_group_leader(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33898,7 +32771,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
         leader: DreamPid,
         target: DreamPid,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let yes = self
             .context
@@ -34042,7 +32916,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Prepare the exact alias return before publishing or withdrawing its seat.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_alias(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -34095,7 +32969,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let active = reference
                     .as_ref()
                     .is_some_and(|reference| aliases.get(reference).as_ref() == Some(&owner));
-                let atom = self.context.state.atom_table().intern(if active { "true" } else { "false" }).map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
+                let atom = self
+                    .context
+                    .state
+                    .atom_table()
+                    .intern(if active { "true" } else { "false" })
+                    .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
                 task.interp
                     .finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
                 if active {
@@ -34116,7 +32995,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Supply exact VM services only to the selected native diagnostic effect.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_process_bif_with_services(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -34127,19 +33006,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         invocation: dreamvm_interp::ResidentStatelessBifInvocation,
         effect: Option<dreamvm_process::SelectedProcessBifEffect>,
         code_service: dreamvm_interp::CodeServiceHandle,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         match (invocation, effect) {
-            (dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
-            }, Some(dreamvm_process::SelectedProcessBifEffect::NativeInfo(query)))
-                if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                self.settle_running_selected_native_info(task, heap_scope, process_table, port_table, call, query, code_service)
-            }
-            (invocation, effect) => self.settle_running_direct_process_bif(task, heap_scope, process_table, port_table, call, invocation, effect),
+            (
+                dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                    terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::NativeInfo(query)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => self
+                .settle_running_selected_native_info(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    query,
+                    code_service,
+                ),
+            (invocation, effect) => self.settle_running_direct_process_bif(
+                task,
+                heap_scope,
+                process_table,
+                port_table,
+                call,
+                invocation,
+                effect,
+            ),
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn settle_running_direct_process_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -34158,41 +33055,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
-            (ResidentStatelessBifInvocation::Synchronous { terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins },
-                Some(dreamvm_process::SelectedProcessBifEffect::GroupLeader(dreamvm_process::process_bif::SelectedGroupLeaderOperation::Fast { leader, target })))
-                if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_group_leader(task, heap_scope, call, leader, target);
-            }
-
-            (ResidentStatelessBifInvocation::Synchronous {
-                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
-            }, Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(_)))
-                if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_rustler_call(task, heap_scope, process_table, port_table, call);
-            }
-            (ResidentStatelessBifInvocation::Synchronous {
-                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
-            }, Some(dreamvm_process::SelectedProcessBifEffect::Allocator(request)))
-                if atom.as_str() == "true" && retained_pins.is_empty() => {
-                return self.settle_running_selected_allocator(task, heap_scope, call, request);
-            }
             (
                 ResidentStatelessBifInvocation::Synchronous {
-                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
                 },
-                Some(dreamvm_process::SelectedProcessBifEffect::LinkAttempt { target, priority }),
+                Some(dreamvm_process::SelectedProcessBifEffect::GroupLeader(
+                    dreamvm_process::process_bif::SelectedGroupLeaderOperation::Fast {
+                        leader,
+                        target,
+                    },
+                )),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_relationship(task, heap_scope, process_table,
-                    port_table, call, target, priority, false);
-            }
-            (
-                ResidentStatelessBifInvocation::Synchronous {
-                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
-                },
-                Some(dreamvm_process::SelectedProcessBifEffect::UnlinkAttempt { target }),
-            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_relationship(task, heap_scope, process_table,
-                    port_table, call, target, false, true);
+                return self
+                    .settle_running_selected_group_leader(task, heap_scope, call, leader, target);
             }
 
             (
@@ -34200,9 +33076,76 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
                     retained_pins,
                 },
-                Some(dreamvm_process::SelectedProcessBifEffect::ExitSignal { target, exit2, priority }),
+                Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(_)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_rustler_call(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                );
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::Allocator(request)),
             ) if atom.as_str() == "true" && retained_pins.is_empty() => {
-                return self.settle_running_selected_direct_exit(task, heap_scope, port_table, call, target, exit2, priority);
+                return self.settle_running_selected_allocator(task, heap_scope, call, request);
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::LinkAttempt { target, priority }),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_relationship(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    target,
+                    priority,
+                    false,
+                );
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::UnlinkAttempt { target }),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_relationship(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    target,
+                    false,
+                    true,
+                );
+            }
+
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::ExitSignal {
+                    target,
+                    exit2,
+                    priority,
+                }),
+            ) if atom.as_str() == "true" && retained_pins.is_empty() => {
+                return self.settle_running_selected_direct_exit(
+                    task, heap_scope, port_table, call, target, exit2, priority,
+                );
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {
@@ -34215,11 +33158,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {
-                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
                 },
                 Some(dreamvm_process::SelectedProcessBifEffect::SeqTrace(operation)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_seq_trace(task, heap_scope, process_table, port_table, call, operation);
+                return self.settle_running_selected_seq_trace(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    operation,
+                );
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {
@@ -34228,7 +33179,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
                 Some(dreamvm_process::SelectedProcessBifEffect::SystemInfo(query)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_system_info_build(task, heap_scope, port_table, call, query);
+                return self.settle_running_selected_system_info_build(
+                    task, heap_scope, port_table, call, query,
+                );
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {
@@ -34826,11 +33779,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let owner_nil = heap_scope.nil();
                             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                             let mut roles = [owner_nil; 5];
-                            let role_count = if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
-                                4
-                            } else {
-                                5
-                            };
+                            let role_count =
+                                if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
+                                    4
+                                } else {
+                                    5
+                                };
                             if heap_scope
                                 .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
                                 .is_err()
@@ -34968,7 +33922,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// destination. This frame runs the host-only body once, builds any
     /// destination value under the sole running inventory, and publishes the
     /// terminal without replaying the lexical instruction.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn settle_running_direct_port_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -36863,7 +35817,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Prevalidate the runtime handle, exact Boolean terminal, link delivery,
     /// and containment before publishing the return and closing the port.
     /// The close receipt borrows the sole table until its allocation-free commit.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_direct_port_exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -36872,29 +35826,39 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
         port: dreamvm_term::Port,
         reason: dreamvm_term::OwnedTerm,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         let handle = match tokio::runtime::Handle::try_current() {
             Ok(handle) => handle,
             Err(_) => {
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))) {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason)))
+                {
                     crate::host_attachment::retire_panic_contained(payload);
                 }
                 return Err(ResidentStatelessBifFailure::Dispatch);
             }
         };
         let admission = (|| {
-            let atom = self.context.state.arc_atom_table().intern("true")
+            let atom = self
+                .context
+                .state
+                .arc_atom_table()
+                .intern("true")
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-            task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
+            task.interp
+                .prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
             let containment = self.prepare_running_process_bif_postpublication_containment()?;
             Ok::<_, ResidentStatelessBifFailure>((atom, containment))
         })();
         let (atom, mut containment) = match admission {
             Ok(admission) => admission,
             Err(failure) => {
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))) {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason)))
+                {
                     crate::host_attachment::retire_panic_contained(payload);
                 }
                 return Err(failure);
@@ -36924,8 +35888,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let (prepared, delivery) = match prepared {
             dreamvm_port::SelectedPortExitPreparation::Missing(source) => {
-                if let Err(failure) = task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &atom) {
-                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))) {
+                if let Err(failure) = task
+                    .interp
+                    .finish_direct_process_bif_return_atom(heap_scope, call, &atom)
+                {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                    {
                         crate::host_attachment::retire_panic_contained(payload);
                     }
                     return Err(failure);
@@ -36935,9 +35904,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut containment.terminal.holder_drop_panic,
                 );
                 if containment.terminal.holder_drop_panic.is_some() {
-                    return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(
-                        containment,
-                    ));
+                    return Ok(
+                        RunningSelectedProcessBifSettlement::PostpublicationIncident(containment),
+                    );
                 }
                 return Ok(RunningSelectedProcessBifSettlement::Continue);
             }
@@ -36992,8 +35961,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 (prepared, delivery)
             }
         };
-        if let Err(failure) = task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &atom) {
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((prepared, delivery)))) {
+        if let Err(failure) = task
+            .interp
+            .finish_direct_process_bif_return_atom(heap_scope, call, &atom)
+        {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop((prepared, delivery))
+            })) {
                 crate::host_attachment::retire_panic_contained(payload);
             }
             return Err(failure);
@@ -37029,9 +36003,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &mut containment.terminal.holder_drop_panic,
         );
         if containment.terminal.holder_drop_panic.is_some() {
-            return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(
-                containment,
-            ));
+            return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment));
         }
         Ok(if profiled {
             RunningSelectedProcessBifSettlement::DirectProcessBifYield {
@@ -37048,7 +36020,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// containment seat is private before the lexical terminal publishes.
     /// The borrowed close then commits allocation-free, followed by the
     /// already-prepared link signal and contained source retirement.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_port_exit_effect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -37245,7 +36217,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Publish one selected malformed/non-owner port signal after its lexical
     /// send terminal is private.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_running_selected_port_badsig_effect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -37332,7 +36304,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedPortSettlement::Continue)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_process_bif_postpublication_containment(
         &mut self,
     ) -> Result<PreparedRunningProcessBifContainment, dreamvm_interp::ResidentStatelessBifFailure>
@@ -37373,7 +36344,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Freeze one name resolution and reserve every monitor publication before
     /// the lexical reference terminal or either relationship half is visible.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_running_selected_process_monitor(
         &mut self,
         reference: &DreamRef,
@@ -37543,7 +36514,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_selected_process_monitor_down(
         &mut self,
         observer: &DreamPid,
@@ -37577,7 +36547,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .map_err(|_| Failure::TerminalInstall)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_process_monitor_origin(
         &mut self,
         reference: DreamRef,
@@ -37604,7 +36573,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_process_monitor(
         &mut self,
         reference: DreamRef,
@@ -37683,7 +36651,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_rustler_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -37691,9 +36658,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
-    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
-        use crate::root_inventory::{RunningResidentRustlerCallDetachFailure as Failure,
-            RunningResidentRustlerCallDetachOutcome as Outcome};
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use crate::root_inventory::{
+            RunningResidentRustlerCallDetachFailure as Failure,
+            RunningResidentRustlerCallDetachOutcome as Outcome,
+        };
         use dreamvm_interp::ResidentStatelessBifFailure;
         if task.interp.resident_rustler_call_needs_documents(&call)? {
             let progress = task.interp.advance_resident_rustler_call_documents(&call);
@@ -37705,7 +36675,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                             resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
                         })
-                    } else { Err(failure) };
+                    } else {
+                        Err(failure)
+                    };
                 }
             };
             task.interp.charge_selected_rustler_call_work(work);
@@ -37718,144 +36690,225 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if invocation.selected.schedule != dreamvm_bif_traits::BifSchedule::Normal {
                 let generation = invocation.generation;
                 let mut env = RustlerWorkerProcessEnv {
-                    caller: self.process().pid.clone(), services: self.services().clone(),
+                    caller: self.process().pid.clone(),
+                    services: self.services().clone(),
                     atoms: self.context.state.arc_atom_table(),
                     exports: self.context.state.export_lookup().cloned(),
-                    sender: self.query_sender.clone(), wake: Arc::clone(self.query_wake),
+                    sender: self.query_sender.clone(),
+                    wake: Arc::clone(self.query_wake),
                 };
                 let (reply, receipt) = std::sync::mpsc::channel();
                 let worker = dreamvm_resources::native_trap::submit_blocking_with(
                     dreamvm_resources::blocking_pool::current(),
-                    dreamvm_resources::cancel::CancelToken::never(), move |_cancel| {
+                    dreamvm_resources::cancel::CancelToken::never(),
+                    move |_cancel| {
                         let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            dreamvm_resources::with_loaded_resource_call(
-                                Some(invocation.capability.clone()), || {
-                                    dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
-                                        (invocation.selected.callback)(&mut env, &mut RustlerWorkerTimeslice,
-                                            &invocation.arguments)
-                                    })
-                                })
-                        })).unwrap_or(dreamvm_bif_traits::NifCallOutcome::Panicked);
-                        dreamvm_interp::ResidentRustlerCallCompletion { invocation, outcome }
-                    });
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                dreamvm_resources::with_loaded_resource_call(
+                                    Some(invocation.capability.clone()),
+                                    || {
+                                        dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(
+                                            || {
+                                                (invocation.selected.callback)(
+                                                    &mut env,
+                                                    &mut RustlerWorkerTimeslice,
+                                                    &invocation.arguments,
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                            }))
+                            .unwrap_or(dreamvm_bif_traits::NifCallOutcome::Panicked);
+                        dreamvm_interp::ResidentRustlerCallCompletion {
+                            invocation,
+                            outcome,
+                        }
+                    },
+                );
                 let worker = match worker {
                     Ok(worker) => worker,
                     Err(_) => {
-                        task.interp.retire_unadmitted_resident_rustler_call(&call, generation)?;
+                        task.interp
+                            .retire_unadmitted_resident_rustler_call(&call, generation)?;
                         return self.settle_running_direct_process_bif(
-                            task, heap_scope, process_table, port_table, call,
+                            task,
+                            heap_scope,
+                            process_table,
+                            port_table,
+                            call,
                             dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                                terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
-                                    spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
-                                    value: None,
-                                },
+                                terminal:
+                                    dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                        spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                                        value: None,
+                                    },
                                 retained_pins: Vec::new(),
                             },
                             None,
                         );
                     }
                 };
-                task.interp.install_resident_rustler_call_worker(&call, generation, receipt)?;
+                task.interp
+                    .install_resident_rustler_call_worker(&call, generation, receipt)?;
                 let future = Box::pin(async move {
                     let completion = worker.await;
                     let _ = reply.send(completion);
                     dreamvm_error::TrapCompletion::Resume(Box::new(RustlerWorkerResume(
-                        dreamvm_error::RustlerCallResumeRequest::new(generation))))
+                        dreamvm_error::RustlerCallResumeRequest::new(generation),
+                    )))
                 });
-                return Ok(RunningSelectedProcessBifSettlement::Trap { call, future, publication: None });
+                return Ok(RunningSelectedProcessBifSettlement::Trap {
+                    call,
+                    future,
+                    publication: None,
+                });
             }
             let caller = self.process().pid.clone();
             let task_loan = std::cell::RefCell::new(&mut *task);
             let mut timeslice = RustlerNormalTimeslice { task: &task_loan };
             let mut env = RustlerNormalProcessEnv {
-                base: ResidentNifInitProcessEnv { caller, resident: self, effects: Vec::new() },
-                task: &task_loan, heap: heap_scope, ports: port_table, failure: None,
+                base: ResidentNifInitProcessEnv {
+                    caller,
+                    resident: self,
+                    effects: Vec::new(),
+                },
+                task: &task_loan,
+                heap: heap_scope,
+                ports: port_table,
+                failure: None,
             };
             let outcome = dreamvm_resources::with_loaded_resource_call(
-                Some(invocation.capability.clone()), || {
+                Some(invocation.capability.clone()),
+                || {
                     dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
-                        (invocation.selected.callback)(&mut env, &mut timeslice, &invocation.arguments)
+                        (invocation.selected.callback)(
+                            &mut env,
+                            &mut timeslice,
+                            &invocation.arguments,
+                        )
                     })
-                });
+                },
+            );
             let failure = env.failure.take();
             drop(env);
             drop(timeslice);
             drop(task_loan);
-            task.interp.finish_resident_rustler_call_invocation(&call, invocation, outcome, Vec::new())?;
-            if failure.is_some() { return Err(ResidentStatelessBifFailure::Dispatch); }
+            task.interp.finish_resident_rustler_call_invocation(
+                &call,
+                invocation,
+                outcome,
+                Vec::new(),
+            )?;
+            if failure.is_some() {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
             return Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                 resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
             });
         }
         if !task.interp.resident_rustler_call_needs_detach(&call)? {
-            let entry = process_table.entry_view(call.bif().slot())
+            let entry = process_table
+                .entry_view(call.bif().slot())
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-            if let Err(failure) = task.interp.prepare_resident_rustler_terminal(
-                &call, entry.module, entry.function) {
+            if let Err(failure) =
+                task.interp
+                    .prepare_resident_rustler_terminal(&call, entry.module, entry.function)
+            {
                 return if matches!(failure, ResidentStatelessBifFailure::HolderAllocation) {
                     Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                         resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
                     })
-                } else { Err(failure) };
+                } else {
+                    Err(failure)
+                };
             }
-            let (raises, reason_code, sources, recipe) = task.interp.take_resident_rustler_terminal_plan(&call)?;
+            let (raises, reason_code, sources, recipe) =
+                task.interp.take_resident_rustler_terminal_plan(&call)?;
             let mut owned = Some(sources);
             let mut plan = Some(recipe);
-            let build = match self.build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan) {
+            let build = match self
+                .build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan)
+            {
                 Ok(build) => build,
                 Err(failure) => {
-                    task.interp.restore_resident_rustler_terminal_plan(&call,
-                        owned.take().ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
-                        plan.take().ok_or(ResidentStatelessBifFailure::TerminalInstall)?)?;
+                    task.interp.restore_resident_rustler_terminal_plan(
+                        &call,
+                        owned
+                            .take()
+                            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
+                        plan.take()
+                            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
+                    )?;
                     return if matches!(failure, ResidentStatelessBifFailure::HolderAllocation) {
                         Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                             resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
                         })
-                    } else { Err(failure) };
+                    } else {
+                        Err(failure)
+                    };
                 }
             };
             let terminal = if raises {
                 let nil = heap_scope.nil();
                 let mut installed = [nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
-                heap_scope.unpack_built_tuple_into_slice(build.built, &mut installed[..4])
+                heap_scope
+                    .unpack_built_tuple_into_slice(build.built, &mut installed[..4])
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let exception = dreamvm_error::ResidentExceptionInstallMetadata::private_nif_error(
                     reason_code,
                     call.site() == dreamvm_interp::ResidentStatelessBifSite::NifStartBifIntercept,
-                ).finish_installed(installed, nil);
-                task.interp.finish_direct_process_bif_exception(call, exception)
+                )
+                .finish_installed(installed, nil);
+                task.interp
+                    .finish_direct_process_bif_exception(call, exception)
             } else {
-                task.interp.finish_direct_process_bif_return_build(call, build.built)
+                task.interp
+                    .finish_direct_process_bif_return_build(call, build.built)
             };
-            report_running_resident_stateless_build_retirement(build.retirement_incident, "rustler-call");
+            report_running_resident_stateless_build_retirement(
+                build.retirement_incident,
+                "rustler-call",
+            );
             terminal?;
             task.interp.retire_installed_resident_rustler_terminal();
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        let progress = self.with_running_root_inventory(task, x_extent, y_extent, plan,
-            |lease, inventory| inventory.advance_resident_rustler_call_detach(heap_scope, lease, &call));
+        let progress =
+            self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
+                inventory.advance_resident_rustler_call_detach(heap_scope, lease, &call)
+            });
         let work = match progress {
-            Ok(Ok(Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged })) => work_charged,
+            Ok(Ok(Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged })) => {
+                work_charged
+            }
             Ok(Err(Failure::Request(failure))) => return Err(failure),
-            Ok(Err(Failure::Source { failure, work_charged, retry_safe })) => {
+            Ok(Err(Failure::Source {
+                failure,
+                work_charged,
+                retry_safe,
+            })) => {
                 task.interp.charge_selected_rustler_call_work(work_charged);
                 drop(failure);
                 return if retry_safe {
                     Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                         resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
                     })
-                } else { Err(ResidentStatelessBifFailure::Dispatch) };
+                } else {
+                    Err(ResidentStatelessBifFailure::Dispatch)
+                };
             }
             Err(_) => return Err(ResidentStatelessBifFailure::RootInventory),
         };
         task.interp.charge_selected_rustler_call_work(work);
-        Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield { resume_ip: task.interp.resident_rustler_call_resume_ip(&call)? })
+        Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+            resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
+        })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_selected_process_bif_effect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -37941,33 +36994,80 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     relationship: None,
                 })
             }
-            dreamvm_process::SelectedProcessBifEffect::Monitor { reference, target, options } => {
+            dreamvm_process::SelectedProcessBifEffect::Monitor {
+                reference,
+                target,
+                options,
+            } => {
                 let setup = self.prepare_running_selected_process_monitor(&reference, target)?;
                 let self_target = matches!(&setup, PreparedSelectedProcessMonitor::SelfTarget);
-                let tag = if let Some(option_index) = options.tag_option_index.filter(|_| !self_target) {
+                let tag = if let Some(option_index) =
+                    options.tag_option_index.filter(|_| !self_target)
+                {
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                    let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                    Some(self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
-                        |term_lease, inventory| inventory.detach_direct_process_bif_monitor_tag(heap_scope, term_lease, call, option_index))
-                        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::RootInventory)??)
-                } else { None };
+                    let root_plan =
+                        RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                    Some(
+                        self.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                inventory.detach_direct_process_bif_monitor_tag(
+                                    heap_scope,
+                                    term_lease,
+                                    call,
+                                    option_index,
+                                )
+                            },
+                        )
+                        .map_err(|_| {
+                            dreamvm_interp::ResidentStatelessBifFailure::RootInventory
+                        })??,
+                    )
+                } else {
+                    None
+                };
                 use dreamvm_process::SelectedLocalSpawnAliasMode as Mode;
                 let alias_mode = match options.alias {
                     Some(Mode::Demonitor) => Some(dreamvm_process::AliasMonitorMode::Demonitor),
-                    Some(Mode::ReplyDemonitor) => Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor),
+                    Some(Mode::ReplyDemonitor) => {
+                        Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                    }
                     _ => None,
                 };
-                self.process_mut().try_reserve_selected_local_spawn_parent(false, false, false,
-                    options.priority && !self_target, tag.is_some(), alias_mode.is_some())
+                self.process_mut()
+                    .try_reserve_selected_local_spawn_parent(
+                        false,
+                        false,
+                        false,
+                        options.priority && !self_target,
+                        tag.is_some(),
+                        alias_mode.is_some(),
+                    )
                     .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
                 let alias = if options.alias.is_some() {
-                    Some(dreamvm_process::reserve_selected_process_alias_options(
-                        &self.context.state.alias_registry_handle(), reference.clone(), self.process().pid.clone(),
-                        options.priority, false)
-                        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?)
-                } else { None };
+                    Some(
+                        dreamvm_process::reserve_selected_process_alias_options(
+                            &self.context.state.alias_registry_handle(),
+                            reference.clone(),
+                            self.process().pid.clone(),
+                            options.priority,
+                            false,
+                        )
+                        .map_err(|_| {
+                            dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
+                        })?,
+                    )
+                } else {
+                    None
+                };
                 let options = PreparedSelectedProcessMonitorOptions {
-                    priority: options.priority && !self_target, tag, alias_mode, alias,
+                    priority: options.priority && !self_target,
+                    tag,
+                    alias_mode,
+                    alias,
                 };
                 Ok(PreparedSelectedProcessBifEffect {
                     request: None,
@@ -38255,10 +37355,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 let reply_control = if refused {
                     match control {
-                        Control::Suspend { asynchronous, .. } => Control::Suspend { increment: false, asynchronous },
+                        Control::Suspend { asynchronous, .. } => Control::Suspend {
+                            increment: false,
+                            asynchronous,
+                        },
                         Control::Resume => Control::Resume,
                     }
-                } else { control };
+                } else {
+                    control
+                };
                 let mut reply = reply_route
                     .prepare_process_suspension_reply(target.clone(), reply_control, ack)
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
@@ -38276,20 +37381,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             x_extent,
                             y_extent,
                         );
-                        let tag = self.with_running_root_inventory(
-                            task,
-                            x_extent,
-                            y_extent,
-                            root_plan,
-                            |term_lease, inventory| {
-                                inventory.detach_direct_process_bif_suspend_tag(
-                                    heap_scope,
-                                    term_lease,
-                                    call,
-                                    option_index,
-                                )
-                            },
-                        ).map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                        let tag = self
+                            .with_running_root_inventory(
+                                task,
+                                x_extent,
+                                y_extent,
+                                root_plan,
+                                |term_lease, inventory| {
+                                    inventory.detach_direct_process_bif_suspend_tag(
+                                        heap_scope,
+                                        term_lease,
+                                        call,
+                                        option_index,
+                                    )
+                                },
+                            )
+                            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
                         let tag_route = if request_exists {
                             self.context
                                 .state
@@ -38354,27 +37461,68 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     })
                 }
             }
-            dreamvm_process::SelectedProcessBifEffect::GroupLeader(dreamvm_process::process_bif::SelectedGroupLeaderOperation::Request { leader, target }) => {
-                let route = self.context.state.prepare_resident_delivery_route(&target).map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+            dreamvm_process::SelectedProcessBifEffect::GroupLeader(
+                dreamvm_process::process_bif::SelectedGroupLeaderOperation::Request {
+                    leader,
+                    target,
+                },
+            ) => {
+                let route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&target)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
                 let requester = self.process().pid.clone();
                 let reply_route = if route.is_some() {
-                    self.context.state.prepare_transferable_resident_delivery_route(&requester)
-                } else { self.context.state.prepare_resident_delivery_route(&requester) }
-                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?.ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    self.context
+                        .state
+                        .prepare_transferable_resident_delivery_route(&requester)
+                } else {
+                    self.context
+                        .state
+                        .prepare_resident_delivery_route(&requester)
+                }
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let tag = self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
-                    |lease, inventory| inventory.detach_direct_process_bif_argument(heap_scope, lease, call, 2))
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let tag = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |lease, inventory| {
+                            inventory.detach_direct_process_bif_argument(heap_scope, lease, call, 2)
+                        },
+                    )
                     .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
-                let reply = reply_route.prepare_suspension_tag_reply(tag, erly_symbols::Atom::known("badarg"))
+                let reply = reply_route
+                    .prepare_suspension_tag_reply(tag, erly_symbols::Atom::known("badarg"))
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let (request, failure_reply) = match route {
-                    Some(route) => (Some(route.prepare_group_leader_request(leader, reply).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?), None),
+                    Some(route) => (
+                        Some(
+                            route
+                                .prepare_group_leader_request(leader, reply)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                        ),
+                        None,
+                    ),
                     None => (None, Some(reply)),
                 };
-                Ok(PreparedSelectedProcessBifEffect { request, failure_reply, pg_request: None, trace_delivered: None, relationship: None })
+                Ok(PreparedSelectedProcessBifEffect {
+                    request,
+                    failure_reply,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: None,
+                })
             }
-            dreamvm_process::SelectedProcessBifEffect::GroupLeader(_) => Err(ResidentStatelessBifFailure::Dispatch),
+            dreamvm_process::SelectedProcessBifEffect::GroupLeader(_) => {
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
             dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
                 query,
                 target,
@@ -38641,7 +37789,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_selected_process_bif_effect(
         &mut self,
         effect: PreparedSelectedProcessBifEffect,
@@ -38656,7 +37803,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Some(relationship) = relationship {
             match relationship {
                 PreparedSelectedProcessBifRelationship::GroupLeader { operation, connect } => {
-                    if let Some(connect) = connect { connect.commit(); }
+                    if let Some(connect) = connect {
+                        connect.commit();
+                    }
                     self.context.state.commit_dist_group_leader(operation);
                 }
                 PreparedSelectedProcessBifRelationship::Allocator { requests } => {
@@ -38667,15 +37816,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 PreparedSelectedProcessBifRelationship::NativeInfo { requests } => {
                     for request in requests {
-                        dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, request).map_err(|_| ())?;
+                        dreamvm_process::commit_prepared_resident_signal_delivery(
+                            &mut self.context,
+                            request,
+                        )
+                        .map_err(|_| ())?;
                     }
                 }
-                PreparedSelectedProcessBifRelationship::ResetSeqTrace { generation, activated, requests } => {
+                PreparedSelectedProcessBifRelationship::ResetSeqTrace {
+                    generation,
+                    activated,
+                    requests,
+                } => {
                     if generation.advance().is_ok() {
                         activated.store(true, std::sync::atomic::Ordering::Release);
                         for request in requests {
-                            dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, request)
-                                .map_err(|_| ())?;
+                            dreamvm_process::commit_prepared_resident_signal_delivery(
+                                &mut self.context,
+                                request,
+                            )
+                            .map_err(|_| ())?;
                         }
                     }
                 }
@@ -38694,16 +37854,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .map_err(|_| ())?;
                     }
                 }
-                PreparedSelectedProcessBifRelationship::Monitor { reference, setup, options } => {
-                    let PreparedSelectedProcessMonitorOptions { priority, tag, alias_mode, alias } = options;
+                PreparedSelectedProcessBifRelationship::Monitor {
+                    reference,
+                    setup,
+                    options,
+                } => {
+                    let PreparedSelectedProcessMonitorOptions {
+                        priority,
+                        tag,
+                        alias_mode,
+                        alias,
+                    } = options;
                     if let Some(alias) = alias {
-                        assert!(alias.commit(), "a running monitor caller retains its alias seat");
+                        assert!(
+                            alias.commit(),
+                            "a running monitor caller retains its alias seat"
+                        );
                     }
                     if priority || tag.is_some() || alias_mode.is_some() {
                         let rare = self.process_mut().rare_mut();
-                        if priority { rare.priority_monitors_out.insert(reference.clone()); }
-                        if let Some(tag) = tag { rare.selected_monitor_tags.insert(reference.clone(), tag); }
-                        if let Some(mode) = alias_mode { rare.alias_monitors_out.insert(reference.clone(), mode); }
+                        if priority {
+                            rare.priority_monitors_out.insert(reference.clone());
+                        }
+                        if let Some(tag) = tag {
+                            rare.selected_monitor_tags.insert(reference.clone(), tag);
+                        }
+                        if let Some(mode) = alias_mode {
+                            rare.alias_monitors_out.insert(reference.clone(), mode);
+                        }
                     }
                     self.commit_running_selected_process_monitor(reference, setup)?;
                 }
@@ -38804,7 +37982,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Publish a prepared direct process-BIF effect after its trap authority is
     /// durably installed. A caught postpublication incident is returned for
     /// caller-fatal containment and never resumed through the scheduler.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn commit_running_selected_process_bif_effect(
         &mut self,
         publication: Option<PreparedSelectedProcessBifPublication>,
@@ -38827,7 +38005,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Complete every selected system-GC reply after the collection has
     /// committed, while the target's running holder still supplies its exact
     /// source-root inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn complete_running_selected_system_gc(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -38848,7 +38026,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Complete every selected code-check reply against this exact running
     /// interpreter state before any BEAM instruction executes.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn complete_running_selected_system_code_checks(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -38977,7 +38155,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_selected_system_task_replies(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39042,7 +38219,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(deliveries)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_running_selected_system_task_replies(
         &mut self,
         deliveries: Vec<Option<dreamvm_process::PreparedResidentSignalDelivery>>,
@@ -39068,7 +38244,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// inventory, the term build commits once, and fixed stack scratch
     /// partitions the private result tuple into semantic exception roles. No
     /// partially projected role becomes visible to the interpreter.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_resident_exception_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39473,7 +38649,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// until the stacktrace and class outputs commit. Only then does the
     /// interpreter consume the holder, unwind scalar stacks, and publish X0
     /// through X3 in one infallible terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_resident_exception_unwind(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39603,7 +38779,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// request holder and replaces an exception whose unwind failed, so the
     /// interpreter can re-enter ordinary catch or uncaught routing without a
     /// stuck same-IP request.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_running_resident_transaction_failure(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39626,122 +38802,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp.finish_resident_transaction_failure(exception);
     }
 
-    /// Lend the exact running root scope to schema-failure unit tests.
-    ///
-    /// Production consumers use [`Self::with_running_root_inventory`]. This
-    /// test-only twin stops immediately before collection so a deliberately
-    /// wrong declaration can prove fail-closed verification. It consumes the
-    /// same lease-bound Store authority and cannot return a resident borrow.
-    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn with_running_root_scope_for_test<R>(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        x_extent: usize,
-        y_extent: usize,
-        run: impl for<'roots> FnOnce(&'roots mut dreamvm_gc::ProcessHeap, RootScope<'roots>) -> R,
-    ) -> Result<R, TasklessGcBlock> {
-        let Self {
-            context,
-            store_roots,
-            services: _,
-            hosts,
-            fibers,
-            resource_owners: _,
-            terminal: _,
-            query_router: _,
-            query_sender: _,
-            query_wake: _,
-        } = self;
-        let ResidentAccess::Current(resident) = &mut context.residents else {
-            unreachable!("an active BEAM root scope owns its current resident")
-        };
-        let pid = resident.process().pid.clone();
-        if fibers.contains(&pid) {
-            return Err(TasklessGcBlock::NativeFiber);
-        }
-        if hosts.contains(&pid) {
-            return Err(TasklessGcBlock::RustHost);
-        }
-        let native_owner = TaskNativeOwnerAuthority {
-            absence: NativeOwnerAbsence {
-                host_attachments: hosts,
-                fibers,
-            },
-        };
-        let authorities = BeamResidentRootAuthorities {
-            state: context.state.gc_root_authorities(),
-            store: store_roots.reborrow(),
-        };
-        let mut task = task.split_gc_roots();
-        let (heap, scope) = RootScope::split_running(
-            resident.process_mut(),
-            &mut task,
-            native_owner,
-            x_extent,
-            y_extent,
-            authorities,
-        );
-        Ok(run(heap, scope))
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn with_hibernate_root_inventory<R>(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        continuation: dreamvm_interp::HibernateContinuation,
-        plan: RootCountPlan,
-        run: impl for<'roots> FnOnce(
-            &'roots mut dreamvm_gc::ProcessHeap,
-            &mut RootInventory<'roots>,
-        ) -> R,
-    ) -> Result<R, TasklessGcBlock> {
-        let Self {
-            context,
-            store_roots,
-            services: _,
-            hosts,
-            fibers,
-            resource_owners: _,
-            terminal: _,
-            query_router: _,
-            query_sender: _,
-            query_wake: _,
-        } = self;
-        let ResidentAccess::Current(resident) = &mut context.residents else {
-            unreachable!("an active BEAM hibernate inventory owns its current resident")
-        };
-        let pid = resident.process().pid.clone();
-        if fibers.contains(&pid) {
-            return Err(TasklessGcBlock::NativeFiber);
-        }
-        if hosts.contains(&pid) {
-            return Err(TasklessGcBlock::RustHost);
-        }
-        let native_owner = TaskNativeOwnerAuthority {
-            absence: NativeOwnerAbsence {
-                host_attachments: hosts,
-                fibers,
-            },
-        };
-        let authorities = BeamResidentRootAuthorities {
-            state: context.state.gc_root_authorities(),
-            store: store_roots.reborrow(),
-        };
-        let mut task = task.split_gc_roots();
-        let (heap, scope) = RootScope::split_hibernate(
-            resident.process_mut(),
-            &mut task,
-            native_owner,
-            continuation,
-            authorities,
-        );
-        let mut inventory = RootInventory::collect(scope, plan)
-            .expect("an exact hibernate root plan matches its inventory");
-        Ok(run(heap, &mut inventory))
-    }
-
     /// Lend one complete selected hibernate holder to its exact collection.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn with_hibernate_root_inventory<R>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39798,107 +38860,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(run(lease, HibernateRootInventory::new(scope, plan)))
     }
 
-    /// Lend the exact hibernate root scope to admission-policy unit tests.
-    ///
-    /// Production collection uses [`Self::with_hibernate_root_inventory`].
-    /// This test-only twin lets the root schema compare the safe and arena
-    /// admission predicates against the same lease-bound Task and Process.
-    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn with_hibernate_root_scope_for_test<R>(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        continuation: dreamvm_interp::HibernateContinuation,
-        run: impl for<'roots> FnOnce(&'roots mut dreamvm_gc::ProcessHeap, RootScope<'roots>) -> R,
-    ) -> Result<R, TasklessGcBlock> {
-        let Self {
-            context,
-            store_roots,
-            services: _,
-            hosts,
-            fibers,
-            resource_owners: _,
-            terminal: _,
-            query_router: _,
-            query_sender: _,
-            query_wake: _,
-        } = self;
-        let ResidentAccess::Current(resident) = &mut context.residents else {
-            unreachable!("an active BEAM hibernate scope owns its current resident")
-        };
-        let pid = resident.process().pid.clone();
-        if fibers.contains(&pid) {
-            return Err(TasklessGcBlock::NativeFiber);
-        }
-        if hosts.contains(&pid) {
-            return Err(TasklessGcBlock::RustHost);
-        }
-        let native_owner = TaskNativeOwnerAuthority {
-            absence: NativeOwnerAbsence {
-                host_attachments: hosts,
-                fibers,
-            },
-        };
-        let authorities = BeamResidentRootAuthorities {
-            state: context.state.gc_root_authorities(),
-            store: store_roots.reborrow(),
-        };
-        let mut task = task.split_gc_roots();
-        let (heap, scope) = RootScope::split_hibernate(
-            resident.process_mut(),
-            &mut task,
-            native_owner,
-            continuation,
-            authorities,
-        );
-        Ok(run(heap, scope))
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn exit(
-        &mut self,
-        reason: ExitReason,
-    ) -> Result<ResidentTerminalSelection, ResidentTerminalPrepareError> {
-        assert!(
-            self.terminal.is_none(),
-            "one BEAM slot selects terminal once"
-        );
-        let mut prepared = {
-            let ResidentAccess::Current(resident) = &mut self.context.residents else {
-                unreachable!("an active BEAM terminal owns its current resident")
-            };
-            prepare_active_resident_terminal(resident, self.hosts, self.fibers)?
-        };
-        let selection = {
-            let ResidentAccess::Current(resident) = &mut self.context.residents else {
-                unreachable!("an active BEAM terminal owns its current resident")
-            };
-            prepared.select_active_exit(
-                resident,
-                self.hosts,
-                reason.clone(),
-                self.context.state.atom_table(),
-            )?
-        };
-        if selection == ResidentTerminalSelection::Deferred {
-            return Ok(selection);
-        }
-        let pid = prepared.pid.clone();
-        self.resource_owners.fire_owner_down(&pid);
-        let retirement = dreamvm_process::exit_process(&mut self.context, &pid, reason)
-            .expect("the selected current BEAM resident remains live until common exit");
-        *self.terminal = Some(PreparedBeamTerminal::Legacy {
-            prepared,
-            retirement,
-        });
-        Ok(ResidentTerminalSelection::Continue)
-    }
-
     /// Attach a post-publication incident to the active selected terminal.
     ///
     /// The terminal has already selected fail-closed owner exit. Retaining the
     /// incident here makes it the chronological first containment payload and
     /// keeps it alive through every close retry.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn retain_active_terminal_contained_incident(
         &mut self,
         incident: crate::host_attachment::HostPanic,
@@ -39911,7 +38878,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Select one active BEAM owner exit while the exact task and heap remain
     /// withdrawn, then retain the move-only terminal for the outer lease.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -40022,7 +38989,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the pending tail-return continuation, selects a rootless `system_limit`
     /// owner exit, and retains the ordinary close transaction for the outer
     /// lease. No fallible preparation or unwind remains after publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn contain_running_process_bif_postpublication(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -40137,9 +39104,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
                 unreachable!("an active BEAM terminal owns its current resident")
             };
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            prepared.select_active_halt(resident)?;
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 if !resident.select_ready_startup_terminal() {
                     return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
@@ -40147,18 +39112,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 prepared.startup_selected = true;
             }
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let pid = prepared.pid.clone();
-            self.resource_owners.fire_owner_down(&pid);
-            let retirement = dreamvm_process::remove_process_halted(&mut self.context, &pid)
-                .expect("the selected current BEAM resident remains live until common halt");
-            *self.terminal = Some(PreparedBeamTerminal::Legacy {
-                prepared,
-                retirement,
-            });
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             *self.terminal = Some(PreparedBeamTerminal::Selected(SelectedResidentTerminal {
                 prepared,
@@ -40172,7 +39126,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 }
 
 /// Scheduler disposition of one completed selected yielding slice.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 pub(crate) enum RunningYieldingSlice {
     Yielded,
     TrapInstalled,
@@ -40181,7 +39135,7 @@ pub(crate) enum RunningYieldingSlice {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RunningMailboxResumeDestination<'resume, 'scope> {
     resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
     task: &'resume mut crate::Task<crate::LatencyPolicy>,
@@ -40189,7 +39143,7 @@ struct RunningMailboxResumeDestination<'resume, 'scope> {
     generation: core::num::NonZeroU64,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_error::MailboxResumeDestination for RunningMailboxResumeDestination<'_, '_> {
     fn tuple_arity(
         &mut self,
@@ -40248,7 +39202,7 @@ impl dreamvm_error::MailboxResumeDestination for RunningMailboxResumeDestination
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct RunningYieldingResumeDestination<'resume, 'scope> {
     resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
     task: &'resume mut crate::Task<crate::LatencyPolicy>,
@@ -40256,7 +39210,7 @@ struct RunningYieldingResumeDestination<'resume, 'scope> {
     port_table: &'resume dreamvm_port::PortTable,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_trace4_endpoint(
     destination: dreamvm_trace::registry::SelectedTraceDestination,
 ) -> Result<Option<(Option<DreamPid>, Option<dreamvm_term::Port>)>, ()> {
@@ -40278,7 +39232,7 @@ fn selected_trace4_endpoint(
 /// a dead, foreign, non-endpoint, or self tracer before trace/5 constructs an
 /// event. PID liveness is checked by the existing destination route admission;
 /// Port liveness is checked here against the exact local table.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_builtin_tracer_destination(
     destination: &dreamvm_trace::registry::SelectedTraceDestination,
     tracee: &DreamPid,
@@ -40318,7 +39272,7 @@ fn selected_builtin_tracer_destination(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn prepare_single_selected_trace_port(
     table: &mut dreamvm_port::PortTable,
     port: &dreamvm_term::Port,
@@ -40342,7 +39296,7 @@ fn prepare_single_selected_trace_port(
         })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_trace4_associations_match(
     left: &dreamvm_trace::registry::SelectedTraceeAssociation,
     right: &dreamvm_trace::registry::SelectedTraceeAssociation,
@@ -40371,7 +39325,7 @@ fn selected_trace4_associations_match(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl RunningYieldingResumeDestination<'_, '_> {
     fn build_plan(
         &mut self,
@@ -40811,7 +39765,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestination<'_, '_> {
     fn settle_trace4(
         &mut self,
@@ -42810,12 +41764,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
 
 #[cfg(feature = "beam")]
 enum PreparedBeamTerminal {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Legacy {
-        prepared: PreparedResidentTerminal,
-        retirement: ResidentRetirement,
-    },
-    #[cfg(feature = "term-heap-kernel-migration")]
     Selected(SelectedResidentTerminal),
 }
 
@@ -42824,9 +41772,9 @@ enum PreparedBeamTerminal {
 #[cfg(feature = "beam")]
 pub(crate) struct DrivenBeam<R> {
     pub(crate) value: R,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) prepared_terminal: Option<PreparedSelectedResidentTerminal>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) owner_exit_retry_delay_ms: Option<u64>,
 }
 
@@ -42848,12 +41796,11 @@ enum KernelShutdownAuthority {
 /// inner state advances monotonically from the exact fired value to one common
 /// prepared resident delivery, so a capacity refusal never overtakes the next
 /// due timer or repeats fire-time registered-name lookup.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct PendingSelectedTimerDelivery {
     state: Option<PendingSelectedTimerDeliveryState>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PendingSelectedTimerDeliveryState {
     Due {
         destination: dreamvm_timer::SelectedTimerDestination,
@@ -42872,7 +41819,6 @@ enum PendingSelectedTimerDeliveryState {
     Prepared(dreamvm_process::PreparedResidentSignalDelivery),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PendingSelectedTimerDelivery {
     fn new(fired: dreamvm_timer::FiredTimer) -> Self {
         let (destination, payload, timer_ref, kind) = fired.into_parts();
@@ -42898,7 +41844,6 @@ impl PendingSelectedTimerDelivery {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PendingSelectedTimerDelivery {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -42911,7 +41856,7 @@ impl Drop for PendingSelectedTimerDelivery {
 
 /// One fully built native-host timer held off-wheel until its FIFO-ordered
 /// commit operation arrives.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct PreparedSelectedNativeTimer {
     owner: DreamPid,
     generation: DirectoryGeneration,
@@ -42924,14 +41869,13 @@ struct PreparedSelectedNativeTimer {
 
 /// Scalar ownership index for a selected native timer already published to
 /// the scheduler wheel.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct SelectedNativeTimerOwner {
     owner: DreamPid,
     generation: DirectoryGeneration,
     timer_ref: DreamRef,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedNativeTimer {
     fn into_parts(
         mut self,
@@ -42960,7 +41904,6 @@ impl PreparedSelectedNativeTimer {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PreparedSelectedNativeTimer {
     fn drop(&mut self) {
         if let Some(payload) = self.payload.take()
@@ -42974,17 +41917,17 @@ impl Drop for PreparedSelectedNativeTimer {
 
 /// Sole owner of process lifecycle, resident execution, and host ingress for
 /// one scheduler.
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 struct PendingSelectedHostRelationship(Option<HostOp>);
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 enum SelectedNativeHostLinkOutcome {
     Linked,
     Missing,
     Contained,
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl PendingSelectedHostRelationship {
     fn take(mut self) -> HostOp {
         self.0
@@ -42993,7 +41936,7 @@ impl PendingSelectedHostRelationship {
     }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 impl Drop for PendingSelectedHostRelationship {
     fn drop(&mut self) {
         let Some(op) = self.0.take() else { return };
@@ -43028,26 +41971,26 @@ pub struct ProcessKernel {
     bounded_tx: tokio::sync::mpsc::Sender<HostOp>,
     bounded_rx: tokio::sync::mpsc::Receiver<HostOp>,
     external_ingress_active: AtomicBool,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     selected_ingress_gate: dreamvm_node_substrate::SelectedIngressGate,
     #[cfg(feature = "beam")]
     quiescence_wake: Arc<AtomicBool>,
     pending_quiescence_acks: Vec<dreamvm_node_substrate::QuiescenceAck>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pending_selected_timer_delivery: Option<PendingSelectedTimerDelivery>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pending_selected_off_vm_call: Option<PendingSelectedOffVmCall>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pending_selected_off_vm_send: Option<PendingSelectedOffVmSend>,
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     pending_selected_host_relationship: Option<PendingSelectedHostRelationship>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     prepared_selected_native_timers: Vec<PreparedSelectedNativeTimer>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     selected_native_timer_owners: Vec<SelectedNativeTimerOwner>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pending_selected_off_vm_eval: Option<PendingSelectedOffVmEval>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pending_selected_receive_traces: HashMap<DreamPid, PendingSelectedReceiveTraceBatch>,
     query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
     query_rx: std::sync::mpsc::Receiver<SubstrateQuery>,
@@ -43078,10 +42021,10 @@ pub struct ProcessKernel {
     #[cfg(feature = "beam")]
     gc_accounting: Arc<dreamvm_gc::GcAccounting>,
     /// Exact VM trace registries used by selected terminal route snapshots.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     vm_registries: Option<Arc<dreamvm_bif_erlang::VmRegistries>>,
     /// VM-wide selected persistent-term owner used by stopped settlements.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     persistent_term_table: Option<Arc<dreamvm_persistent_term::PersistentTermTable>>,
 }
 
@@ -43125,7 +42068,6 @@ pub(crate) struct EmbeddedKernelShutdown<'kernel> {
 
 #[cfg(feature = "beam")]
 impl EmbeddedKernelShutdown<'_> {
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn retire_selected_ingress(&mut self) {
         self.kernel.retire_selected_shutdown_ingress();
     }
@@ -43160,7 +42102,7 @@ impl EmbeddedKernelShutdown<'_> {
             ResidentTerminalStart::Ready(selected) => {
                 self.kernel.finish_selected_resident_terminal(selected);
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             ResidentTerminalStart::Prepared(prepared) => {
                 self.kernel
                     .finish_prepared_selected_resident_terminal(prepared);
@@ -43181,7 +42123,6 @@ impl EmbeddedKernelShutdown<'_> {
 
 impl Drop for ProcessKernel {
     fn drop(&mut self) {
-        #[cfg(feature = "term-heap-kernel-migration")]
         self.retire_selected_shutdown_ingress();
         match self.shutdown_authority {
             KernelShutdownAuthority::EmbeddedConsumed => {
@@ -43215,11 +42156,7 @@ impl Drop for ProcessKernel {
 
 impl ProcessKernel {
     /// Refuse one fully prepared crypto private-NIF error before publication.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_force_next_crypto_hash_nif_error_refusal() {
         assert_eq!(
@@ -43231,22 +42168,14 @@ impl ProcessKernel {
     }
 
     /// Take crypto private-NIF error destination attempts on this test thread.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_take_crypto_hash_nif_error_attempts() -> usize {
         TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_ATTEMPTS.with(|attempts| attempts.replace(0))
     }
 
     /// Refuse one fully prepared map-size badmap terminal before publication.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_force_next_map_size_badmap_prepublication_refusal() {
         assert!(
@@ -43257,11 +42186,7 @@ impl ProcessKernel {
     }
 
     /// Take map-size badmap settlement attempts on this test thread.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_take_map_size_badmap_attempts() -> usize {
         TEST_SELECTED_MAP_SIZE_BADMAP_ATTEMPTS.with(|attempts| attempts.replace(0))
@@ -43269,11 +42194,7 @@ impl ProcessKernel {
 
     /// Force the next callback-complete counters build to retain its exact
     /// portable terminal for one inventory retry.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_force_selected_once_terminal_settlement_retry_after(skips: u8) {
         assert!(
@@ -43286,11 +42207,7 @@ impl ProcessKernel {
 
     /// Force the next selected resident Action installation on this thread to
     /// retain its exact staged front for one scheduler retry.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_force_next_selected_resident_action_install_retry() {
         // An empty `run_one` retries Action after inbound work and once more
@@ -43301,11 +42218,7 @@ impl ProcessKernel {
 
     /// Refuse one fully prepared selected list-directory terminal before any
     /// warning or return publication.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_force_next_prim_file_list_dir_prepublication_refusal() {
         assert!(
@@ -43316,11 +42229,7 @@ impl ProcessKernel {
 
     /// Take purpose-specific list-directory terminal attempt and warning
     /// publication observations from this scheduler thread.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_take_prim_file_list_dir_resume_observation() -> (usize, usize) {
         let attempts = TEST_SELECTED_PRIM_FILE_LIST_DIR_ATTEMPTS.replace(0);
@@ -43330,11 +42239,7 @@ impl ProcessKernel {
 
     /// Refuse one fully prepared selected mailbox-await terminal before its
     /// receive trace, mailbox removal, cleanup, or return can publish.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_force_next_selected_mailbox_await_prepublication_refusal() {
         assert!(
@@ -43345,11 +42250,7 @@ impl ProcessKernel {
 
     /// Take purpose-specific mailbox-await terminal attempts and commits from
     /// this scheduler thread.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_take_selected_mailbox_await_terminal_observation() -> (usize, usize) {
         let attempts = TEST_SELECTED_MAILBOX_AWAIT_TERMINAL_ATTEMPTS.replace(0);
@@ -43359,11 +42260,7 @@ impl ProcessKernel {
 
     /// Refuse one Rust-host mailbox build after reserving its private output
     /// and inbox coordinate but before any heap or mailbox publication.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_force_next_selected_rust_host_mailbox_prepublication_refusal() {
         assert!(
@@ -43373,11 +42270,7 @@ impl ProcessKernel {
     }
 
     /// Observe whether one resident currently owns a staged Action index.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_resident_has_pending_action(&self, pid: &DreamPid) -> bool {
         self.residents
@@ -43387,11 +42280,7 @@ impl ProcessKernel {
 
     /// Submit one selected NIF callback document through the production
     /// stable-delivery route.
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_selected_nif_callback_send(
         scheduler: &mut crate::Scheduler,
@@ -43448,7 +42337,6 @@ impl ProcessKernel {
 
     /// Halt every resident while containing each independent terminal panic.
     fn shutdown_residents_contained(&mut self) -> std::thread::Result<()> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         self.retire_selected_shutdown_ingress();
         // A unit-test fixture may move a completely drained Scheduler back to
         // its joiner after its claimed owner thread has finished. There is no
@@ -43482,7 +42370,7 @@ impl ProcessKernel {
                     ResidentTerminalStart::Ready(selected) => {
                         self.finish_selected_resident_terminal(selected);
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     ResidentTerminalStart::Prepared(prepared) => {
                         self.finish_prepared_selected_resident_terminal(prepared);
                     }
@@ -43503,7 +42391,7 @@ impl ProcessKernel {
     /// waiter receives either the already-built exact reason or a typed
     /// interruption before its ticket completes, so teardown cannot leave an
     /// impossible reason expectation or a stranded close owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn retire_selected_shutdown_ingress(&mut self) {
         self.selected_ingress_gate.close();
         self.external_ingress_active.store(false, Ordering::Release);
@@ -43672,68 +42560,17 @@ impl ProcessKernel {
 
     /// Fail the next selected owner-exit monitor-tag reservation before its
     /// resident close is published.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_force_next_selected_owner_exit_monitor_tag_reservation_failure(&self) {
         self.state
             .test_force_next_selected_owner_exit_monitor_tag_reservation_failure();
     }
 
     /// Whether the current scheduler thread still holds the injected failure.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_selected_owner_exit_monitor_tag_reservation_failure_pending(&self) -> bool {
         self.state
             .test_selected_owner_exit_monitor_tag_reservation_failure_pending()
-    }
-
-    /// Issue one native-child request from an exact resident lease for a test.
-    ///
-    /// This is the test counterpart of the in-slot `ResidentOps` call. It
-    /// validates and withdraws the caller before consulting the installed
-    /// spawner, binds `CurrentResident` only to that body, and restores the
-    /// lease's original parked or queued membership before returning. A
-    /// foreign, retired, or otherwise stale caller therefore cannot mint
-    /// native-spawn origin authority.
-    #[cfg(feature = "beam")]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn test_request_native_spawn(
-        &mut self,
-        caller: &DreamPid,
-        ty: &str,
-        init_args: OffHeapTerm,
-        name: Option<erly_symbols::Atom>,
-    ) -> Result<dreamvm_bif_traits::NativeSpawnFuture, dreamvm_bif_traits::NativeSpawnError> {
-        use dreamvm_bif_traits::NativeSpawnError;
-
-        let current_key = LocalPidKey::validated(self.state.identity_domain(), caller)
-            .ok_or(NativeSpawnError::SchedulerGone)?;
-        self.residents
-            .claim_current_thread()
-            .map_err(|_| NativeSpawnError::SchedulerGone)?;
-        let Some(mut lease) = self
-            .residents
-            .lease_pid(caller)
-            .map_err(|_| NativeSpawnError::SchedulerGone)?
-        else {
-            return Err(NativeSpawnError::SchedulerGone);
-        };
-        let result = lease.with_exact_resident(|resident| {
-            debug_assert_eq!(resident.process().pid, *caller);
-            let mut context = ResidentCallbackContext {
-                state: &mut self.state,
-                residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-            };
-            ResidentOps::with_callbacks(
-                &mut context,
-                &ResidentCallbackContext::CALLBACKS,
-                Some(CurrentResident::new(caller, &current_key)),
-                |residents| residents.request_native_spawn(ty, init_args, name),
-            )
-        });
-        lease
-            .restore_origin()
-            .map_err(|_| NativeSpawnError::SchedulerGone)?;
-        result
     }
 
     /// Dequeue and drive one exact production BEAM resident lease.
@@ -43762,24 +42599,24 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
                 quiescence_wake: _,
             pending_quiescence_acks: _,
-            #[cfg(feature = "term-heap-kernel-migration")]
-                pending_selected_timer_delivery: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+
+            pending_selected_timer_delivery: _,
+            #[cfg(feature = "beam")]
                 pending_selected_off_vm_call: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 pending_selected_off_vm_send: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 prepared_selected_native_timers: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 selected_native_timer_owners: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 pending_selected_off_vm_eval: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 pending_selected_receive_traces: _,
             query_tx,
             query_rx: _,
             #[cfg(feature = "beam")]
-                query_router,
+            query_router,
             spawn_child_tx: _,
             spawn_child_rx: _,
             host_attachments,
@@ -43795,12 +42632,12 @@ impl ProcessKernel {
             resource_owner_registry,
             #[cfg(feature = "beam")]
                 gc_accounting: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             vm_registries,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             persistent_term_table,
-            #[cfg(feature = "term-heap-kernel-migration")]
-                selected_ingress_gate: _,
+
+            selected_ingress_gate: _,
         } = self;
         residents.claim_current_thread()?;
         let Some(mut lease) = residents.dequeue()? else {
@@ -43809,10 +42646,8 @@ impl ProcessKernel {
         let mut terminal = None;
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             lease.with_active_beam(|scope| {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let (task, heap_scope, store_roots, resident) = scope.into_parts();
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let (task, store_roots, resident) = scope.into_parts();
+
                 let context = ResidentCallbackContext {
                     state,
                     residents: ResidentAccess::Current(resident),
@@ -43820,14 +42655,13 @@ impl ProcessKernel {
                 };
                 run(ActiveBeamKernelScope {
                     task,
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     heap_scope,
                     resident: ActiveBeamKernelResidentScope {
-                        #[cfg(feature = "term-heap-kernel-migration")]
                         query_router: query_router.as_ref(),
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         query_sender: query_tx,
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         query_wake: external_ingress_notify,
                         context,
                         store_roots,
@@ -43835,9 +42669,9 @@ impl ProcessKernel {
                         hosts: host_attachments,
                         fibers,
                         resource_owners: resource_owner_registry,
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         vm_registries: vm_registries.as_deref(),
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         persistent_term_table: persistent_term_table.as_deref(),
                         terminal: &mut terminal,
                     },
@@ -43854,20 +42688,6 @@ impl ProcessKernel {
             }
             Err(first_panic) => {
                 match terminal {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    Some(PreparedBeamTerminal::Legacy {
-                        prepared,
-                        retirement,
-                    }) => {
-                        let _later_panic = finish_prepared_resident_terminal(
-                            lease,
-                            prepared,
-                            host_attachments,
-                            fibers,
-                            retirement,
-                        );
-                    }
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     Some(PreparedBeamTerminal::Selected(selected)) => {
                         park_selected_owner_exit_on_lease(lease, selected, false, None, 0, 0);
                     }
@@ -43876,24 +42696,7 @@ impl ProcessKernel {
                 std::panic::resume_unwind(first_panic);
             }
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if let Some(PreparedBeamTerminal::Legacy {
-            prepared,
-            retirement,
-        }) = terminal
-        {
-            if let Err(payload) = finish_prepared_resident_terminal(
-                lease,
-                prepared,
-                host_attachments,
-                fibers,
-                retirement,
-            ) {
-                std::panic::resume_unwind(payload);
-            }
-            return Ok(Some(DrivenBeam { value }));
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Some(PreparedBeamTerminal::Selected(mut selected)) = terminal {
             if !selected.prepared.selected_prefix_drained {
                 let attempt = 1;
@@ -44015,9 +42818,9 @@ impl ProcessKernel {
         }
         Ok(Some(DrivenBeam {
             value,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             prepared_terminal: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             owner_exit_retry_delay_ms: None,
         }))
     }
@@ -44034,9 +42837,6 @@ impl ProcessKernel {
         };
         let updated = lease
             .with_active_beam(|scope| {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let (task, _store_roots, mut resident) = scope.into_parts();
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
                 task.interp.failed_autoload = failed;
                 resident.process_mut().status = ProcessStatus::Runnable;
@@ -44059,7 +42859,7 @@ impl ProcessKernel {
     /// transaction: a pause error restores the trap before settling the ack,
     /// while a successful pause makes the Task runnable with the move-only
     /// paused source and the same trap in its inet holder.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn accept_selected_inet_control_quiesced(
         &mut self,
         completion: crate::io::SelectedInetControlQuiesced,
@@ -44268,7 +43068,7 @@ impl ProcessKernel {
             residents,
             host_attachments,
             fibers,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             vm_registries,
             ..
         } = self;
@@ -44327,19 +43127,19 @@ impl ProcessKernel {
             external_ingress_active: _external_ingress_active,
             quiescence_wake: _quiescence_wake,
             pending_quiescence_acks: _pending_quiescence_acks,
-            #[cfg(feature = "term-heap-kernel-migration")]
-                pending_selected_timer_delivery: _pending_selected_timer_delivery,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+
+            pending_selected_timer_delivery: _pending_selected_timer_delivery,
+            #[cfg(feature = "beam")]
                 pending_selected_off_vm_call: _pending_selected_off_vm_call,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 pending_selected_off_vm_send: _pending_selected_off_vm_send,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 prepared_selected_native_timers: _prepared_selected_native_timers,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 selected_native_timer_owners: _selected_native_timer_owners,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 pending_selected_off_vm_eval: _pending_selected_off_vm_eval,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 pending_selected_receive_traces: _pending_selected_receive_traces,
             query_tx: _query_tx,
             query_rx: _query_rx,
@@ -44357,12 +43157,12 @@ impl ProcessKernel {
             reply_scope: _reply_scope,
             resource_owner_registry: _resource_owner_registry,
             gc_accounting: _gc_accounting,
-            #[cfg(feature = "term-heap-kernel-migration")]
-                vm_registries: _vm_registries,
-            #[cfg(feature = "term-heap-kernel-migration")]
-                persistent_term_table: _persistent_term_table,
-            #[cfg(feature = "term-heap-kernel-migration")]
-                selected_ingress_gate: _,
+
+            vm_registries: _vm_registries,
+
+            persistent_term_table: _persistent_term_table,
+
+            selected_ingress_gate: _,
         } = self;
         #[cfg(test)]
         {
@@ -44391,7 +43191,7 @@ impl ProcessKernel {
     /// returned proof retains the exact active attachment entry and proves
     /// that no stackful fiber shares the process while the Store heap scope is
     /// live.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn split_rust_host_gc_owner<'scope>(
         &'scope mut self,
         pid: &'scope DreamPid,
@@ -44421,9 +43221,9 @@ impl ProcessKernel {
             pending_selected_timer_delivery: _,
             pending_selected_off_vm_call: _,
             pending_selected_off_vm_send: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 prepared_selected_native_timers: _,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
                 selected_native_timer_owners: _,
             pending_selected_off_vm_eval: _,
             pending_selected_receive_traces: _,
@@ -44474,7 +43274,7 @@ impl ProcessKernel {
     /// and trace-provider generation. This pass is the sole place the native
     /// recipe may enter the sender heap. It either returns the common owned
     /// send transaction, or preserves the exact plan/source for retry.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn prepare_rust_host_selected_send_source(
         &mut self,
         pid: &DreamPid,
@@ -44781,7 +43581,7 @@ impl ProcessKernel {
 
     /// Build one semantic hosted-exit reason under the exact RustHost root
     /// inventory, returning the plan unchanged on recoverable pressure.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn prepare_rust_host_selected_exit_source(
         &mut self,
         pid: &DreamPid,
@@ -44860,7 +43660,7 @@ impl ProcessKernel {
     /// Fold one native-only arrival prefix through its exact ProcessHeap.
     /// Every front admits the complete process word census while the Store,
     /// state, and native holder proofs remain borrowed through publication.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn drain_native_selected_resident_staging(
         &mut self,
         target: &DreamPid,
@@ -45041,7 +43841,7 @@ impl ProcessKernel {
     /// Prepare and advance the complete trace cohort for one visible message.
     /// No destination observes a prefix while a matcher, copy, encoder, or
     /// destination reservation still needs work.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn service_selected_receive_trace(
         &mut self,
         target: &DreamPid,
@@ -45071,19 +43871,21 @@ impl ProcessKernel {
                     };
                     let term_lease = state.term_domain_lease();
                     let prepared = match kind {
-                        ResidentExecutionKind::Beam => lease.with_active_beam(|scope| {
-                            let (_task, mut heap_scope, _store_roots, mut resident) =
-                                scope.into_parts();
-                            prepare_selected_receive_trace_batch(
-                                state,
-                                resident.process_mut(),
-                                &mut heap_scope,
-                                term_lease,
-                                port_table.as_deref(),
-                            )
-                        }).map_err(|_| ()),
-                        ResidentExecutionKind::Taskless => {
-                            lease.with_taskless_gc_scope(|process, mut heap_scope, _store_roots| {
+                        ResidentExecutionKind::Beam => lease
+                            .with_active_beam(|scope| {
+                                let (_task, mut heap_scope, _store_roots, mut resident) =
+                                    scope.into_parts();
+                                prepare_selected_receive_trace_batch(
+                                    state,
+                                    resident.process_mut(),
+                                    &mut heap_scope,
+                                    term_lease,
+                                    port_table.as_deref(),
+                                )
+                            })
+                            .map_err(|_| ()),
+                        ResidentExecutionKind::Taskless => lease
+                            .with_taskless_gc_scope(|process, mut heap_scope, _store_roots| {
                                 prepare_selected_receive_trace_batch(
                                     state,
                                     process,
@@ -45091,8 +43893,8 @@ impl ProcessKernel {
                                     term_lease,
                                     port_table.as_deref(),
                                 )
-                            }).map_err(|_| ())
-                        }
+                            })
+                            .map_err(|_| ()),
                         _ => unreachable!("the selected rooted receive kind was classified"),
                     };
                     lease
@@ -45114,9 +43916,8 @@ impl ProcessKernel {
                         return SelectedReceiveTraceService::Pending;
                     };
                     let term_lease = state.term_domain_lease();
-                    let prepared = lease.with_rust_host_gc_scope(
-                        key,
-                        |process, mut heap_scope, _store_roots| {
+                    let prepared = lease
+                        .with_rust_host_gc_scope(key, |process, mut heap_scope, _store_roots| {
                             prepare_selected_receive_trace_batch(
                                 state,
                                 process,
@@ -45124,8 +43925,8 @@ impl ProcessKernel {
                                 term_lease,
                                 port_table.as_deref(),
                             )
-                        },
-                    ).map_err(|_| ());
+                        })
+                        .map_err(|_| ());
                     lease
                         .restore_origin()
                         .expect("one receive service restores its exact resident origin");
@@ -45156,7 +43957,7 @@ impl ProcessKernel {
 
     /// Advance one bounded IP encoding window, then admit every port frame
     /// before the first ordered Process or Port route becomes visible.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn advance_selected_receive_trace_batch(
         &mut self,
         target: &DreamPid,
@@ -45342,7 +44143,7 @@ impl ProcessKernel {
     /// installing rooted messages or signal recipes. Native holders consume
     /// rootless identity entries and leave a rooted FIFO front parked until a
     /// heap-owning holder transition nominates it again.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn drain_selected_resident_staging(
         &mut self,
         target: &DreamPid,
@@ -46187,7 +44988,7 @@ impl ProcessKernel {
     /// in one import transaction, after which publication is infallible. An
     /// import failure cancels the still-current reservation before restoring
     /// the resident's exact prior membership.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_message_envelope(
         &mut self,
         target: &DreamPid,
@@ -46331,7 +45132,7 @@ impl ProcessKernel {
     /// capacity rejection therefore precedes publication and can retry the
     /// same FIFO head. Scalar `normal` and `kill` reasons need no root role;
     /// every other reason enters the destination inventory exactly once.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn publish_selected_host_exit(
         &mut self,
         target: &DreamPid,
@@ -46392,7 +45193,7 @@ impl ProcessKernel {
     /// capacity rejection therefore precedes publication and can retry the
     /// same FIFO head. Scalar `normal` and `kill` reasons need no root role;
     /// every other reason enters the destination inventory exactly once.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_cross_sched_exit(
         &mut self,
         target: &DreamPid,
@@ -46484,7 +45285,7 @@ impl ProcessKernel {
     /// The watcher-side origin requalifies the exact visible monitor object.
     /// A custom monitor tag is removed only after route and root storage are
     /// prepared, and is restored if signal-batch admission rejects.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_cross_sched_monitor_down(
         &mut self,
         target: &DreamPid,
@@ -46658,7 +45459,7 @@ impl ProcessKernel {
     /// origin-map seat are all prepared. A retry therefore leaves no monitor
     /// half behind. Once committed, the ordinary selected signal fold removes
     /// that origin while publishing the `DOWN` mailbox message.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn publish_selected_immediate_monitor_down(
         &mut self,
         observer: &DreamPid,
@@ -46771,7 +45572,7 @@ impl ProcessKernel {
 
     /// Publish one local cross-scheduler monitor or its immediate `noproc`
     /// DOWN through allocation-complete resident recipes.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_cross_sched_monitor(
         &mut self,
         target: &DreamPid,
@@ -46809,7 +45610,7 @@ impl ProcessKernel {
         Ok(self.commit_selected_dist_relationship_delivery(delivery))
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn build_selected_inbound_exit_role(
         &self,
         recipe: &dreamvm_etf::SelectedEtfTermBuildRecipe,
@@ -46843,7 +45644,7 @@ impl ProcessKernel {
         })
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn build_selected_inbound_monitor_reason(
         &self,
         reason: dreamvm_resources::SelectedEtfExitReason,
@@ -46878,7 +45679,7 @@ impl ProcessKernel {
     /// either compiled ETF recipe enters a temporary owner. The reason and
     /// optional sequence label then become one allocation-complete signal
     /// recipe, so token installation cannot race ahead of or behind the exit.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_exit(
         &mut self,
         target: &DreamPid,
@@ -47060,7 +45861,7 @@ impl ProcessKernel {
     /// OTP-visible pid-or-name object before the destination route and reason
     /// owner are prepared. The signal remains the sole deactivation point, so
     /// an earlier local demonitor makes the arrival-ordered DOWN a no-op.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_monitor_exit(
         &mut self,
         target: &DreamPid,
@@ -47110,7 +45911,7 @@ impl ProcessKernel {
     /// The pending target and the resident origin are both canonical identity
     /// values. Qualifying them here avoids rebuilding the legacy wire-name
     /// string during a retrying node-down fanout.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_nodedown_pending_monitor(
         &mut self,
         pending: &dreamvm_process::PendingDistMonitor,
@@ -47161,7 +45962,7 @@ impl ProcessKernel {
         )
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn publish_selected_dist_monitor_exit_object(
         &mut self,
         target: &DreamPid,
@@ -47311,7 +46112,7 @@ impl ProcessKernel {
     /// build. Ready first retires local monitor bookkeeping, then invokes the
     /// one-shot callback under panic containment. No process or resident root
     /// authority is fabricated for this rootless destination.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_channel_monitor_exit(
         &mut self,
         ref_: &DreamRef,
@@ -47360,7 +46161,7 @@ impl ProcessKernel {
 
     /// Retire one exact `monitor_node` watch after its selected nodedown
     /// message commits.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn commit_selected_node_monitor_down(
         &mut self,
         target: &DreamPid,
@@ -47385,7 +46186,7 @@ impl ProcessKernel {
     /// The response batch and destination route are allocation-complete before
     /// the signal producer is touched. If liveness changes at commit, the
     /// prebuilt response replaces the signal without a second allocation.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_link(
         &mut self,
         target: &DreamPid,
@@ -47437,7 +46238,7 @@ impl ProcessKernel {
     }
 
     /// Publish one inbound pid monitor or its exact `noproc` response.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_monitor(
         &mut self,
         target: &DreamPid,
@@ -47491,7 +46292,7 @@ impl ProcessKernel {
     }
 
     /// Publish one inbound pid demonitor in the target's signal order.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_demonitor(
         &mut self,
         target: &DreamPid,
@@ -47510,7 +46311,7 @@ impl ProcessKernel {
 
     /// Commit one host-requested demonitor through the selected relationship
     /// authority without exposing either resident endpoint.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn commit_selected_host_demonitor(
         &mut self,
         observer: &DreamPid,
@@ -47605,7 +46406,7 @@ impl ProcessKernel {
     /// Both identities are rootless. The destination route and boxed signal
     /// are nevertheless reserved before the durable distribution front may
     /// advance, so inbox pressure returns `Retry` without losing the event.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_group_leader(
         &mut self,
         target: &DreamPid,
@@ -47627,7 +46428,7 @@ impl ProcessKernel {
     /// Both the wire `noproc` outcome and the ref-to-pid binding are prepared
     /// before the resident signal. A route race therefore selects one complete
     /// terminal without repeating the name lookup or allocating after effect.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_name_monitor(
         &mut self,
         peer_node: &erly_symbols::NodeName,
@@ -47708,7 +46509,7 @@ impl ProcessKernel {
     }
 
     /// Publish one ref-keyed registered-name demonitor without a second lookup.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_name_demonitor(
         &mut self,
         peer_node: &erly_symbols::NodeName,
@@ -47739,7 +46540,7 @@ impl ProcessKernel {
     /// The connection removes its link half before FIFO admission and emits
     /// the correlated wire acknowledgement before this resident effect. A
     /// missing local target is therefore a settled no-op.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_unlink(
         &mut self,
         target: &DreamPid,
@@ -47761,7 +46562,7 @@ impl ProcessKernel {
     ///
     /// The signal's exact unlink id remains scalar and is interpreted only by
     /// the destination process, which makes duplicates and stale ids no-ops.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_unlink_ack(
         &mut self,
         target: &DreamPid,
@@ -47779,7 +46580,7 @@ impl ProcessKernel {
         self.commit_selected_dist_relationship_delivery(delivery)
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn commit_selected_dist_relationship_delivery(
         &mut self,
         delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -47808,7 +46609,7 @@ impl ProcessKernel {
     /// sequence token retires before the route commits and invokes its external
     /// callback, matching the selected native channel-send ordering without
     /// fabricating a process or resident root inventory.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_channel_alias_envelope(
         &mut self,
         alias: &DreamRef,
@@ -47921,7 +46722,7 @@ impl ProcessKernel {
     ///
     /// Port delivery uses this entry after cloning and preparing the guarded
     /// host source but before committing that FIFO front.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_message_build_plan(
         &mut self,
         target: &DreamPid,
@@ -47940,7 +46741,7 @@ impl ProcessKernel {
 
     /// Publish one prepared build whose exact immutable source roles travel
     /// with the destination transaction.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_message_owned_build_plan(
         &mut self,
         target: &DreamPid,
@@ -47966,7 +46767,7 @@ impl ProcessKernel {
     /// result can therefore retry only before publication; membership failure
     /// after `publish_reserved_messages` is reported as postcommit and the
     /// already-visible message is never replayed.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_device_apply_message(
         &mut self,
         target: &DreamPid,
@@ -48329,7 +47130,7 @@ impl ProcessKernel {
     /// refusal restore the original state before the resident lease returns,
     /// so the unchanged distribution FIFO head may retry without replaying a
     /// link, monitor, custom tag, or mailbox publication.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_dist_spawn_reply(
         &mut self,
         requester: &DreamPid,
@@ -48934,7 +47735,7 @@ impl ProcessKernel {
 
     /// Prepare a natural port-exit route while its guarded EOF source remains
     /// installed in the port table.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn prepare_selected_natural_port_exit(
         &self,
         target: &DreamPid,
@@ -48957,7 +47758,7 @@ impl ProcessKernel {
     }
 
     /// Publish one prepared off-slot port exit through the scheduler owner.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn commit_selected_natural_port_exit(
         &mut self,
         delivery: dreamvm_process::PreparedResidentPortExitDelivery,
@@ -48976,7 +47777,7 @@ impl ProcessKernel {
     /// attachment and Store lease are therefore the execution and root
     /// authorities for this transaction. The regular Rust-host scanner sees
     /// the published message on a later pass, after every heap borrow ends.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn publish_selected_rust_host_mailbox_payload(
         &mut self,
         target: &DreamPid,
@@ -49109,7 +47910,7 @@ impl ProcessKernel {
         Ok(Some(outcome))
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn publish_selected_mailbox_payload(
         &mut self,
         target: &DreamPid,
@@ -49474,7 +48275,7 @@ impl ProcessKernel {
     /// participate in one fused process-region transaction. A direct process
     /// BIF publishes to its saved X0 destination; generic native and fiber
     /// traps retain their ordinary X0 destination.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_trap_detached_return(
         &mut self,
         pid: &DreamPid,
@@ -49571,7 +48372,7 @@ impl ProcessKernel {
     }
 
     /// Import one owned trap result into its exact parked BEAM resident.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_trap_owned_return(
         &mut self,
         pid: &DreamPid,
@@ -49591,7 +48392,7 @@ impl ProcessKernel {
     }
 
     /// Import one owned trap role and its prepared destination envelope.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_trap_owned_return_build(
         &mut self,
         pid: &DreamPid,
@@ -49708,7 +48509,7 @@ impl ProcessKernel {
     /// borrow ends, while the process remains `TrapWaiting`; the outer
     /// [`dreamvm_error::ResumeContext`] terminal performs the sole runnable
     /// transition.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_trap_return(
         &mut self,
         pid: &DreamPid,
@@ -49719,7 +48520,7 @@ impl ProcessKernel {
 
     /// Prepare ordered filename warnings and one list-directory return before
     /// publishing either side of the selected trap terminal.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_prim_file_list_dir_return(
         &mut self,
         pid: &DreamPid,
@@ -49851,10 +48652,9 @@ impl ProcessKernel {
 
         if let Err(failure) = self.install_parked_trap_return(pid, return_plan) {
             return match failure.kind() {
-                ResumeFailureKind::RootInventory | ResumeFailureKind::Install
-                | ResumeFailureKind::Resource => {
-                    Err(Rejection::retry(request))
-                }
+                ResumeFailureKind::RootInventory
+                | ResumeFailureKind::Install
+                | ResumeFailureKind::Resource => Err(Rejection::retry(request)),
                 ResumeFailureKind::DestinationUnavailable
                 | ResumeFailureKind::AtomResolution
                 | ResumeFailureKind::Build
@@ -49878,7 +48678,7 @@ impl ProcessKernel {
 
     /// Prepare one loader file-error message and its bare `error` result before
     /// either publication becomes visible to the resumed caller.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_loader_file_return(
         &mut self,
         pid: &DreamPid,
@@ -50035,10 +48835,9 @@ impl ProcessKernel {
         };
         if let Err(failure) = self.install_parked_trap_return(pid, return_plan) {
             return match failure.kind() {
-                ResumeFailureKind::RootInventory | ResumeFailureKind::Install
-                | ResumeFailureKind::Resource => {
-                    Err(Rejection::retry(request))
-                }
+                ResumeFailureKind::RootInventory
+                | ResumeFailureKind::Install
+                | ResumeFailureKind::Resource => Err(Rejection::retry(request)),
                 ResumeFailureKind::DestinationUnavailable
                 | ResumeFailureKind::AtomResolution
                 | ResumeFailureKind::Build
@@ -50072,7 +48871,7 @@ impl ProcessKernel {
     }
     /// Flush queued `pg` membership events and publish `pg:demonitor/2`'s
     /// prepared `ok` in one parked-resident terminal.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_pg_demonitor_return(
         &mut self,
         pid: &DreamPid,
@@ -50082,7 +48881,7 @@ impl ProcessKernel {
         self.install_parked_trap_return_with_pg_flush(pid, Some(reference), plan)
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn install_parked_trap_return_with_pg_flush(
         &mut self,
         pid: &DreamPid,
@@ -50254,7 +49053,7 @@ impl ProcessKernel {
     /// opaque output fills one private fixed-capacity exception cohort only
     /// after root admission has ended, so no partially installed exception is
     /// observable on rejection.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_trap_fresh_exception(
         &mut self,
         pid: &DreamPid,
@@ -50266,7 +49065,7 @@ impl ProcessKernel {
 
     /// Settle one completed display-string worker against its sole resident
     /// argument and prepared-result holder, without detaching its source graph.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_display_string_completion(
         &mut self,
         pid: &DreamPid,
@@ -50320,7 +49119,7 @@ impl ProcessKernel {
         )
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn install_parked_trap_term_build(
         &mut self,
         pid: &DreamPid,
@@ -50506,7 +49305,7 @@ impl ProcessKernel {
     /// The roles, enclosing plan, complete running inventory, and unpublished
     /// exception output join one destination transaction. No role or partial
     /// exception becomes resident if preparation or installation rejects.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_trap_owned_fresh_exception(
         &mut self,
         pid: &DreamPid,
@@ -50635,7 +49434,7 @@ impl ProcessKernel {
     /// The complete suspended root inventory and the unpublished fixed output
     /// array join the preparation before the process heap changes. Publication
     /// of the resident exception is therefore infallible after cohort commit.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_trap_exception(
         &mut self,
         pid: &DreamPid,
@@ -50758,7 +49557,7 @@ impl ProcessKernel {
     }
 
     /// Restore a completed Rustler callback under the exact parked resident lease.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_rustler_call_completion(
         &mut self,
         pid: &DreamPid,
@@ -50789,7 +49588,7 @@ impl ProcessKernel {
     }
 
     /// Restore a completed regex builder under the exact parked resident lease.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_parked_regex_continuation(
         &mut self,
         pid: &DreamPid,
@@ -50826,7 +49625,7 @@ impl ProcessKernel {
     /// owner-minted `system_limit` exception, with nil as the allocation-free
     /// fallback when atom admission is unavailable. Runnable publication and
     /// run-queue insertion occur only after one complete terminal exists.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn finish_parked_trap_resume(
         &mut self,
         pid: &DreamPid,
@@ -50870,7 +49669,9 @@ impl ProcessKernel {
                         } else {
                             !task.interp.finish_parked_regex_resume()
                         }
-                    { return false; }
+                    {
+                        return false;
+                    }
                 }
                 ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => {
                     task.interp.retire_failed_parked_yielding_bif();
@@ -50974,7 +49775,7 @@ impl ProcessKernel {
         let (bounded_tx, bounded_rx) = tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
         let (query_tx, query_rx) = std::sync::mpsc::channel();
         let (spawn_child_tx, spawn_child_rx) = std::sync::mpsc::channel();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let selected_ingress_gate = dreamvm_node_substrate::SelectedIngressGate::new();
         Self {
             state,
@@ -50988,26 +49789,26 @@ impl ProcessKernel {
             bounded_tx,
             bounded_rx,
             external_ingress_active: AtomicBool::new(false),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_ingress_gate,
             #[cfg(feature = "beam")]
             quiescence_wake: Arc::new(AtomicBool::new(false)),
             pending_quiescence_acks: Vec::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_timer_delivery: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_off_vm_call: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_off_vm_send: None,
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             pending_selected_host_relationship: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             prepared_selected_native_timers: Vec::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_native_timer_owners: Vec::new(),
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             pending_selected_off_vm_eval: None,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             pending_selected_receive_traces: HashMap::new(),
             query_tx,
             query_rx,
@@ -51028,9 +49829,9 @@ impl ProcessKernel {
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new(identity_domain)),
             #[cfg(feature = "beam")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             vm_registries: None,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             persistent_term_table: None,
         }
     }
@@ -51067,22 +49868,18 @@ impl ProcessKernel {
     }
 
     /// Install the VM registries used by selected exit-trace classification.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn set_vm_registries(&mut self, registries: Arc<dreamvm_bif_erlang::VmRegistries>) {
         self.vm_registries = Some(registries);
     }
 
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "fault-inject"
-    ))]
+    #[cfg(all(feature = "beam", feature = "fault-inject"))]
     pub(crate) fn clear_vm_registries_for_nif_init_send_fault(&mut self) {
         self.vm_registries = None;
     }
 
     /// Install the VM-wide selected persistent-term table.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn set_persistent_term_table(
         &mut self,
         table: Arc<dreamvm_persistent_term::PersistentTermTable>,
@@ -51135,19 +49932,12 @@ impl ProcessKernel {
         pid: &DreamPid,
         reason: ExitReason,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        self.select_resident_exit_with_mode(
-            pid,
-            reason,
-            ResidentExitMode::Ordinary,
-            None,
-            #[cfg(feature = "term-heap-kernel-migration")]
-            None,
-        )
+        self.select_resident_exit_with_mode(pid, reason, ResidentExitMode::Ordinary, None, None)
     }
 
     /// Select one queue-cap terminal and retain its rootless reason recipe
     /// until the exact process heap is available to build it.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn select_pending_work_overflow_exit(
         &mut self,
         pid: &DreamPid,
@@ -51190,7 +49980,6 @@ impl ProcessKernel {
                 ticket,
             },
             None,
-            #[cfg(feature = "term-heap-kernel-migration")]
             None,
         )?;
         match selected {
@@ -51202,7 +49991,7 @@ impl ProcessKernel {
             ResidentTerminalStart::Deferred => {
                 unreachable!("a pre-ready child close cannot defer")
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             ResidentTerminalStart::Prepared(_) => {
                 unreachable!("a pre-ready child close cannot already be prepared")
             }
@@ -51210,7 +49999,7 @@ impl ProcessKernel {
     }
 
     /// Select an unclaimed startup close carrying one detached reason role.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn select_owned_startup_close_request(
         &mut self,
         pid: &DreamPid,
@@ -51224,7 +50013,7 @@ impl ProcessKernel {
 
     /// Select an exact admission-abort close whose cleanup incidents cannot
     /// replace the builder result already chosen for the waiting caller.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn select_owned_child_admission_abort(
         &mut self,
         pid: &DreamPid,
@@ -51236,7 +50025,6 @@ impl ProcessKernel {
         self.select_owned_startup_close_request_inner(pid, generation, kind, reason, ticket, true)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn select_owned_startup_close_request_inner(
         &mut self,
         pid: &DreamPid,
@@ -51265,7 +50053,7 @@ impl ProcessKernel {
     }
 
     /// Continue one runtime-selected startup close from its exact owner claim.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn select_claimed_startup_close_request(
         &mut self,
         pid: &DreamPid,
@@ -51303,7 +50091,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn select_claimed_owned_startup_close(
         &mut self,
         pid: &DreamPid,
@@ -51321,7 +50108,6 @@ impl ProcessKernel {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn select_owned_startup_close_inner(
         &mut self,
         pid: &DreamPid,
@@ -51374,27 +50160,24 @@ impl ProcessKernel {
         reason: ExitReason,
         mode: ResidentExitMode<'_>,
         preclose_panic: Option<crate::host_attachment::HostPanic>,
-        #[cfg(feature = "term-heap-kernel-migration")] pending_work_overflow: Option<
-            PendingWorkOverflowReason,
-        >,
+        pending_work_overflow: Option<PendingWorkOverflowReason>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let mut reason = reason;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let mut preclose_panic = preclose_panic;
         let Self {
             state,
             residents,
             host_attachments,
             fibers,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             vm_registries,
             ..
         } = self;
         residents
             .claim_current_thread()
             .map_err(ResidentTerminalPrepareError::Resident)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let retry = residents
             .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
             .map_err(ResidentTerminalPrepareError::Resident)?;
@@ -51414,14 +50197,14 @@ impl ProcessKernel {
             lease.finish_parked();
             return Ok(ResidentTerminalStart::Missing);
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let ResidentExitMode::ClaimedStartupClose { generation, ticket } = &mode
             && !lease.startup_cleanup_matches_claimed_close(pid, *generation, ticket)
         {
             lease.finish_parked();
             return Ok(ResidentTerminalStart::Missing);
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if lease.body().pending_owner_exit.is_some()
             || lease.body().process.has_pending_owner_exit_reason()
             || matches!(
@@ -51437,7 +50220,7 @@ impl ProcessKernel {
             drop(retry);
             return Ok(ResidentTerminalStart::Deferred);
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let trace_blocked_host = match lease.terminal_attachment() {
             ResidentTerminalAttachment::RustHost(key)
                 if host_attachments.receive_trace_pending(pid) =>
@@ -51455,11 +50238,11 @@ impl ProcessKernel {
                 return Err(error);
             }
         };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if prepared.holder_drop_panic.is_none() {
             prepared.holder_drop_panic = preclose_panic;
         }
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "beam")]
         {
             match snapshot_selected_exit_trace(vm_registries.as_deref(), lease.process()) {
                 Ok((exit_traces, trace_incident)) => {
@@ -51471,9 +50254,7 @@ impl ProcessKernel {
                 Err(()) => prepared.exit_trace_snapshot_pending = true,
             }
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _ = preclose_panic;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Some(key) = trace_blocked_host {
             prepared.force_immediate = reason.is_kill() || mode.force_immediate();
             lease.process_mut().transition_to_exiting(ExitStatusReason {
@@ -51502,7 +50283,7 @@ impl ProcessKernel {
             );
             return Ok(ResidentTerminalStart::Deferred);
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Some(pending_work_overflow) = pending_work_overflow {
             let reproject = matches!(prepared.attachment, PreparedTerminalAttachment::Fiber(_));
             #[cfg(not(feature = "beam"))]
@@ -51531,25 +50312,7 @@ impl ProcessKernel {
             );
             return Ok(ResidentTerminalStart::Deferred);
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let selection = match prepared.select_exit(
-            &mut lease,
-            host_attachments,
-            reason.clone(),
-            mode.force_immediate(),
-            state.atom_table(),
-        ) {
-            Ok(selection) => selection,
-            Err(error) => {
-                // Selection may already have made the resident Exiting and
-                // moved a host into its exact terminal phase. Keep that state
-                // parked and fail closed; restoring a former queue origin
-                // would publish a half-selected terminal as runnable.
-                lease.finish_parked();
-                return Err(error);
-            }
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             prepared.force_immediate = reason.is_kill() || mode.force_immediate();
             lease.finish_parked();
@@ -51559,20 +50322,7 @@ impl ProcessKernel {
                 halted: false,
                 retry: Some(retry),
             }));
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        lease.finish_parked();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if selection == ResidentTerminalSelection::Deferred {
-            debug_assert!(matches!(mode, ResidentExitMode::Ordinary));
-            return Ok(ResidentTerminalStart::Deferred);
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        Ok(ResidentTerminalStart::Ready(SelectedResidentTerminal {
-            prepared,
-            reason,
-            halted: false,
-        }))
+        };
     }
 
     /// Select one exact halt terminal without running a host callback.
@@ -51598,12 +50348,7 @@ impl ProcessKernel {
                     return Err(error);
                 }
             };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if let Err(error) = prepared.select_halt(&mut lease) {
-            lease.finish_parked();
-            return Err(error);
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let startup_selected = if lease.retire_completed_startup_terminal() {
                 true
@@ -51625,7 +50370,7 @@ impl ProcessKernel {
             prepared,
             reason: ExitReason::Normal,
             halted: true,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             retry: None,
         }))
     }
@@ -51635,7 +50380,7 @@ impl ProcessKernel {
     /// The parked prepared transaction owns every reason carrier. The host
     /// task consumed only its callback role, so this fence never reconstructs
     /// a resident term or accepts a caller-supplied replacement reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn select_hosted_exit_owned_completion(
         &mut self,
         pid: &DreamPid,
@@ -51676,81 +50421,6 @@ impl ProcessKernel {
         Ok(ResidentTerminalStart::Prepared(prepared))
     }
 
-    /// Select an exact supervised-host watcher outcome.
-    ///
-    /// A live host still receives its ordinary callback exactly once and may
-    /// defer. Once deferred or terminal-pending, only the terminal producer can
-    /// complete without repeating that callback; auxiliary outcomes are inert.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn select_supervised_host_task_stopped(
-        &mut self,
-        pid: &DreamPid,
-        role: SupervisedHostTaskRole,
-        outcome: SupervisedHostTaskOutcome,
-    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        self.residents
-            .claim_current_thread()
-            .map_err(ResidentTerminalPrepareError::Resident)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let retry = self
-            .residents
-            .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
-            .map_err(ResidentTerminalPrepareError::Resident)?;
-        let Some(mut lease) = self
-            .residents
-            .lease_pid(pid)
-            .map_err(ResidentTerminalPrepareError::Resident)?
-        else {
-            return Ok(ResidentTerminalStart::Missing);
-        };
-        let mut prepared =
-            match prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    lease.finish_parked();
-                    return Err(error);
-                }
-            };
-        let (reason, selection) = match prepared.select_supervised_host_task_stopped(
-            &mut lease,
-            &mut self.host_attachments,
-            role,
-            outcome,
-            self.state.atom_table(),
-        ) {
-            Ok(reason) => reason,
-            Err(error) => {
-                // The host phase or process status may already reflect a
-                // terminal watcher outcome. Keep it parked and fail closed;
-                // only a panic is allowed to leave RecoveryPending.
-                lease.finish_parked();
-                return Err(error);
-            }
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
-        if selection != ResidentTerminalSelection::Deferred
-            && let Err(error) = prepared.reproject_selected_holder(
-                &mut lease,
-                &mut self.host_attachments,
-                &mut self.fibers,
-            )
-        {
-            lease.finish_parked();
-            return Err(error);
-        }
-        lease.finish_parked();
-        if selection == ResidentTerminalSelection::Deferred {
-            return Ok(ResidentTerminalStart::Deferred);
-        }
-        Ok(ResidentTerminalStart::Ready(SelectedResidentTerminal {
-            prepared,
-            reason,
-            halted: false,
-            #[cfg(feature = "term-heap-kernel-migration")]
-            retry: Some(retry),
-        }))
-    }
-
     /// Select one rootless supervised-host watcher outcome under the selected
     /// ownership model.
     ///
@@ -51759,7 +50429,7 @@ impl ProcessKernel {
     /// fence. A retained producer panic first reserves the shared retry index,
     /// then moves the full prepared close and rootless DTO into one atomic
     /// pending purpose.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn select_supervised_host_task_stopped(
         &mut self,
         pid: &DreamPid,
@@ -51816,7 +50486,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn select_live_panicked_host_exit(
         &mut self,
         pid: &DreamPid,
@@ -51846,7 +50515,6 @@ impl ProcessKernel {
         self.prepare_live_panic_selection(selected, payload, 0)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn select_owned_replacement_host_exit(
         &mut self,
         pid: &DreamPid,
@@ -51883,7 +50551,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_selected_rust_host_fatal(
         &mut self,
         pid: &DreamPid,
@@ -51911,7 +50578,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_live_panic_selection(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -51944,7 +50610,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn park_live_panic_selection(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -51981,7 +50646,7 @@ impl ProcessKernel {
     /// prepared transaction is marked for reason-independent scheduler cleanup.
     /// Its complete scalar fanout still retires relationship peers before the
     /// physical-close tail.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_live_panic_containment(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -52011,7 +50676,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn drive_live_panic_containment(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -52037,61 +50702,8 @@ impl ProcessKernel {
         }
     }
 
-    /// Consume a legacy selected terminal through the common owner walk and
-    /// close.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn finish_selected_resident_terminal(&mut self, selected: SelectedResidentTerminal) {
-        let SelectedResidentTerminal {
-            prepared,
-            reason,
-            halted,
-        } = selected;
-        let pid = prepared.pid.clone();
-        let Self {
-            state,
-            residents,
-            host_attachments,
-            fibers,
-            resource_owner_registry,
-            ..
-        } = self;
-        residents
-            .claim_current_thread()
-            .expect("a selected resident terminal remains on its Store home");
-        let mut lease = residents
-            .lease_pid(&pid)
-            .expect("a selected resident terminal retains Store identity")
-            .expect("a selected resident terminal remains resident until close");
-        assert_eq!(
-            lease.address().directory_generation(),
-            prepared.directory,
-            "a selected resident terminal retains its directory generation"
-        );
-        resource_owner_registry.fire_owner_down(&pid);
-        let walk_reason = reason.clone();
-        let retirement = lease.with_exact_resident(|resident| {
-            let mut context = ResidentCallbackContext {
-                state,
-                residents: ResidentAccess::Current(resident),
-                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-            };
-            if halted {
-                dreamvm_process::remove_process_halted(&mut context, &pid)
-            } else {
-                dreamvm_process::exit_process(&mut context, &pid, walk_reason)
-            }
-        });
-        let retirement =
-            retirement.expect("the selected current resident remains live until the common walk");
-        if let Err(payload) =
-            finish_prepared_resident_terminal(lease, prepared, host_attachments, fibers, retirement)
-        {
-            std::panic::resume_unwind(payload);
-        }
-    }
-
     /// Drive a selected terminal through preparation or its retained retry.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn finish_selected_resident_terminal(&mut self, selected: SelectedResidentTerminal) {
         if selected.halted {
             self.finish_selected_halt_terminal(selected);
@@ -52135,7 +50747,7 @@ impl ProcessKernel {
     /// [`Self::select_resident_halt`]; this consumes that exact authority
     /// through the common halted walk and contains owner-hook incidents until
     /// the resident seat is dead.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn finish_selected_halt_terminal(&mut self, selected: SelectedResidentTerminal) {
         let SelectedResidentTerminal {
             mut prepared,
@@ -52247,7 +50859,7 @@ impl ProcessKernel {
     /// Lower fanout rejection returns the exact selected terminal, including
     /// its original reason and attachment claim. No directory or relationship
     /// close is published until the source detach succeeds.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_selected_resident_terminal(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -52263,7 +50875,7 @@ impl ProcessKernel {
     /// The ordinary preparation transaction still seals and folds the admitted
     /// producer prefix. Its complete carrier set is then consumed only by the
     /// contained cleanup and physical-close tail.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_selected_resident_terminal_containment(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -52280,7 +50892,6 @@ impl ProcessKernel {
             })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_resident_terminal_inner(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -52462,7 +51073,7 @@ impl ProcessKernel {
     /// Prepare a native-only owner exit through the same process and heap
     /// transaction used by the BEAM scheduler. An admitted arrival prefix
     /// still needs its native drain before this transaction can claim close.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn prepare_native_selected_resident_terminal(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -52613,7 +51224,7 @@ impl ProcessKernel {
 
     /// Park one recoverable selected owner-exit without losing either terminal
     /// half or allocating after preparation failed.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn park_selected_owner_exit_retry(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -52636,7 +51247,7 @@ impl ProcessKernel {
     /// original claim. Installing this purpose and restoring the index are
     /// therefore allocation-free, and the resident remains physically live
     /// until the scheduler can prepare every external retirement.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn park_prepared_selected_owner_exit_retry(
         &mut self,
         mut prepared: PreparedSelectedResidentTerminal,
@@ -52671,7 +51282,6 @@ impl ProcessKernel {
         pid
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn park_selected_owner_exit_retry_with_containment(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -52735,7 +51345,6 @@ impl ProcessKernel {
         pid
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn park_live_panic_owner_exit_retry(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -52797,19 +51406,19 @@ impl ProcessKernel {
     }
 
     /// Number of exact owner-exit retry holders currently parked.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn pending_owner_exit_retry_len(&self) -> usize {
         self.residents.pending_len(PendingResidentKind::OwnerExit)
     }
 
     /// Earliest absolute owner-exit retry deadline.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn pending_owner_exit_retry_deadline(&self) -> Option<u64> {
         self.residents.pending_owner_exit_earliest_deadline()
     }
 
     /// Number of coalesced resident-service nominations currently indexed.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn pending_resident_service_len(&self) -> usize {
         self.residents.pending_len(PendingResidentKind::Service)
     }
@@ -52821,7 +51430,7 @@ impl ProcessKernel {
     /// but idle parking and virtual-clock compression must observe both through
     /// one scalar authority or a short owner-exit retry can hide behind a much
     /// later receive timer.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn next_scheduler_deadline(&mut self) -> Option<u64> {
         let process = self.state.next_timer_deadline();
         let owner_exit = self.residents.pending_owner_exit_earliest_deadline();
@@ -52838,14 +51447,9 @@ impl ProcessKernel {
             .min()
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn next_scheduler_deadline(&mut self) -> Option<u64> {
-        self.state.next_timer_deadline()
-    }
-
     /// Claim one due retry while rotating later deadlines behind their FIFO
     /// peers. The returned guard restores both terminal halves on unwind.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn claim_due_pending_owner_exit(
         &mut self,
         now_ms: u64,
@@ -52855,7 +51459,7 @@ impl ProcessKernel {
 
     /// Build a pending-work overflow reason only under its target heap and
     /// complete resident root inventory.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn materialize_pending_work_overflow_reason(
         state: &mut ProcessState,
         host_attachments: &HostAttachmentStore,
@@ -52993,7 +51597,7 @@ impl ProcessKernel {
     /// A pending native child cannot collect while its execution plan is
     /// installed. The selected terminal first retires that plan, then this
     /// retry builds the exact overflow reason under taskless roots.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn materialize_native_pending_work_overflow_reason(
         state: &mut ProcessState,
         hosts: &mut HostAttachmentStore,
@@ -53067,7 +51671,7 @@ impl ProcessKernel {
     }
 
     /// Coalesce one resident-service retry under exact Store authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn nominate_pending_resident_service(
         &mut self,
         pid: &DreamPid,
@@ -53079,7 +51683,7 @@ impl ProcessKernel {
     }
 
     /// Coalesce one same-IP lexical semantic Service nomination.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn nominate_pending_lexical_semantic_service(
         &mut self,
         pid: &DreamPid,
@@ -53091,7 +51695,7 @@ impl ProcessKernel {
     }
 
     /// Coalesce one same-IP selected receive-removal Service nomination.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn nominate_pending_receive_removal_service(
         &mut self,
         pid: &DreamPid,
@@ -53103,7 +51707,7 @@ impl ProcessKernel {
     }
 
     /// Observe one due service front without withdrawing its unwind authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn pending_resident_service_due(
         &mut self,
         now_ms: u64,
@@ -53120,20 +51724,20 @@ impl ProcessKernel {
     }
 
     /// Observe the exact-generation resident at the owner-action FIFO front.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn pending_resident_action_front(&self) -> Option<DreamPid> {
         self.residents.pending_action_front_pid()
     }
 
     /// Snapshot the finite owner-action frontier for one scheduler turn.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn pending_resident_action_len(&self) -> usize {
         self.residents
             .pending_len(crate::resident_store::PendingResidentKind::Action)
     }
 
     /// Commit one exact routed owner action after its sibling handoff arrives.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn commit_routed_resident_action(
         &mut self,
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
@@ -53149,7 +51753,7 @@ impl ProcessKernel {
     }
 
     /// Re-arm one still-current service observation after a retryable result.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn renew_pending_resident_service(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -53161,7 +51765,7 @@ impl ProcessKernel {
     }
 
     /// Remove one still-current completed service observation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn complete_pending_resident_service(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -53175,7 +51779,7 @@ impl ProcessKernel {
     /// scheduler cleanup policy. A deferred panic advances its staged reason
     /// under taskless root authority and returns the already prepared close
     /// only after every frozen owner adopts the replacement.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn drive_due_pending_owner_exit(
         &mut self,
         now_ms: u64,
@@ -53529,7 +52133,7 @@ impl ProcessKernel {
     /// Advance one native-only owner-exit retry under its exact Store claim.
     /// The admitted arrival prefix publishes through the same ProcessHeap
     /// inventory before the owner close can claim its detached fanout.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn drive_due_native_owner_exit(
         &mut self,
         now_ms: u64,
@@ -53788,7 +52392,7 @@ impl ProcessKernel {
     /// Publish the selected exit trace while the tracee is still resident.
     /// Admit every IP tracer frame before publishing any ordered route.
     /// A refusal retains the exact prepared terminal for a later bounded step.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn prepare_preclose_selected_exit_traces(
         port_table: &mut dreamvm_port::PortTable,
         selected: &mut PreparedSelectedResidentTerminal,
@@ -53934,7 +52538,7 @@ impl ProcessKernel {
     }
 
     /// Publish the selected exit trace while the tracee is still resident.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn commit_prepared_selected_exit_trace(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -54006,7 +52610,7 @@ impl ProcessKernel {
     /// relationship retirement. Scheduler-only supplemental policy is
     /// suppressed, while peers, resident, attachment, and process-admission
     /// slot still retire once.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn finish_contained_prepared_selected_resident_terminal(
         &mut self,
         selected: PreparedSelectedResidentTerminal,
@@ -54095,7 +52699,7 @@ impl ProcessKernel {
     /// Scheduler-owned ports, ETS objects, resources, and tracing borrow the
     /// prepared external reason before this method. This terminal publishes
     /// process relationships and then consumes the exact resident seat.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn finish_prepared_selected_resident_terminal(
         &mut self,
         selected: PreparedSelectedResidentTerminal,
@@ -54192,7 +52796,7 @@ impl ProcessKernel {
             ResidentTerminalStart::Ready(selected) => {
                 self.finish_selected_resident_terminal(selected)
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             ResidentTerminalStart::Prepared(prepared) => {
                 self.finish_prepared_selected_resident_terminal(prepared)
             }
@@ -54202,7 +52806,7 @@ impl ProcessKernel {
 
     /// Select one exact canonical owner-exit reason and drive the existing
     /// retryable resident terminal transaction.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn exit_process_owned(&mut self, pid: &DreamPid, reason: Option<OwnedTerm>) {
         let selected = match reason {
             None => self.select_resident_exit(pid, ExitReason::Normal),
@@ -54225,7 +52829,7 @@ impl ProcessKernel {
     /// The incident remains the chronological first owner-exit payload and is
     /// retired only after relationship cleanup and physical close. It never
     /// resumes through the scheduler after a reply has become durable.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn exit_process_with_contained_incident(
         &mut self,
         pid: &DreamPid,
@@ -54260,7 +52864,7 @@ impl ProcessKernel {
     }
 
     /// Settle one failed stable prefix through one selected close authority.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn finish_resident_staged_fatal(
         &mut self,
         pid: &DreamPid,
@@ -54342,7 +52946,7 @@ impl ProcessKernel {
                 }
                 self.finish_selected_resident_terminal(selected)
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             ResidentTerminalStart::Prepared(prepared) => {
                 if let Some(placement) = placement {
                     placement.remove(&pid);
@@ -54398,7 +53002,7 @@ impl ProcessKernel {
             self.live_node.clone(),
         )
         .with_pid_directory(self.state().pid_directory_handle());
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let sender = sender.with_selected_ingress_gate(self.selected_ingress_gate.clone());
         sender
     }
@@ -54408,7 +53012,7 @@ impl ProcessKernel {
     /// Scheduler-local teardown uses this after ETS ownership has committed.
     /// A sibling heir must receive the semantic transfer through its own open
     /// ingress rather than through the retiring scheduler's receiver.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn host_op_sender_for_resident(
         &self,
         resident: &DreamPid,
@@ -54423,17 +53027,11 @@ impl ProcessKernel {
         router.senders.get(home).cloned()
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn selected_ingress_gate(&self) -> dreamvm_node_substrate::SelectedIngressGate {
         self.selected_ingress_gate.clone()
     }
 
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn raw_host_op_sender(&self) -> std::sync::mpsc::Sender<HostOp> {
-        self.host_op_tx.clone()
-    }
-
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn raw_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
         self.host_op_sender()
     }
@@ -54483,11 +53081,7 @@ impl ProcessKernel {
         let Some(sender) = router.senders.get(home) else {
             return Some(op);
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if sender.send(op).is_err() {
-            return None;
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Err(rejected) = sender.send_recovering(op) {
             return Some(rejected.into_op());
         }
@@ -54497,16 +53091,8 @@ impl ProcessKernel {
         None
     }
 
-    /// Clone the bounded off-VM ingress sender.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[must_use]
-    pub fn host_op_bounded_sender(&self) -> tokio::sync::mpsc::Sender<HostOp> {
-        self.external_ingress_active.store(true, Ordering::Relaxed);
-        self.bounded_tx.clone()
-    }
-
     /// Clone the shutdown-fenced bounded off-VM ingress sender.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     pub fn host_op_bounded_sender(&self) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
         self.external_ingress_active.store(true, Ordering::Relaxed);
@@ -54565,7 +53151,7 @@ impl ProcessKernel {
     }
 
     /// Apply a binding notification only on its exact current normal home.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn service_selected_scheduler_binding(
         &mut self,
         domain: dreamvm_term::VmIdentityDomain,
@@ -54576,27 +53162,47 @@ impl ProcessKernel {
         use dreamvm_node_substrate::SchedulerBindingControlResult as Result;
         #[cfg(feature = "beam")]
         {
-            let Some(router) = self.query_router.as_ref() else { return Result::Domain; };
-            let Some(vm) = self.vm_registries.as_deref() else { return Result::Domain; };
+            let Some(router) = self.query_router.as_ref() else {
+                return Result::Domain;
+            };
+            let Some(vm) = self.vm_registries.as_deref() else {
+                return Result::Domain;
+            };
             if !self.state.identity_domain().same_vm(&domain)
-                || home != router.home || home >= router.senders.len() { return Result::Domain; }
-            match crate::affinity::apply_current_binding(&vm.scheduler_bindings, home, generation, core) {
+                || home != router.home
+                || home >= router.senders.len()
+            {
+                return Result::Domain;
+            }
+            match crate::affinity::apply_current_binding(
+                &vm.scheduler_bindings,
+                home,
+                generation,
+                core,
+            ) {
                 Ok(_) => Result::Applied,
                 Err(crate::affinity::BindingApplyFailure::Stale) => Result::Stale,
                 Err(crate::affinity::BindingApplyFailure::Unsupported) => Result::Unsupported,
                 Err(crate::affinity::BindingApplyFailure::Os) => {
-                    tracing::warn!(home, generation, "scheduler CPU binding syscall failed; prior realized binding remains current");
+                    tracing::warn!(
+                        home,
+                        generation,
+                        "scheduler CPU binding syscall failed; prior realized binding remains current"
+                    );
                     Result::OsFailure
                 }
                 Err(crate::affinity::BindingApplyFailure::Owner) => Result::Domain,
             }
         }
         #[cfg(not(feature = "beam"))]
-        { let _ = (domain, home, generation, core); Result::Unsupported }
+        {
+            let _ = (domain, home, generation, core);
+            Result::Unsupported
+        }
     }
 
     /// Commit one preadmitted allocator response on its actual normal home.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn service_selected_allocator_observation(
         &mut self,
         domain: dreamvm_term::VmIdentityDomain,
@@ -54606,20 +53212,23 @@ impl ProcessKernel {
         use dreamvm_node_substrate::AllocatorObservationFailure as Failure;
         #[cfg(feature = "beam")]
         {
-        let router = self.query_router.as_ref().ok_or(Failure::Domain)?;
-        if !self.state.identity_domain().same_vm(&domain)
-            || router.home != home || home >= router.senders.len()
-        {
-            return Err(Failure::Domain);
-        }
-        match self.with_resident_owner(|owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)) {
-            Ok(true) => Ok(home),
-            Ok(false) => Err(Failure::DestinationGone),
-            Err(incident) => {
-                crate::host_attachment::retire_panic_contained(incident);
-                Err(Failure::Publication)
+            let router = self.query_router.as_ref().ok_or(Failure::Domain)?;
+            if !self.state.identity_domain().same_vm(&domain)
+                || router.home != home
+                || home >= router.senders.len()
+            {
+                return Err(Failure::Domain);
             }
-        }
+            match self.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            }) {
+                Ok(true) => Ok(home),
+                Ok(false) => Err(Failure::DestinationGone),
+                Err(incident) => {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    Err(Failure::Publication)
+                }
+            }
         }
         #[cfg(not(feature = "beam"))]
         {
@@ -54658,64 +53267,6 @@ impl ProcessKernel {
                 notify.notify_one();
             }
         }
-    }
-
-    /// Snapshot the VM's live pids and route one memory lookup to each current
-    /// owner for `memsup`'s largest-process reduction.
-    ///
-    /// Pid-targeted queries use the exact live coordination owner before the
-    /// static or base placement fallback. Each lookup reaches the process's
-    /// fixed owner, including before static initial placement is published or
-    /// when it differs from the base pid resolver. Exits after the snapshot
-    /// contribute `None`, matching OTP's `processes()` followed by
-    /// `process_info/2` scan.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn fanout_largest_process_memory(
-        &self,
-        requester: DreamPid,
-        tag: LargestProcessMemoryTag,
-    ) -> bool {
-        let Some(router) = &self.query_router else {
-            return false;
-        };
-        let pids = self.state().live_pids();
-        let aggregation = Arc::new(LargestProcessMemoryAggregation::new(
-            pids.len(),
-            requester,
-            tag,
-            self.host_op_sender(),
-        ));
-        if pids.is_empty() {
-            aggregation.finish_if_empty();
-            return true;
-        }
-        for pid in pids {
-            let Some(home) = self.state().coordination_owner_home(&pid) else {
-                // The process exited after the live-set snapshot and before
-                // owner resolution. OTP's processes()/process_info scan skips
-                // the same race.
-                aggregation.contribute(pid.clone(), None);
-                continue;
-            };
-            let Some(sender) = router.senders.get(home) else {
-                aggregation.unavailable();
-                continue;
-            };
-            if sender
-                .send(SubstrateQuery::LargestProcessMemoryPart {
-                    pid,
-                    aggregation: Arc::clone(&aggregation),
-                })
-                .is_err()
-            {
-                aggregation.unavailable();
-                continue;
-            }
-            if let Some(notify) = router.notifies.get(home) {
-                notify.notify_one();
-            }
-        }
-        true
     }
 
     /// Fan a node-wide process break-info or killer-list read out to every
@@ -54843,7 +53394,6 @@ impl ProcessKernel {
     pub fn spawn_child_sender(&self) -> crate::spawn_child::ChildRequestSender {
         crate::spawn_child::ChildRequestSender::new(
             self.spawn_child_tx.clone(),
-            #[cfg(feature = "term-heap-kernel-migration")]
             self.selected_ingress_gate.clone(),
         )
     }
@@ -54898,16 +53448,7 @@ impl ProcessKernel {
         self.external_ingress_active.store(true, Ordering::Relaxed);
         Some(EvalHandle::with_live_node(
             self.host_op_bounded_sender(),
-            {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    self.host_op_tx.clone()
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    self.host_op_sender()
-                }
-            },
+            { { self.host_op_sender() } },
             Arc::clone(&self.eval_pending),
             self.live_node.clone(),
             caller,
@@ -54935,7 +53476,7 @@ impl ProcessKernel {
     }
 
     /// Remove the reply route deposited for an admitted eval or call.
-    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
+
     pub(crate) fn take_pending_eval(
         &self,
         alias: &DreamRef,
@@ -54947,7 +53488,7 @@ impl ProcessKernel {
     }
 
     /// Whether a deposited off-VM reply route remains live.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn has_pending_eval(&self, alias: &DreamRef) -> bool {
         self.eval_pending
             .lock()
@@ -54956,7 +53497,7 @@ impl ProcessKernel {
     }
 
     /// Restore the exact reply route after a prepublication rejection.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn restore_pending_eval(
         &self,
         alias: DreamRef,
@@ -54975,7 +53516,7 @@ impl ProcessKernel {
 
     /// Retain one selected eval at the HostOp FIFO cutoff before any argument
     /// recipe becomes destination-owned state.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn accept_selected_off_vm_eval(
         &mut self,
         alias: DreamRef,
@@ -55014,7 +53555,7 @@ impl ProcessKernel {
 
     /// Advance one selected eval argument build while retaining exact recipe
     /// and owner sources on every recoverable terminal.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_off_vm_eval(&mut self) -> Option<PreparedSelectedOffVmEval> {
         let Some(mut pending) = self.pending_selected_off_vm_eval.take() else {
             return None;
@@ -55134,7 +53675,7 @@ impl ProcessKernel {
     }
 
     /// Restore one fully built eval after private-child admission pressure.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn restore_selected_off_vm_eval(&mut self, request: PreparedSelectedOffVmEval) {
         assert!(
             self.pending_selected_off_vm_eval.is_none(),
@@ -55156,7 +53697,7 @@ impl ProcessKernel {
     }
 
     /// Restore an absent-target stacktrace build with its exact shared roles.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn restore_selected_off_vm_eval_undef(
         &mut self,
         request: PreparedSelectedOffVmEval,
@@ -55180,13 +53721,13 @@ impl ProcessKernel {
     }
 
     /// Whether a selected eval currently owns the HostOp FIFO cutoff.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn selected_off_vm_eval_pending(&self) -> bool {
         self.pending_selected_off_vm_eval.is_some()
     }
 
     /// Retain one selected fire-and-forget send at the HostOp FIFO cutoff.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn accept_selected_off_vm_send(
         &mut self,
         from: DreamPid,
@@ -55209,7 +53750,7 @@ impl ProcessKernel {
     }
 
     /// Retain a native-only selected send at the same FIFO cutoff as timers.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn accept_selected_off_vm_send(
         &mut self,
         from: DreamPid,
@@ -55219,7 +53760,7 @@ impl ProcessKernel {
         self.accept_selected_native_host_send(from, None, dest, source);
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn accept_selected_native_host_send(
         &mut self,
         from: DreamPid,
@@ -55270,7 +53811,7 @@ impl ProcessKernel {
     /// Retain one generation-bound native timer source at the HostOp FIFO
     /// cutoff. The deadline and local destination are frozen before semantic
     /// preparation so retries cannot observe a later clock or name shape.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn accept_selected_native_timer_source(
         &mut self,
@@ -55342,7 +53883,7 @@ impl ProcessKernel {
     }
 
     /// Retain one generation-bound direct exit at the HostOp FIFO cutoff.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn accept_selected_host_exit_source(
         &mut self,
         from: DreamPid,
@@ -55381,7 +53922,7 @@ impl ProcessKernel {
     /// Retain one rootless native-process terminal at the external-ingress
     /// FIFO cutoff. A startup close keeps the exact ticket in the same
     /// transaction until the scheduler has built and selected its reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn accept_selected_native_exit_source(
         &mut self,
         pid: DreamPid,
@@ -55432,7 +53973,7 @@ impl ProcessKernel {
     }
 
     /// Advance one bounded selected fire-and-forget send state transition.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drive_selected_off_vm_send(&mut self) -> bool {
         let Some(mut pending) = self.pending_selected_off_vm_send.take() else {
             return false;
@@ -55595,7 +54136,6 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn complete_selected_host_publication_failure(
         &mut self,
         pid: DreamPid,
@@ -55638,7 +54178,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
     fn settle_selected_native_timer(
         &mut self,
@@ -55754,7 +54293,7 @@ impl ProcessKernel {
 
     /// Move one prepared timer back to the FIFO cutoff for allocation-free
     /// wheel publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn commit_selected_native_timer(
         &mut self,
         owner: DreamPid,
@@ -55802,7 +54341,7 @@ impl ProcessKernel {
 
     /// Read or cancel one generation-bound native timer, including a payload
     /// which is prepared but not yet published to the wheel.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn access_selected_native_timer(
         &mut self,
         owner: DreamPid,
@@ -55852,7 +54391,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn forget_selected_native_timer_owner(&mut self, timer_ref: &DreamRef) {
         self.selected_native_timer_owners
             .retain(|timer| timer.timer_ref != *timer_ref);
@@ -55861,7 +54399,7 @@ impl ProcessKernel {
     /// Retire every native timer state owned by one disappearing process
     /// generation. Published wheel payloads are cancelled under destructor
     /// containment; prepared and in-flight owners never escape their wrappers.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn retire_selected_native_timers_for(
         &mut self,
         owner: &DreamPid,
@@ -55935,7 +54473,7 @@ impl ProcessKernel {
 
     /// Prepare an alias-directed message without erasing its receiver-side
     /// lifetime check. The immutable source stays with the caller on refusal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn prepare_selected_off_vm_alias_message(
         &self,
         alias: &DreamRef,
@@ -55962,7 +54500,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_off_vm_alias_send(
         &mut self,
         from: DreamPid,
@@ -56013,7 +54551,7 @@ impl ProcessKernel {
 
     /// Keep the request's destination alias distinct from its monitored reply
     /// alias. Admission refusal retains both identities at the HostOp cutoff.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn settle_selected_off_vm_alias_call(
         &mut self,
         reply_alias: DreamRef,
@@ -56090,7 +54628,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_off_vm_send(
         &mut self,
         from: DreamPid,
@@ -56168,7 +54706,7 @@ impl ProcessKernel {
     /// Publish one native-only host value through the selected resident owner.
     /// The immutable owned value remains at the FIFO cutoff until every
     /// destination allocation gate has passed; a retry never re-encodes it.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn settle_selected_native_host_send(
         &mut self,
         from: DreamPid,
@@ -56312,7 +54850,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn retry_selected_native_host_send(
         &mut self,
         from: DreamPid,
@@ -56327,7 +54865,7 @@ impl ProcessKernel {
         });
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_off_vm_local_send(
         &mut self,
         from: DreamPid,
@@ -56355,7 +54893,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_off_vm_remote_send(
         &mut self,
         from: DreamPid,
@@ -56384,7 +54922,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_host_exit(
         &mut self,
         from: DreamPid,
@@ -56495,7 +55033,6 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_native_exit(
         &mut self,
         pid: DreamPid,
@@ -56532,7 +55069,6 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_native_startup_exit(
         &mut self,
         pid: DreamPid,
@@ -56602,7 +55138,7 @@ impl ProcessKernel {
     }
 
     /// Retain one selected call at the HostOp FIFO cutoff.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn accept_selected_off_vm_call(
         &mut self,
         alias: DreamRef,
@@ -56627,7 +55163,7 @@ impl ProcessKernel {
     }
 
     /// Advance one bounded selected off-VM call preparation or publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drive_selected_off_vm_call(&mut self) -> bool {
         let Some(mut pending) = self.pending_selected_off_vm_call.take() else {
             return false;
@@ -56694,7 +55230,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_off_vm_call(
         &mut self,
         alias: DreamRef,
@@ -56815,7 +55351,7 @@ impl ProcessKernel {
 
     /// Native-only calls retain the same owned source and monitored reply
     /// alias, while their destination set is limited to local process routes.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn settle_selected_off_vm_call(
         &mut self,
         alias: DreamRef,
@@ -56853,7 +55389,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn retry_selected_native_off_vm_local_call(
         &mut self,
         alias: DreamRef,
@@ -56871,7 +55407,7 @@ impl ProcessKernel {
 
     /// Prepare delivery before publishing the monitored alias. Once both
     /// admissions succeed, the resident signal commit has no retry branch.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn settle_selected_native_off_vm_local_call(
         &mut self,
         alias: DreamRef,
@@ -56956,7 +55492,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_off_vm_local_call(
         &mut self,
         alias: DreamRef,
@@ -57033,7 +55569,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_off_vm_remote_call(
         &mut self,
         alias: DreamRef,
@@ -57103,7 +55639,6 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn fail_selected_off_vm_call(&mut self, alias: &DreamRef, reason: &'static str) {
         if let Some(sender) = self.take_pending_eval(alias) {
             let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -57128,17 +55663,6 @@ impl ProcessKernel {
 
     /// Native process homes do not consume Tokio's blocking pool directly.
     pub fn configure_blocking_pool_size(&self, _pool_size: Option<usize>) {}
-
-    /// Install this scheduler's native child-spawn capability.
-    ///
-    /// Runtime assembly supplies the concrete host adapter through the
-    /// scheduler boundary. ProcessState retains the capability while callers
-    /// cannot recover resident storage authority from this operation.
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn install_native_spawner(&mut self, spawner: Arc<dyn dreamvm_bif_traits::NativeSpawner>) {
-        self.state_mut().set_native_spawner(spawner);
-    }
 
     /// Admit one scheduler-owned root Rust host through a closed transaction.
     ///
@@ -57571,7 +56095,7 @@ impl ProcessKernel {
     /// native owner invariant fails while the bounded pass is driven. It also
     /// propagates the first panic from contained native payload or
     /// [`FiberFuture`] destruction during composite cancellation or close.
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     pub fn run_one(&mut self) -> RunResult {
         self.residents
             .claim_current_thread()
@@ -57582,7 +56106,7 @@ impl ProcessKernel {
         progressed |= self.drain_spawn_requests();
         progressed |= self.enforce_pending_limits();
         progressed |= self.drain_native_signals();
-        #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+        #[cfg(not(feature = "beam"))]
         if let Some(pid) = self.residents.pending_action_front_pid() {
             match self.drain_native_selected_resident_staging(&pid) {
                 ResidentStagedDrainOutcome::Drained { .. }
@@ -57619,7 +56143,7 @@ impl ProcessKernel {
             }
         }
         progressed |= self.drive_hosts();
-        #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+        #[cfg(not(feature = "beam"))]
         if let Some(work) = self.drive_due_native_owner_exit(dreamvm_timer::now_ms()) {
             match work {
                 PendingSelectedOwnerExitDrive::Prepared(prepared) => {
@@ -57717,7 +56241,7 @@ impl ProcessKernel {
             .unwrap_or(0)
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     fn enforce_pending_limits(&mut self) -> bool {
         let defaults = self.state().pending_work_defaults().get();
         if defaults.is_empty() && !self.has_pending_work_limited_residents() {
@@ -57729,7 +56253,6 @@ impl ProcessKernel {
             Self::collect_queue_overloads(self, self.resident_pids().into_iter())
         };
         for (pid, kind, cap) in &overloaded {
-            #[cfg(feature = "term-heap-kernel-migration")]
             {
                 self.terminate_native_selected_pending_overflow(
                     pid,
@@ -57739,25 +56262,13 @@ impl ProcessKernel {
                     },
                 );
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                let reason_atom = match kind {
-                    dreamvm_process::PendingWorkKind::PendingSignals => "signal_queue_overflow",
-                    dreamvm_process::PendingWorkKind::PendingMessages => "message_queue_overflow",
-                };
-                let reason = Term::tuple2(
-                    Term::atom(erly_symbols::Atom::known(reason_atom)),
-                    Term::int(i64::from(*cap)),
-                );
-                self.terminate_process(pid, ExitReason::Abnormal(reason));
-            }
         }
         !overloaded.is_empty()
     }
 
     /// Retain the exact native queue-limit source until its selected owner
     /// close can build under a complete process root inventory.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn terminate_native_selected_pending_overflow(
         &mut self,
         pid: &DreamPid,
@@ -57777,7 +56288,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     fn collect_queue_overloads(
         kernel: &Self,
         pids: impl Iterator<Item = DreamPid>,
@@ -57790,7 +56301,6 @@ impl ProcessKernel {
         pids.filter_map(|pid| {
             kernel
                 .with_resident(&pid, |process| {
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     if matches!(
                         process.status,
                         ProcessStatus::Exiting(_) | ProcessStatus::Exited
@@ -57871,38 +56381,8 @@ impl ProcessKernel {
         }
     }
 
-    /// Take one bounded host-ingress pass in scheduler order.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn take_host_ops(&mut self) -> Vec<HostOp> {
-        let mut ops = Vec::new();
-        if !self.external_ingress_active.load(Ordering::Relaxed) {
-            ops.extend(self.host_op_rx.try_iter());
-            return ops;
-        }
-
-        let mut external_taken = 0usize;
-        loop {
-            let mut progressed = false;
-            if let Ok(op) = self.host_op_rx.try_recv() {
-                ops.push(op);
-                progressed = true;
-            }
-            if external_taken < EXTERNAL_INGRESS_BOUND
-                && let Ok(op) = self.bounded_rx.try_recv()
-            {
-                ops.push(op);
-                external_taken += 1;
-                progressed = true;
-            }
-            if !progressed {
-                break;
-            }
-        }
-        ops
-    }
-
     /// Whether one retained Rust-host send blocks every later HostOp.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn selected_host_op_cutoff_active(&self) -> bool {
         self.host_attachments.selected_operation_pending() || {
             #[cfg(feature = "beam")]
@@ -57920,7 +56400,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn prepare_rust_host_selected_send_preflight_for(
         &mut self,
         pid: &DreamPid,
@@ -57991,7 +56471,7 @@ impl ProcessKernel {
     }
 
     /// Return the exact rootless identity of the retained HostOp FIFO head.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn selected_rust_host_send_identity(
         &self,
     ) -> Option<(
@@ -58004,7 +56484,7 @@ impl ProcessKernel {
 
     /// Return the rootless identity of the hosted-exit source blocking later
     /// HostOps.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn selected_rust_host_exit_identity(
         &self,
     ) -> Option<(
@@ -58018,7 +56498,7 @@ impl ProcessKernel {
     /// Advance one callback-owned hosted-exit source through semantic build
     /// and owner-exit admission. The `Waiting` state remains as a rootless
     /// HostOp cutoff until owner-exit preparation parks the complete close.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drive_rust_host_selected_exit(
         &mut self,
         expected_pid: &DreamPid,
@@ -58239,7 +56719,7 @@ impl ProcessKernel {
     /// keeps the HostOp cutoff active, while a fatal result has already retired
     /// the exact semantic or owned source. The caller owns only the later host
     /// terminal decision and the returned first containment incident.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn drive_rust_host_selected_send(
         &mut self,
         port_table: Option<&mut dreamvm_port::PortTable>,
@@ -58443,7 +56923,7 @@ impl ProcessKernel {
         )
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn restore_rust_host_selected_send(
         &mut self,
         pid: DreamPid,
@@ -58473,7 +56953,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn fatal_rust_host_selected_send(
         pending: crate::host_attachment::PendingSelectedRustHostSend,
         failure: dreamvm_interp::SelectedSendFailure,
@@ -58496,7 +56976,7 @@ impl ProcessKernel {
     }
 
     /// Install one exact-generation semantic reply at the HostOp FIFO head.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn accept_selected_rust_host_reply_source(
         &mut self,
         subject: DreamPid,
@@ -58527,7 +57007,7 @@ impl ProcessKernel {
     }
 
     /// Accept a scoped native-only reply through the selected send owner.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn accept_selected_rust_host_reply_source(
         &mut self,
         subject: DreamPid,
@@ -58553,7 +57033,7 @@ impl ProcessKernel {
     /// head. Registered-name resolution freezes the exact observed pid before
     /// any source plan is prepared; a missing name has ordinary silent-send
     /// semantics and retires the source without installing a holder.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn accept_selected_rust_host_send_source(
         &mut self,
         subject: DreamPid,
@@ -58611,7 +57091,7 @@ impl ProcessKernel {
     }
 
     /// Freeze one generation-bound native-only host send before preparation.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn accept_selected_rust_host_send_source(
         &mut self,
         subject: DreamPid,
@@ -58624,7 +57104,7 @@ impl ProcessKernel {
 
     /// Install one exact-generation callback-owned hosted-exit source at the
     /// HostOp FIFO head.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn accept_selected_rust_host_exit_source(
         &mut self,
         subject: DreamPid,
@@ -58650,7 +57130,7 @@ impl ProcessKernel {
     }
 
     /// Take at most one trusted HostOp without crossing the selected cutoff.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn take_one_trusted_host_op(&mut self) -> Option<HostOp> {
         if self.selected_host_op_cutoff_active() {
             return None;
@@ -58659,7 +57139,7 @@ impl ProcessKernel {
     }
 
     /// Take at most one bounded HostOp without crossing the selected cutoff.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn take_one_bounded_host_op(&mut self) -> Option<HostOp> {
         if self.selected_host_op_cutoff_active()
             || !self.external_ingress_active.load(Ordering::Relaxed)
@@ -58730,19 +57210,6 @@ impl ProcessKernel {
     }
 
     #[cfg(test)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn replace_bounded_ingress_for_test(
-        &mut self,
-        capacity: usize,
-    ) -> tokio::sync::mpsc::Sender<HostOp> {
-        let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
-        self.bounded_tx = sender.clone();
-        self.bounded_rx = receiver;
-        self.external_ingress_active.store(true, Ordering::Relaxed);
-        sender
-    }
-
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
     pub(crate) fn replace_bounded_ingress_for_test(
         &mut self,
         capacity: usize,
@@ -58759,18 +57226,8 @@ impl ProcessKernel {
         self.bounded_rx.len()
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     fn drain_host_ops(&mut self) -> bool {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let ops = self.take_host_ops();
-            let progressed = !ops.is_empty();
-            for op in ops {
-                self.apply_host_op(op);
-            }
-            progressed
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let mut progressed = false;
             let mut external_taken = 0usize;
@@ -58824,7 +57281,7 @@ impl ProcessKernel {
     /// Settle one selected native relationship HostOp at its original FIFO
     /// position. Preparation refusal retains the whole operation, including
     /// its acknowledgement, ahead of every later trusted or bounded HostOp.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn apply_selected_native_host_relationship(&mut self, op: HostOp) -> Option<HostOp> {
         match op {
             HostOp::Monitor {
@@ -59040,7 +57497,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     fn apply_host_op(&mut self, op: HostOp) {
         let op = match op {
             HostOp::Resident {
@@ -59048,7 +57505,6 @@ impl ProcessKernel {
                 generation,
                 op,
             } => {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let op = match op {
                     dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } => {
                         self.accept_selected_rust_host_send_source(
@@ -59164,26 +57620,15 @@ impl ProcessKernel {
         let Some(op) = self.route_substrate_timer_op(op) else {
             return;
         };
-        #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+        #[cfg(not(feature = "beam"))]
         let Some(op) = self.apply_selected_native_host_relationship(op) else {
             return;
         };
         match op {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Reply { from, to, msg } => {
-                self.send(from, SendDest::LocalPid(to), msg.into_term())
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
-            #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::OffVmSendSource { from, dest, source } => {
                 self.accept_selected_off_vm_send(from, dest, source)
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::LargestProcessMemory { requester, tag } => {
-                let message = self.largest_local_process_memory_message(tag.into_term());
-                self.send(requester.clone(), SendDest::LocalPid(requester), message);
-            }
+
             HostOp::Register { name, pid } => {
                 if let Ok(name) = self.atom_table.intern(name.as_str()) {
                     let _ = self.with_resident_ops(|residents| residents.register_name(name, pid));
@@ -59192,19 +57637,8 @@ impl ProcessKernel {
             HostOp::Unregister { name } => {
                 let _ = self.services.unregister_name(&AtomIndex::pack(name, 0, 0));
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::TerminateLocal { pid, reason } => {
-                if pid.local_parts(self.state().identity_domain()).is_none() {
-                    return;
-                }
-                let reason = reason.map_or(ExitReason::Normal, |term| {
-                    ExitReason::from_exit_term(term.into_term())
-                });
-                self.exit_process(&pid, reason);
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             HostOp::CompleteHostedExitOwned { pid } => {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 if pid.local_parts(self.state().identity_domain()).is_some() {
                     match self
                         .select_hosted_exit_owned_completion(&pid)
@@ -59222,7 +57656,7 @@ impl ProcessKernel {
                     }
                 }
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             HostOp::BeginHostedExitSource { source, ack, .. } => {
                 // Selected hosted exits enter with an exact resident
                 // generation and settle in the Resident arm above. The
@@ -59246,7 +57680,7 @@ impl ProcessKernel {
                     ResidentTerminalStart::Ready(selected) => {
                         self.finish_selected_resident_terminal(selected)
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     ResidentTerminalStart::Prepared(prepared) => {
                         self.finish_prepared_selected_resident_terminal(prepared)
                     }
@@ -59254,7 +57688,7 @@ impl ProcessKernel {
                     ResidentTerminalStart::Deferred => {}
                 }
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            #[cfg(not(feature = "beam"))]
             HostOp::Monitor { .. }
             | HostOp::CommitMonitor { .. }
             | HostOp::Demonitor { .. }
@@ -59263,250 +57697,7 @@ impl ProcessKernel {
             | HostOp::Unlink { .. } => {
                 unreachable!("selected native relationships settle at the HostOp FIFO cutoff")
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Monitor {
-                from,
-                target,
-                ref_,
-                deferred,
-                ack,
-            } => {
-                let Some(from_key) = self.local_pid_key(&from) else {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::ProcessGone));
-                    }
-                    return;
-                };
-                let outcome = if !self.resident_is_alive(&from) {
-                    Err(ProcessEffectError::ProcessGone)
-                } else if deferred {
-                    match &target {
-                        HostMonitorTarget::Pid(pid)
-                            if pid.local_parts(self.state().identity_domain()).is_some() =>
-                        {
-                            Ok(ProcessEffectOutcome::Done)
-                        }
-                        HostMonitorTarget::Name(_) => Ok(ProcessEffectOutcome::Done),
-                        HostMonitorTarget::Pid(_) => Err(ProcessEffectError::RemoteUnsupported),
-                    }
-                } else {
-                    match target {
-                        HostMonitorTarget::Pid(pid)
-                            if pid.local_parts(self.state().identity_domain()).is_some() =>
-                        {
-                            if self
-                                .with_resident_ops(|residents| {
-                                    residents.monitor(&from, &pid, ref_.clone())
-                                })
-                                .is_none()
-                            {
-                                let pid_key = pid.clone();
-                                self.deliver_immediate_pid_down(&from_key, &ref_, &pid_key);
-                            }
-                            Ok(ProcessEffectOutcome::Done)
-                        }
-                        HostMonitorTarget::Name(name) => {
-                            let name = AtomIndex::pack(name, 0, 0);
-                            if !self.monitor_by_name(&from, &name, ref_.clone()) {
-                                self.with_resident_ops(|residents| {
-                                    residents.deliver_immediate_named_down(
-                                        &from_key, &ref_, &name, "noproc",
-                                    );
-                                });
-                            }
-                            Ok(ProcessEffectOutcome::Done)
-                        }
-                        HostMonitorTarget::Pid(pid) => {
-                            if ack.is_none() {
-                                self.deliver_immediate_pid_down_reason(
-                                    &from_key,
-                                    &ref_,
-                                    &pid,
-                                    "noconnection",
-                                );
-                                Ok(ProcessEffectOutcome::Done)
-                            } else {
-                                Err(ProcessEffectError::RemoteUnsupported)
-                            }
-                        }
-                    }
-                };
-                if let Some(ack) = ack {
-                    ack.complete(outcome);
-                }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CommitMonitor { from, target, ref_ } => {
-                let Some(from_key) = self.local_pid_key(&from) else {
-                    return;
-                };
-                if !self.resident_is_alive(&from) {
-                    return;
-                }
-                match target {
-                    HostMonitorTarget::Pid(pid)
-                        if pid.local_parts(self.state().identity_domain()).is_some() =>
-                    {
-                        if self
-                            .with_resident_ops(|residents| {
-                                residents.monitor(&from, &pid, ref_.clone())
-                            })
-                            .is_none()
-                        {
-                            let pid_key = pid.clone();
-                            self.deliver_immediate_pid_down(&from_key, &ref_, &pid_key);
-                        }
-                    }
-                    HostMonitorTarget::Name(name) => {
-                        let name = AtomIndex::pack(name, 0, 0);
-                        if !self.monitor_by_name(&from, &name, ref_.clone()) {
-                            self.with_resident_ops(|residents| {
-                                residents.deliver_immediate_named_down(
-                                    &from_key, &ref_, &name, "noproc",
-                                );
-                            });
-                        }
-                    }
-                    HostMonitorTarget::Pid(_) => {}
-                }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Demonitor { from, ref_, ack } => {
-                let Some(from_key) = self.local_pid_key(&from) else {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::ProcessGone));
-                    }
-                    return;
-                };
-                if !self.resident_is_alive(&from) {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::ProcessGone));
-                    }
-                    return;
-                }
-                let target = self
-                    .with_resident(&from_key, |process| {
-                        process.rare_opt()?.monitors_out.get(&ref_).cloned()
-                    })
-                    .flatten();
-                let active = target.is_some();
-                if let Some(target) = target {
-                    self.with_resident_ops(|residents| {
-                        residents.demonitor_target(
-                            &from_key,
-                            &target,
-                            &dreamvm_process::MonitorRef(ref_),
-                            false,
-                        )
-                    });
-                }
-                if let Some(ack) = ack {
-                    ack.complete(Ok(ProcessEffectOutcome::Demonitored(active)));
-                }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Link {
-                from,
-                to,
-                deferred,
-                ack,
-            } => {
-                let Some(from_key) = self.local_pid_key(&from) else {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::ProcessGone));
-                    }
-                    return;
-                };
-                let Some(to_key) = self.local_pid_key(&to) else {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::RemoteUnsupported));
-                    }
-                    return;
-                };
-                let outcome = if !self.resident_is_alive(&from) {
-                    Err(ProcessEffectError::ProcessGone)
-                } else if deferred {
-                    if self.resident_is_alive_observed(&to) {
-                        let commit = from != to
-                            && self
-                                .with_resident(&from_key, |process| {
-                                    process
-                                        .rare_opt()
-                                        .is_none_or(|rare| !rare.links.contains(&to))
-                                })
-                                .unwrap_or(true);
-                        Ok(ProcessEffectOutcome::LinkPrepared { commit })
-                    } else {
-                        Err(ProcessEffectError::NoProcess)
-                    }
-                } else if self.with_resident_ops(|residents| residents.link(&from_key, &to_key)) {
-                    Ok(ProcessEffectOutcome::Done)
-                } else {
-                    Err(ProcessEffectError::NoProcess)
-                };
-                if let Some(ack) = ack {
-                    ack.complete(outcome);
-                }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CommitLink { from, to } => {
-                let (Some(from_key), Some(to_key)) =
-                    (self.local_pid_key(&from), self.local_pid_key(&to))
-                else {
-                    return;
-                };
-                if !self.resident_is_alive(&from) {
-                    return;
-                }
-                if self.resident_is_alive_observed(&to)
-                    && self.with_resident_ops(|residents| residents.link(&from_key, &to_key))
-                {
-                    return;
-                }
 
-                // Validation saw a live target, but it exited or already has a
-                // fatal signal ahead of this commit.
-                // Mirror OTP's link race: publish the source half, then deliver
-                // a linked noproc exit. The link-active gate consumes that half
-                // when the signal drains.
-                self.with_resident_mut(&from_key, |process| {
-                    process.rare_mut().links.insert(to.clone());
-                    process.push_signal(Signal::Exit {
-                        from: to,
-                        reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known(
-                            "noproc",
-                        ))),
-                        link_exit: true,
-                        normal_kills: false,
-                        trace_token: None,
-                        priority: false,
-                    });
-                });
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Unlink { from, to, ack } => {
-                if from.local_parts(self.state().identity_domain()).is_none() {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::ProcessGone));
-                    }
-                    return;
-                };
-                if self.local_pid_key(&to).is_none() {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::RemoteUnsupported));
-                    }
-                    return;
-                }
-                let outcome = if !self.resident_is_alive(&from) {
-                    Err(ProcessEffectError::ProcessGone)
-                } else {
-                    let _ = self.with_resident_ops(|residents| residents.unlink(&from, &to));
-                    Ok(ProcessEffectOutcome::Done)
-                };
-                if let Some(ack) = ack {
-                    ack.complete(outcome);
-                }
-            }
             HostOp::MonitorNodes { subscriber, ack } => {
                 let subscriber = self.local_pid_key(&subscriber);
                 let subscribed = subscriber.as_ref().and_then(|subscriber| {
@@ -59526,88 +57717,7 @@ impl ProcessKernel {
             HostOp::TrapSignal { ack, .. } => {
                 ack.complete(Err(ProcessEffectError::SignalUnsupported));
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Exit {
-                from,
-                to,
-                reason,
-                ack,
-            } => {
-                if self.local_pid_key(&from).is_none() {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::ProcessGone));
-                    }
-                    return;
-                }
-                let Some(to_key) = self.local_pid_key(&to) else {
-                    if let Some(ack) = ack {
-                        ack.complete(Err(ProcessEffectError::RemoteUnsupported));
-                    }
-                    return;
-                };
-                let outcome = if ack.is_some() && !self.resident_is_alive(&from) {
-                    Err(ProcessEffectError::ProcessGone)
-                } else {
-                    let normal_kills = from == to;
-                    if self.resident_is_alive(&to)
-                        && self
-                            .with_resident_mut(&to_key, |process| {
-                                process.push_signal(Signal::Exit {
-                                    from,
-                                    reason: ExitReason::from_exit_term(reason.into_term()),
-                                    link_exit: false,
-                                    normal_kills,
-                                    trace_token: None,
-                                    priority: false,
-                                });
-                            })
-                            .is_some()
-                    {
-                        self.queue_wakeup(to.clone());
-                    }
-                    Ok(ProcessEffectOutcome::Done)
-                };
-                if let Some(ack) = ack {
-                    ack.complete(outcome);
-                }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::ArmNativeTimer {
-                ref_,
-                dest,
-                after_ms,
-                msg,
-                wrapped,
-                deferred,
-                ack,
-            } => {
-                let outcome = if deferred {
-                    self.state_mut().prepare_native_timer_with_ref(
-                        ref_,
-                        &dest,
-                        after_ms,
-                        msg.into_term(),
-                        wrapped,
-                    )
-                } else {
-                    self.state_mut().arm_native_timer_with_ref(
-                        ref_,
-                        &dest,
-                        after_ms,
-                        msg.into_term(),
-                        wrapped,
-                    )
-                }
-                .map(|()| ProcessEffectOutcome::Done)
-                .map_err(|_| ProcessEffectError::UnroutableDestination);
-                if let Some(ack) = ack {
-                    ack.complete(outcome);
-                }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CommitNativeTimer { ref_ } => {
-                self.state_mut().commit_prepared_native_timer(&ref_);
-            }
+
             HostOp::ArmSubstrateTimer {
                 owner: _,
                 dest,
@@ -59615,39 +57725,13 @@ impl ProcessKernel {
                 msg,
                 wrapped,
                 ack,
-            } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    let dest = Term::pid(dest);
-                    match self.state_mut().arm_native_timer(
-                        &dest,
-                        after_ms,
-                        msg.into_term(),
-                        wrapped,
-                    ) {
-                        Ok(ref_) => {
-                            ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_))
-                        }
-                        Err(_) => {
-                            ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected)
-                        }
-                    }
+            } => match self.arm_selected_substrate_timer(dest, after_ms, msg, wrapped) {
+                Some(ref_) => {
+                    ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_))
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                match self.arm_selected_substrate_timer(dest, after_ms, msg, wrapped) {
-                    Some(ref_) => {
-                        ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_))
-                    }
-                    None => ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected),
-                }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CancelNativeTimer { ref_, ack } => {
-                let remaining = self.state_mut().access_native_timer(&ref_, true);
-                if let Some(ack) = ack {
-                    ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
-                }
-            }
+                None => ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected),
+            },
+
             HostOp::CancelSubstrateTimer {
                 owner: _,
                 ref_,
@@ -59658,78 +57742,15 @@ impl ProcessKernel {
                     remaining,
                 ));
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::ReadNativeTimer { ref_, ack } => {
-                let remaining = self.state_mut().access_native_timer(&ref_, false);
-                ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
-            }
+
             HostOp::Call {
                 alias,
                 from,
                 dest,
                 envelope,
             } => {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    self.accept_selected_off_vm_call(alias, from, dest, envelope);
-                    return;
-                }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    if alias.local_parts(self.state().identity_domain()).is_none() {
-                        return;
-                    }
-                    let sender = self
-                        .eval_pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&alias);
-                    if let Some(sender) = sender {
-                        let local_target = match &dest {
-                            SendDest::LocalPid(pid) => Some(pid.clone()),
-                            SendDest::LocalName(name) => self
-                                .state()
-                                .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
-                                .and_then(|target| match target {
-                                    RegName::Pid(pid) => Some(pid),
-                                    RegName::Port(_) => None,
-                                }),
-                            SendDest::RemotePid(_)
-                            | SendDest::RemoteName { .. }
-                            | SendDest::AliasRef { .. }
-                            | SendDest::LocalAliasRef { .. } => {
-                                self.state_mut().insert_channel_alias(alias, sender);
-                                self.send(from, dest, envelope.into_term());
-                                return;
-                            }
-                        };
-                        let Some(target) = local_target else {
-                            sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
-                            return;
-                        };
-                        if target.local_parts(self.state().identity_domain()).is_none() {
-                            sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
-                            return;
-                        }
-                        match self.state_mut().insert_monitored_channel_alias(
-                            alias,
-                            target.clone(),
-                            sender,
-                        ) {
-                            Ok(()) => {
-                                // `from` is EvalHandle's synthetic envelope identity,
-                                // not a resident executing process. The admitted
-                                // local call already resolved and monitored `target`,
-                                // so use the explicit off-VM delivery seam rather
-                                // than weakening ordinary BEAM send residency.
-                                self.deliver_off_vm_send(&target, &envelope.into_term());
-                            }
-                            Err(sender) => {
-                                sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")))
-                            }
-                        }
-                    }
-                }
+                self.accept_selected_off_vm_call(alias, from, dest, envelope);
+                return;
             }
             HostOp::Wait {
                 alias,
@@ -59800,7 +57821,7 @@ impl ProcessKernel {
 
     /// Admit one source-free Rustler NIF send onto its parked caller's exact
     /// running-owner transaction.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn admit_rustler_nif_send(
         &mut self,
         caller: DreamPid,
@@ -59874,7 +57895,6 @@ impl ProcessKernel {
     }
 
     fn process_memory_bytes(&self, pid: &DreamPid) -> Option<usize> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let heap = self.residents.process_heap_observation(pid).ok()??;
             return self.with_resident(pid, |process| {
@@ -59882,33 +57902,13 @@ impl ProcessKernel {
                     .saturating_add(process.inbox.message_len().saturating_mul(8))
             });
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.with_resident(pid, dreamvm_process::Process::memory_bytes)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
-        let Some(from_key) = self.local_pid_key(&from) else {
-            return;
-        };
-        let target = match dest {
-            SendDest::LocalPid(pid) => Term::pid(pid),
-            SendDest::LocalName(name) => Term::atom(name),
-            SendDest::LocalAliasRef { alias_ref } => Term::reference(alias_ref),
-            SendDest::RemotePid(_) | SendDest::RemoteName { .. } | SendDest::AliasRef { .. } => {
-                tracing::warn!("remote send rejected by native process kernel");
-                return;
-            }
-        };
-        let _ = self
-            .with_resident_ops(|residents| residents.deliver_send(&from_key, &target, &msg, true));
     }
 
     pub(crate) fn take_queries(&mut self) -> Vec<SubstrateQuery> {
         self.query_rx.try_iter().collect()
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     fn drain_queries(&mut self) -> bool {
         let queries = self.take_queries();
         let progressed = !queries.is_empty();
@@ -59920,20 +57920,9 @@ impl ProcessKernel {
                     msg,
                     reply,
                 } => {
-                    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                    #[cfg(feature = "beam")]
                     self.admit_rustler_nif_send(caller, target, msg, reply);
-                    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-                    {
-                        let delivered = self.with_resident_ops(|residents| {
-                            dreamvm_bif_erlang::trace::execute_nif_send(
-                                residents,
-                                &caller,
-                                &target,
-                                msg.into_term(),
-                            )
-                        });
-                        let _ = reply.send(delivered);
-                    }
+
                     #[cfg(not(feature = "beam"))]
                     {
                         let _ = (caller, target, msg);
@@ -59967,13 +57956,27 @@ impl ProcessKernel {
                         self.with_resident_ops(|residents| residents.process_summary(&pid));
                     let _ = reply.send(summary);
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                SubstrateQuery::SchedulerBindChange { domain, home, generation, core, reply } => {
-                    let _ = reply.send(self.service_selected_scheduler_binding(domain, home, generation, core));
+
+                SubstrateQuery::SchedulerBindChange {
+                    domain,
+                    home,
+                    generation,
+                    core,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.service_selected_scheduler_binding(domain, home, generation, core),
+                    );
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                SubstrateQuery::AllocatorObservation { domain, home, delivery, reply } => {
-                    let _ = reply.send(self.service_selected_allocator_observation(domain, home, delivery));
+
+                SubstrateQuery::AllocatorObservation {
+                    domain,
+                    home,
+                    delivery,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.service_selected_allocator_observation(domain, home, delivery));
                 }
                 SubstrateQuery::Memory { reply } => {
                     let _ = reply.send(self.resident_memory_stats());
@@ -59981,15 +57984,7 @@ impl ProcessKernel {
                 SubstrateQuery::MemoryPart { aggregation } => {
                     aggregation.contribute(self.resident_memory_stats());
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                SubstrateQuery::LargestProcessMemoryPart { pid, aggregation } => {
-                    let Some(pid_key) = self.local_pid_key(&pid) else {
-                        aggregation.unavailable();
-                        continue;
-                    };
-                    let bytes = self.process_memory_bytes(&pid_key);
-                    aggregation.contribute(pid, bytes);
-                }
+
                 SubstrateQuery::KillProcess { pid, reply } => {
                     if self.local_pid_key(&pid).is_none() {
                         let _ = reply.send(false);
@@ -60021,12 +58016,6 @@ impl ProcessKernel {
         progressed
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn take_spawn_child_requests(&mut self) -> Vec<SpawnChildRequest> {
-        self.spawn_child_rx.try_iter().collect()
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn take_one_spawn_child_request(&mut self) -> Option<SpawnChildRequest> {
         self.spawn_child_rx.try_recv().ok()
     }
@@ -60034,7 +58023,7 @@ impl ProcessKernel {
     /// Consume one exact owner-claimed startup close on the native scheduler.
     /// The selected terminal retains the ticket until the resident seat is
     /// closed; an encoded source enters the same FIFO reason holder as BEAM.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn finish_native_selected_owner_child_close(
         &mut self,
         pid: &DreamPid,
@@ -60070,7 +58059,7 @@ impl ProcessKernel {
 
     /// Select one unclaimed close before its ticket can complete. A source
     /// keeps that ticket with the retained off-VM reason transaction.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn finish_native_selected_child_close_request(
         &mut self,
         pid: DreamPid,
@@ -60117,7 +58106,7 @@ impl ProcessKernel {
     /// Close a seated native child whose builder failed before acceptance.
     /// The admission-abort terminal absorbs cleanup incidents so the caller's
     /// already selected startup failure remains authoritative.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn reap_failed_child_admission_owned(
         &mut self,
         pid: &DreamPid,
@@ -60146,21 +58135,10 @@ impl ProcessKernel {
 
     #[cfg(not(feature = "beam"))]
     fn drain_spawn_requests(&mut self) -> bool {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let requests = self.take_spawn_child_requests();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let progressed = !requests.is_empty();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let mut progressed = false;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let mut requests = requests.into_iter();
+
         let cleanup = self.spawn_child_sender();
         loop {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let Some(request) = requests.next() else {
-                break;
-            };
-            #[cfg(feature = "term-heap-kernel-migration")]
             let request = {
                 let Some(request) = (!self.selected_host_op_cutoff_active())
                     .then(|| self.take_one_spawn_child_request())
@@ -60234,20 +58212,8 @@ impl ProcessKernel {
                         && let Ok(receipt) = *result
                     {
                         let (pid, generation, close) = receipt.disarm_for_immediate_close();
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         self.finish_native_selected_owner_child_close(&pid, generation, close);
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        {
-                            if self
-                                .state()
-                                .pid_directory_handle()
-                                .directory_generation(&pid)
-                                == Some(generation)
-                            {
-                                self.terminate_process(&pid, close.reason().into_exit_reason());
-                            }
-                            close.complete();
-                        }
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::Close {
@@ -60257,26 +58223,10 @@ impl ProcessKernel {
                     reason,
                     ticket,
                 } => {
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    {
-                        self.finish_native_selected_child_close_request(
-                            pid, generation, kind, reason, ticket,
-                        );
-                        continue;
-                    }
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    if let Some(selected) = self
-                        .select_startup_close_request(
-                            &pid,
-                            generation,
-                            kind,
-                            reason.into_exit_reason(),
-                            &ticket,
-                        )
-                        .expect("a matching startup close retains its exact terminal authority")
-                    {
-                        self.finish_selected_resident_terminal(selected);
-                    }
+                    self.finish_native_selected_child_close_request(
+                        pid, generation, kind, reason, ticket,
+                    );
+                    continue;
                 }
                 crate::spawn_child::SpawnChildRequestKind::Activate {
                     pid,
@@ -60327,20 +58277,7 @@ impl ProcessKernel {
                         close
                     };
                     if let Some(close) = owner_close.take() {
-                        #[cfg(feature = "term-heap-kernel-migration")]
                         self.finish_native_selected_owner_child_close(&pid, generation, close);
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        {
-                            if self
-                                .state()
-                                .pid_directory_handle()
-                                .directory_generation(&pid)
-                                == Some(generation)
-                            {
-                                self.terminate_process(&pid, close.reason().into_exit_reason());
-                            }
-                            close.complete();
-                        }
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::ReleaseDrive {
@@ -60394,15 +58331,7 @@ impl ProcessKernel {
                         if let Some(close) = runtime_slot
                             .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
                         {
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             self.finish_native_selected_owner_child_close(&pid, generation, close);
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                if current {
-                                    self.terminate_process(&pid, close.reason().into_exit_reason());
-                                }
-                                close.complete();
-                            }
                         }
                         continue;
                     }
@@ -60414,36 +58343,10 @@ impl ProcessKernel {
                         runtime_slot,
                     );
                     if let Some(close) = terminal.take_failure_close() {
-                        #[cfg(feature = "term-heap-kernel-migration")]
                         self.finish_native_selected_owner_child_close(&pid, generation, close);
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        {
-                            if self
-                                .state()
-                                .pid_directory_handle()
-                                .directory_generation(&pid)
-                                == Some(generation)
-                            {
-                                self.terminate_process(&pid, close.reason().into_exit_reason());
-                            }
-                            close.complete();
-                        }
                     }
                     if let Some(close) = terminal.acknowledge(reply) {
-                        #[cfg(feature = "term-heap-kernel-migration")]
                         self.finish_native_selected_owner_child_close(&pid, generation, close);
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        {
-                            if self
-                                .state()
-                                .pid_directory_handle()
-                                .directory_generation(&pid)
-                                == Some(generation)
-                            {
-                                self.terminate_process(&pid, close.reason().into_exit_reason());
-                            }
-                            close.complete();
-                        }
                     }
                 }
             }
@@ -60456,7 +58359,7 @@ impl ProcessKernel {
         false
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     fn drain_native_signals(&mut self) -> bool {
         let pids: Vec<_> = self
             .rust_host_pids()
@@ -60495,7 +58398,6 @@ impl ProcessKernel {
             })
             .collect();
         for (pid, limit) in overloaded {
-            #[cfg(feature = "term-heap-kernel-migration")]
             self.terminate_native_selected_pending_overflow(
                 &pid,
                 PendingWorkOverflowReason {
@@ -60503,14 +58405,7 @@ impl ProcessKernel {
                     limit,
                 },
             );
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                let reason = Term::tuple2(
-                    Term::atom(erly_symbols::Atom::known("message_queue_overflow")),
-                    Term::int(i64::from(limit)),
-                );
-                self.terminate_process(&pid, ExitReason::Abnormal(reason));
-            }
+
             progressed = true;
         }
         progressed
@@ -60521,59 +58416,65 @@ impl ProcessKernel {
     /// Besides lifecycle bookkeeping, a BEAM-capable kernel executes system
     /// tasks here for processes that have no interpreter loop of their own.
     pub(crate) fn drain_native_process_signals(&mut self, resident_pid: &DreamPid) -> bool {
-        #[cfg(feature = "term-heap-kernel-migration")]
         if self.resident_has_pending_owner_exit(resident_pid) {
             return false;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let allow_selected_system_task_service = !self.resident_has_pending_service(resident_pid);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let allow_selected_system_task_service = true;
+
         self.drain_native_process_signals_with_service(
             resident_pid,
             allow_selected_system_task_service,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             None,
         )
     }
 
     /// Fold native signals under one observed due Service authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drain_native_process_signals_with_service_authority(
         &mut self,
         resident_pid: &DreamPid,
     ) -> bool {
-        self.drain_native_process_signals_with_service(resident_pid, true,
-            #[cfg(feature = "beam")] None,
+        self.drain_native_process_signals_with_service(
+            resident_pid,
+            true,
+            #[cfg(feature = "beam")]
+            None,
         )
     }
 
     /// Fold native signals while an earlier Service marker retains exclusive
     /// authority to retry accepted selected system tasks.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drain_native_process_signals_without_service(
         &mut self,
         resident_pid: &DreamPid,
     ) -> bool {
-        self.drain_native_process_signals_with_service(resident_pid, false,
-            #[cfg(feature = "beam")] None,
+        self.drain_native_process_signals_with_service(
+            resident_pid,
+            false,
+            #[cfg(feature = "beam")]
+            None,
         )
     }
 
     /// Fold selected signals with the VM's exact configured tracer port table.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn drain_selected_process_signals_with_ports(
         &mut self,
         resident_pid: &DreamPid,
         service: Option<bool>,
         port_table: &mut dreamvm_port::PortTable,
     ) -> bool {
-        if self.resident_has_pending_owner_exit(resident_pid) { return false; }
+        if self.resident_has_pending_owner_exit(resident_pid) {
+            return false;
+        }
         let service = service.unwrap_or_else(|| !self.resident_has_pending_service(resident_pid));
         self.drain_native_process_signals_with_service(resident_pid, service, Some(port_table))
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn drive_selected_deferred_message(&mut self, pid: &DreamPid) -> DeferredMessageSliceOutcome {
         let Some(kind) = self.resident_execution_kind(pid) else {
             return DeferredMessageSliceOutcome::Absent;
@@ -60708,7 +58609,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn drive_selected_signal_fold_message(
         &mut self,
         pid: &DreamPid,
@@ -60858,7 +58759,7 @@ impl ProcessKernel {
     /// The original signal and its arrival marker remain installed on every
     /// preparation refusal. The native execution owner is retained beside the
     /// Store and ProcessState root proofs through the heap commit.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn drive_selected_signal_fold_message(
         &mut self,
         pid: &DreamPid,
@@ -61030,7 +58931,6 @@ impl ProcessKernel {
         result.unwrap_or(ResidentSignalFoldSliceOutcome::Retry)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_reply_demonitor(
         &mut self,
         owner: &DreamPid,
@@ -61095,7 +58995,6 @@ impl ProcessKernel {
         }))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_selected_reply_demonitor(
         &mut self,
         owner: &DreamPid,
@@ -61160,7 +59059,6 @@ impl ProcessKernel {
         Ok(())
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn drive_next_selected_signal_fold(
         &mut self,
         pid: &DreamPid,
@@ -61264,9 +59162,12 @@ impl ProcessKernel {
                     dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundDistribution
                     | dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundAlias(_) => true,
                     dreamvm_process::ResidentSignalExitOrigin::SelectedLinkFailure => {
-                        link_exit && self.with_resident(pid, |process| {
-                            process.selected_process_link_state(&from) == (true, false)
-                        }).unwrap_or(false)
+                        link_exit
+                            && self
+                                .with_resident(pid, |process| {
+                                    process.selected_process_link_state(&from) == (true, false)
+                                })
+                                .unwrap_or(false)
                     }
                 };
                 if !source_is_valid {
@@ -61278,9 +59179,13 @@ impl ProcessKernel {
                 let alias_priority = match &origin {
                     dreamvm_process::ResidentSignalExitOrigin::LocalAlias(alias)
                     | dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundAlias(alias) => {
-                        let target = self.state().resolve_selected_inbound_alias_exit(alias, alias_priority);
-                        let Some((owner, priority)) = target.map(|target| target.into_parts())
-                            .filter(|(owner, _)| owner == pid) else {
+                        let target = self
+                            .state()
+                            .resolve_selected_inbound_alias_exit(alias, alias_priority);
+                        let Some((owner, priority)) = target
+                            .map(|target| target.into_parts())
+                            .filter(|(owner, _)| owner == pid)
+                        else {
                             let _ = self.with_resident_mut(pid, |process| {
                                 process.take_discarded_resident_signal_fold(request)
                             });
@@ -61473,7 +59378,7 @@ impl ProcessKernel {
     }
 
     /// Install one parsed active-HTTP delivery on its exact destination owner.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_http_delivery(
         &mut self,
         pid: &DreamPid,
@@ -61572,7 +59477,7 @@ impl ProcessKernel {
 
     /// Install one raw active socket delivery without consuming its source on
     /// destination admission refusal.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_socket_data_delivery(
         &mut self,
         pid: &DreamPid,
@@ -61583,7 +59488,7 @@ impl ProcessKernel {
 
     /// Install one standalone active-count passive notice under its exact
     /// retained socket placeholder authority.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_socket_passive_delivery(
         &mut self,
         pid: &DreamPid,
@@ -61594,7 +59499,7 @@ impl ProcessKernel {
 
     /// Install one bounded classic inet port-data delivery while retaining its
     /// typed scheduler source through destination admission.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_socket_port_data_delivery(
         &mut self,
         pid: &DreamPid,
@@ -61605,7 +59510,7 @@ impl ProcessKernel {
 
     /// Install one bounded typed UDP datagram while retaining its scheduler
     /// source until destination placeholder admission succeeds.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_socket_datagram_delivery(
         &mut self,
         pid: &DreamPid,
@@ -61616,7 +59521,7 @@ impl ProcessKernel {
 
     /// Install one bounded typed SCTP delivery while retaining its scheduler
     /// source until destination placeholder admission succeeds.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_socket_sctp_delivery(
         &mut self,
         pid: &DreamPid,
@@ -61627,7 +59532,7 @@ impl ProcessKernel {
 
     /// Install one bounded framed binary delivery under the exact retained
     /// socket placeholder authority.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_socket_framed_delivery(
         &mut self,
         pid: &DreamPid,
@@ -61638,7 +59543,7 @@ impl ProcessKernel {
 
     /// Install one bounded list-mode socket delivery under the same exact
     /// placeholder authority as a raw binary delivery.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_socket_list_delivery(
         &mut self,
         pid: &DreamPid,
@@ -61647,7 +59552,7 @@ impl ProcessKernel {
         self.install_selected_socket_deferred_builder(pid, Box::new(builder))
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn install_selected_socket_deferred_builder(
         &mut self,
         pid: &DreamPid,
@@ -61733,11 +59638,8 @@ impl ProcessKernel {
         &mut self,
         resident_pid: &DreamPid,
         allow_selected_system_task_service: bool,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-        mut port_table: Option<&mut dreamvm_port::PortTable>,
+        #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
     ) -> bool {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _ = allow_selected_system_task_service;
         let Some(pid_key) = self.local_pid_key(resident_pid) else {
             return false;
         };
@@ -61757,7 +59659,7 @@ impl ProcessKernel {
             // arrival-positioned HTTP charlist builder here. One invocation
             // performs at most one bounded slice; the scheduler wrapper
             // re-publishes a wake while construction remains.
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             match self.drive_selected_deferred_message(pid) {
                 DeferredMessageSliceOutcome::Absent => {}
                 DeferredMessageSliceOutcome::Retry => break,
@@ -61777,74 +59679,8 @@ impl ProcessKernel {
                     break;
                 }
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                let deferred = self
-                    .with_resident_mut(pid, |process| {
-                        process.inbox.take_next_deferred_message_signal()
-                    })
-                    .flatten();
-                if let Some((index, id)) = deferred {
-                    progressed = true;
-                    #[cfg(feature = "unsafe-arena")]
-                    #[allow(unsafe_code)]
-                    let arena_guard = self.with_resident_mut(pid, |process| {
-                        // SAFETY: this owner-thread drain exclusively owns the
-                        // parked process for the duration of the builder slice.
-                        unsafe { process.heap.install_arena() }
-                    });
-                    let step = self
-                        .with_resident_mut(pid, |process| {
-                            process.resume_deferred_message_builder(id)
-                        })
-                        .flatten();
-                    #[cfg(feature = "unsafe-arena")]
-                    drop(arena_guard);
-                    match step {
-                        Some(dreamvm_error::DeferredMessageBuildStep::Yielded { reductions }) => {
-                            self.with_resident_mut(pid, |process| {
-                                process.reductions =
-                                    process.reductions.saturating_add(u64::from(reductions));
-                                process
-                                    .inbox
-                                    .restore_signal_in_place(index, Signal::DeferredMessage { id });
-                            });
-                            break;
-                        }
-                        Some(dreamvm_error::DeferredMessageBuildStep::Complete {
-                            messages,
-                            reductions,
-                            off_heap,
-                        }) => {
-                            let traces = messages.clone();
-                            self.with_resident_mut(pid, |process| {
-                                process.reductions =
-                                    process.reductions.saturating_add(u64::from(reductions));
-                                process.finish_deferred_message_builder(id);
-                                process
-                                    .inbox
-                                    .convert_signal_in_place_many(index, messages, off_heap);
-                            });
-                            for message in &traces {
-                                self.with_resident_ops(|residents| {
-                                    residents.trace_message_enqueued(pid, message);
-                                });
-                            }
-                            if reductions > 0 {
-                                break;
-                            }
-                            continue;
-                        }
-                        None => {
-                            self.with_resident_mut(pid, |process| {
-                                process.discard_signal_slot(index);
-                            });
-                            continue;
-                        }
-                    }
-                }
-            }
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+
+            #[cfg(feature = "beam")]
             if allow_selected_system_task_service
                 && self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless)
             {
@@ -61893,7 +59729,7 @@ impl ProcessKernel {
                     }
                 }
             }
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             if matches!(
                 self.resident_execution_kind(pid),
                 Some(ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless)
@@ -61920,7 +59756,7 @@ impl ProcessKernel {
                 }
                 break;
             }
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             if self
                 .with_resident(pid, |process| {
                     process.next_signal_is_selected_internal_system_task()
@@ -61953,7 +59789,7 @@ impl ProcessKernel {
                 }
                 continue;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             if let Some(has_registered_name) = self
                 .with_resident(pid, |process| {
                     process.next_signal_selected_monitor_has_registered_name()
@@ -61967,7 +59803,7 @@ impl ProcessKernel {
             {
                 break;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             match self.drive_next_selected_signal_fold(pid, &resident_pid) {
                 SelectedSignalFoldService::Absent => {}
                 SelectedSignalFoldService::Retry => break,
@@ -61980,7 +59816,7 @@ impl ProcessKernel {
                     break;
                 }
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             let link_snapshot = match self.with_resident(pid, |process| {
                 process.inbox.next_signal_selected_link_source()
             }) {
@@ -61988,23 +59824,26 @@ impl ProcessKernel {
                 Some(Err(_)) => break,
                 None => None,
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             if link_snapshot.is_some()
-                && self.with_resident_mut(pid, |process| {
-                    process.try_reserve_selected_process_link()
-                }).is_none_or(|reservation| reservation.is_err())
+                && self
+                    .with_resident_mut(pid, |process| process.try_reserve_selected_process_link())
+                    .is_none_or(|reservation| reservation.is_err())
             {
                 break;
             }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
-            if link_snapshot.as_ref().is_some_and(|(_, inheritance)| inheritance.is_some()) {
+            #[cfg(not(feature = "beam"))]
+            if link_snapshot
+                .as_ref()
+                .is_some_and(|(_, inheritance)| inheritance.is_some())
+            {
                 break;
             }
             // Keep the unlink front and its correlation intact until its
             // exact local acknowledgement carrier has been admitted. Remote
             // acknowledgements belong to the distribution connection, which
             // emits them before admitting the inbound unlink event.
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             let prepared_unlink_ack = if let Some((from, id)) = self
                 .with_resident(pid, |process| {
                     process.inbox.next_signal_selected_unlink_source()
@@ -62028,34 +59867,56 @@ impl ProcessKernel {
             } else {
                 None
             };
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-            let unlink_snapshot = self.with_resident(pid, |process| {
-                process.inbox.next_signal_selected_unlink_source()
-            }).flatten();
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
+            let unlink_snapshot = self
+                .with_resident(pid, |process| {
+                    process.inbox.next_signal_selected_unlink_source()
+                })
+                .flatten();
+            #[cfg(feature = "beam")]
             let trace_vm = self.vm_registries.clone();
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "beam")]
             let mut trace_sessions = if link_snapshot.is_some() || unlink_snapshot.is_some() {
-                trace_vm.as_ref().map(|vm| vm.trace.write().unwrap_or_else(std::sync::PoisonError::into_inner))
-            } else { None };
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-            let prepared_inheritance = if let Some(inheritance) = link_snapshot.as_ref().and_then(|(_, inheritance)| inheritance.as_ref()) {
-                let Some(sessions) = trace_sessions.as_mut() else { break };
+                trace_vm.as_ref().map(|vm| {
+                    vm.trace
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
+            } else {
+                None
+            };
+            #[cfg(feature = "beam")]
+            let prepared_inheritance = if let Some(inheritance) = link_snapshot
+                .as_ref()
+                .and_then(|(_, inheritance)| inheritance.as_ref())
+            {
+                let Some(sessions) = trace_sessions.as_mut() else {
+                    break;
+                };
                 match sessions.prepare_selected_link_trace_target(&resident_pid, inheritance) {
                     Ok(prepared) => Some(prepared),
                     Err(_) => break,
                 }
-            } else { None };
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            } else {
+                None
+            };
+            #[cfg(feature = "beam")]
             let prepared_target_trace = {
                 use dreamvm_process::inbox::ResidentRelationshipTraceOperation as Operation;
                 let event = if let Some((from, _)) = link_snapshot.as_ref() {
-                    (!self.with_resident(pid, |process| process.selected_process_link_state(from).0).unwrap_or(false))
-                        .then_some((from, Operation::GettingLinked))
+                    (!self
+                        .with_resident(pid, |process| process.selected_process_link_state(from).0)
+                        .unwrap_or(false))
+                    .then_some((from, Operation::GettingLinked))
                 } else if let Some((from, _)) = unlink_snapshot.as_ref() {
-                    (self.with_resident(pid, |process| process.selected_process_link_state(from)).unwrap_or((false, false)) == (true, false))
+                    (self
+                        .with_resident(pid, |process| process.selected_process_link_state(from))
+                        .unwrap_or((false, false))
+                        == (true, false))
                         .then_some((from, Operation::GettingUnlinked))
-                } else { None };
+                } else {
+                    None
+                };
                 match (event, trace_sessions.as_ref()) {
                     (Some((from, operation)), Some(sessions)) => {
                         let routes;
@@ -62069,7 +59930,15 @@ impl ProcessKernel {
                                 &routes
                             }
                         };
-                        match prepare_selected_relationship_trace(self.state_mut(), port_table.as_deref_mut(), &resident_pid, selected_routes, operation, from, None) {
+                        match prepare_selected_relationship_trace(
+                            self.state_mut(),
+                            port_table.as_deref_mut(),
+                            &resident_pid,
+                            selected_routes,
+                            operation,
+                            from,
+                            None,
+                        ) {
                             Ok(prepared) => Some(prepared),
                             Err(()) => break,
                         }
@@ -62083,174 +59952,6 @@ impl ProcessKernel {
             let Some(signal) = signal else { break };
             progressed = true;
             match signal {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                Signal::Down {
-                    ref_id,
-                    object,
-                    reason,
-                } => {
-                    let still_subscribed = self
-                        .with_resident(pid, |process| {
-                            process
-                                .rare_opt()
-                                .is_some_and(|rare| rare.monitors_out.contains_key(&ref_id))
-                        })
-                        .unwrap_or(false);
-                    if still_subscribed {
-                        let message = down_message_with_object(
-                            &ref_id,
-                            object.into_term(),
-                            reason,
-                            &self.atom_table,
-                        );
-                        let deactivate_alias = self
-                            .with_resident_mut(pid, |process| {
-                                let rare = process.rare_mut();
-                                // DOWN is one-shot: the monitor and its EEP-76
-                                // priority mark leave together. `monitor(Target,
-                                // [priority])` puts the mark on the observer's own
-                                // half, and the DOWN it produces is inserted into
-                                // the priority prefix rather than at the mailbox
-                                // tail (OTP `erts_proc_sig_handle_monitor_down`).
-                                rare.monitors_out.remove(&ref_id);
-                                let priority = rare.priority_monitors_out.remove(&ref_id);
-                                let deactivate_alias =
-                                    rare.alias_monitors_out.remove(&ref_id).is_some();
-                                if priority {
-                                    process.push_priority_msg_token(
-                                        message.clone(),
-                                        dreamvm_process::MsgToken::Undefined,
-                                    );
-                                } else {
-                                    process.push_with_token(message.clone(), None);
-                                }
-                                deactivate_alias
-                            })
-                            .unwrap_or(false);
-                        if deactivate_alias {
-                            self.state_mut().remove_alias(&ref_id);
-                        }
-                        self.with_resident_ops(|residents| {
-                            residents.trace_message_enqueued(pid, &message);
-                        });
-                    }
-                }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                Signal::Exit {
-                    from,
-                    reason,
-                    link_exit,
-                    normal_kills,
-                    trace_token,
-                    priority: alias_priority,
-                } => {
-                    if from.local_parts(self.state().identity_domain()).is_none() {
-                        continue;
-                    }
-                    let cascade_reason = if reason.is_kill() && !link_exit {
-                        ExitReason::Abnormal(Term::from(
-                            self.atom_table.intern("killed").expect("atom capacity"),
-                        ))
-                    } else if reason.is_normal() {
-                        ExitReason::Normal
-                    } else if reason.is_kill() {
-                        ExitReason::Kill
-                    } else {
-                        ExitReason::Abnormal(reason.term_clone(&self.atom_table))
-                    };
-                    // EEP-76 priority has two independent sources, and the
-                    // interpreter drain reads both: `alias_priority`, carried on
-                    // the signal for an `exit(PrioAlias, R, [priority])`, and the
-                    // receiver's own `priority_links` for a `link(Peer,
-                    // [priority])`. OTP reads the prio bit in the alias-exit and
-                    // link-exit branches of `erts_proc_sig_handle_exit`.
-                    let mut link_priority = false;
-                    let died = {
-                        if link_exit {
-                            // A link-propagated exit only applies while the link
-                            // is ACTIVE. OTP ignores and destroys the signal both
-                            // when the link is gone and when this process has
-                            // called `unlink` and is awaiting the ack: that is
-                            // the unlink-before-kill invariant, without which a
-                            // `kill` walking back over a severed link kills the
-                            // unlinker and cascades onto its other links.
-                            let gate = self.with_resident_mut(pid, |process| {
-                                let rare = process.rare_mut();
-                                let unlinking = rare.links_unlinking.contains_key(&from);
-                                let had_link = rare.links.remove(&from);
-                                let priority = rare.priority_links.remove(&from);
-                                if !had_link || unlinking {
-                                    // The peer is dead, so no UnlinkAck can ever
-                                    // arrive; drop the in-flight bookkeeping too.
-                                    rare.links_unlinking.remove(&from);
-                                    return (false, priority);
-                                }
-                                (true, priority)
-                            });
-                            let Some((active, priority)) = gate else {
-                                continue;
-                            };
-                            link_priority = priority;
-                            if !active {
-                                continue;
-                            }
-                        }
-                        let priority = link_priority || alias_priority;
-                        // A fatal delivery changes the process scheduling
-                        // state to Exiting. Use the ResidentOwner write so the
-                        // Store derives and publishes the resulting exact
-                        // disposition instead of restoring the resident's old
-                        // lane membership around that transition.
-                        let died = self.with_resident_owner(|owner| {
-                            ResidentOwner::with_resident_mut(owner, pid, |process| {
-                                SignalDispatch::deliver_exit_signal_with_token(
-                                    process,
-                                    &from,
-                                    reason,
-                                    link_exit,
-                                    normal_kills,
-                                    &atom_table,
-                                    dreamvm_process::ExitEnvelope {
-                                        trace_token,
-                                        priority,
-                                    },
-                                )
-                            })
-                        });
-                        let Some(died) = died else {
-                            break;
-                        };
-                        died
-                    };
-                    if died {
-                        self.exit_process(&resident_pid, cascade_reason);
-                    }
-                }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                Signal::PortExit { from, reason } => {
-                    let reason_term = reason.term_clone(&self.atom_table);
-                    let trapping = self
-                        .with_resident(pid, |process| process.flags.trap_exit)
-                        .unwrap_or(false);
-                    if trapping {
-                        let message = Term::tuple(vec![
-                            Term::atom_indexed(
-                                self.atom_table.intern("EXIT").expect("atom capacity"),
-                            ),
-                            Term::port(from),
-                            reason_term,
-                        ]);
-                        self.with_resident_mut(pid, |process| {
-                            process.push_with_nil_token(message.clone());
-                        });
-                        self.with_resident_ops(|residents| {
-                            residents.trace_message_enqueued(pid, &message);
-                        });
-                    } else if !reason.is_normal() {
-                        self.exit_process(&resident_pid, reason);
-                    }
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
                 Signal::Exit {
                     reason, link_exit, ..
                 } => {
@@ -62261,7 +59962,7 @@ impl ProcessKernel {
                     self.exit_process(&resident_pid, reason);
                     break;
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::Down { .. }
                 | Signal::PortExit { .. }
                 | Signal::AliasMsg { .. }
@@ -62286,40 +59987,72 @@ impl ProcessKernel {
                     });
                 }
                 Signal::Link { from, .. } => {
-                    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                    #[cfg(feature = "beam")]
                     let retired_inheritance = if let Some(prepared) = prepared_inheritance {
-                        let (flags, retired) = trace_sessions.as_mut().expect("inherited trace rows retain their registry guard")
+                        let (flags, retired) = trace_sessions
+                            .as_mut()
+                            .expect("inherited trace rows retain their registry guard")
                             .commit_selected_link_trace_target(resident_pid.clone(), prepared);
                         self.with_resident_mut(pid, |process| process.flags.trace_flags = flags);
                         Some(retired)
-                    } else { None };
+                    } else {
+                        None
+                    };
                     self.with_resident_mut(pid, |process| {
                         process.rare_mut().links.insert(from);
                     });
-                    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                    #[cfg(feature = "beam")]
                     {
                         drop(trace_sessions.take());
                         if let Some(prepared) = prepared_target_trace {
-                            let publication = self.with_resident_owner(|owner| publish_selected_relationship_trace(owner, port_table.as_deref_mut(), prepared));
+                            let publication = self.with_resident_owner(|owner| {
+                                publish_selected_relationship_trace(
+                                    owner,
+                                    port_table.as_deref_mut(),
+                                    prepared,
+                                )
+                            });
                             if let Err(incident) = publication {
-                                self.exit_process_with_contained_incident(&resident_pid, ExitReason::SystemLimit, incident);
+                                self.exit_process_with_contained_incident(
+                                    &resident_pid,
+                                    ExitReason::SystemLimit,
+                                    incident,
+                                );
                                 break;
                             }
                         }
-                        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired_inheritance))) {
-                            self.exit_process_with_contained_incident(&resident_pid, ExitReason::SystemLimit, incident);
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(retired_inheritance)
+                            }))
+                        {
+                            self.exit_process_with_contained_incident(
+                                &resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
                             break;
                         }
                     }
                 }
                 Signal::Unlink { from, id } => {
-                    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                    #[cfg(feature = "beam")]
                     {
                         drop(trace_sessions.take());
                         if let Some(prepared) = prepared_target_trace {
-                            let publication = self.with_resident_owner(|owner| publish_selected_relationship_trace(owner, port_table.as_deref_mut(), prepared));
+                            let publication = self.with_resident_owner(|owner| {
+                                publish_selected_relationship_trace(
+                                    owner,
+                                    port_table.as_deref_mut(),
+                                    prepared,
+                                )
+                            });
                             if let Err(incident) = publication {
-                                self.exit_process_with_contained_incident(&resident_pid, ExitReason::SystemLimit, incident);
+                                self.exit_process_with_contained_incident(
+                                    &resident_pid,
+                                    ExitReason::SystemLimit,
+                                    incident,
+                                );
                                 break;
                             }
                         }
@@ -62340,7 +60073,6 @@ impl ProcessKernel {
                         });
                     }
 
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     {
                         let _ = id;
                         if let Some(delivery) = prepared_unlink_ack {
@@ -62359,31 +60091,6 @@ impl ProcessKernel {
                             }
                         }
                         continue;
-                    }
-
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        let ack = dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
-                            target: from.clone(),
-                            from: resident_pid.clone(),
-                            id,
-                        };
-                        if !self.home_is_local(&from) && self.try_route_cross_sched(ack) {
-                            continue;
-                        }
-                        let from_key = from.clone();
-                        let should_wake = self
-                            .with_resident_mut(&from_key, |process| {
-                                process.push_signal(Signal::UnlinkAck {
-                                    from: resident_pid.clone(),
-                                    id,
-                                });
-                                process.status == ProcessStatus::Waiting
-                            })
-                            .unwrap_or(false);
-                        if should_wake {
-                            self.queue_wakeup(from.clone());
-                        }
                     }
                 }
                 Signal::UnlinkAck { from, id } => {
@@ -62405,7 +60112,6 @@ impl ProcessKernel {
                     requester,
                     kind,
                 } => {
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     match self.serve_taskless_system_task(
                         pid,
                         requester,
@@ -62423,15 +60129,13 @@ impl ProcessKernel {
                             );
                             break;
                         }
-                    }
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    self.serve_taskless_system_task(pid, requester, request_id, kind);
+                    };
                 }
-                #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                #[cfg(feature = "beam")]
                 Signal::InternalSystemTask { .. } => unreachable!(
                     "selected native drains preclassify internal tasks under Service authority"
                 ),
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::ResetSeqTrace { mut reply } => {
                     self.with_resident_mut(pid, |process| process.retire_stale_seq_trace_state());
                     reply.mark_process_liveness_alive();
@@ -62441,33 +60145,54 @@ impl ProcessKernel {
                         std::panic::resume_unwind(incident);
                     }
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::NativeInfoRequest { mut reply } => {
-                    let snapshot = self.with_resident(&resident_pid, dreamvm_process::NativeResidentSnapshot::capture).flatten();
+                    let snapshot = self
+                        .with_resident(
+                            &resident_pid,
+                            dreamvm_process::NativeResidentSnapshot::capture,
+                        )
+                        .flatten();
                     reply.select_native_info_snapshot(snapshot);
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
-                    }) { std::panic::resume_unwind(incident); }
+                    }) {
+                        std::panic::resume_unwind(incident);
+                    }
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                Signal::GroupLeaderRequest { new_leader, mut reply } => {
-                    let changed = self.with_rescheduled_resident_mut(pid, |process| {
-                        if matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited) { return false; }
-                        process.group_leader = Some(new_leader);
-                        true
-                    }).unwrap_or(false);
-                    if changed { reply.select_suspension_tag_status(erly_symbols::Atom::known("true")); }
+
+                Signal::GroupLeaderRequest {
+                    new_leader,
+                    mut reply,
+                } => {
+                    let changed = self
+                        .with_rescheduled_resident_mut(pid, |process| {
+                            if matches!(
+                                process.status,
+                                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                            ) {
+                                return false;
+                            }
+                            process.group_leader = Some(new_leader);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if changed {
+                        reply.select_suspension_tag_status(erly_symbols::Atom::known("true"));
+                    }
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
-                    }) { std::panic::resume_unwind(incident); }
+                    }) {
+                        std::panic::resume_unwind(incident);
+                    }
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::ProcessBooleanQuery { query, mut reply } => {
                     let value = match query {
                         dreamvm_process::ProcessBooleanQuery::Alive => true,
-                        dreamvm_process::ProcessBooleanQuery::SystemProcess => {
-                            self.with_resident(pid, |process| process.flags.system_process).unwrap_or(false)
-                        }
+                        dreamvm_process::ProcessBooleanQuery::SystemProcess => self
+                            .with_resident(pid, |process| process.flags.system_process)
+                            .unwrap_or(false),
                     };
                     if value {
                         reply.mark_process_liveness_alive();
@@ -62478,58 +60203,90 @@ impl ProcessKernel {
                         std::panic::resume_unwind(incident);
                     }
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                Signal::ProcessSuspensionRequest { requester, control, mut reply, mut tag_reply } => {
+
+                Signal::ProcessSuspensionRequest {
+                    requester,
+                    control,
+                    mut reply,
+                    mut tag_reply,
+                } => {
                     use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
                     use dreamvm_resources::ProcessSuspensionResult as Result;
                     // A release can outrun a routed request only after the origin
                     // has closed. Rechecking the canonical live set under this
                     // sole target owner prevents a late hold after that release.
                     let requester_alive = self.state.live_set_handle().contains(&requester);
-                    let outcome = self.with_rescheduled_resident_mut(pid, |process| {
-                        if !requester_alive || matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited) {
-                            return None;
-                        }
-                        let result = match control {
-                            Control::Suspend { increment: false, .. } => Result::False,
-                            Control::Suspend { increment: true, .. } => {
-                                match process.prepare_selected_suspend_hold(requester.clone()) {
-                                    Ok(hold) => {
-                                        let total = process.commit_selected_suspend_hold(hold);
-                                        if total == 1 && matches!(process.status,
-                                            ProcessStatus::Created | ProcessStatus::Runnable
-                                            | ProcessStatus::Running | ProcessStatus::Waiting)
+                    let outcome = self
+                        .with_rescheduled_resident_mut(pid, |process| {
+                            if !requester_alive
+                                || matches!(
+                                    process.status,
+                                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                                )
+                            {
+                                return None;
+                            }
+                            let result = match control {
+                                Control::Suspend {
+                                    increment: false, ..
+                                } => Result::False,
+                                Control::Suspend {
+                                    increment: true, ..
+                                } => {
+                                    match process.prepare_selected_suspend_hold(requester.clone()) {
+                                        Ok(hold) => {
+                                            let total = process.commit_selected_suspend_hold(hold);
+                                            if total == 1
+                                                && matches!(
+                                                    process.status,
+                                                    ProcessStatus::Created
+                                                        | ProcessStatus::Runnable
+                                                        | ProcessStatus::Running
+                                                        | ProcessStatus::Waiting
+                                                )
+                                            {
+                                                process.status = ProcessStatus::Suspended;
+                                            }
+                                            Result::True
+                                        }
+                                        Err(_) => Result::SystemLimit,
+                                    }
+                                }
+                                Control::Resume => match process.remove_suspender(&requester) {
+                                    Some(total) => {
+                                        if total == 0
+                                            && !process.has_suspend_hold()
+                                            && process.status == ProcessStatus::Suspended
                                         {
-                                            process.status = ProcessStatus::Suspended;
+                                            process.status = ProcessStatus::Runnable;
                                         }
                                         Result::True
                                     }
-                                    Err(_) => Result::SystemLimit,
-                                }
-                            }
-                            Control::Resume => match process.remove_suspender(&requester) {
-                                Some(total) => {
-                                    if total == 0 && !process.has_suspend_hold()
-                                        && process.status == ProcessStatus::Suspended
-                                    { process.status = ProcessStatus::Runnable; }
-                                    Result::True
-                                }
-                                None => Result::Badarg,
-                            },
-                        };
-                        Some((result, process.status == ProcessStatus::Suspended))
-                    }).flatten();
+                                    None => Result::Badarg,
+                                },
+                            };
+                            Some((result, process.status == ProcessStatus::Suspended))
+                        })
+                        .flatten();
                     if let Some((result, suspended)) = outcome {
                         reply.select_process_suspension_result(result);
                         if let Some(tag) = tag_reply.as_mut() {
                             tag.select_suspension_tag_status(erly_symbols::Atom::known(
-                                if suspended { "suspended" } else { "not_suspended" },
+                                if suspended {
+                                    "suspended"
+                                } else {
+                                    "not_suspended"
+                                },
                             ));
                         }
                         // Count refusal generates no asynchronous status reply.
                         if result == Result::SystemLimit {
                             if let Some(tag) = tag_reply.take() {
-                                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tag))) {
+                                if let Err(incident) =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drop(tag)
+                                    }))
+                                {
                                     crate::host_attachment::retire_panic_contained(incident);
                                 }
                             }
@@ -62539,7 +60296,9 @@ impl ProcessKernel {
                     if let Some(tag) = tag_reply {
                         if let Err(error) = self.with_resident_owner(|owner| {
                             dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag)
-                        }) { incident = Some(error); }
+                        }) {
+                            incident = Some(error);
+                        }
                     }
                     if let Err(error) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
@@ -62548,51 +60307,68 @@ impl ProcessKernel {
                             crate::host_attachment::retire_panic_contained(previous);
                         }
                     }
-                    if let Some(incident) = incident { std::panic::resume_unwind(incident); }
+                    if let Some(incident) = incident {
+                        std::panic::resume_unwind(incident);
+                    }
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::SuspendTargetGone { target } => {
-                    self.with_resident_mut(pid, |process| process.retire_selected_suspend_origin(&target));
+                    self.with_resident_mut(pid, |process| {
+                        process.retire_selected_suspend_origin(&target)
+                    });
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                Signal::ProcessSuspensionReply { target, control, fence } => {
+
+                Signal::ProcessSuspensionReply {
+                    target,
+                    control,
+                    fence,
+                } => {
                     use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
                     use dreamvm_resources::ProcessSuspensionResult as Result;
                     let result = fence.result();
                     self.with_resident_mut(pid, |process| match (result, control) {
-                        (Result::Badarg | Result::DeadUnlessSuspending, _) => process.retire_selected_suspend_origin(&target),
-                        (Result::True, Control::Suspend { .. }) => process.activate_selected_suspend_origin(&target),
+                        (Result::Badarg | Result::DeadUnlessSuspending, _) => {
+                            process.retire_selected_suspend_origin(&target)
+                        }
+                        (Result::True, Control::Suspend { .. }) => {
+                            process.activate_selected_suspend_origin(&target)
+                        }
                         (Result::True, Control::Resume)
-                        | (Result::SystemLimit, Control::Suspend { increment: true, .. }) => process.release_selected_suspend_origin(&target),
+                        | (
+                            Result::SystemLimit,
+                            Control::Suspend {
+                                increment: true, ..
+                            },
+                        ) => process.release_selected_suspend_origin(&target),
                         _ => {}
                     });
                     fence.complete();
                     #[cfg(feature = "beam")]
                     let _ = self.publish_pending_trap(pid);
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::NativeInfoReply { fence } => {
                     fence.complete();
                     #[cfg(feature = "beam")]
                     let _ = self.publish_pending_trap(pid);
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::ProcessLivenessReply { fence } => {
                     fence.complete();
                     #[cfg(feature = "beam")]
                     let _ = self.publish_pending_trap(pid);
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::IntrospectRequest { .. } => unreachable!(
                     "selected taskless introspection is admitted before taking its boxed signal"
                 ),
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::IntrospectReply { fence } => {
                     fence.complete();
                     #[cfg(feature = "beam")]
                     let _ = self.publish_pending_trap(pid);
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Signal::InetControlOwnerGrant { grant } => {
                     grant.commit(resident_pid.clone());
                 }
@@ -62602,54 +60378,8 @@ impl ProcessKernel {
         progressed
     }
 
-    /// Execute a system task for a process that has lifecycle state but no
-    /// interpreter `Task`.
-    ///
-    /// This is called from the ordinary native signal drain after all older
-    /// signals have been applied. Continuing that same drain afterwards keeps
-    /// later signals behind the completed operation. It is the task-less
-    /// counterpart of OTP's `execute_sys_tasks`: result delivery is causally
-    /// after the requested work.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn serve_taskless_system_task(
-        &mut self,
-        pid: &DreamPid,
-        requester: DreamPid,
-        request_id: Term,
-        kind: SystemTaskKind,
-    ) {
-        let (tag, result) = match kind {
-            SystemTaskKind::GarbageCollect { mode } => {
-                match self.collect_taskless_process(pid, mode) {
-                    Ok(Some(stats)) => {
-                        self.gc_accounting.record(&stats);
-                        ("garbage_collect", true)
-                    }
-                    Ok(None) => return,
-                    Err(_opaque_native_owner) => ("garbage_collect", false),
-                }
-            }
-            SystemTaskKind::CheckProcessCode { .. } => {
-                // No interpreter task means no instruction pointer, stack, or
-                // native frame can refer to an old module generation.
-                ("check_process_code", false)
-            }
-        };
-        let reply = Term::tuple(vec![
-            Term::atom(erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("static atom")),
-            request_id,
-            Term::atom(
-                erly_symbols::Atom::from_utf8(if result { b"true" } else { b"false" })
-                    .expect("static atom"),
-            ),
-        ]);
-        let _ = self.with_resident_owner(|owner| {
-            ResidentOwner::deliver_send(owner, pid, &Term::pid(requester), &reply, true)
-        });
-    }
-
     /// Accept and settle one selected system task under a taskless heap owner.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn serve_taskless_system_task(
         &mut self,
         pid: &DreamPid,
@@ -62673,7 +60403,7 @@ impl ProcessKernel {
     }
 
     /// Complete every accepted taskless system task under exact taskless roots.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_taskless_selected_system_tasks(
         &mut self,
         pid: &DreamPid,
@@ -62903,7 +60633,7 @@ impl ProcessKernel {
     /// the same resident lease. The final snapshot uses the exact taskless
     /// inventory, builds one destination graph, and detaches it before the
     /// request or reply lifecycle changes.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_taskless_selected_introspect(
         &mut self,
         pid: &DreamPid,
@@ -63200,7 +60930,7 @@ impl ProcessKernel {
     }
 
     /// Complete one selected process-info request against a parked BEAM task.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_parked_selected_introspect(
         &mut self,
         pid: &DreamPid,
@@ -63485,85 +61215,9 @@ impl ProcessKernel {
         }
     }
 
-    /// Collect the state owned by a process with no interpreter frame.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn collect_parked_beam_process(
-        &mut self,
-        pid: &DreamPid,
-        mode: dreamvm_process::GcRequest,
-    ) -> Result<Option<(dreamvm_gc::GcStats, u32)>, TasklessGcBlock> {
-        let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
-        let Some(mut lease) = residents
-            .lease_pid(pid)
-            .expect("parked BEAM GC observes coherent resident authority")
-        else {
-            return Ok(None);
-        };
-        lease
-            .prevalidate_gc_root_scope()
-            .map_err(|_| TasklessGcBlock::NotBeam)?;
-        let state_roots = state.gc_root_authorities();
-        let native_owner = TaskNativeOwnerAuthority { absence };
-        let stats = lease
-            .with_active_beam(|scope| {
-                let (task, store, mut resident) = scope.into_parts();
-                let requested_mode = resident.process_mut().take_gc_request()?;
-                debug_assert_eq!(requested_mode, mode);
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
-                let root_authorities = BeamResidentRootAuthorities {
-                    state: state_roots,
-                    store,
-                };
-                let mut task = task.split_gc_roots();
-                let (process_heap, scope) = RootScope::split_running(
-                    resident.process_mut(),
-                    &mut task,
-                    native_owner,
-                    x_extent,
-                    y_extent,
-                    root_authorities,
-                );
-                let mut inventory = RootInventory::collect(scope, root_plan)
-                    .expect("the immutable parked root plan must match enumeration");
-
-                #[cfg(not(feature = "unsafe-arena"))]
-                for root in inventory.rootset().iter() {
-                    process_heap.alloc(root.clone());
-                }
-
-                let hook = dreamvm_gc::ForceCloseResourceDropHook;
-                let collected = match requested_mode {
-                    dreamvm_process::GcRequest::Minor => {
-                        process_heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
-                    }
-                    dreamvm_process::GcRequest::Major => {
-                        process_heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
-                    }
-                };
-                let reductions = u32::try_from(collected.reduction_cost()).unwrap_or(u32::MAX);
-
-                #[cfg(feature = "unsafe-arena")]
-                {
-                    dreamvm_gc::arm_alloc_pressure_cap(
-                        process_heap.young_limit(),
-                        process_heap.young_len(),
-                    );
-                    dreamvm_gc::set_stack_words(task.interp.stack_words);
-                }
-                Some((collected, reductions))
-            })
-            .map_err(|_| TasklessGcBlock::NotBeam)?;
-        lease
-            .restore_origin()
-            .expect("parked BEAM GC restores exact resident membership");
-        Ok(stats)
-    }
-
     /// Collect one parked selected BEAM process under its exact resident and
     /// interpreter root inventory.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn collect_parked_beam_process(
         &mut self,
         pid: &DreamPid,
@@ -63670,7 +61324,7 @@ impl ProcessKernel {
     /// Publish successful collection replies for one parked selected BEAM
     /// resident. A retryable preparation failure leaves every pending root in
     /// place and reports `false`.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_parked_selected_system_gc(
         &mut self,
         pid: &DreamPid,
@@ -63775,7 +61429,7 @@ impl ProcessKernel {
     }
 
     /// Publish selected code-check results for one parked BEAM resident.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn complete_parked_selected_system_code_checks(
         &mut self,
         pid: &DreamPid,
@@ -63976,58 +61630,6 @@ impl ProcessKernel {
         }))
     }
 
-    /// Collect the state owned by a process with no interpreter frame.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn collect_taskless_process(
-        &mut self,
-        pid: &DreamPid,
-        mode: dreamvm_process::GcRequest,
-    ) -> Result<Option<dreamvm_gc::GcStats>, TasklessGcBlock> {
-        let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
-        let Some(mut lease) = residents
-            .lease_pid(pid)
-            .expect("taskless GC observes coherent resident authority")
-        else {
-            return Ok(None);
-        };
-        let state_roots = state.gc_root_authorities();
-        let native_owner = TasklessNativeOwnerAuthority { absence };
-        let stats = lease
-            .with_taskless_gc_scope(|process, store| {
-                let root_authorities = TasklessResidentRootAuthorities {
-                    state: state_roots,
-                    store,
-                };
-                let root_plan = RootCountPlan::taskless(process);
-                let (process_heap, scope) =
-                    RootScope::split_taskless(process, root_authorities, native_owner);
-                let mut inventory = RootInventory::collect(scope, root_plan)
-                    .expect("the immutable taskless root plan must match enumeration");
-
-                // The safe collector stores snapshots in the process heap; the
-                // arena collector already owns the cells and rewrites these slots.
-                #[cfg(not(feature = "unsafe-arena"))]
-                for root in inventory.rootset().iter() {
-                    process_heap.alloc(root.clone());
-                }
-
-                let hook = dreamvm_gc::ForceCloseResourceDropHook;
-                match mode {
-                    dreamvm_process::GcRequest::Minor => {
-                        process_heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
-                    }
-                    dreamvm_process::GcRequest::Major => {
-                        process_heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
-                    }
-                }
-            })
-            .map_err(|_| TasklessGcBlock::NotTaskless)?;
-        lease
-            .restore_origin()
-            .expect("taskless GC restores exact resident membership");
-        Ok(Some(stats))
-    }
-
     /// Borrow the resident-independent scheduler state.
     ///
     /// This is the half of the kernel that owns no resident: PID directory,
@@ -64044,7 +61646,7 @@ impl ProcessKernel {
     }
 
     /// Install one selected substrate timer from an already canonical payload.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn arm_selected_substrate_timer(
         &mut self,
         destination: DreamPid,
@@ -64141,21 +61743,21 @@ impl ProcessKernel {
 
     /// Observe whether one BEAM task retains the continuation paired with its
     /// pending direct process-BIF future.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_has_parked_direct_process_bif_trap(&self, pid: &DreamPid) -> bool {
         self.with_beam_task(pid, |task| task.interp.has_parked_direct_process_bif_trap())
             .unwrap_or(false)
     }
 
     /// Observe only whether one BEAM task retains a resident yielding BIF.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_has_resident_yielding_bif(&self, pid: &DreamPid) -> bool {
         self.with_beam_task(pid, |task| task.interp.has_resident_yielding_bif())
             .unwrap_or(false)
     }
 
     /// Observe a callback-complete counters terminal without exporting it.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_selected_once_terminal_observation(
         &mut self,
         pid: &DreamPid,
@@ -64174,7 +61776,7 @@ impl ProcessKernel {
     }
 
     /// Observe the rooted offender retained by a map-size badmap retry.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_selected_map_size_badmap_observation(
         &self,
         pid: &DreamPid,
@@ -64188,7 +61790,7 @@ impl ProcessKernel {
     }
 
     /// Observe only the scalar heap state of one selected resident.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_selected_process_heap_observation(
         &self,
         pid: &DreamPid,
@@ -64198,7 +61800,7 @@ impl ProcessKernel {
 
     /// Take the number of selected resident-build retirement reports emitted
     /// on this scheduler test thread.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_take_selected_resident_build_retirement_reports() -> usize {
         TEST_SELECTED_RESIDENT_BUILD_RETIREMENT_REPORTS.with(|reports| reports.replace(0))
     }
@@ -64206,7 +61808,7 @@ impl ProcessKernel {
     /// Exercise only the recovering pending-seat transaction for selected
     /// integration evidence. This does not arm an interpreter continuation;
     /// paired run-loop behavior is proved by real process-BIF fixtures.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn test_install_pending_direct_process_bif_trap(
         &mut self,
         pid: &DreamPid,
@@ -64220,21 +61822,9 @@ impl ProcessKernel {
         self.residents.beam_task_count()
     }
 
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn activate_pending_beam(
-        &mut self,
-        pid: &DreamPid,
-        task: Task<LatencyPolicy>,
-        publish_external: impl FnOnce(&ProcessStatus),
-    ) -> bool {
-        self.residents
-            .activate_pending_beam(pid, task, publish_external)
-            .unwrap_or(false)
-    }
-
     /// Import one exact selected MFA intent into its unpublished child heap,
     /// seat its task, then publish the already-prepared external activation.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn activate_selected_pending_beam<'activation>(
         &mut self,
@@ -64443,7 +62033,7 @@ impl ProcessKernel {
 
     /// Import one exact terminal spawn source and seal its OTP-shaped reason
     /// before the taskless child enters ordinary owner-exit selection.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn build_selected_pending_beam_exit(
         &mut self,
         pid: &DreamPid,
@@ -64638,15 +62228,6 @@ impl ProcessKernel {
         self.residents.resident_execution_kind(pid).ok().flatten()
     }
 
-    /// Clone the entry intent retained by one exact pending BEAM resident.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn pending_beam_intent(
-        &self,
-        pid: &DreamPid,
-    ) -> Option<dreamvm_process::SpawnIntent> {
-        self.residents.pending_beam_intent(pid).ok().flatten()
-    }
-
     /// Whether an exact VM-local PID names a resident of this owner.
     ///
     /// A shared read needs no lease, so this is an owner read rather than a
@@ -64713,85 +62294,6 @@ impl ProcessKernel {
     // reaches its residents through a visit instead of the local pid map.
     // -----------------------------------------------------------------------
 
-    /// Deliver one runtime-originated message to an exact local resident.
-    ///
-    /// Treated as an ordinary tokenless user send: no executing BEAM process
-    /// owns the sender's seq-trace state, so the delivery resets the
-    /// receiver's token, routes across owner boundaries, and wakes the target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn deliver_off_vm_send(&mut self, target: &DreamPid, message: &Term) -> bool {
-        self.with_resident_owner(|owner| owner.deliver_off_vm_send(target, message))
-    }
-
-    /// Deliver one already-staged message with an explicit token and priority.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn send_msg_token_prio(
-        &mut self,
-        target: &DreamPid,
-        msg: &Term,
-        token: MsgToken,
-        priority: bool,
-    ) -> bool {
-        self.with_resident_owner(|owner| owner.send_msg_token_prio(target, msg, token, priority))
-    }
-
-    /// Deliver one inbound distribution message to a local alias.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn deliver_external_alias(
-        &mut self,
-        alias: &DreamRef,
-        msg: Term,
-        wire_token: Option<Term>,
-        priority: bool,
-    ) -> bool {
-        self.with_resident_owner(|owner| {
-            owner.deliver_external_alias(alias, msg, wire_token, priority)
-        })
-    }
-
-    /// Deliver one inbound distribution user message to a local resident.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn deliver_external_user(
-        &mut self,
-        target: &DreamPid,
-        msg: Term,
-        wire_token: Option<Term>,
-    ) -> bool {
-        self.with_resident_owner(|owner| owner.deliver_external_user(target, msg, wire_token))
-    }
-
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn deliver_external(&mut self, target: &DreamPid, message: Term) -> bool {
-        self.with_resident_owner(|owner| owner.deliver_external(target, message))
-    }
-
-    /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local
-    /// target was already gone when it was established.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn deliver_immediate_pid_down(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: &DreamRef,
-        target: &DreamPid,
-    ) {
-        self.deliver_immediate_pid_down_reason(observer, monitor_ref, target, "noproc");
-    }
-
-    /// Deliver an immediate `{'DOWN', Ref, process, Pid, Reason}` for a pid
-    /// monitor that resolves while it is being established.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn deliver_immediate_pid_down_reason(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: &DreamRef,
-        target: &DreamPid,
-        reason: &str,
-    ) {
-        self.with_resident_owner(|owner| {
-            owner.deliver_immediate_pid_down_reason(observer, monitor_ref, target, reason);
-        });
-    }
-
     /// Establish a monitor on a registered name, answering whether the name
     /// resolved to a live target.
     pub(crate) fn monitor_by_name(
@@ -64805,7 +62307,7 @@ impl ProcessKernel {
 
     /// Apply one native host monitor under the selected relationship owner.
     /// A capacity refusal leaves the HostOp at the private FIFO cutoff.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn commit_selected_native_host_monitor(
         &mut self,
         observer: &DreamPid,
@@ -64975,7 +62477,7 @@ impl ProcessKernel {
     }
 
     /// Remove the selected monitor's target half before its observer origin.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn commit_selected_native_host_demonitor(
         &mut self,
         observer: &DreamPid,
@@ -65031,7 +62533,7 @@ impl ProcessKernel {
 
     /// Publish both halves of a native host link, or preserve the source for
     /// retry before either half becomes visible.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn commit_selected_native_host_link(
         &mut self,
         observer: &DreamPid,
@@ -65124,7 +62626,7 @@ impl ProcessKernel {
     /// Complete a previously acknowledged deferred link whose target has
     /// disappeared. The selected fold applies the linked noproc exit only
     /// after this source half and its signal carrier are published together.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn publish_selected_native_host_link_noproc(
         &mut self,
         observer: &DreamPid,
@@ -65209,7 +62711,7 @@ impl ProcessKernel {
 
     /// Settle a selected unlink locally or publish its correlated target
     /// signal before acknowledging the native host operation.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn commit_selected_native_host_unlink(
         &mut self,
         observer: &DreamPid,
@@ -65284,44 +62786,6 @@ impl ProcessKernel {
         }
     }
 
-    /// Apply one inbound `SPAWN_REQUEST` from a peer node.
-    ///
-    /// The arity mirrors the wire request's own fields; grouping them into a
-    /// struct here would only rename the same seven values on the way through.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn apply_dist_spawn_request(
-        &mut self,
-        remote_parent: &DreamPid,
-        request_ref: &DreamRef,
-        group_leader: DreamPid,
-        module: AtomIndex,
-        function: AtomIndex,
-        args: Vec<Term>,
-        options: &Term,
-    ) -> dreamvm_process::DistSpawnOutcome {
-        self.with_resident_owner(|owner| {
-            owner.apply_dist_spawn_request(
-                remote_parent,
-                request_ref,
-                group_leader,
-                module,
-                function,
-                args,
-                options,
-            )
-        })
-    }
-
-    /// Apply one inbound `SPAWN_REPLY` to its local requester.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn apply_dist_spawn_reply(
-        &mut self,
-        reply: dreamvm_process::DistSpawnReplyInput,
-    ) -> dreamvm_process::DistSpawnReplyOutcome {
-        self.with_resident_owner(|owner| owner.apply_dist_spawn_reply(reply))
-    }
-
     /// Suspend one sender on a busy distribution port.
     #[cfg(feature = "beam")]
     pub(crate) fn suspend_on_dist_port(
@@ -65332,14 +62796,8 @@ impl ProcessKernel {
         self.with_resident_owner(|owner| owner.suspend_on_dist_port(sender, dist_port));
     }
 
-    /// Resume every sender parked on one distribution port.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn resume_dist_port(&mut self, dist_port: &dreamvm_term::Port) {
-        self.with_resident_owner(|owner| owner.resume_dist_port(dist_port));
-    }
-
     /// Allocation-complete selected busy-dist park settlement.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn settle_selected_dist_port_suspend(
         &mut self,
         sender: &DreamPid,
@@ -65349,7 +62807,7 @@ impl ProcessKernel {
     }
 
     /// Snapshot this scheduler's exact busy-dist resume cohort.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn try_snapshot_selected_dist_port_parked(
         &mut self,
         dist_port: &dreamvm_term::Port,
@@ -65358,7 +62816,7 @@ impl ProcessKernel {
     }
 
     /// Settle one sender retained by the selected busy-dist resume cursor.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn settle_selected_dist_port_resume_sender(
         &mut self,
         sender: &DreamPid,
@@ -65367,18 +62825,6 @@ impl ProcessKernel {
         self.with_resident_owner(|owner| {
             owner.settle_selected_dist_port_resume_sender(sender, dist_port)
         })
-    }
-
-    /// Cancel one caller's in-flight fiber `gen` call before its reply lands.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn cancel_pending_dist_gen_call(
-        &mut self,
-        caller: &DreamPid,
-        server: &dreamvm_process::FiberCallTarget,
-        reply_ref: &DreamRef,
-    ) -> bool {
-        self.state
-            .cancel_pending_dist_gen_call(caller, server, reply_ref)
     }
 
     // -----------------------------------------------------------------------
@@ -65417,15 +62863,9 @@ impl ProcessKernel {
         self.with_resident_owner(|owner| ResidentOwner::pids_with_pending_introspect(owner))
     }
 
-    /// Drain the published spawn-intent candidates.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn pids_with_spawn_intents(&mut self) -> Vec<DreamPid> {
-        self.with_resident_owner(|owner| ResidentOwner::pids_with_spawn_intents(owner))
-    }
-
     /// Observe the exact selected spawn FIFO front without moving its owned
     /// operand roles.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn pending_beam_intent_front(
         &self,
     ) -> Option<(DreamPid, crate::resident_store::PendingBeamIntentHeader)> {
@@ -65434,7 +62874,7 @@ impl ProcessKernel {
 
     /// Hand the exact selected spawn FIFO front to the asynchronous module
     /// loader while the resident retains its move-only intent.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn defer_pending_beam_intent_front(&mut self, pid: &DreamPid) -> bool {
         self.residents
             .defer_pending_beam_intent_front(pid)
@@ -65461,12 +62901,6 @@ impl ProcessKernel {
     // tombstone rather than a retained ref for a timer that was never armed.
     // -----------------------------------------------------------------------
 
-    /// Fire every timer due at `now`, answering how many fired.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
-        self.with_resident_owner(|owner| owner.expire_timers(now))
-    }
-
     /// Advance one selected fired timer through the common resident delivery.
     ///
     /// The wheel yields only its FIFO head. Once removed, that exact head stays
@@ -65474,7 +62908,7 @@ impl ProcessKernel {
     /// timer from overtaking it. Registered names resolve once at the first
     /// fire-time pass. A prepared route and message then retain that result
     /// without a second registry read.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
         fn retire_contained<T>(source: T) {
             if let Err(incident) =
@@ -65661,7 +63095,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_receive_timeout(&mut self, target: &DreamPid, timer_ref: &DreamRef) -> bool {
         let present = self.contains_resident(target);
         match self.with_rescheduled_resident_mut(target, |process| {
@@ -65679,7 +63112,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_fiber_wake(&mut self, target: &DreamPid, timer_ref: &DreamRef) -> bool {
         let prepared = match self
             .residents
@@ -65707,7 +63139,6 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_mailbox_await_timeout(
         &mut self,
         target: &DreamPid,
@@ -65743,7 +63174,7 @@ impl ProcessKernel {
     }
 
     /// Whether one removed selected timer still owns the FIFO delivery head.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn has_pending_selected_timer_delivery(&self) -> bool {
         self.pending_selected_timer_delivery.is_some()
     }
@@ -65793,7 +63224,7 @@ impl ProcessKernel {
     /// Install one scalar selected receive-any wait on the exact BEAM-fiber
     /// Task. The caller has already armed any deadline timer. Failure leaves
     /// the process holder untouched so the caller can retire that timer.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_fiber_receive_any_wait(
         &mut self,
         pid: &DreamPid,
@@ -65835,7 +63266,7 @@ impl ProcessKernel {
     /// Install one scalar selected reference wait on the exact BEAM-fiber
     /// Task. The caller has already armed any deadline timer, so failure leaves
     /// the process holder untouched and may retire that timer as a tombstone.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn install_selected_fiber_receive_wait(
         &mut self,
         pid: &DreamPid,
@@ -65879,7 +63310,7 @@ impl ProcessKernel {
     /// authority. The active synthetic Task, process heap, Store roots, and
     /// native-owner absence remain borrowed until the bounded receive pass
     /// returns a rootless scheduler disposition.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_fiber_receive_for(
         &mut self,
         pid: &DreamPid,
@@ -65944,7 +63375,7 @@ impl ProcessKernel {
     /// Drive one parked selected native mailbox await under its exact BEAM
     /// resident lease. The holder, message root, trace recipe, and direct BIF
     /// destination remain co-owned for the whole bounded pass.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_mailbox_await_for(
         &mut self,
         pid: &DreamPid,
@@ -66075,62 +63506,6 @@ impl ProcessKernel {
         pairs
     }
 
-    /// Resolve every live distributed-spawn request for a disconnected peer.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn resolve_dist_spawn_nodedown(&mut self, node: &erly_symbols::NodeName) {
-        self.state
-            .pending_dist_spawn_requests
-            .retain(|request| &request.target_node != node);
-        let mut pending = Vec::new();
-        self.residents.visit_residents(|process| {
-            let Some(rare) = process.rare_opt() else {
-                return;
-            };
-            for (request_ref, state) in rare.dist_spawn_reply_state.iter() {
-                if &state.peer_node == node {
-                    pending.push((process.pid.clone(), request_ref.clone()));
-                }
-            }
-        });
-        let reply_atoms = self
-            .state
-            .atom_table()
-            .intern("error")
-            .and_then(|error| {
-                self.state
-                    .atom_table()
-                    .intern("noconnection")
-                    .map(|noconnection| (error, noconnection))
-            })
-            .ok();
-        for (requester, request_ref) in pending {
-            let Some(state) = self.with_resident_mut(&requester, |process| {
-                process
-                    .rare_opt_mut()?
-                    .dist_spawn_reply_state
-                    .remove(&request_ref)
-            }) else {
-                continue;
-            };
-            let Some(state) = state else {
-                continue;
-            };
-            if state.no_emsg {
-                continue;
-            }
-            let Some((error, noconnection)) = reply_atoms.as_ref() else {
-                continue;
-            };
-            let message = Term::tuple(vec![
-                state.reply_tag.into_term(),
-                Term::reference(request_ref),
-                Term::atom_indexed(error.clone()),
-                Term::atom_indexed(noconnection.clone()),
-            ]);
-            self.deliver_external(&requester, message);
-        }
-    }
-
     /// Read every resident in turn without collecting their identities.
     ///
     /// The allocation-free enumeration: `ResidentStore::visit_residents` is its
@@ -66145,43 +63520,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn resident_snapshot(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
         let mut snapshots = Vec::with_capacity(self.residents.resident_count());
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.residents.visit_residents(|process| {
-            let state = match &process.status {
-                ProcessStatus::Created => "Created",
-                ProcessStatus::Runnable => "Runnable",
-                ProcessStatus::Running => "Running",
-                ProcessStatus::Waiting => "Waiting",
-                ProcessStatus::TrapWaiting => "TrapWaiting",
-                ProcessStatus::Hibernated => "Hibernated",
-                ProcessStatus::Suspended => "Suspended",
-                ProcessStatus::Exiting(_) => "Exiting",
-                ProcessStatus::Exited => "Exited",
-            };
-            snapshots.push(dreamvm_process::ProcessSnapshot {
-                pid: process.pid.to_string(),
-                registered_name: self
-                    .state
-                    .registered_name(&process.pid)
-                    .map(|name| name.as_str().to_owned()),
-                state: state.to_owned(),
-                message_queue_len: process.inbox.message_len() as u64,
-                spawned_as: process
-                    .initial_call
-                    .as_ref()
-                    .map(|(module, function, arity)| {
-                        format!(
-                            "{}:{}/{}",
-                            module.atom().as_str(),
-                            function.atom().as_str(),
-                            arity
-                        )
-                    }),
-                reductions: process.reductions,
-                stack_heap_words: (process.heap.young_len() + process.heap.old_len()) as u64,
-            });
-        });
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.residents
             .visit_residents_with_heap_observation(|process, heap| {
                 let state = match &process.status {
@@ -66332,16 +63671,6 @@ impl ProcessKernel {
         self.residents.resident_count()
     }
 
-    /// The wake nominations staged but not yet drained.
-    ///
-    /// [`Self::take_pending_wakeups`] consumes them, which a test asserting on
-    /// the nomination a call just made cannot do without also changing what
-    /// the drain under test then sees.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn pending_wakeup_nominations(&self) -> &[DreamPid] {
-        self.residents.pending_wakeup_nominations()
-    }
-
     /// Read one resident held by this owner.
     pub(crate) fn with_resident<R>(
         &self,
@@ -66351,7 +63680,7 @@ impl ProcessKernel {
         self.residents.with_resident(pid, read).ok().flatten()
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) fn selected_exit_trace_observations(
         &mut self,
         pid: &DreamPid,
@@ -66362,14 +63691,14 @@ impl ProcessKernel {
     }
 
     /// Whether one selected arrival entry awaits this resident.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_has_staged_ingress(&self, pid: &DreamPid) -> bool {
         self.with_resident(pid, dreamvm_process::Process::has_staged_arrival)
             .unwrap_or(false)
     }
 
     /// Whether a staged direct kill must precede a semantic Service barrier.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_has_staged_high_priority_signal(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,
@@ -66380,7 +63709,7 @@ impl ProcessKernel {
 
     /// Whether one public system-task request awaits the resident's exact FIFO
     /// ingress fold.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_has_staged_system_task_request(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,
@@ -66390,7 +63719,7 @@ impl ProcessKernel {
     }
 
     /// Whether `pid` already has the sole durable resident-service retry.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_has_pending_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_service(pid)
@@ -66398,7 +63727,7 @@ impl ProcessKernel {
     }
 
     /// Whether `pid` owns the same-IP lexical semantic Service barrier.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_has_pending_lexical_semantic_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_lexical_semantic_service(pid)
@@ -66406,7 +63735,7 @@ impl ProcessKernel {
     }
 
     /// Whether `pid` owns an unpublished receive-removal cutoff.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_has_pending_receive_removal_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_receive_removal_service(pid)
@@ -66414,7 +63743,7 @@ impl ProcessKernel {
     }
 
     /// Whether a selected owner-exit purpose dominates ordinary wake work.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_has_pending_owner_exit(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_owner_exit(pid)
@@ -66448,7 +63777,7 @@ impl ProcessKernel {
     ///
     /// It is not a wake. A caller that owes the resident a scheduler slot
     /// still nominates it; the two are idempotent.
-    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
+
     pub(crate) fn with_rescheduled_resident_mut<R>(
         &mut self,
         pid: &DreamPid,
@@ -66518,7 +63847,6 @@ impl ProcessKernel {
             return Ok(None);
         };
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(feature = "term-heap-kernel-migration")]
             let driven = lease.with_exact_resident(|resident, mut heap_scope| {
                 let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
                 let mut context = ResidentCallbackContext {
@@ -66535,21 +63863,7 @@ impl ProcessKernel {
                 );
                 (value, context.current_disposition.get())
             });
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let driven = lease.with_exact_resident(|resident| {
-                let mut context = ResidentCallbackContext {
-                    state: &mut self.state,
-                    residents: ResidentAccess::Current(resident),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                };
-                let value = ResidentOps::with_callbacks(
-                    &mut context,
-                    &ResidentCallbackContext::CALLBACKS,
-                    Some(CurrentResident::new(pid, &current_key)),
-                    run,
-                );
-                (value, context.current_disposition.get())
-            });
+
             driven
         }));
         let (value, disposition) = match driven {
@@ -66563,7 +63877,7 @@ impl ProcessKernel {
         };
         match disposition {
             CurrentLeaseDisposition::Restore => lease.restore_origin()?,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             CurrentLeaseDisposition::Parked => lease.finish_parked(),
             CurrentLeaseDisposition::Queued => {
                 let _queued = lease.finish_queued(false);
@@ -66598,7 +63912,7 @@ impl ProcessKernel {
 
     /// Reinstall one typed native-completion retry without consuming it on
     /// transient pending-seat refusal.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn restore_pending_trap_retry(
         &mut self,
         pid: &DreamPid,
@@ -66609,7 +63923,7 @@ impl ProcessKernel {
 
     /// Publish one configured inbound distributed-spawn child and its
     /// allocation-complete reply seat through the same owner transaction.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_selected_dist_spawn_child(
         &mut self,
@@ -66640,7 +63954,7 @@ impl ProcessKernel {
 
     /// Retire child-side distributed-spawn relationships after its reply lost
     /// the peer before frame installation.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn rollback_selected_dist_spawn_reply(
         &mut self,
         child: &DreamPid,
@@ -66696,64 +64010,6 @@ impl ProcessKernel {
         .unwrap_or(false)
     }
 
-    /// Deliver `{nodedown, Node}` to every resident watching `node` and disarm
-    /// those watches.
-    ///
-    /// An owner operation, not a resident visit: it walks residents to find
-    /// the armed watches and then delivers to each, so it needs both halves at
-    /// once.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn fire_node_monitors(&mut self, node: &erly_symbols::Atom) -> usize {
-        let armed: Vec<_> = self
-            .resident_pids()
-            .into_iter()
-            .filter_map(|pid| {
-                let count = self.with_resident(&pid, |process| {
-                    process.rare_opt().map_or(0, |rare| {
-                        rare.node_monitors
-                            .iter()
-                            .filter(|watched| *watched == node)
-                            .count()
-                    })
-                })?;
-                (count > 0).then_some((pid, count))
-            })
-            .collect();
-        let mut delivered = 0;
-        for (pid, count) in armed {
-            self.with_resident_mut(&pid, |process| {
-                process
-                    .rare_mut()
-                    .node_monitors
-                    .retain(|watched| watched != node);
-            });
-            let msg = Term::tuple(vec![
-                Term::atom(erly_symbols::Atom::known("nodedown")),
-                Term::atom(node.clone()),
-            ]);
-            for _ in 0..count {
-                if self.with_resident_owner(|owner| {
-                    ResidentCallbackContext::deliver_external(owner, &pid, msg.clone())
-                }) {
-                    delivered += 1;
-                }
-            }
-        }
-        delivered
-    }
-
-    /// Record that `pid` may have become runnable.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn queue_wakeup(&mut self, pid: DreamPid) {
-        self.residents.queue_wakeup(pid);
-    }
-
-    /// Take every nominated wake.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
-        self.residents.take_pending_wakeups()
-    }
-
     /// Hand the drained wake buffer back so the steady state reuses one
     /// allocation.
     #[cfg(feature = "beam")]
@@ -66766,13 +64022,7 @@ impl ProcessKernel {
         let mut process_count = 0usize;
         let mut total_heap_words = 0usize;
         let mut total_message_queue_len = 0usize;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.residents.visit_residents(|process| {
-            process_count += 1;
-            total_heap_words += process.heap.young_len() + process.heap.old_len();
-            total_message_queue_len += process.inbox.message_len();
-        });
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.residents
             .visit_residents_with_heap_observation(|process, heap| {
                 process_count += 1;
@@ -66800,11 +64050,8 @@ impl ProcessKernel {
         let target = signal.target().clone();
         if self.contains_resident(&target) {
             return false;
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        return self.state.try_route_nonresident_cross_sched(signal);
+        };
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let Some(home) = self.state.coordination_owner_home(&target) else {
                 return false;
@@ -66817,7 +64064,7 @@ impl ProcessKernel {
     }
 
     /// Resume one autoload waiter through an exact-generation owner action.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn publish_selected_autoload_ready(&mut self, target: &DreamPid) -> bool {
         let route = match self.state.pid_directory_handle().resolve_route(target) {
             Ok(route) => route,
@@ -66853,7 +64100,7 @@ impl ProcessKernel {
     }
 
     /// Release one dead suspender under the target's current exact generation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn commit_selected_release_suspend(
         &mut self,
         target: &DreamPid,
@@ -66868,58 +64115,6 @@ impl ProcessKernel {
         )
     }
 
-    /// Drive installed Rust hosts and report each host's work to `observe`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn drive_rust_hosts_with(
-        &mut self,
-        observe: impl FnMut(&'static str, u32, Duration),
-    ) -> (bool, Vec<(DreamPid, ExitReason)>) {
-        let Self {
-            state,
-            residents,
-            host_attachments,
-            ..
-        } = self;
-        residents
-            .claim_current_thread()
-            .expect("Rust hosts run only on their resident Store home");
-        host_attachments.drive_with(
-            |pid, host| {
-                let mut lease = residents
-                    .lease_pid(pid)
-                    .expect("an installed Rust host has coherent resident authority")
-                    .expect("an installed Rust host retains its exact resident");
-                if lease.process().has_deferred_message_builders() {
-                    lease.finish_parked();
-                    return None;
-                }
-                if !lease.startup_drive_allowed() {
-                    lease.finish_parked();
-                    return None;
-                }
-                let current_key =
-                    dreamvm_process::LocalPidKey::validated(state.identity_domain(), pid)
-                        .expect("an installed Rust host belongs to this VM");
-                let outcome = lease.with_exact_resident(|resident| {
-                    let mut context = ResidentCallbackContext {
-                        state: &mut *state,
-                        residents: ResidentAccess::Current(resident),
-                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                    };
-                    ResidentOps::with_callbacks(
-                        &mut context,
-                        &ResidentCallbackContext::CALLBACKS,
-                        Some(dreamvm_process::CurrentResident::new(pid, &current_key)),
-                        |residents| host.drive(residents),
-                    )
-                });
-                lease.finish_parked();
-                Some(outcome)
-            },
-            observe,
-        )
-    }
-
     /// Drive selected Rust hosts through the sole current-resident term scope.
     ///
     /// A token-carrying take stops before user code. The next pass resolves,
@@ -66927,7 +64122,7 @@ impl ProcessKernel {
     /// cannot precede the event or repeat the mailbox removal. If an owner exit
     /// was selected meanwhile, settlement releases that inventoried terminal
     /// and a later scheduler phase closes the host before its retained callback.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
         #[cfg(feature = "beam")] port_table: Option<&mut dreamvm_port::PortTable>,
@@ -66982,7 +64177,7 @@ impl ProcessKernel {
                 state,
                 residents,
                 host_attachments,
-                #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                #[cfg(feature = "beam")]
                 vm_registries,
                 ..
             } = self;
@@ -67132,7 +64327,7 @@ impl ProcessKernel {
     }
 
     /// Settle one selected file-device receive event before host dispatch.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn settle_selected_file_device_receive(
         &mut self,
         pending: SelectedFileDeviceReceiveSettlement,
@@ -67199,48 +64394,13 @@ impl ProcessKernel {
         Ok(())
     }
 
-    /// Drive the nonresident file-device service under its narrow operation
-    /// context and report its mailbox work to `observe`.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn drive_file_device_service_with(
-        &mut self,
-        mut observe: impl FnMut(&'static str, u32, Duration),
-    ) -> bool {
-        let Self {
-            state,
-            residents,
-            file_device_service,
-            ..
-        } = self;
-        let Some(service) = file_device_service.as_mut() else {
-            return false;
-        };
-        let started = Instant::now();
-        let mut context = ResidentCallbackContext {
-            state,
-            residents: ResidentAccess::Unleased(residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-        };
-        let messages = ResidentOps::with_callbacks(
-            &mut context,
-            &ResidentCallbackContext::CALLBACKS,
-            None,
-            |residents| service.drive(&mut FileDeviceServiceContext { residents }),
-        );
-        observe(service.type_name(), messages, started.elapsed());
-        if service.is_closed() {
-            *file_device_service = None;
-        }
-        messages > 0
-    }
-
     /// Drive selected file devices, settling receive tracing before callback.
     ///
     /// The service is withdrawn from the kernel while one purpose-specific
     /// transaction runs. A failed trace route returns the exact recipe to the
     /// driver. A successful route releases callback dispatch for a later pass,
     /// so ETF conversion can neither precede the trace nor replay removal.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub(crate) fn drive_file_device_service_with(
         &mut self,
         mut observe: impl FnMut(&'static str, u32, Duration),
@@ -67280,10 +64440,12 @@ impl ProcessKernel {
     }
 
     fn drive_hosts(&mut self) -> bool {
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let (progressed, fatal_exits) = self.drive_rust_hosts_with(#[cfg(feature = "beam")] None, |_, _, _| {});
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let (progressed, fatal_exits) = self.drive_rust_hosts_with(|_, _, _| {});
+        let (progressed, fatal_exits) = self.drive_rust_hosts_with(
+            #[cfg(feature = "beam")]
+            None,
+            |_, _, _| {},
+        );
+
         for (pid, reason) in fatal_exits {
             self.terminate_process(&pid, reason);
         }
@@ -67306,16 +64468,7 @@ impl ProcessKernel {
             let Some(resume) = self.resolve_fiber_wake(&pid, &mut progressed) else {
                 continue;
             };
-            let polled = {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    self.poll_selected_native_fiber_under_exact_lease(&pid, resume)
-                }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    self.poll_fiber_under_exact_lease(&pid, resume)
-                }
-            };
+            let polled = { { self.poll_selected_native_fiber_under_exact_lease(&pid, resume) } };
             match polled {
                 NativeFiberPoll::Deferred => continue,
                 NativeFiberPoll::Closed => {
@@ -67336,7 +64489,7 @@ impl ProcessKernel {
                                 unreachable!("BEAM fibers use the scheduler task path")
                             }
                         }
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         Desire::DecodeYield => {
                             self.fibers
                                 .get_mut(&pid)
@@ -67347,20 +64500,10 @@ impl ProcessKernel {
                         Desire::MailboxAny { deadline_ms } => {
                             NativeFiberPark::RecvAny(deadline_ms.map(|ms| now.saturating_add(ms)))
                         }
-                        Desire::MailboxRefs { refs, deadline_ms } => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                self.install_fiber_ref_await(&pid, refs, deadline_ms);
-                                NativeFiberPark::RecvRefs
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                NativeFiberPark::RecvRefs {
-                                    refs,
-                                    deadline: deadline_ms.map(|ms| now.saturating_add(ms)),
-                                }
-                            }
-                        }
+                        Desire::MailboxRefs { refs, deadline_ms } => NativeFiberPark::RecvRefs {
+                            refs,
+                            deadline: deadline_ms.map(|ms| now.saturating_add(ms)),
+                        },
                         Desire::SelfPid => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::SelfPid(pid.clone());
@@ -67396,229 +64539,80 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Send { dest, msg } => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                let _ = self.with_resident_ops(|residents| {
-                                    residents.deliver_send(&pid_key, &dest, &msg, true)
-                                });
-                                let fiber =
-                                    self.fibers.get_mut(&pid).expect("pending fiber exists");
-                                fiber.resume = Resume::EffectDone;
-                                NativeFiberPark::Ready
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                NativeFiberPark::Send(PendingNativeFiberSend {
-                                    dest,
-                                    source: Some(PendingNativeFiberSendSource::Recipe(msg)),
-                                })
-                            }
+                            NativeFiberPark::Send(PendingNativeFiberSend {
+                                dest,
+                                source: Some(PendingNativeFiberSendSource::Recipe(msg)),
+                            })
                         }
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         Desire::ResolveSend { .. } => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EffectUnroutable;
                             NativeFiberPark::Ready
                         }
                         Desire::Link { target } => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                let resume = if let Some(target) = self.local_pid_key(&target) {
-                                    if self.with_resident_ops(|residents| {
-                                        residents.link(&pid_key, &target)
-                                    }) {
-                                        Resume::EffectDone
-                                    } else {
-                                        Resume::EffectNoProcess
-                                    }
-                                } else {
-                                    Resume::EffectRemoteUnsupported
-                                };
-                                self.fibers
-                                    .get_mut(&pid)
-                                    .expect("pending fiber exists")
-                                    .resume = resume;
-                                NativeFiberPark::Ready
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                let (ack, receiver) = ProcessEffectAck::channel();
-                                self.apply_host_op(HostOp::Link {
-                                    from: pid.clone(),
-                                    to: target,
-                                    deferred: false,
-                                    ack: Some(ack),
-                                });
-                                NativeFiberPark::RelationshipAck {
-                                    effect: NativeFiberRelationshipEffect::Link,
-                                    receiver,
-                                }
+                            let (ack, receiver) = ProcessEffectAck::channel();
+                            self.apply_host_op(HostOp::Link {
+                                from: pid.clone(),
+                                to: target,
+                                deferred: false,
+                                ack: Some(ack),
+                            });
+                            NativeFiberPark::RelationshipAck {
+                                effect: NativeFiberRelationshipEffect::Link,
+                                receiver,
                             }
                         }
                         Desire::Unlink { target } => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                let resume =
-                                    if target.local_parts(self.state().identity_domain()).is_some()
-                                    {
-                                        let _ = self.with_resident_ops(|residents| {
-                                            residents.unlink(&pid, &target)
-                                        });
-                                        Resume::EffectDone
-                                    } else {
-                                        Resume::EffectRemoteUnsupported
-                                    };
-                                self.fibers
-                                    .get_mut(&pid)
-                                    .expect("pending fiber exists")
-                                    .resume = resume;
-                                NativeFiberPark::Ready
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                let (ack, receiver) = ProcessEffectAck::channel();
-                                self.apply_host_op(HostOp::Unlink {
-                                    from: pid.clone(),
-                                    to: target,
-                                    ack: Some(ack),
-                                });
-                                NativeFiberPark::RelationshipAck {
-                                    effect: NativeFiberRelationshipEffect::Unlink,
-                                    receiver,
-                                }
+                            let (ack, receiver) = ProcessEffectAck::channel();
+                            self.apply_host_op(HostOp::Unlink {
+                                from: pid.clone(),
+                                to: target,
+                                ack: Some(ack),
+                            });
+                            NativeFiberPark::RelationshipAck {
+                                effect: NativeFiberRelationshipEffect::Unlink,
+                                receiver,
                             }
                         }
                         Desire::Exit { target, reason } => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                let resume = if let Some(target_key) = self.local_pid_key(&target) {
-                                    let normal_kills = pid == target;
-                                    if self.resident_is_alive(&target)
-                                        && self
-                                            .with_resident_mut(&target_key, |process| {
-                                                process.push_signal(Signal::Exit {
-                                                    from: pid.clone(),
-                                                    reason: ExitReason::from_exit_term(reason),
-                                                    link_exit: false,
-                                                    normal_kills,
-                                                    trace_token: None,
-                                                    priority: false,
-                                                });
-                                            })
-                                            .is_some()
-                                    {
-                                        self.queue_wakeup(target.clone());
-                                    }
-                                    Resume::EffectDone
-                                } else {
-                                    Resume::EffectRemoteUnsupported
-                                };
+                            if target.local_parts(self.state.identity_domain()).is_none() {
                                 self.fibers
                                     .get_mut(&pid)
                                     .expect("pending fiber exists")
-                                    .resume = resume;
+                                    .resume = Resume::EffectRemoteUnsupported;
                                 NativeFiberPark::Ready
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                if target.local_parts(self.state.identity_domain()).is_none() {
-                                    self.fibers
-                                        .get_mut(&pid)
-                                        .expect("pending fiber exists")
-                                        .resume = Resume::EffectRemoteUnsupported;
-                                    NativeFiberPark::Ready
-                                } else {
-                                    NativeFiberPark::Exit(PendingNativeFiberExit {
-                                        target,
-                                        source: Some(PendingNativeFiberSendSource::Recipe(reason)),
-                                    })
-                                }
+                            } else {
+                                NativeFiberPark::Exit(PendingNativeFiberExit {
+                                    target,
+                                    source: Some(PendingNativeFiberSendSource::Recipe(reason)),
+                                })
                             }
                         }
                         Desire::Monitor { target, ref_ } => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                let resume =
-                                    if target.local_parts(self.state().identity_domain()).is_some()
-                                    {
-                                        if self
-                                            .with_resident_ops(|residents| {
-                                                residents.monitor(&pid, &target, ref_.clone())
-                                            })
-                                            .is_none()
-                                        {
-                                            let target_key = target.clone();
-                                            self.deliver_immediate_pid_down(
-                                                &pid_key,
-                                                &ref_,
-                                                &target_key,
-                                            );
-                                        }
-                                        Resume::EffectDone
-                                    } else {
-                                        Resume::EffectRemoteUnsupported
-                                    };
-                                self.fibers
-                                    .get_mut(&pid)
-                                    .expect("pending fiber exists")
-                                    .resume = resume;
-                                NativeFiberPark::Ready
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                let (ack, receiver) = ProcessEffectAck::channel();
-                                self.apply_host_op(HostOp::Monitor {
-                                    from: pid.clone(),
-                                    target: HostMonitorTarget::Pid(target),
-                                    ref_,
-                                    deferred: false,
-                                    ack: Some(ack),
-                                });
-                                NativeFiberPark::RelationshipAck {
-                                    effect: NativeFiberRelationshipEffect::Monitor,
-                                    receiver,
-                                }
+                            let (ack, receiver) = ProcessEffectAck::channel();
+                            self.apply_host_op(HostOp::Monitor {
+                                from: pid.clone(),
+                                target: HostMonitorTarget::Pid(target),
+                                ref_,
+                                deferred: false,
+                                ack: Some(ack),
+                            });
+                            NativeFiberPark::RelationshipAck {
+                                effect: NativeFiberRelationshipEffect::Monitor,
+                                receiver,
                             }
                         }
                         Desire::Demonitor { ref_ } => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                let target = self
-                                    .with_resident(&pid_key, |process| {
-                                        process
-                                            .rare_opt()
-                                            .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
-                                    })
-                                    .flatten();
-                                let active = target.is_some();
-                                if let Some(target) = target {
-                                    self.with_resident_ops(|residents| {
-                                        residents.demonitor_target(
-                                            &pid_key,
-                                            &target,
-                                            &MonitorRef(ref_),
-                                            false,
-                                        )
-                                    });
-                                }
-                                self.fibers
-                                    .get_mut(&pid)
-                                    .expect("pending fiber exists")
-                                    .resume = Resume::Demonitored(active);
-                                NativeFiberPark::Ready
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                let (ack, receiver) = ProcessEffectAck::channel();
-                                self.apply_host_op(HostOp::Demonitor {
-                                    from: pid.clone(),
-                                    ref_,
-                                    ack: Some(ack),
-                                });
-                                NativeFiberPark::RelationshipAck {
-                                    effect: NativeFiberRelationshipEffect::Demonitor,
-                                    receiver,
-                                }
+                            let (ack, receiver) = ProcessEffectAck::channel();
+                            self.apply_host_op(HostOp::Demonitor {
+                                from: pid.clone(),
+                                ref_,
+                                ack: Some(ack),
+                            });
+                            NativeFiberPark::RelationshipAck {
+                                effect: NativeFiberRelationshipEffect::Demonitor,
+                                receiver,
                             }
                         }
                         Desire::ArmTimer {
@@ -67626,47 +64620,12 @@ impl ProcessKernel {
                             when,
                             msg,
                             wrapped,
-                        } => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                let outcome = match self.state().normalize_fiber_timer_dest(&dest) {
-                                    Ok(dest) => {
-                                        // The wheel mints the ref so it carries this
-                                        // scheduler's arming-home stamp.
-                                        let timer_ref = match when {
-                                            TimerDeadline::After(delay_ms) => self
-                                                .state_mut()
-                                                .arm_native_timer(&dest, delay_ms, msg, wrapped),
-                                            TimerDeadline::At(deadline_ms) => {
-                                                self.state_mut().arm_native_timer_abs(
-                                                    &dest,
-                                                    deadline_ms,
-                                                    msg,
-                                                    wrapped,
-                                                )
-                                            }
-                                        }
-                                        .expect("normalized fiber timer destination is local");
-                                        Resume::TimerArmed(timer_ref)
-                                    }
-                                    Err(_) => Resume::EffectRemoteUnsupported,
-                                };
-                                self.fibers
-                                    .get_mut(&pid)
-                                    .expect("pending fiber exists")
-                                    .resume = outcome;
-                                NativeFiberPark::Ready
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                self.start_selected_native_fiber_timer_arm(
-                                    &pid, now, dest, when, msg, wrapped,
-                                )
-                            }
-                        }
+                        } => self.start_selected_native_fiber_timer_arm(
+                            &pid, now, dest, when, msg, wrapped,
+                        ),
                         Desire::AccessTimer { ref_, cancel } => {
                             let remaining = self.state_mut().access_native_timer(&ref_, cancel);
-                            #[cfg(feature = "term-heap-kernel-migration")]
+
                             if cancel && remaining.is_some() {
                                 self.forget_selected_native_timer_owner(&ref_);
                             }
@@ -67681,13 +64640,13 @@ impl ProcessKernel {
                             req,
                             deadline_ms,
                         } => self.start_fiber_gen_call(&pid, server, req, deadline_ms),
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         Desire::ResolveGenCall { .. } => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::CallUnroutable;
                             NativeFiberPark::Ready
                         }
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         Desire::MultiCall {
                             servers,
                             req,
@@ -67704,110 +64663,10 @@ impl ProcessKernel {
         progressed
     }
 
-    /// Poll one installed native fiber while its exact resident is leased.
-    ///
-    /// A pending future restores the native resident to `Parked`. Completion
-    /// retains the same lease through the common relationship walk and the
-    /// composite close, which is the only operation allowed to detach the
-    /// registry payload.
-    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-    fn poll_fiber_under_exact_lease(
-        &mut self,
-        pid: &DreamPid,
-        resume: Option<Resume>,
-    ) -> NativeFiberPoll {
-        let Self {
-            state,
-            residents,
-            host_attachments,
-            fibers,
-            resource_owner_registry,
-            reply_scope,
-            ..
-        } = self;
-        let mut lease = residents
-            .lease_pid(pid)
-            .expect("an installed native fiber has coherent resident authority")
-            .expect("an installed native fiber retains its exact resident");
-        assert_eq!(
-            lease.execution_kind(),
-            ResidentExecutionKind::Fiber,
-            "only an exact native-fiber resident may drive a native fiber"
-        );
-        if lease.process().has_deferred_message_builders() {
-            lease.finish_parked();
-            return NativeFiberPoll::Deferred;
-        }
-        let (polled, desire) = {
-            let fiber = fibers
-                .get_mut(pid)
-                .expect("the exact fiber remains installed");
-            if let Some(resume) = resume {
-                fiber.resume = resume;
-            }
-            dreamvm_fiber::channel::install_scoped(
-                std::mem::replace(&mut fiber.resume, Resume::Start),
-                reply_scope.clone(),
-            );
-            let mut context = Context::from_waker(noop_waker_ref());
-            let polled = Pin::new(&mut fiber.future).poll(&mut context);
-            (polled, dreamvm_fiber::channel::take_down())
-        };
-        match polled {
-            Poll::Pending => {
-                let desire = desire.expect("a pending fiber must record a desire");
-                lease.finish_parked();
-                NativeFiberPoll::Pending(desire)
-            }
-            Poll::Ready(result) => {
-                let reason = match result {
-                    Ok(_) => ExitReason::Normal,
-                    Err(exception) => ExitReason::from_exit_term(exception.value),
-                };
-                let mut prepared = prepare_resident_terminal(&lease, host_attachments, fibers)
-                    .expect("a completed native fiber retains its exact terminal attachment");
-                assert_eq!(
-                    prepared
-                        .select_exit(
-                            &mut lease,
-                            host_attachments,
-                            reason.clone(),
-                            false,
-                            state.atom_table(),
-                        )
-                        .expect("a native fiber terminal cannot defer"),
-                    ResidentTerminalSelection::Continue
-                );
-                resource_owner_registry.fire_owner_down(pid);
-                let walk_reason = reason.clone();
-                let retirement = lease.with_exact_resident(|resident| {
-                    let mut context = ResidentCallbackContext {
-                        state,
-                        residents: ResidentAccess::Current(resident),
-                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                    };
-                    dreamvm_process::exit_process(&mut context, pid, walk_reason)
-                });
-                let retirement = retirement
-                    .expect("the completed native fiber remains current through retirement");
-                if let Err(payload) = finish_prepared_resident_terminal(
-                    lease,
-                    prepared,
-                    host_attachments,
-                    fibers,
-                    retirement,
-                ) {
-                    std::panic::resume_unwind(payload);
-                }
-                NativeFiberPoll::Closed
-            }
-        }
-    }
-
     /// Poll a selected native fiber and install its recipe against the exact
     /// leased ProcessHeap. The result reason enters the common selected
     /// owner-exit terminal only after the complete root inventory is held.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn poll_selected_native_fiber_under_exact_lease(
         &mut self,
         pid: &DreamPid,
@@ -67936,7 +64795,7 @@ impl ProcessKernel {
 
     /// Detach the next native fiber message while its exact resident and heap
     /// are jointly lent to the selected mailbox terminal.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn take_selected_native_fiber_message(
         &mut self,
         pid: &DreamPid,
@@ -67989,7 +64848,7 @@ impl ProcessKernel {
     /// Advance one process-owned independent ref scan. A matching payload and
     /// live trace label detach under the same exact resident/heap lease before
     /// the inbox coordinate is removed; unrelated messages remain in place.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn take_selected_native_fiber_ref_message(
         &mut self,
         pid: &DreamPid,
@@ -68044,7 +64903,7 @@ impl ProcessKernel {
         })
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn clear_selected_native_fiber_ref_scan(&mut self, pid: &DreamPid) {
         let _ = self.with_resident_mut(
             pid,
@@ -68052,7 +64911,7 @@ impl ProcessKernel {
         );
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn finish_selected_native_gen_call_cleanup(
         &mut self,
         observer: &DreamPid,
@@ -68138,7 +64997,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn finish_selected_native_gen_call_reply(
         &mut self,
         pid: &DreamPid,
@@ -68174,7 +65033,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn finish_selected_native_multi_call(
         &mut self,
         caller: &DreamPid,
@@ -68200,7 +65059,7 @@ impl ProcessKernel {
         }))
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn finish_selected_native_multi_call_match(
         &mut self,
         caller: &DreamPid,
@@ -68247,7 +65106,7 @@ impl ProcessKernel {
         )
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn advance_selected_native_multi_call_gather(
         &mut self,
         caller: &DreamPid,
@@ -68320,7 +65179,7 @@ impl ProcessKernel {
     /// Publish a native fiber's exit/2 signal through the selected destination
     /// route. The parked recipe remains owned until its exact reason is built
     /// and the signal terminal has either published or refused for retry.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn advance_selected_native_fiber_exit(
         &mut self,
         pid: &DreamPid,
@@ -68423,7 +65282,7 @@ impl ProcessKernel {
 
     /// Advance a native fiber send without releasing its source before the
     /// selected destination publication has crossed the allocation gates.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn advance_selected_native_fiber_send(
         &mut self,
         pid: &DreamPid,
@@ -68653,11 +65512,6 @@ impl ProcessKernel {
                 None
             }
             NativeFiberPark::RecvAny(deadline) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let message = self.with_resident_ops(|residents| {
-                    dreamvm_rust_process::take_native_message_with_residents(residents, pid)
-                });
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let message = match self.take_selected_native_fiber_message(pid) {
                     Ok(message) => message,
                     Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
@@ -68690,15 +65544,7 @@ impl ProcessKernel {
                     None
                 }
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            NativeFiberPark::RecvRefs => match self.resolve_fiber_ref_await(pid) {
-                Some(resume) => Some(Some(resume)),
-                None => {
-                    self.restore_fiber_park(pid, NativeFiberPark::RecvRefs);
-                    None
-                }
-            },
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::RecvRefs { refs, deadline } => {
                 let taken = self.take_selected_native_fiber_ref_message(pid, &refs, false);
                 match taken {
@@ -68735,15 +65581,15 @@ impl ProcessKernel {
                     }
                 }
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::Send(pending) => {
                 self.advance_selected_native_fiber_send(pid, pending, progressed)
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::Exit(pending) => {
                 self.advance_selected_native_fiber_exit(pid, pending, progressed)
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::SelfExitAwaitSignal => {
                 if self.with_resident(pid, |process| process.has_pending_signals()) == Some(true) {
                     self.restore_fiber_park(pid, NativeFiberPark::SelfExitAwaitSignal);
@@ -68754,7 +65600,7 @@ impl ProcessKernel {
                     None
                 }
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::RelationshipAck {
                 effect,
                 mut receiver,
@@ -68781,48 +65627,15 @@ impl ProcessKernel {
                     None
                 }
             },
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::TimerArm(pending) => {
                 self.advance_selected_native_fiber_timer_arm(pid, pending, progressed)
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            NativeFiberPark::GenCall { reply_ref, server } => {
-                match self.resolve_fiber_ref_await(pid) {
-                    Some(Resume::Message(message)) => {
-                        let monitor_fired = is_gen_call_down(&message);
-                        let server = self.local_pid_key(&server)?;
-                        self.with_resident_ops(|residents| {
-                            residents.demonitor(
-                                &pid_key,
-                                &server,
-                                &MonitorRef(reply_ref),
-                                !monitor_fired,
-                            )
-                        });
-                        Some(Some(gen_call_reply_outcome(message)))
-                    }
-                    Some(Resume::TimedOut) => {
-                        let server = self.local_pid_key(&server)?;
-                        self.with_resident_ops(|residents| {
-                            residents.demonitor(&pid_key, &server, &MonitorRef(reply_ref), true)
-                        });
-                        Some(Some(Resume::TimedOut))
-                    }
-                    Some(other) => Some(Some(other)),
-                    None => {
-                        self.restore_fiber_park(
-                            pid,
-                            NativeFiberPark::GenCall { reply_ref, server },
-                        );
-                        None
-                    }
-                }
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::GenCallAdmission(pending) => {
                 self.advance_selected_native_gen_call_admission(pid, pending, progressed)
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::GenCallCleanup {
                 server,
                 reply_ref,
@@ -68838,7 +65651,7 @@ impl ProcessKernel {
                 delivery,
                 progressed,
             ),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::GenCall {
                 reply_ref,
                 server,
@@ -68915,7 +65728,7 @@ impl ProcessKernel {
                     }
                 }
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::GenCallMatched {
                 reply_ref,
                 server,
@@ -68929,7 +65742,7 @@ impl ProcessKernel {
                 kind,
                 progressed,
             ),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::MultiCallStart {
                 servers,
                 request,
@@ -68937,15 +65750,15 @@ impl ProcessKernel {
             } => self.start_selected_native_multi_call_scatter(
                 pid, servers, request, deadline, progressed,
             ),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::MultiCallPrepare(scatter) => {
                 self.advance_selected_native_multi_call_scatter(pid, scatter, progressed)
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::MultiCallGather(scatter) => {
                 self.advance_selected_native_multi_call_gather(pid, scatter, progressed)
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeFiberPark::MultiCallMatched {
                 scatter,
                 watched_index,
@@ -68971,7 +65784,7 @@ impl ProcessKernel {
 
     /// Freeze a selected native timer's local route and deadline before any
     /// payload build. The pending source stays on the fiber until publication.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn start_selected_native_fiber_timer_arm(
         &mut self,
         pid: &DreamPid,
@@ -69026,7 +65839,7 @@ impl ProcessKernel {
     /// Build one timer payload under the exact native resident and its full
     /// selected root inventory. An allocation refusal returns the original
     /// owned roles and plan to the parked fiber without publishing a timer.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn build_selected_native_fiber_timer_source(
         &mut self,
         pid: &DreamPid,
@@ -69161,7 +65974,7 @@ impl ProcessKernel {
 
     /// Advance one selected native-only timer arm without replaying an owned
     /// payload or exposing the wheel entry before the final build commits.
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn advance_selected_native_fiber_timer_arm(
         &mut self,
         pid: &DreamPid,
@@ -69325,74 +66138,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-    fn install_fiber_ref_await(
-        &mut self,
-        pid: &DreamPid,
-        refs: Vec<DreamRef>,
-        deadline_ms: Option<u64>,
-    ) {
-        let Some(pid_key) = self.local_pid_key(pid) else {
-            return;
-        };
-        let deadline = deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms));
-        let timeout_ref = deadline.and_then(|deadline| self.arm_await_timeout(&pid_key, deadline));
-        self.with_resident_mut(&pid_key, |process| {
-            process.mailbox_await = Some(Box::new(MailboxAwaitState {
-                spec: MailboxAwait::new(refs, deadline_ms),
-                watermark: 0,
-                removals_snapshot: process.inbox.removals(),
-                timed_out: false,
-                timeout_ref,
-            }));
-        });
-    }
-
-    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-    fn resolve_fiber_ref_await(&mut self, pid: &DreamPid) -> Option<Resume> {
-        let pid = self.local_pid_key(pid)?;
-        match self.with_resident_mut(&pid, dreamvm_process::Process::resolve_mailbox_await)? {
-            Some(MailboxAwaitResolution::Matched { reply, .. }) => {
-                Some(Resume::Message(unwrap_ok_reply(reply)))
-            }
-            Some(MailboxAwaitResolution::TimedOut { .. }) => Some(Resume::TimedOut),
-            _ => None,
-        }
-    }
-
-    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-    fn start_fiber_gen_call(
-        &mut self,
-        caller: &DreamPid,
-        server: Term,
-        request: Term,
-        deadline_ms: Option<u64>,
-    ) -> NativeFiberPark {
-        if self.fiber_dest_is_remote(&server) {
-            self.fibers.get_mut(caller).expect("fiber exists").resume = Resume::CallUnroutable;
-            return NativeFiberPark::Ready;
-        }
-        let Some(server) = self.resolve_fiber_dest(&server) else {
-            self.fibers.get_mut(caller).expect("fiber exists").resume =
-                Resume::CallFailed(atom_term("noproc"));
-            return NativeFiberPark::Ready;
-        };
-        let Some(reply_ref) = self.wire_out_gen_call(caller, &server, request) else {
-            self.fibers.get_mut(caller).expect("fiber exists").resume =
-                Resume::CallFailed(atom_term("noproc"));
-            return NativeFiberPark::Ready;
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.install_fiber_ref_await(caller, vec![reply_ref.clone()], deadline_ms);
-        NativeFiberPark::GenCall {
-            reply_ref,
-            server,
-            #[cfg(feature = "term-heap-kernel-migration")]
-            deadline: deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms)),
-        }
-    }
-
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn start_fiber_gen_call(
         &mut self,
         caller: &DreamPid,
@@ -69442,7 +66188,7 @@ impl ProcessKernel {
         })
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn finish_selected_native_call_no_process(
         &mut self,
         caller: &DreamPid,
@@ -69463,7 +66209,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn finish_selected_native_call_admission_timeout(
         &mut self,
         caller: &DreamPid,
@@ -69484,7 +66230,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn advance_selected_native_gen_call_admission(
         &mut self,
         caller: &DreamPid,
@@ -69764,7 +66510,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn commit_selected_native_gen_call_admission(
         &mut self,
         caller: &DreamPid,
@@ -69946,7 +66692,7 @@ impl ProcessKernel {
         None
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn start_fiber_multi_call(
         &mut self,
         _caller: &DreamPid,
@@ -69961,7 +66707,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn start_selected_native_multi_call_scatter(
         &mut self,
         caller: &DreamPid,
@@ -70032,7 +66778,7 @@ impl ProcessKernel {
         None
     }
 
-    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    #[cfg(not(feature = "beam"))]
     fn advance_selected_native_multi_call_scatter(
         &mut self,
         caller: &DreamPid,
@@ -70131,73 +66877,9 @@ impl ProcessKernel {
             scatter.request = Some(next);
         }
     }
-
-    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-    fn resolve_fiber_dest(&self, destination: &Term) -> Option<DreamPid> {
-        match destination.view() {
-            ReprView::Pid(pid) if pid.local_parts(self.services.identity_domain()).is_some() => {
-                Some(pid.clone())
-            }
-            ReprView::Atom(atom) => {
-                match self
-                    .services
-                    .whereis_name(&AtomIndex::pack(atom.atom().clone(), 0, 0))?
-                {
-                    RegName::Pid(pid) => Some(pid),
-                    _ => None,
-                }
-            }
-            ReprView::Tuple(fields) if fields.len() == 2 => {
-                let (ReprView::Atom(name), ReprView::Atom(node)) =
-                    (fields[0].view(), fields[1].view())
-                else {
-                    return None;
-                };
-                if !self.services.is_local_node(node.atom()) {
-                    return None;
-                }
-                match self.services.whereis_name(name)? {
-                    RegName::Pid(pid) => Some(pid),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-    fn fiber_dest_is_remote(&self, destination: &Term) -> bool {
-        match destination.view() {
-            ReprView::Pid(pid) => pid.local_parts(self.services.identity_domain()).is_none(),
-            ReprView::Tuple(fields) if fields.len() == 2 => {
-                matches!(fields[1].view(), ReprView::Atom(node) if !self.services.is_local_node(node.atom()))
-            }
-            _ => false,
-        }
-    }
-
-    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-    fn wire_out_gen_call(
-        &mut self,
-        caller: &DreamPid,
-        server: &DreamPid,
-        request: Term,
-    ) -> Option<DreamRef> {
-        caller.local_parts(self.services.identity_domain())?;
-        let server_key = self.local_pid_key(server)?;
-        let reply_ref = self.services.mint_ref();
-        self.with_resident_ops(|residents| residents.monitor(caller, server, reply_ref.clone()))?;
-        let from = Term::tuple2(
-            Term::pid(caller.clone()),
-            Term::reference(reply_ref.clone()),
-        );
-        let envelope = Term::tuple3(atom_term("$gen_call"), from, request);
-        self.with_resident_ops(|residents| residents.send(&server_key, envelope));
-        Some(reply_ref)
-    }
 }
 
-#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "beam"))]
 fn selected_native_gen_call_outcome(
     message: OwnedTerm,
     kind: dreamvm_process::ResidentFiberReceiveMatchKind,
@@ -70244,44 +66926,6 @@ fn selected_native_gen_call_outcome(
     })
 }
 
-#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-fn atom_term(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static ASCII atom"))
-}
-
-#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-fn unwrap_ok_reply(reply: Term) -> Term {
-    match reply.view() {
-        ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
-        _ => reply,
-    }
-}
-
-#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-fn gen_call_reply_outcome(message: Term) -> Resume {
-    if let ReprView::Tuple(elements) = message.view() {
-        if elements.len() == 5
-            && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
-        {
-            return Resume::CallFailed(elements[4].clone());
-        }
-        if elements.len() == 2 {
-            return Resume::Message(elements[1].clone());
-        }
-    }
-    Resume::Message(message)
-}
-
-#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
-fn is_gen_call_down(message: &Term) -> bool {
-    matches!(
-        message.view(),
-        ReprView::Tuple(elements)
-            if elements.len() == 5
-                && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
-    )
-}
-
 impl Default for ProcessKernel {
     fn default() -> Self {
         Self::new()
@@ -70290,9 +66934,7 @@ impl Default for ProcessKernel {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use dreamvm_fiber::normal_result_term;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     use dreamvm_fiber::selected_normal_completion;
     use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild};
     use dreamvm_messaging::ProcessEffectError;
@@ -70311,14 +66953,7 @@ mod tests {
 
     macro_rules! test_fiber_normal_completion {
         () => {{
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                Ok(normal_result_term())
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                selected_normal_completion()
-            }
+            selected_normal_completion()
         }};
     }
     #[cfg(feature = "beam")]
@@ -70330,46 +66965,6 @@ mod tests {
             .claim_resident_home()
             .expect("the unit fixture starts on its final owner thread");
         kernel
-    }
-
-    #[test]
-    fn selected_beam_excludes_the_duplicate_process_kernel_driver() {
-        let process_kernel = include_str!("process_kernel.rs");
-        let production = process_kernel
-            .split_once("\n#[cfg(test)]\nmod tests {")
-            .expect("the scheduler source retains one private test module")
-            .0;
-        let selected_beam_exclusion =
-            "#[cfg(not(all(feature = \"beam\", feature = \"term-heap-kernel-migration\")))]";
-        for signature in [
-            "    pub fn run_one(&mut self) -> RunResult {",
-            "    fn enforce_pending_limits(&mut self) -> bool {",
-            "    fn collect_queue_overloads(",
-            "    fn drain_host_ops(&mut self) -> bool {",
-            "    fn apply_host_op(&mut self, op: HostOp) {",
-            "    fn send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {",
-            "    fn drain_queries(&mut self) -> bool {",
-            "    fn drain_native_signals(&mut self) -> bool {",
-        ] {
-            assert!(
-                production.contains(&format!("{selected_beam_exclusion}\n{signature}")),
-                "selected BEAM must exclude the duplicate driver item {signature}"
-            );
-        }
-
-        let selected_driver = include_str!("run_loop/drain.rs");
-        for authority in [
-            "pub(super) fn drain_host_ops(&mut self)",
-            "self.kernel.drive_selected_off_vm_send()",
-            "self.kernel.drive_selected_off_vm_call()",
-            "self.kernel.take_one_trusted_host_op()",
-            "self.kernel.take_one_bounded_host_op()",
-        ] {
-            assert!(
-                selected_driver.contains(authority),
-                "the selected scheduler driver must retain {authority}"
-            );
-        }
     }
 
     #[test]
@@ -70405,7 +67000,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_pending_work_overflow_has_one_resident_build_and_five_callers() {
         let kernel = include_str!("process_kernel.rs");
@@ -70438,7 +67033,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_pending_work_overflow_retries_inventory_then_closes_with_exact_reason() {
         use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
@@ -70518,7 +67113,7 @@ mod tests {
         assert_eq!(kernel.pending_owner_exit_retry_len(), 0);
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_self_exit_ack_reports_only_fatal_canonical_reasons() {
         fn settle(reason: OwnedTerm, trap_exit: bool) -> bool {
@@ -70576,7 +67171,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     struct TraceBlockedSelectedHost {
         pid: DreamPid,
         pending_message: Option<OwnedTerm>,
@@ -70586,7 +67181,7 @@ mod tests {
         retired_messages: Arc<AtomicUsize>,
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     impl Drop for TraceBlockedSelectedHost {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);
@@ -70596,7 +67191,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     impl dreamvm_rust_process::DriveRustProcess for TraceBlockedSelectedHost {
         fn pid(&self) -> &DreamPid {
             &self.pid
@@ -70637,7 +67232,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_native_receive_trace_settles_before_next_arrival() {
         use dreamvm_trace::flags::TRACE_RECEIVE;
@@ -70747,7 +67342,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_receive_trace_settles_before_first_terminal_and_retires_callback() {
         use dreamvm_process::ResidentSeqTraceReceiveRecipe;
@@ -70854,7 +67449,7 @@ mod tests {
         assert!(kernel.resident_pid(&pid).is_none());
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_host_reply_fatal_closes_before_callback_and_releases_cutoff() {
         let mut kernel = claimed_kernel();
@@ -70919,7 +67514,7 @@ mod tests {
         assert!(kernel.resident_pid(&pid).is_none());
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn retain_first_panic_contains_later_destructor_and_attempts_suffix() {
         struct HostilePayload(std::sync::Arc<AtomicUsize>);
@@ -70958,7 +67553,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_routed_ready_link_drains_through_taskless_arrival_claim() {
         use dreamvm_resources::cross_sched::Channel;
@@ -71032,7 +67627,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_service_retry_redrives_taskless_reply_exactly_once() {
         let mut kernel = claimed_kernel();
@@ -71120,7 +67715,7 @@ mod tests {
         assert!(kernel.residents.dequeue().unwrap().is_none());
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_taskless_kill_cancels_service_before_success() {
         let mut kernel = claimed_kernel();
@@ -71709,7 +68304,7 @@ mod tests {
                 } else {
                     match disposition {
                         CurrentLeaseDisposition::Restore => lease.finish_parked(),
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         CurrentLeaseDisposition::Parked => lease.finish_parked(),
                         CurrentLeaseDisposition::Queued => {
                             let _queued = lease.finish_queued(false);
@@ -71873,14 +68468,11 @@ mod tests {
         }
     }
 
-
-
     /// The interpreter consumes Store wake nominations into its slot-local
     /// signal buffer before the current lease settles. The membership write
     /// therefore has to queue an active BEAM peer at the resume transition;
     /// leaving it parked and relying only on the nomination strands a
     /// `Runnable` process when the slot-local drain observes no status change.
-
 
     #[test]
     fn backends_agree_on_links_monitors_and_flags() {
@@ -71958,73 +68550,6 @@ mod tests {
                 ]
             },
             &DrainPublishedTraps,
-        );
-    }
-
-    /// Parking a resident on a trap is a scheduling write plus a publication.
-    ///
-    /// The run loop parks the resident whose slice it is, so the leased
-    /// binding is the production shape; the unleased arm covers the boundary
-    /// paths that park a peer. Under the store the status flip names the
-    /// resident's new run-lane membership, which is exactly the pairing a
-    /// single `ProcessTable` field write hides.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn backends_agree_on_installing_a_trap_and_publishing_a_spawn_intent() {
-        struct ParkOnTrapsAndIntents;
-
-        impl OwnerProbe for ParkOnTrapsAndIntents {
-            fn probe<O: ResidentOwner>(
-                &self,
-                owner: &mut O,
-                pids: &[DreamPid],
-                _refs: &[DreamRef],
-            ) -> Vec<String> {
-                let mut out = Vec::new();
-                for at in [0, 1] {
-                    let future: dreamvm_process::TrapFuture = Box::pin(std::future::pending());
-                    out.push(format!(
-                        "park{at}={}",
-                        owner.install_pending_trap(&pids[at], future)
-                    ));
-                }
-                owner.publish_spawn_intent(&pids[2]);
-                owner.publish_spawn_intent(&pids[2]);
-                out.push(format!(
-                    "traps={}",
-                    pid_indexes(&owner.pids_with_pending_traps(), pids)
-                ));
-                out.push(format!(
-                    "intents={}",
-                    pid_indexes(&owner.pids_with_spawn_intents(), pids)
-                ));
-                out.push(format!(
-                    "introspect={}",
-                    pid_indexes(&owner.pids_with_pending_introspect(), pids)
-                ));
-                out
-            }
-        }
-
-        assert_backends_agree_probed(
-            3,
-            1,
-            |_, _| {},
-            |ops, pids, refs| {
-                vec![format!(
-                    "introspect={}",
-                    ops.push_pending_introspect(
-                        &pids[1],
-                        dreamvm_process::PendingIntrospect {
-                            requester: pids[0].clone(),
-                            req_ref: refs[0].clone(),
-                            items: dreamvm_resources::cross_sched::IntrospectItems::CurrentFunction,
-                            reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-                        },
-                    )
-                )]
-            },
-            &ParkOnTrapsAndIntents,
         );
     }
 
@@ -72840,8 +69365,6 @@ mod tests {
         );
     }
 
-
-
     #[test]
     fn backends_agree_on_sends_and_name_registration() {
         assert_backends_agree(
@@ -72904,17 +69427,27 @@ mod tests {
         _refs: &[DreamRef],
         pids: &[DreamPid],
     ) {
-        let origin_target = match at { 0 => Some(6), 5 => Some(0), _ => None };
+        let origin_target = match at {
+            0 => Some(6),
+            5 => Some(0),
+            _ => None,
+        };
         if let Some(target) = origin_target {
-            let receipt = process.prepare_selected_suspend_origin(pids[target].clone(), false, false)
+            let receipt = process
+                .prepare_selected_suspend_origin(pids[target].clone(), false, false)
                 .expect("the fixture admits its origin count")
                 .expect("the fixture starts without a hold");
             process.commit_selected_suspend_origin(receipt);
             process.activate_selected_suspend_origin(&pids[target]);
         }
-        let suspender = match at { 0 => Some(5), 6 => Some(0), _ => None };
+        let suspender = match at {
+            0 => Some(5),
+            6 => Some(0),
+            _ => None,
+        };
         if let Some(suspender) = suspender {
-            let receipt = process.prepare_selected_suspend_hold(pids[suspender].clone())
+            let receipt = process
+                .prepare_selected_suspend_hold(pids[suspender].clone())
                 .expect("the fixture admits its target hold");
             process.commit_selected_suspend_hold(receipt);
             process.status = ProcessStatus::Suspended;
@@ -74051,285 +70584,6 @@ mod tests {
         kernel.exit_process(&replacement, ExitReason::Kill);
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[derive(Clone, Copy)]
-    enum SupervisedStopFixturePhase {
-        Live,
-        Deferred,
-        TerminalPending,
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn run_supervised_stop_fixture(
-        phase: SupervisedStopFixturePhase,
-        outcome: SupervisedHostTaskOutcome,
-    ) -> (ExitReason, CompositeHostProbe) {
-        let mut fixture = CompositeTerminalFixture::new(1);
-        let pid = fixture.seat_taskless();
-        let disposition = match phase {
-            SupervisedStopFixturePhase::Live => dreamvm_rust_process::ExitDisposition::Immediate,
-            SupervisedStopFixturePhase::Deferred | SupervisedStopFixturePhase::TerminalPending => {
-                dreamvm_rust_process::ExitDisposition::Deferred
-            }
-        };
-        let (host, probe) = composite_host(pid.clone(), disposition, None, None, None);
-        let key = fixture.install_host(&pid, host);
-        let generation = fixture
-            .directory
-            .directory_generation(&pid)
-            .expect("the supervised host resident is live");
-        let begin_reason = ExitReason::Abnormal(Term::int(41));
-        let atoms = fixture.state.arc_atom_table();
-        let directory = Arc::clone(&fixture.directory);
-
-        let mut lease = fixture
-            .store
-            .lease_pid(&pid)
-            .expect("the supervised host Store remains coherent")
-            .expect("the supervised host remains seated");
-        let cleanup = crate::spawn_child::ExactChildCleanup::new(
-            pid.clone(),
-            generation,
-            crate::spawn_child::ChildExecutionKind::RustHost(key),
-        );
-        let ticket = cleanup.completion_ticket();
-        lease.body_mut().startup_cleanup = Some(cleanup);
-        let mut prepared = prepare_resident_terminal(&lease, &fixture.hosts, &fixture.fibers)
-            .expect("the supervised host terminal prevalidates");
-        match phase {
-            SupervisedStopFixturePhase::Live => {}
-            SupervisedStopFixturePhase::Deferred => {
-                assert_eq!(
-                    prepared
-                        .select_exit(&mut lease, &mut fixture.hosts, begin_reason, false, &atoms,)
-                        .expect("the deferred host callback remains exact"),
-                    ResidentTerminalSelection::Deferred
-                );
-                lease.finish_parked();
-                lease = fixture
-                    .store
-                    .lease_pid(&pid)
-                    .expect("the deferred Store remains coherent")
-                    .expect("the deferred host remains seated");
-                prepared = prepare_resident_terminal(&lease, &fixture.hosts, &fixture.fibers)
-                    .expect("the deferred tombstone prevalidates");
-            }
-            SupervisedStopFixturePhase::TerminalPending => {
-                let PreparedTerminalAttachment::RustHost(host) = &prepared.attachment else {
-                    unreachable!("the fixture installed one Rust host")
-                };
-                fixture
-                    .hosts
-                    .mark_terminal_pending(host, begin_reason.term_clone(&atoms), || {
-                        lease
-                            .process_mut()
-                            .transition_to_exiting(ExitStatusReason { is_normal: false });
-                    })
-                    .expect("the exact host becomes terminal pending");
-                lease.finish_parked();
-                lease = fixture
-                    .store
-                    .lease_pid(&pid)
-                    .expect("the terminal-pending Store remains coherent")
-                    .expect("the terminal-pending host remains seated");
-                prepared = prepare_resident_terminal(&lease, &fixture.hosts, &fixture.fibers)
-                    .expect("the terminal-pending host prevalidates");
-            }
-        }
-
-        let (selected, selection) = prepared
-            .select_supervised_host_task_stopped(
-                &mut lease,
-                &mut fixture.hosts,
-                SupervisedHostTaskRole::TerminalProducer,
-                outcome,
-                &atoms,
-            )
-            .expect("the watcher outcome selects the exact host terminal");
-        assert_eq!(selection, ResidentTerminalSelection::Continue);
-        assert!(
-            finish_prepared_resident_terminal_with_test_claim(
-                lease,
-                prepared,
-                &mut fixture.hosts,
-                &mut fixture.fibers,
-                &directory,
-                false,
-            )
-            .is_ok()
-        );
-        assert!(ticket.is_completed());
-        assert!(directory.directory_generation(&pid).is_none());
-        assert!(
-            fixture
-                .seat_taskless()
-                .local_parts(fixture.state.identity_domain())
-                .is_some()
-        );
-        (selected, probe)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn supervised_host_task_stop_retains_or_overrides_exact_terminal_reason() {
-        let panic = || SupervisedHostTaskOutcome::Panicked {
-            reason: OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason("watcher panic")),
-        };
-        let panic_reason =
-            || ExitReason::from_exit_term(dreamvm_resources::rust_panic_reason("watcher panic"));
-        let cases = [
-            (
-                SupervisedStopFixturePhase::Live,
-                SupervisedHostTaskOutcome::Cancelled,
-                ExitReason::Normal,
-                1,
-            ),
-            (
-                SupervisedStopFixturePhase::Deferred,
-                SupervisedHostTaskOutcome::Cancelled,
-                ExitReason::Abnormal(Term::int(41)),
-                1,
-            ),
-            (
-                SupervisedStopFixturePhase::TerminalPending,
-                SupervisedHostTaskOutcome::Cancelled,
-                ExitReason::Abnormal(Term::int(41)),
-                0,
-            ),
-            (
-                SupervisedStopFixturePhase::Deferred,
-                panic(),
-                panic_reason(),
-                1,
-            ),
-            (
-                SupervisedStopFixturePhase::TerminalPending,
-                panic(),
-                panic_reason(),
-                0,
-            ),
-        ];
-        for (phase, outcome, expected, callback_count) in cases {
-            let (selected, probe) = run_supervised_stop_fixture(phase, outcome);
-            assert_eq!(selected, expected);
-            assert_eq!(probe.exits.load(Ordering::SeqCst), callback_count);
-            assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn supervised_auxiliary_cannot_close_a_deferred_terminal_producer() {
-        let mut fixture = CompositeTerminalFixture::new(1);
-        let pid = fixture.seat_taskless();
-        let (host, probe) = composite_host(
-            pid.clone(),
-            dreamvm_rust_process::ExitDisposition::Deferred,
-            None,
-            None,
-            None,
-        );
-        let key = fixture.install_host(&pid, host);
-        let generation = fixture
-            .directory
-            .directory_generation(&pid)
-            .expect("the supervised host resident is live");
-        let atoms = fixture.state.arc_atom_table();
-        let directory = Arc::clone(&fixture.directory);
-        let watcher_reason =
-            ExitReason::from_exit_term(dreamvm_resources::rust_panic_reason("watcher panic"));
-
-        let mut lease = fixture
-            .store
-            .lease_pid(&pid)
-            .expect("the supervised host Store remains coherent")
-            .expect("the supervised host remains seated");
-        let cleanup = crate::spawn_child::ExactChildCleanup::new(
-            pid.clone(),
-            generation,
-            crate::spawn_child::ChildExecutionKind::RustHost(key),
-        );
-        let ticket = cleanup.completion_ticket();
-        lease.body_mut().startup_cleanup = Some(cleanup);
-        let mut prepared = prepare_resident_terminal(&lease, &fixture.hosts, &fixture.fibers)
-            .expect("the live host terminal prevalidates");
-        let (selected, disposition) = prepared
-            .select_supervised_host_task_stopped(
-                &mut lease,
-                &mut fixture.hosts,
-                SupervisedHostTaskRole::Auxiliary,
-                SupervisedHostTaskOutcome::Panicked {
-                    reason: OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason(
-                        "watcher panic",
-                    )),
-                },
-                &atoms,
-            )
-            .expect("the live callback selects its deferred terminal");
-        assert_eq!(selected, watcher_reason);
-        assert_eq!(disposition, ResidentTerminalSelection::Deferred);
-        lease.finish_parked();
-        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
-        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
-        assert!(!ticket.is_completed());
-
-        let mut lease = fixture
-            .store
-            .lease_pid(&pid)
-            .expect("the deferred Store remains coherent")
-            .expect("the deferred host remains seated");
-        let mut prepared = prepare_resident_terminal(&lease, &fixture.hosts, &fixture.fibers)
-            .expect("the exact deferred tombstone prevalidates");
-        let (selected, disposition) = prepared
-            .select_supervised_host_task_stopped(
-                &mut lease,
-                &mut fixture.hosts,
-                SupervisedHostTaskRole::Auxiliary,
-                SupervisedHostTaskOutcome::Cancelled,
-                &atoms,
-            )
-            .expect("a second auxiliary stop observes the deferred tombstone");
-        assert_eq!(selected, watcher_reason);
-        assert_eq!(disposition, ResidentTerminalSelection::Deferred);
-        lease.finish_parked();
-        assert!(!ticket.is_completed());
-        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
-
-        let mut lease = fixture
-            .store
-            .lease_pid(&pid)
-            .expect("the producer Store remains coherent")
-            .expect("the producer still owns the deferred resident");
-        let mut prepared = prepare_resident_terminal(&lease, &fixture.hosts, &fixture.fibers)
-            .expect("the producer still sees the exact deferred tombstone");
-        let (selected, disposition) = prepared
-            .select_supervised_host_task_stopped(
-                &mut lease,
-                &mut fixture.hosts,
-                SupervisedHostTaskRole::TerminalProducer,
-                SupervisedHostTaskOutcome::Cancelled,
-                &atoms,
-            )
-            .expect("the stopped terminal producer may finish the tombstone");
-        assert_eq!(selected, watcher_reason);
-        assert_eq!(disposition, ResidentTerminalSelection::Continue);
-        assert!(
-            finish_prepared_resident_terminal_with_test_claim(
-                lease,
-                prepared,
-                &mut fixture.hosts,
-                &mut fixture.fibers,
-                &directory,
-                false,
-            )
-            .is_ok()
-        );
-        assert!(ticket.is_completed());
-        assert!(directory.directory_generation(&pid).is_none());
-        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
-        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
-    }
-
     #[test]
     fn composite_halt_closes_multiple_hosts_without_callbacks() {
         let mut fixture = CompositeTerminalFixture::new(3);
@@ -74940,7 +71194,7 @@ mod tests {
         )
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn selected_parked_trap_kernel() -> (ProcessKernel, DreamPid) {
         let mut kernel = claimed_kernel();
         let pid = kernel.spawn_resident(SpawnOpts::default());
@@ -74955,7 +71209,7 @@ mod tests {
         (kernel, pid)
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn selected_trap_resident_snapshot(
         kernel: &mut ProcessKernel,
         pid: &DreamPid,
@@ -74993,18 +71247,10 @@ mod tests {
         snapshot
     }
 
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     struct SelectedListDirTestReturn;
 
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     impl dreamvm_error::PrimFileListDirReturnPlan for SelectedListDirTestReturn {
         fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
             PreparedTermBuildPlan::build(0, |builder, roots| {
@@ -75015,21 +71261,13 @@ mod tests {
         }
     }
 
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     struct SelectedListDirTestDestination<'a> {
         kernel: &'a mut ProcessKernel,
         pid: &'a DreamPid,
     }
 
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     impl dreamvm_error::ResumeDestination for SelectedListDirTestDestination<'_> {
         fn install_return_term(
             &mut self,
@@ -75068,11 +71306,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(
-        feature = "beam",
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[test]
     fn selected_list_dir_refusal_retries_without_warning_or_return_publication() {
         use dreamvm_error::{ResumeContext, ResumeContextTerminal};
@@ -75151,7 +71385,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_trap_return_publishes_before_one_runnable_terminal() {
         let (mut kernel, pid) = selected_parked_trap_kernel();
@@ -75183,7 +71417,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_trap_rejection_preserves_the_unpublished_destination() {
         let (mut kernel, pid) = selected_parked_trap_kernel();
@@ -75211,7 +71445,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_owned_role_raise_joins_complete_inventory_before_publication() {
         let (mut kernel, pid) = selected_parked_trap_kernel();
@@ -75256,7 +71490,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_owned_role_raise_rejection_publishes_no_partial_exception() {
         let (mut kernel, pid) = selected_parked_trap_kernel();
@@ -75292,7 +71526,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_trap_exception_cohorts_retain_one_exact_resident_owner() {
         use dreamvm_error::{
@@ -75331,7 +71565,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_failed_trap_receives_one_owner_minted_exception_terminal() {
         let (mut kernel, pid) = selected_parked_trap_kernel();
@@ -75983,7 +72217,7 @@ mod tests {
             ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {
                 panic!("the immediate host selects one terminal")
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             ResidentTerminalStart::Prepared(_) => {
                 panic!("ordinary host selection cannot already be prepared")
             }
@@ -76131,11 +72365,6 @@ mod tests {
 
     #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
     impl dreamvm_error::DeferredMessageBuilder for TasklessRootBuilder {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
-            unreachable!("the root-inventory test does not resume deferred work")
-        }
-
         fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
             Box::new(std::iter::once(&mut self.0))
         }
@@ -76175,20 +72404,6 @@ mod tests {
     }
 
     impl dreamvm_error::DeferredMessageBuilder for TwoSliceDeferredBuilder {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
-            if !self.0 {
-                self.0 = true;
-                dreamvm_error::DeferredMessageBuildStep::Yielded { reductions: 256 }
-            } else {
-                dreamvm_error::DeferredMessageBuildStep::Complete {
-                    messages: vec![Term::int(100), Term::int(101)],
-                    reductions: 1,
-                    off_heap: false,
-                }
-            }
-        }
-
         fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
             Box::new(std::iter::empty())
         }
@@ -76949,7 +73164,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn host_name_monitor_demonitors_the_creation_time_target_after_reassignment() {
         let mut kernel = ProcessKernel::with_atom_table(AtomTable::new(0));
@@ -77071,7 +73286,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn deferred_dead_monitor_has_no_down_until_commit() {
         let mut kernel = claimed_kernel();
@@ -77126,7 +73341,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn stale_resident_effects_are_inert_and_complete_owned_terminals() {
         let mut kernel = claimed_kernel();
@@ -77233,7 +73448,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn deferred_link_validates_without_publishing_and_commits_target_loss_as_noproc() {
         let mut kernel = claimed_kernel();
@@ -77294,7 +73509,7 @@ mod tests {
             .expect("source remains alive");
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn deferred_link_commit_does_not_overtake_an_older_fatal_exit() {
         let mut kernel = claimed_kernel();
@@ -77357,7 +73572,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn deferred_link_rejects_a_target_dead_at_prepare() {
         let mut kernel = claimed_kernel();
@@ -77382,7 +73597,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn deferred_link_rejects_a_pending_fatal_exit_at_prepare() {
         let mut kernel = claimed_kernel();
@@ -77416,7 +73631,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn fire_and_forget_exit_remains_available_during_source_termination() {
         let mut kernel = claimed_kernel();
@@ -77443,7 +73658,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn native_signal_limit_uses_typed_overflow_reason() {
         let mut kernel = claimed_kernel();
@@ -77464,12 +73679,14 @@ mod tests {
             .expect("queued link source remains resident");
         kernel
             .with_resident_mut(&target, |target| {
-                target.push_signal(Signal::link(// Keep the backlog producer distinct from the monitor
+                target.push_signal(Signal::link(
+                    // Keep the backlog producer distinct from the monitor
                     // observer. Exit cleanup resolves this not-yet-established
                     // link with an earlier `noproc` signal to its source; the
                     // observer should receive only the overflow `DOWN` this
                     // test is asserting.
-                     queued_link_source_pid));
+                    queued_link_source_pid,
+                ));
             })
             .expect("target remains alive");
 
@@ -77495,7 +73712,7 @@ mod tests {
         assert!(matches!(parts[1].view(), ReprView::Int(1)));
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn unbounded_queue_policy_keeps_native_scan_fast_path_disarmed() {
         let mut kernel = claimed_kernel();
@@ -77514,7 +73731,7 @@ mod tests {
         assert!(kernel.state().pending_work_defaults().get().is_empty());
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn per_process_limit_is_enforced_under_unbounded_vm_default() {
         let mut kernel = claimed_kernel();
@@ -77769,7 +73986,7 @@ mod tests {
         assert_eq!(kernel.resolve_fiber_dest(&destination), None);
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn native_process_kernel_rejects_remote_lifecycle_effects() {
         let mut kernel = claimed_kernel();
@@ -77815,7 +74032,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn ackless_remote_monitor_without_distribution_delivers_noconnection_down() {
         let mut kernel = claimed_kernel();
@@ -77864,7 +74081,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn native_liveness_query_preserves_local_and_nonlocal_terminals() {
         let mut kernel = claimed_kernel();
@@ -77932,7 +74149,7 @@ mod tests {
         assert!(!dead_rx.recv().expect("the dead query replies"));
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn query_authority_rejects_foreign_domain_pid_with_matching_wire_fields() {
         let mut kernel = claimed_kernel();
@@ -77994,7 +74211,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn native_process_summary_query_preserves_owned_fields_and_terminal_none() {
         let mut kernel = claimed_kernel();
@@ -78090,7 +74307,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn drive_selected_native_timer_source(kernel: &mut ProcessKernel) {
         for _ in 0..4 {
             if kernel.pending_selected_off_vm_send.is_none() {
@@ -78104,7 +74321,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_native_timer_deferred_commit_and_cancel_are_one_shot() {
         let mut kernel = claimed_kernel();
@@ -78165,7 +74382,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_native_timer_owner_exit_retires_prepared_and_published_payloads() {
         let mut kernel = claimed_kernel();
@@ -78228,7 +74445,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[cfg(all(test, not(feature = "beam")))]
 #[path = "process_kernel/selected_native_host_tests.rs"]
 mod selected_native_host_tests;
 

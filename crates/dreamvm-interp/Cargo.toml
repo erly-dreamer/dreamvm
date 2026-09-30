@@ -10,21 +10,6 @@ description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 unsafe-arena = [
     "dreamvm-bif-erlang/unsafe-arena",
 ]
-# Temporary interpreter-only non-owning term-kernel vertical. The interpreter
-# sees the selected family boundary and safe ProcessHeap through one additive
-# build feature; it does not branch per opcode or process.
-term-heap-kernel-migration = [
-    "dreamvm/term-heap-kernel-migration",
-    "dreamvm-bif-erlang/term-heap-kernel-migration",
-    "dreamvm-bif-inet/term-heap-kernel-migration",
-    "dreamvm-bif-os-mon/term-heap-kernel-migration",
-    "dreamvm-ets/term-heap-kernel-migration",
-    "dreamvm-port/term-heap-kernel-migration",
-    "dreamvm-test-harness/term-heap-kernel-migration",
-]
-# Expose the interpreter-to-JIT inversion point. `dreamvm-jit-cranelift`
-# depends on this crate and implements the hook; the top-level runtime registers
-# it without introducing a dependency cycle. Default builds omit the seam.
 unsafe-jit = []
 # Compile focused binary-match dispatch counters. The normal interpreter and
 # shipped JIT omit both the counters and their hot-path recording calls. The
@@ -41,7 +26,7 @@ test-observability = [
 [dependencies]
 num-bigint = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", features = ["term-heap-kernel-migration"] }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 # Embedded archive metadata is rendered through the same `#file_info{}`
 # marshalling and option semantics as the on-disk prim_file surface.
@@ -51,7 +36,7 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # interp (L7) drives the actual self-mailbox sweep with it. Same posture as the
 # password-NIF / os_mon module-set consumption -- inet does not depend on interp,
 # so no cycle.
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet", features = ["term-heap-kernel-migration"] }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 # v0.6 password-NIF interception (`try_intercept_password_nif`): the set of
@@ -64,7 +49,7 @@ dreamvm-bif-password = { path = "../dreamvm-bif-password" }
 # (`os_mon:init/1` and `stop/1`) live in dreamvm-bif-os-mon (L6); interp (L7)
 # consumes its module list and routes those callbacks through the aggregate
 # BifTable. Public metric calls stay in OTP bytecode.
-dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
+dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon", features = ["term-heap-kernel-migration"] }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # D1b: the dispatch loop intercepts `code:*` external calls and routes them
 # into the scheduler-owned CodeServer + CodePath (the analogue of the `ets:*`
@@ -78,7 +63,7 @@ dreamvm-code-server = { path = "../dreamvm-code-server" }
 # (both layer 7; config does not depend on interp -- no cycle).
 dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-ets = { path = "../dreamvm-ets" }
+dreamvm-ets = { path = "../dreamvm-ets", features = ["term-heap-kernel-migration"] }
 # Node-wide GC aggregate for `erlang:statistics(garbage_collection)` ->
 # `{NumGcs, WordsReclaimed, 0}`. Downward edge (L7 -> L6); the recorder lives
 # in dreamvm-sched at the GC trigger site, the reader (`gc_totals`) here.
@@ -90,7 +75,7 @@ dreamvm-ir = { path = "../dreamvm-ir" }
 # `erlang:open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
 # and `port_info/1,2` intercepts can reach the authoritative port state.
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
-dreamvm-port = { path = "../dreamvm-port" }
+dreamvm-port = { path = "../dreamvm-port", features = ["term-heap-kernel-migration"] }
 dreamvm-loader = { path = "../dreamvm-loader" }
 # error_logger:get_format_depth/0 + limit_term/1 live-depth refresh: the logging
 # backend holds the `error_logger_format_depth` singleton those BIFs read, but

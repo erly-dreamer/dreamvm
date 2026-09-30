@@ -687,7 +687,7 @@ pub struct Environment {
     /// lease retains that storage lifetime independently, so a retained
     /// `Arc<Environment>` cannot keep the domain nonterminal after the final
     /// scheduler lease retires.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     term_domain_owner: dreamvm_term::TermDomainOwner,
 
     /// Exact number of live scheduler owners joined to this environment.
@@ -828,7 +828,7 @@ impl Environment {
         if first_panic.is_none() {
             first_panic = native_close.err();
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let term_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.term_domain_owner.begin_close();
@@ -872,7 +872,7 @@ impl Environment {
     }
 
     /// Admit one freshly constructed scheduler into this VM's term domain.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn acquire_scheduler_term_lease(
         &self,
     ) -> Result<dreamvm_term::SchedulerTermLease, dreamvm_term::SchedulerTermLeaseRejection> {
@@ -880,7 +880,7 @@ impl Environment {
     }
 
     /// Snapshot cold term-domain lifecycle accounting for migration proofs.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn term_domain_lifecycle_snapshot(&self) -> dreamvm_term::TermDomainLifecycleSnapshot {
         self.term_domain_owner.lifecycle_snapshot()
@@ -917,7 +917,7 @@ impl Environment {
         vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
         identity_domain: dreamvm_term::VmIdentityDomain,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         term_domain_owner: dreamvm_term::TermDomainOwner,
     ) -> Self {
         // Process-aware BIFs: `ProcessBifTable` collects the entire
@@ -982,14 +982,11 @@ impl Environment {
             #[cfg(feature = "test-observability")]
             code_service_observation,
             persistent_term_table: Arc::new({
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 {
                     PtTable::new_in_domain(identity_domain.clone())
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    PtTable::new()
-                }
+
             }),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,
@@ -1013,7 +1010,7 @@ impl Environment {
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
             halt_cell: SharedHaltCell::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             term_domain_owner,
             live_scheduler_owners: AtomicU32::new(1),
             // Scheduler-set construction replaces this with the configured `+S`.
@@ -1053,7 +1050,7 @@ impl Drop for Environment {
         if first_panic.is_none() {
             first_panic = native_close.err();
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let term_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.term_domain_owner.begin_close();

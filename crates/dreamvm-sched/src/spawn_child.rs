@@ -11,7 +11,7 @@ use std::sync::Arc;
 use dreamvm_process::{
     DirectoryGeneration, LocalPidKey, NameRegError, RegName, ReservedProcess, SpawnOpts,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid;
 use erly_symbols::Atom;
@@ -19,7 +19,7 @@ use erly_symbols::Atom;
 use crate::Scheduler;
 use crate::host_attachment::HostAttachmentKey;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn retire_selected_native_exit_source(source: dreamvm_node_substrate::SelectedNativeExitSource) {
     if let Some(incident) = source.retire_with_incident() {
         crate::host_attachment::retire_panic_contained(incident);
@@ -385,7 +385,7 @@ impl ChildReadyClaim {
 
     /// Force the next selected ready-release publication to fail, then pause
     /// its exact close before enqueueing it into the shutdown-fenced lane.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     #[doc(hidden)]
     pub fn test_force_next_selected_ready_release_failure(
         &self,
@@ -1019,28 +1019,7 @@ impl SpawnChildRequest {
         self.0
     }
 
-    /// Bind a native BIF request to its exact issuing resident and ready link.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn bind_native_origin(self, authority: dreamvm_process::NativeSpawnAuthority) -> Self {
-        let (pid, key, generation, route, directory) = authority.into_parts();
-        let observed = route.map_or_else(
-            || ExactRequesterObservation::Local {
-                pid,
-                key,
-                generation,
-            },
-            ExactRequesterObservation::Routed,
-        );
-        self.bind_requester(
-            ChildRequester {
-                observed,
-                directory,
-            },
-            true,
-        )
-    }
+
 
     fn bind_requester(mut self, requester: ChildRequester, ready_link: bool) -> Self {
         match &mut self.0 {
@@ -1091,7 +1070,7 @@ impl SpawnChildRequest {
 
     /// Settle any exact startup-close ownership when the scheduler request
     /// receiver has already stopped.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn reject_scheduler_stopped(self) {
         if let SpawnChildRequestKind::Close { reason, ticket, .. } = self.0 {
             settle_disconnected_child_close(reason, ticket);
@@ -1166,7 +1145,7 @@ impl SpawnChildRequest {
 #[derive(Clone)]
 pub struct ChildRequestSender {
     sender: std::sync::mpsc::Sender<SpawnChildRequest>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ingress_gate: dreamvm_node_substrate::SelectedIngressGate,
 }
 
@@ -1205,12 +1184,12 @@ impl ChildRequestSender {
     #[doc(hidden)]
     pub fn new(
         sender: std::sync::mpsc::Sender<SpawnChildRequest>,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         ingress_gate: dreamvm_node_substrate::SelectedIngressGate,
     ) -> Self {
         Self {
             sender,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             ingress_gate,
         }
     }
@@ -1222,13 +1201,8 @@ impl ChildRequestSender {
     /// Returns the exact request when the scheduler has sealed or disconnected
     /// the lane.
     pub fn send(&self, request: SpawnChildRequest) -> Result<(), ChildRequestEnqueueError> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            self.sender
-                .send(request)
-                .map_err(|error| ChildRequestEnqueueError(Box::new(error.0)))
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         {
             let mut pending = Some(request);
             let accepted = self.ingress_gate.with_open(|| {
@@ -1256,7 +1230,7 @@ impl ChildRequestSender {
 
     /// Run one selected child publication while shutdown admission is held
     /// open, without recursively acquiring the shared ingress gate.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn with_open_raw<R>(
         &self,
         publish: impl FnOnce(&std::sync::mpsc::Sender<SpawnChildRequest>) -> R,
@@ -1265,40 +1239,22 @@ impl ChildRequestSender {
     }
 }
 
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub(crate) enum ChildCloseReason {
     Kill,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Exit(dreamvm_term::OffHeapTerm),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     Owned(dreamvm_process::SelectedStartupCloseReason),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Source(dreamvm_node_substrate::SelectedNativeExitSource),
 }
 
 impl ChildCloseReason {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn from_exit_reason(reason: dreamvm_process::ExitReason) -> Self {
-        match reason {
-            dreamvm_process::ExitReason::Kill => Self::Kill,
-            dreamvm_process::ExitReason::Normal => Self::Exit(dreamvm_term::OffHeapTerm::detach(
-                &dreamvm_term::Term::atom(erly_symbols::Atom::known("normal")),
-            )),
-            dreamvm_process::ExitReason::Abnormal(reason) => {
-                Self::Exit(dreamvm_term::OffHeapTerm::detach(&reason))
-            }
-        }
-    }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn into_exit_reason(self) -> dreamvm_process::ExitReason {
-        match self {
-            Self::Kill => dreamvm_process::ExitReason::Kill,
-            Self::Exit(reason) => dreamvm_process::ExitReason::from_exit_term(reason.into_term()),
-        }
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
+
     pub(crate) fn into_exit_reason(self) -> Option<dreamvm_process::ExitReason> {
         match self {
             Self::Kill => Some(dreamvm_process::ExitReason::Kill),
@@ -1644,7 +1600,7 @@ struct StagedChild {
     kind: ChildExecutionKind,
     drive_gate: ChildDriveGate,
     startup_ticket: Arc<StartupCloseTicket>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     abort_reason: dreamvm_process::SelectedStartupCloseReason,
 }
 
@@ -1713,7 +1669,7 @@ impl<'a> ChildAdmission<'a> {
     /// named. Any preparation, allocation, build, or publication rejection
     /// leaves admission private and returns `Err` so the caller can report a
     /// portable `system_limit` reason without opening another delivery lane.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn materialize_selected_child_admission_reason(
         &mut self,
@@ -1835,7 +1791,7 @@ impl<'a> ChildAdmission<'a> {
         }
         let pid = reserved.pid().clone();
         let generation = reserved.directory_generation();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let abort_reason = dreamvm_process::SelectedStartupCloseReason::from_owned(
             OwnedTerm::portable_atom(Atom::known("system_limit")),
         );
@@ -1889,7 +1845,7 @@ impl<'a> ChildAdmission<'a> {
             kind,
             drive_gate,
             startup_ticket,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             abort_reason,
         });
         self.configure_pending(&pid, config.registration.as_ref())?;
@@ -1988,7 +1944,7 @@ impl<'a> ChildAdmission<'a> {
                 .take()
                 .expect("one accepted child consumes prepared eval authority"),
         });
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let abort_reason = staged.abort_reason;
         let receipt = ChildReceipt {
             core: Some(ChildReceiptCore {
@@ -2003,7 +1959,7 @@ impl<'a> ChildAdmission<'a> {
             drive_gate: staged.drive_gate,
             runtime_installer: None,
         };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         drop(abort_reason);
         receipt
     }
@@ -2183,16 +2139,8 @@ impl<'a> ChildAdmission<'a> {
             if staged.kind == ChildExecutionKind::BeamFiber {
                 self.scheduler.reap_pending_fiber_bootstrap(&staged.pid);
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                if staged.kind.is_rust_host() {
-                    self.scheduler.reap_failed_hosted_service_start(&staged.pid);
-                } else {
-                    self.scheduler
-                        .terminate_process(&staged.pid, dreamvm_process::ExitReason::Kill);
-                }
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
+
             self.scheduler.reap_failed_child_admission_owned(
                 &staged.pid,
                 staged.generation,
@@ -2241,16 +2189,9 @@ impl ResidentRuntime {
     }
 
     fn terminate_after_body_owner_loss(&self) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let reason =
-            dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::atom(Atom::known("kill")));
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _ = self
-            .resident_effects
-            .send(dreamvm_node_substrate::ResidentHostOp::TerminateSelf {
-                reason: Some(reason),
-            });
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
+
         if let Err(source) = self.resident_effects.send_selected_native_exit_source(
             dreamvm_node_substrate::SelectedNativeExitSource::kill(),
         ) {
@@ -2258,30 +2199,12 @@ impl ResidentRuntime {
         }
     }
 
-    /// Select an exact pre-ready initialization failure once.
-    ///
-    /// Returns `true` only when this call consumes the startup transaction's
-    /// cleanup baton. After ready commits, ordinary resident exit effects own
-    /// process termination instead.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn fail_initialization(&self, reason: dreamvm_process::ExitReason) -> bool {
-        self.fail_initialization_claim(reason).is_some()
-    }
 
-    /// Select a pre-ready failure and retain cleanup-completion observation.
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn fail_initialization_claim(
-        &self,
-        reason: dreamvm_process::ExitReason,
-    ) -> Option<StartupCloseClaim> {
-        self.startup_slot.get().and_then(|slot| {
-            slot.close_with_reason_claim(ChildCloseReason::from_exit_reason(reason))
-        })
-    }
+
+
 
     /// Select a source-free pre-ready failure and retain its completion claim.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn fail_initialization_claim(
         &self,
@@ -2423,13 +2346,13 @@ struct ResidentRuntimeSlotState {
     phase: ResidentRuntimePhase,
     cleanup: Option<ChildCleanupRequest>,
     terminal: StartupTerminalState,
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     close_enqueue_pause: Option<SelectedCloseEnqueuePause>,
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     force_ready_release_failure: bool,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 struct SelectedCloseEnqueuePause {
     reached: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
@@ -2450,7 +2373,7 @@ struct SelectedChildClose {
 pub(crate) struct StartupCloseTicket {
     claimed: std::sync::atomic::AtomicBool,
     completed: std::sync::Mutex<bool>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     selected_result: std::sync::Mutex<Option<Result<OwnedTerm, StartupCloseInterrupted>>>,
     changed: tokio::sync::Notify,
     blocked: std::sync::Condvar,
@@ -2463,19 +2386,19 @@ pub(crate) struct StartupCloseTicket {
 /// This is distinct from an ordinary child exit. It is returned only when the
 /// scheduler ingress or resident owner disappeared before the semantic source
 /// reached its heap-authorized build terminal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartupCloseInterrupted;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl core::fmt::Display for StartupCloseInterrupted {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter.write_str("scheduler stopped before publishing the startup exit reason")
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl std::error::Error for StartupCloseInterrupted {}
 
 /// Read-only observation of one exact child startup terminal.
@@ -2497,7 +2420,7 @@ impl TestStartupCompletionObservation {
     }
 
     /// Portable atom carried by the completed selected startup close.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     #[must_use]
     pub fn selected_reason_atom(&self) -> Option<Atom> {
         if !self.ticket.is_completed() {
@@ -2507,7 +2430,7 @@ impl TestStartupCompletionObservation {
     }
 
     /// Portable atom already retained by an in-progress selected startup close.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     #[must_use]
     pub fn selected_retained_reason_atom(&self) -> Option<Atom> {
         self.ticket
@@ -2527,20 +2450,19 @@ impl TestStartupCompletionObservation {
 /// bound its slot, so the binding side can honour it without a second owner.
 struct StartupRuntimeBinding {
     slot: Option<std::sync::Weak<ResidentRuntimeSlot>>,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    selected: Option<ChildCloseReason>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     terminal: SelectedStartupBindingTerminal,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SelectedStartupBindingTerminal {
     Armed,
     Closing(Option<ChildCloseReason>),
     Completed,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SelectedStartupBindingOutcome {
     Armed,
     Closing(Option<ChildCloseReason>),
@@ -2552,15 +2474,14 @@ impl StartupCloseTicket {
         Self {
             claimed: std::sync::atomic::AtomicBool::new(false),
             completed: std::sync::Mutex::new(false),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_result: std::sync::Mutex::new(None),
             changed: tokio::sync::Notify::new(),
             blocked: std::sync::Condvar::new(),
             runtime_binding: std::sync::Mutex::new(StartupRuntimeBinding {
                 slot: None,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                selected: None,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
+
                 terminal: SelectedStartupBindingTerminal::Armed,
             }),
         }
@@ -2593,7 +2514,7 @@ impl StartupCloseTicket {
                 .runtime_binding
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 binding.terminal = SelectedStartupBindingTerminal::Completed;
             }
@@ -2606,7 +2527,7 @@ impl StartupCloseTicket {
         self.blocked.notify_all();
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn store_selected_reason(&self, reason: OwnedTerm) {
         let mut selected = self
             .selected_result
@@ -2618,7 +2539,7 @@ impl StartupCloseTicket {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn store_selected_reason_if_missing(&self, reason: OwnedTerm) {
         let mut selected = self
             .selected_result
@@ -2629,7 +2550,7 @@ impl StartupCloseTicket {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn interrupt_selected_reason(&self) {
         let mut selected = self
             .selected_result
@@ -2640,25 +2561,9 @@ impl StartupCloseTicket {
         }
     }
 
-    /// Bind the one runtime slot that observes this ticket's terminal.
-    ///
-    /// Returns the close a resident owner already selected, if any, so the
-    /// binding side can finish that selection instead of arming a second one.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn bind_runtime_slot(&self, slot: &Arc<ResidentRuntimeSlot>) -> Option<ChildCloseReason> {
-        let mut current = self
-            .runtime_binding
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(
-            current.slot.is_none(),
-            "one startup ticket binds one runtime slot"
-        );
-        current.slot = Some(Arc::downgrade(slot));
-        current.selected.take()
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     fn bind_runtime_slot(&self, slot: &Arc<ResidentRuntimeSlot>) -> SelectedStartupBindingOutcome {
         let mut current = self
             .runtime_binding
@@ -2732,7 +2637,7 @@ impl StartupCloseClaim {
     }
 
     /// Wait for selected cleanup and return the exact scheduler-built reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub async fn wait_reason(self) -> Result<OwnedTerm, StartupCloseInterrupted> {
         self.ticket.wait_completed().await;
         self.ticket
@@ -2744,7 +2649,7 @@ impl StartupCloseClaim {
     }
 
     /// Blocking counterpart to [`Self::wait_reason`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn wait_reason_blocking(self) -> Result<OwnedTerm, StartupCloseInterrupted> {
         self.ticket.wait_completed_blocking();
         self.ticket
@@ -2762,15 +2667,9 @@ pub(crate) struct OwnerChildClose {
 }
 
 impl OwnerChildClose {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn reason(&self) -> ChildCloseReason {
-        self.reason
-            .as_ref()
-            .expect("an unfinished owner close retains its reason")
-            .clone()
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     pub(crate) fn into_parts(mut self) -> (ChildCloseReason, Arc<StartupCloseTicket>) {
         let reason = self
             .reason
@@ -2806,7 +2705,7 @@ enum RuntimeCloseSelection {
 }
 
 impl ResidentRuntimeSlotState {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn take_forced_ready_release_failure(&mut self) -> bool {
         #[cfg(feature = "test-observability")]
         {
@@ -2844,7 +2743,7 @@ impl ResidentRuntimeSlotState {
         Some(RuntimeCloseSelection::Bound { cleanup, runtime })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn select_late_cleanup_close(
         &mut self,
         ticket: &Arc<StartupCloseTicket>,
@@ -2913,7 +2812,7 @@ enum RuntimeTerminalSelection {
     ReadyWon,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SelectedRuntimeTerminalSelection {
     CloseSelected(Option<Arc<ResidentRuntime>>),
     ReadyWon(ChildCloseReason),
@@ -2965,7 +2864,7 @@ impl ExactChildCleanup {
         self.matches(pid, generation, kind) && Arc::ptr_eq(&self.ticket, ticket)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn matches_claimed_close(
         &self,
         pid: &Pid,
@@ -2976,7 +2875,7 @@ impl ExactChildCleanup {
     }
 
     /// Whether another exact owner already completed this startup terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn terminal_is_completed(&self) -> bool {
         self.ticket.is_completed()
     }
@@ -3000,38 +2899,10 @@ impl ExactChildCleanup {
         });
     }
 
-    /// Select the matching runtime-slot terminal before the PID close claim.
-    ///
-    /// The exact cleanup remains the sole terminal owner. This only consumes
-    /// the receipt-side request and any installed runtime so no waiter can
-    /// remain `Armed` after the resident begins its one-way close.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn select_runtime_terminal(
-        &mut self,
-        reason: dreamvm_process::ExitReason,
-    ) -> Result<StartupTerminalSelection, ()> {
-        let mut binding = self
-            .ticket
-            .runtime_binding
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let selected = ChildCloseReason::from_exit_reason(reason);
-        let slot = binding.slot.as_ref().and_then(std::sync::Weak::upgrade);
-        let Some(slot) = slot else {
-            binding.selected.get_or_insert(selected);
-            return Ok(StartupTerminalSelection::CloseSelected);
-        };
-        match slot.select_exact_cleanup_terminal(&self.ticket, selected)? {
-            RuntimeTerminalSelection::CloseSelected(runtime) => {
-                self.runtime = runtime;
-                Ok(StartupTerminalSelection::CloseSelected)
-            }
-            RuntimeTerminalSelection::ReadyWon => Ok(StartupTerminalSelection::ReadyWon),
-        }
-    }
+
 
     /// Select the startup terminal with one move-only prepared reason role.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn select_selected_runtime_terminal(
         &mut self,
         reason: dreamvm_process::SelectedStartupCloseReason,
@@ -3070,7 +2941,7 @@ impl ExactChildCleanup {
     /// This selected-only probe needs no exit reason: a ready runtime owns no
     /// close request to populate. A non-ready slot remains completely intact
     /// for the later supplemental owned-reason transaction.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn select_ready_runtime_terminal(&mut self) -> bool {
         let binding = self
             .ticket
@@ -3133,16 +3004,15 @@ impl ChildCleanupRequest {
 }
 
 fn settle_disconnected_child_close(reason: ChildCloseReason, ticket: Arc<StartupCloseTicket>) {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         settle_abandoned_selected_close_reason(reason, &ticket);
     }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    drop(reason);
+    ;
     ticket.complete();
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn settle_abandoned_selected_close_reason(reason: ChildCloseReason, ticket: &StartupCloseTicket) {
     match reason {
         ChildCloseReason::Kill => {
@@ -3202,7 +3072,7 @@ impl Drop for ResidentRuntimeInstallation {
 }
 
 impl ResidentRuntimeSlot {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn exact_cleanup_terminal_is_ready(&self, ticket: &Arc<StartupCloseTicket>) -> bool {
         let slot = self
             .state
@@ -3265,7 +3135,7 @@ impl ResidentRuntimeSlot {
         Ok(RuntimeTerminalSelection::CloseSelected(runtime))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn select_exact_cleanup_terminal_selected(
         &self,
         ticket: &Arc<StartupCloseTicket>,
@@ -3335,12 +3205,11 @@ impl ResidentRuntimeSlot {
         slot.cleanup.take();
         drop(slot);
         drop(runtime);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Some(reason) = reason {
             settle_abandoned_selected_close_reason(reason, ticket);
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        drop(reason);
+        ;
         self.changed.notify_one();
         self.blocked.notify_all();
     }
@@ -3367,25 +3236,9 @@ impl ResidentRuntimeSlot {
         {
             slot.cleanup = Some(cleanup);
             drop(slot);
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let selected = ticket.bind_runtime_slot(self);
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            if let Some(reason) = selected {
-                let RuntimeTerminalSelection::CloseSelected(runtime) = self
-                    .select_exact_cleanup_terminal(&ticket, reason)
-                    .expect("a preselected unbound terminal matches its exact cleanup")
-                else {
-                    unreachable!("a preselected close cannot lose to ready before binding")
-                };
-                drop(runtime);
-                if ticket.is_completed() {
-                    self.complete_cleanup_ticket(&ticket);
-                }
-                self.changed.notify_one();
-                self.blocked.notify_all();
-                return Err(ChildReadyError::ActivationFailed);
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
+
+
             match ticket.bind_runtime_slot(self) {
                 SelectedStartupBindingOutcome::Armed => {}
                 SelectedStartupBindingOutcome::Closing(Some(reason)) => {
@@ -3422,39 +3275,8 @@ impl ResidentRuntimeSlot {
             }
             return Ok(());
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let reason = match &slot.terminal {
-                StartupTerminalState::ClosePending(reason) => reason.clone(),
-                StartupTerminalState::Armed
-                | StartupTerminalState::Ready
-                | StartupTerminalState::Closing(_) => ChildCloseReason::Kill,
-            };
-            let runtime = match std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Closed) {
-                ResidentRuntimePhase::Installed { runtime, .. }
-                | ResidentRuntimePhase::Released { runtime } => Some(runtime),
-                ResidentRuntimePhase::Waiting
-                | ResidentRuntimePhase::Taken
-                | ResidentRuntimePhase::Closed => None,
-            };
-            let selected = SelectedChildClose {
-                reason: Some(reason.clone()),
-                ticket: Arc::clone(&cleanup.ticket),
-            };
-            if matches!(
-                slot.terminal,
-                StartupTerminalState::Armed | StartupTerminalState::ClosePending(_)
-            ) {
-                slot.terminal = StartupTerminalState::Closing(selected);
-            }
-            drop(slot);
-            self.changed.notify_one();
-            self.blocked.notify_all();
-            drop(runtime);
-            cleanup.close_with_reason(reason);
-            Err(ChildReadyError::ActivationFailed)
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         {
             let sender = cleanup.sender.clone();
             let mut cleanup = Some(cleanup);
@@ -3584,10 +3406,9 @@ impl ResidentRuntimeSlot {
         if !slot.is_armed() || slot.cleanup.is_none() {
             return false;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let force_release_failure = slot.take_forced_ready_release_failure();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let force_release_failure = false;
+
         let cleanup = slot
             .cleanup
             .as_ref()
@@ -3618,22 +3439,8 @@ impl ResidentRuntimeSlot {
             }
         };
         if release.is_err() {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                let RuntimeCloseSelection::Bound { cleanup, runtime } = slot
-                    .select_close(ChildCloseReason::Kill)
-                    .expect("an armed startup transaction retains cleanup")
-                else {
-                    unreachable!("ready release runs only after cleanup binding")
-                };
-                drop(slot);
-                cleanup.close();
-                drop(runtime);
-                self.changed.notify_one();
-                self.blocked.notify_all();
-                return false;
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
+
             {
                 let _ = self.publish_selected_bound_close(slot, ChildCloseReason::Kill);
                 return false;
@@ -3847,23 +3654,8 @@ impl ResidentRuntimeSlot {
             }
             return;
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let selected = slot.select_close(ChildCloseReason::Kill);
-            let (cleanup, runtime) = match selected {
-                Some(RuntimeCloseSelection::Bound { cleanup, runtime }) => (Some(cleanup), runtime),
-                Some(RuntimeCloseSelection::AwaitingCleanup(runtime)) => (None, runtime),
-                None => return,
-            };
-            drop(slot);
-            self.changed.notify_one();
-            self.blocked.notify_all();
-            drop(runtime);
-            if let Some(cleanup) = cleanup {
-                cleanup.close();
-            }
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         {
             if slot.cleanup.is_some() {
                 let _ = self.publish_selected_bound_close(slot, ChildCloseReason::Kill);
@@ -3889,35 +3681,9 @@ impl ResidentRuntimeSlot {
     }
 
     fn close_with_reason_claim(&self, reason: ChildCloseReason) -> Option<StartupCloseClaim> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let mut slot = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let selected = slot.select_close(reason.clone())?;
-            let (cleanup, runtime) = match selected {
-                RuntimeCloseSelection::Bound { cleanup, runtime } => (cleanup, runtime),
-                RuntimeCloseSelection::AwaitingCleanup(runtime) => {
-                    drop(slot);
-                    drop(runtime);
-                    self.changed.notify_one();
-                    self.blocked.notify_all();
-                    return None;
-                }
-            };
-            let claim = StartupCloseClaim {
-                ticket: Arc::clone(&cleanup.ticket),
-            };
-            drop(slot);
-            self.changed.notify_one();
-            self.blocked.notify_all();
-            drop(runtime);
-            cleanup.close_with_reason(reason);
-            Some(claim)
-        }
 
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         {
             let mut slot = self
                 .state
@@ -3940,7 +3706,7 @@ impl ResidentRuntimeSlot {
 
     /// Select one bound startup close and make its exact request durable in
     /// the same shutdown-gate critical section.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn publish_selected_bound_close(
         &self,
         mut slot: std::sync::MutexGuard<'_, ResidentRuntimeSlotState>,
@@ -3986,7 +3752,7 @@ impl ResidentRuntimeSlot {
                     unreachable!("a bound runtime close selects its exact terminal")
                 }
             };
-            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            #[cfg(feature = "test-observability")]
             if let Some(pause) = slot.close_enqueue_pause.take() {
                 let _ = pause.reached.send(());
                 let _ = pause
@@ -4024,7 +3790,7 @@ impl ResidentRuntimeSlot {
         Ok(claim)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn close_with_native_source_claim(
         &self,
         source: dreamvm_node_substrate::SelectedNativeExitSource,
@@ -4063,9 +3829,9 @@ pub fn resident_runtime_slot() -> (ResidentRuntimeInstaller, ResidentRuntimeRece
             phase: ResidentRuntimePhase::Waiting,
             cleanup: None,
             terminal: StartupTerminalState::Armed,
-            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            #[cfg(feature = "test-observability")]
             close_enqueue_pause: None,
-            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            #[cfg(feature = "test-observability")]
             force_ready_release_failure: false,
         }),
         changed: tokio::sync::Notify::new(),
@@ -4082,7 +3848,7 @@ pub fn resident_runtime_slot() -> (ResidentRuntimeInstaller, ResidentRuntimeRece
 
 /// Exercise one bound selected close against an open gate whose raw receiver
 /// is disconnected, returning only value observations of the terminal.
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 #[must_use]
 pub fn test_bound_selected_close_raw_disconnect(
@@ -4579,7 +4345,7 @@ impl ActiveChildReceipt {
 
     /// Pause the next selected close after its exact reason leaves the slot
     /// and before it enters the shutdown-fenced child lane.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     #[doc(hidden)]
     pub fn test_pause_next_selected_close_before_enqueue(
         &self,
@@ -4801,7 +4567,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let sender = ChildRequestSender::new(
             sender,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             dreamvm_node_substrate::SelectedIngressGate::new(),
         );
         let cleanup = ExactChildCleanup::new(pid, generation, kind);
@@ -4817,15 +4583,9 @@ mod tests {
                 phase: ResidentRuntimePhase::Waiting,
                 cleanup: None,
                 terminal: StartupTerminalState::Armed,
-                #[cfg(all(
-                    feature = "term-heap-kernel-migration",
-                    feature = "test-observability"
-                ))]
+                #[cfg(feature = "test-observability")]
                 close_enqueue_pause: None,
-                #[cfg(all(
-                    feature = "term-heap-kernel-migration",
-                    feature = "test-observability"
-                ))]
+                #[cfg(feature = "test-observability")]
                 force_ready_release_failure: false,
             }),
             changed: tokio::sync::Notify::new(),
@@ -5592,7 +5352,7 @@ mod tests {
         waiter.join().expect("completion waiter does not panic");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn disconnected_selected_close_settles_each_exact_reason() {
         fn disconnected_request() -> (ChildCleanupRequest, Arc<StartupCloseTicket>) {
@@ -5699,7 +5459,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn sealed_child_lane_returns_a_late_ready_request_without_publication() {
         let scheduler = crate::Scheduler::new(

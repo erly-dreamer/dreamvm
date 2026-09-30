@@ -9,8 +9,7 @@ use std::task::Context;
 use dreamvm_code_server::{CodePath, LoadedFilename};
 #[cfg(test)]
 use dreamvm_process::SpawnOpts;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
+
 #[cfg(test)]
 use dreamvm_term::Term;
 use dreamvm_term::{AtomIndex, Pid as DreamPid};
@@ -26,8 +25,7 @@ use futures_util::task::{ArcWake, waker_ref};
 pub(super) enum AutoloadRequest {
     Ready,
     Parked,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    CompletionPending,
+
     Failed(AutoloadFailure),
 }
 
@@ -122,12 +120,7 @@ impl Scheduler {
         caller: &DreamPid,
     ) -> AutoloadRequest {
         if self.module_is_ready_for_dispatch(module) {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            self.env
-                .autoload
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .discard_waiter_exact(caller, module);
+            ;
             return AutoloadRequest::Ready;
         }
 
@@ -140,10 +133,7 @@ impl Scheduler {
         {
             BeginFlight::Leader(flight) => flight,
             BeginFlight::Waiting => return AutoloadRequest::Parked,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            BeginFlight::CompletionPending => {
-                return AutoloadRequest::CompletionPending;
-            }
+
         };
 
         match self.submit_autoload_preparation(module.clone(), flight) {
@@ -183,10 +173,7 @@ impl Scheduler {
         {
             BeginFlight::Leader(flight) => flight,
             BeginFlight::Waiting => return AutoloadRequest::Parked,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            BeginFlight::CompletionPending => {
-                unreachable!("scheduler-owned intents do not use process completions")
-            }
+
         };
 
         match self.submit_autoload_preparation(module.clone(), flight) {
@@ -655,25 +642,12 @@ impl Scheduler {
     }
 
     fn wake_autoload_waiter(&mut self, waiter: DreamPid) {
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let _ = self.kernel.publish_selected_autoload_ready(&waiter);
             return;
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let wake = crate::CrossSchedSignal::Wake {
-                target: waiter.clone(),
-            };
-            if !self.kernel.try_route_cross_sched(wake) {
-                self.kernel
-                    .with_rescheduled_resident_mut(&waiter, |process| {
-                        if process.wake_eligible() {
-                            process.status = dreamvm_process::ProcessStatus::Runnable;
-                        }
-                    });
-            }
-        }
+
     }
 
     pub(crate) fn finish_autoload_coordinator(
@@ -692,14 +666,8 @@ impl Scheduler {
                 match self.publish_pending_on_load(module.clone()) {
                     Ok(result)
                         if {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                matches!(
-                                    result.view(),
-                                    ReprView::Atom(value) if value.atom().as_str() == "true"
-                                )
-                            }
-                            #[cfg(feature = "term-heap-kernel-migration")]
+
+
                             {
                                 crate::code_service::code_value_is_true(&result)
                             }
@@ -1325,100 +1293,7 @@ mod tests {
         ));
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn ready_module_retires_exact_live_and_completed_waiters_before_a_later_flight() {
-        let mut scheduler = Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
-        let prepared = prepared_fixture(&scheduler, "factorial");
-        let module = scheduler
-            .env
-            .atom_table
-            .intern(prepared.info.name.as_str())
-            .expect("fixture module atom belongs to the scheduler VM");
-        let first_waiter = caller(&scheduler, 30);
-        let first_flight = match scheduler
-            .env
-            .autoload
-            .lock()
-            .unwrap()
-            .begin(&module, &first_waiter)
-        {
-            BeginFlight::Leader(flight) => flight,
-            other => panic!("unexpected first flight result: {other:?}"),
-        };
-        scheduler
-            .activate_portable_module(Arc::clone(&prepared.candidate))
-            .expect("the independently published module becomes current");
 
-        assert!(matches!(
-            scheduler.request_module_autoload(&module, &first_waiter),
-            AutoloadRequest::Ready
-        ));
-        let later_live = scheduler.env.atom_table.intern("later_live").unwrap();
-        assert!(matches!(
-            scheduler
-                .env
-                .autoload
-                .lock()
-                .unwrap()
-                .begin(&later_live, &first_waiter),
-            BeginFlight::Leader(_)
-        ));
-
-        scheduler
-            .env
-            .autoload
-            .lock()
-            .unwrap()
-            .discard_waiter_exact(&first_waiter, &later_live);
-        scheduler.env.autoload.lock().unwrap().complete(
-            &module,
-            first_flight,
-            AutoloadCompletion::Loaded,
-        );
-        let completed_waiter = caller(&scheduler, 31);
-        let completed_flight = match scheduler
-            .env
-            .autoload
-            .lock()
-            .unwrap()
-            .begin(&module, &completed_waiter)
-        {
-            BeginFlight::Leader(flight) => flight,
-            other => panic!("unexpected completed flight result: {other:?}"),
-        };
-        scheduler.env.autoload.lock().unwrap().complete(
-            &module,
-            completed_flight,
-            AutoloadCompletion::NoFile,
-        );
-        assert!(matches!(
-            scheduler.request_module_autoload(&module, &completed_waiter),
-            AutoloadRequest::Ready
-        ));
-        assert!(
-            scheduler
-                .env
-                .autoload
-                .lock()
-                .unwrap()
-                .take_completion(&completed_waiter)
-                .is_none()
-        );
-        let later_completed = scheduler.env.atom_table.intern("later_completed").unwrap();
-        assert!(matches!(
-            scheduler
-                .env
-                .autoload
-                .lock()
-                .unwrap()
-                .begin(&later_completed, &completed_waiter),
-            BeginFlight::Leader(_)
-        ));
-    }
 
     #[test]
     fn current_wrapper_without_a_native_binding_is_never_published_ready() {

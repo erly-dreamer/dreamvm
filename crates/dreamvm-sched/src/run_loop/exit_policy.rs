@@ -1,100 +1,23 @@
 //! Application-exit policy: process exit cleanup and node teardown.
 
 use dreamvm_node_substrate::{SupervisedHostTaskOutcome, SupervisedHostTaskRole};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ProcessStatus;
+
 use dreamvm_process::{ExitReason, RegName};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use crate::RunResult;
 use crate::{CrossSchedSignal, Scheduler};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type SchedulerExitValue = Term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 type SchedulerExitValue = OwnedTerm;
 
 impl Scheduler {
-    /// Release owned resources while preserving the process's exit reason for
-    /// classic-inet socket monitors.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(super) fn close_owned_ports_with_reason(
-        &mut self,
-        pid: &DreamPid,
-        reason: &SchedulerExitValue,
-    ) {
-        // Off-slot terminal selection already withdrew the exact resident body
-        // into its close transaction. The supplied PID is that selected
-        // resident's identity; resolving it through the Store again would fail
-        // after selection and strand its static placement metadata.
-        let term_pid = pid.clone();
-        // Static placement metadata lives as long as its resident. Retire it at
-        // the common exit cleanup boundary so a later PID incarnation cannot
-        // inherit a dead process's non-default home. This is a no-op for a
-        // default-home resident.
-        self.env.migration_override.remove(&term_pid);
-        // The exiting watcher cannot observe future DOWN messages. Purge its
-        // records before closing resources so self-monitors are not stranded in
-        // the VM delivery inbox.
-        self.env.inet_monitor_registry.remove_watcher(&term_pid);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let closed_ports = self
-                .io
-                .port_table
-                .close_ports_for_owner(&term_pid, &handle, reason);
-            if let Ok(closed_ports) = closed_ports {
-                for closed in closed_ports {
-                    let (port, _) = closed;
-                    let _ = self.kernel.services.unregister_port(&port);
-                }
-            }
-            // The port DOWNs this queues for processes watching the dying
-            // owner's ports are delivered at the next run-loop entry (see
-            // `flush_port_monitor_downs`), not here: the exiting process's own
-            // signals go out first, matching OTP's arrival order.
-            //
-            // Release every socket owned by the dying process.
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            dreamvm_bif_inet::close_owned_sockets_for_owner_with_reason(
-                &self.env.tcp_registry,
-                &self.env.inet_monitor_registry,
-                &term_pid,
-                &handle,
-                reason,
-            );
-            #[cfg(feature = "term-heap-kernel-migration")]
-            dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
-                &self.env.tcp_registry,
-                &self.env.inet_monitor_registry,
-                &term_pid,
-                &handle,
-                reason,
-            );
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            dreamvm_bif_inet::close_owned_udp_for_owner_with_reason(
-                &self.env.udp_registry,
-                &self.env.inet_monitor_registry,
-                &term_pid,
-                &handle,
-                reason,
-            );
-            #[cfg(feature = "term-heap-kernel-migration")]
-            dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
-                &self.env.udp_registry,
-                &self.env.inet_monitor_registry,
-                &term_pid,
-                &handle,
-                reason,
-            );
-        }
-        // A raw prim_socket can be opened without a tokio runtime.
-        self.env.prim_socket_registry.close_owned_by(&term_pid);
-    }
+
 
     /// Reserve and commit selected port retirement before any other external
     /// owner cleanup becomes visible.
@@ -108,7 +31,7 @@ impl Scheduler {
     /// publish its process terminal. Raw `prim_socket` cleanup is synchronous
     /// and remains outside this gate. The caller must retain and retry the
     /// prepared resident terminal after either refusal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(super) fn close_owned_ports_with_reason(
         &mut self,
         pid: &DreamPid,
@@ -183,56 +106,11 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Deliver every `port` monitor DOWN queued by a port that has terminated.
-    ///
-    /// The single delivery site for all three port-death modes (`port_close/1`,
-    /// child EOF, owner exit): it builds
-    /// `{'DOWN', Ref, port, Object, Reason}` from the reason the death path
-    /// recorded and wakes each observer, mirroring the `busy_suspends` hand-off.
-    ///
-    /// Called at run-loop entry and again in the slot epilogue. The epilogue
-    /// covers the deaths a running process causes mid-slot (`port_close/1`,
-    /// child EOF) so it does not park on a `receive` before its own DOWN is
-    /// delivered. The entry flush covers owner exit, which is queued by the exit
-    /// branches *after* the epilogue and would otherwise wait for some other
-    /// process to take a slot -- never, when the only other process is the one
-    /// blocked waiting for exactly this DOWN.
-    ///
-    /// OTP: `terminate_port` fires the port's monitor tree as the port dies.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(super) fn flush_port_monitor_downs(&mut self) {
-        let downs = self.io.port_table.take_monitor_downs();
-        if downs.is_empty() {
-            return;
-        }
-        let local_node = self.kernel.state().local_node().clone();
-        for down in downs {
-            let observer = down.observer.clone();
-            let msg = super::helpers::build_port_monitor_down_msg(
-                down,
-                &local_node,
-                &self.env.atom_table,
-            );
-            self.kernel
-                .with_resident_ops(|residents| residents.send(&observer, msg));
-            if self
-                .kernel
-                .with_resident(&observer, dreamvm_process::Process::wake_eligible)
-                .unwrap_or(false)
-            {
-                // A status change publishes membership, so it stays on the
-                // scheduling path rather than the field-write path.
-                self.kernel
-                    .with_rescheduled_resident_mut(&observer, |proc| {
-                        proc.status = ProcessStatus::Runnable;
-                    });
-            }
-        }
-    }
+
 
     /// Publish or discard selected busy-port system-monitor events from their
     /// guarded rootless FIFO.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(super) fn flush_busy_port_suspends(&mut self) {
         loop {
             let mut suspends = self.io.port_table.guard_busy_suspends();
@@ -291,7 +169,7 @@ impl Scheduler {
     }
 
     /// Publish selected port-monitor DOWNs from their guarded source FIFO.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(super) fn flush_port_monitor_downs(&mut self) {
         let local_node = self.kernel.state().local_node().clone();
         loop {
@@ -423,13 +301,7 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancel_caller(pid);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if let Some(owner) = self
-            .kernel
-            .with_resident(pid, |process| process.pid.clone())
-        {
-            self.env.resource_owner_registry.fire_owner_down(&owner);
-        }
+
     }
 
     /// Terminate a process from scheduler auxiliary work rather than from its
@@ -458,7 +330,7 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Missing
             | crate::process_kernel::ResidentTerminalStart::Deferred => return,
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
                 let _ = self.finish_prepared_selected_process_immediately(prepared);
                 return;
@@ -473,7 +345,7 @@ impl Scheduler {
     /// This terminal moves it into the ordinary complete owner-exit fanout,
     /// then applies the same scheduler-owned cleanup and retry policy as every
     /// other immediate selected exit.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn reap_failed_child_admission_owned(
         &mut self,
         pid: &DreamPid,
@@ -505,7 +377,7 @@ impl Scheduler {
 
     /// Select a queue-cap owner exit without constructing its reason outside
     /// the target resident heap.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn terminate_pending_work_overflow_immediately(
         &mut self,
         pid: &DreamPid,
@@ -535,7 +407,7 @@ impl Scheduler {
     /// absorbed only after complete scheduler cleanup and physical close. This
     /// is distinct from an ordinary terminal panic, which still resumes after
     /// close.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn terminate_process_immediately_with_incident(
         &mut self,
         pid: &DreamPid,
@@ -575,7 +447,7 @@ impl Scheduler {
     }
 
     /// Finish the rootless completion fence for one deferred selected host.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn complete_hosted_exit_owned_immediately(&mut self, pid: &DreamPid) {
         let prepared = match self
             .kernel
@@ -615,7 +487,7 @@ impl Scheduler {
             crate::process_kernel::ResidentTerminalStart::Missing => return,
             crate::process_kernel::ResidentTerminalStart::Deferred => return,
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
                 let _ = self.finish_prepared_selected_process_immediately(prepared);
                 return;
@@ -631,7 +503,7 @@ impl Scheduler {
     /// visible until source fanout succeeds. Representation capacity escalates
     /// once to the rootless `system_limit` reason; structural violations are
     /// retained before the scheduler fails fast.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(super) fn finish_selected_process_immediately(
         &mut self,
         selected: crate::process_kernel::SelectedResidentTerminal,
@@ -640,7 +512,7 @@ impl Scheduler {
         self.finish_selected_process_immediately_inner(selected, attempt, true);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn finish_selected_process_immediately_inner(
         &mut self,
         mut selected: crate::process_kernel::SelectedResidentTerminal,
@@ -707,7 +579,7 @@ impl Scheduler {
     /// Apply scheduler-owned cleanup and close one already prepared selected
     /// owner exit. Active BEAM preparation reaches this tail only after its
     /// current-slot prefix was folded under the withdrawn running inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(super) fn finish_prepared_selected_process_immediately(
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
@@ -835,7 +707,7 @@ impl Scheduler {
     /// publishes so peer halves cannot leak, while invalid scheduler-only
     /// supplemental policy remains suppressed. Cleanup panics are retained
     /// until the exact resident and directory claim reach physical close.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn finish_contained_prepared_selected_process_immediately(
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
@@ -952,7 +824,7 @@ impl Scheduler {
     }
 
     /// Drive one bounded FIFO pass over due selected owner-exit retries.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(super) fn drain_pending_selected_owner_exits(
         &mut self,
     ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
@@ -986,55 +858,12 @@ impl Scheduler {
         active_completion
     }
 
-    /// Surface an abnormal exit from OTP's application controller as node
-    /// termination.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(super) fn apply_application_controller_exit_policy(
-        &mut self,
-        exited_pid: &DreamPid,
-        reason_term: &SchedulerExitValue,
-    ) -> Option<SchedulerExitValue> {
-        let reason_atom = match reason_term.view() {
-            ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
-            _ => None,
-        };
 
-        // The real OTP `application_controller` gen_server (booted via the
-        // KernelProcess path -- ADR 0012) makes its OWN start-type node-down
-        // decision in `handle_info({'EXIT', Master, Reason})`: a `permanent`
-        // app, or a `transient` app exiting non-`normal`, yields
-        // `{stop, to_string({application_terminated, App, Reason}), State}`,
-        // which terminates the controller gen_server. In a real node `init` is
-        // linked to the controller and halts the VM when it dies. DREAM has no
-        // `init` link, so the controller's death would otherwise go unnoticed
-        // and the node would wrongly survive. Detect the registered controller
-        // exiting abnormally so the start-type crash matrix matches OTP.
-        //
-        // `normal`/`shutdown` are the clean controller-stop reasons (a
-        // deliberate `application:stop` / kernel shutdown); only a non-clean
-        // reason is the start-type-triggered termination. The controller stops
-        // with a flattened-string reason (`to_string/1`), so any non-atom or
-        // non-`normal`/`shutdown` atom reason is abnormal.
-        if self
-            .kernel
-            .state()
-            .registered_name(exited_pid)
-            .is_some_and(|name| name.as_str() == "application_controller")
-        {
-            let clean = matches!(reason_atom.as_deref(), Some("normal") | Some("shutdown"));
-            if !clean {
-                return Some(reason_term.clone());
-            }
-            // A clean controller stop is not a start-type termination.
-            return None;
-        }
-        None
-    }
 
     /// Publish one local node-teardown exit through the selected resident
     /// signal terminal, retaining the exact carrier at the scheduler FIFO
     /// head when destination preparation refuses capacity.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn publish_selected_node_teardown_exit(
         &mut self,
         target: DreamPid,
@@ -1098,14 +927,8 @@ impl Scheduler {
     /// teardown clause fires) and the master is woken if parked. OTP:
     /// `application_controller:terminate/2` (`application_controller.erl:1263`).
     pub(crate) fn deliver_node_teardown(&mut self) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let shutdown = Term::atom_indexed(
-            self.env
-                .atom_table
-                .intern("shutdown")
-                .expect("atom table cap"),
-        );
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         let shutdown = OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"));
         let controller_name = self
             .env
@@ -1124,20 +947,9 @@ impl Scheduler {
             && let Some(RegName::Pid(controller)) =
                 self.kernel.services.whereis_name(&controller_name)
         {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            if let Some(()) = self.kernel.with_resident_mut(&controller, |process| {
-                process.push_signal(dreamvm_process::Signal::Exit {
-                    from: parent,
-                    reason: ExitReason::Abnormal(shutdown),
-                    link_exit: false,
-                    normal_kills: false,
-                    trace_token: None,
-                    priority: false,
-                });
-            }) {}
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            self.wake_for_signal(controller);
-            #[cfg(feature = "term-heap-kernel-migration")]
+
+            ;
+
             self.publish_selected_node_teardown_exit(controller, parent, shutdown);
             return;
         }
@@ -1192,9 +1004,8 @@ impl Scheduler {
                 }
             }
 
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let routed_reason = dreamvm_term::OffHeapTerm::detach(&shutdown);
-            #[cfg(feature = "term-heap-kernel-migration")]
+
+
             let routed_reason = shutdown.clone();
             let routed_exit = CrossSchedSignal::Exit {
                 target: master.clone(),
@@ -1211,33 +1022,15 @@ impl Scheduler {
             }
             // Wake the (parked, in its main_loop receive) master so it
             // drains the shutdown signal and tears its tree down.
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let woke = self
-                .kernel
-                .with_rescheduled_resident_mut(&master, |master_proc| {
-                    master_proc.push_signal(dreamvm_process::Signal::Exit {
-                        from: from.clone(),
-                        reason: ExitReason::Abnormal(shutdown.clone()),
-                        link_exit: false,
-                        normal_kills: false,
-                        trace_token: None,
-                        priority: false,
-                    });
-                    if master_proc.wake_eligible() {
-                        master_proc.status = ProcessStatus::Runnable;
-                        return true;
-                    }
-                    false
-                });
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let _ = woke;
-            #[cfg(feature = "term-heap-kernel-migration")]
+
+
+
             self.publish_selected_node_teardown_exit(master, from.clone(), shutdown.clone());
         }
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_node_teardown_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
@@ -1273,7 +1066,7 @@ mod selected_node_teardown_tests {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration", feature = "fault-inject"))]
+#[cfg(all (test , feature = "fault-inject"))]
 mod selected_port_owner_close_retry_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;

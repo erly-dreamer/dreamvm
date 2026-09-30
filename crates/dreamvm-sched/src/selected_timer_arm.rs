@@ -1,7 +1,7 @@
 //! Selected native fiber timer source and pending arm ownership shared by
 //! BEAM and native-only scheduler builds.
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum PendingNativeResidentSendSource {
     Encode(dreamvm_nif::SelectedEncodeRecipe),
     Build {
@@ -17,7 +17,7 @@ pub(crate) enum PendingNativeResidentSendSource {
 /// The source advances at most one owner-build stage per scheduler pass. No
 /// wheel entry becomes visible until the final canonical payload is ready and
 /// exact host storage has been reserved for an allocation-free commit.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct PendingResidentFiberTimerArm {
     destination: Option<dreamvm_timer::SelectedTimerDestination>,
     deadline: u64,
@@ -27,7 +27,7 @@ pub(crate) struct PendingResidentFiberTimerArm {
 }
 
 /// Move-only timer payload source retained across bounded build passes.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum PendingResidentFiberTimerSource {
     /// The application payload has not yet become a canonical owner.
     Payload(PendingNativeResidentSendSource),
@@ -37,7 +37,7 @@ pub(crate) enum PendingResidentFiberTimerSource {
     Final(PendingNativeResidentSendSource),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl PendingResidentFiberTimerArm {
     pub(crate) fn new(
         destination: dreamvm_timer::SelectedTimerDestination,
@@ -100,7 +100,7 @@ impl PendingResidentFiberTimerArm {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Drop for PendingResidentFiberTimerArm {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

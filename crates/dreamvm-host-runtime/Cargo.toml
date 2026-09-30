@@ -87,7 +87,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # adapter stays scheduler-agnostic (push-only over the HostOp channel); the
 # install helper is the deliberate exception, since booting a host needs the
 # Scheduler it installs into.
-dreamvm-sched = { path = "../dreamvm-sched", default-features = false, features = ["term-heap-kernel-migration"] }
+dreamvm-sched = { path = "../dreamvm-sched", default-features = false }
 # The fiber tier (v0.8 D3): the Fiber handle + FiberFuture::from_body the
 # ProcessSpec::fiber factory wraps a body into.
 dreamvm-fiber = { path = "../dreamvm-fiber" }

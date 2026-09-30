@@ -26,8 +26,11 @@ historical performance reports. Their compiled candidate kernels and Cargo
 features were deleted after selection. They are not runtime shapes and grant
 no production scheduling, directory, PID, inbox, or movement authority.
 
-The ordinary BEAM scheduler selects the C1 process heap, execution words, and
-root inventory. Scheduler dev-dependencies consume `dreamvm-test-harness`
+The ordinary BEAM scheduler uses the sole process heap, execution words, and
+complete root inventory. The retired inverse owning-term collectors, callback
+routes and completion branches are physically deleted; current source and
+behavioral tests do not require an ownership-selector feature. Scheduler
+dev-dependencies consume `dreamvm-test-harness`
 with its defaults disabled, then request the same selected authority through
 the scheduler feature. Providers without a selected boundary remain absent
 instead of linking an owning callback into the runtime.
@@ -171,7 +174,7 @@ anchor. It deliberately does not contain a second `Process`. Each
 `ResidentBody` owns the Task beside the one `Process`; mailbox, heap, links,
 monitors, signals, flags, and lifecycle status live only in that Process.
 
-Under `term-heap-kernel-migration`, `ProcessAdmission` carries the `Process`
+`ProcessAdmission` carries the `Process`
 and its `ProcessHeap` together until resident publication. Once resident, the
 heap remains a disjoint field of the same fixed-home body. An active or parked
 BEAM scope splits the Task, Process, resident Store roots, and one exact
@@ -2111,7 +2114,7 @@ every signal it reaches and stops at the one that starts the exit;
 `erts_proc_sig_handle_exit` then drains the remainder, answering a queued
 monitor or link with `noproc` and acknowledging a queued unlink.
 
-Under `term-heap-kernel-migration`, a ready native completion contains only a
+A ready native completion contains only a
 move-only `ResumeRecipe`. The scheduler removes the pending future, binds the
 recipe to one parked-resident `ResumeContext`, and records exactly one
 `Unattempted`, `Failed`, `Returned`, or `Raised` terminal. A return prepares a
@@ -3258,8 +3261,8 @@ These names are deliberately narrower than the candidate architecture nouns.
 The selected runtime now has a monotonic accepted-to-observed frontier in each
 installed `ArrivalIngress`. One move-only claim covers a nonquiet generation;
 its notice and resident `Action` are prompts, and the process-held owner claim
-is the sole drain authority. The default runtime retains the older routed-wake
-observations behind its feature boundary. The runtime still has no
+is the sole drain authority. Retired inverse routed-wake observations do not
+provide another runtime authority. The runtime still has no
 scheduler-local dirty register bank copied into a process-owned
 bank at a statepoint. `Task::interp` owns the register file continuously; a
 schedule boundary exposes that resident state. The counters make those current
@@ -3315,11 +3318,10 @@ and the unclassified `other` remainder. Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
 runnable and must not emit a false inactive/active pair.
 
-The inverse native tracer path runs custom module `enabled/3` and `trace/5` in separate
-transient processes. The scheduler detaches the pending `trace/5` arguments
-once into heap-independent DREAM terms while `enabled/3` runs. That cross-slot
-owner preserves exact local identity provenance and opaque in-VM resources; it
-does not serialize a same-VM callback payload through ETF.
+The retired inverse native-tracer callback path and its cross-slot owning-term
+payload are deleted. Current trace producers retain their canonical source
+roles through the existing destination inventory and prepared publication.
+
 
 Current accounting limitations must stay visible:
 

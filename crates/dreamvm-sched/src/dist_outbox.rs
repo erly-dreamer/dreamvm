@@ -8,23 +8,21 @@
 //!
 //! [`DistOutbox`] is that claim surface.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::PendingDistSend;
+
 use dreamvm_process::{
     PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExitDrain,
     PendingDistMonitor, PendingDistNameMonitorBind, PendingDistRelationshipNoproc,
     PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
     PendingDistUnlink, PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::{
     PendingOwnedDistSend, PreparedOwnedDistSendAdmission, ResidentOwnedSendPayload,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Ref as DreamRef;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 
 use crate::ProcessKernel;
 
@@ -86,15 +84,10 @@ impl DistOutbox<'_> {
             || !self.kernel.state().pending_dist_unlinks().is_empty()
     }
 
-    /// Claim outbound sends parked by `erlang:send/2,3`, the `!` operator, a
-    /// native host's `HostOp::Send`, and alias replies.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn take_sends(&mut self) -> Vec<PendingDistSend> {
-        self.kernel.state_mut().take_pending_dist_sends()
-    }
+
 
     /// Claim selected canonical owned distribution sends.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn take_sends(&mut self) -> Vec<PendingOwnedDistSend> {
         self.kernel.state_mut().take_pending_owned_dist_sends()
     }
@@ -121,7 +114,7 @@ impl DistOutbox<'_> {
     }
 
     /// Claim identity-only remote group-leader controls.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn take_group_leaders(&mut self) -> Vec<dreamvm_process::PendingDistGroupLeader> {
         self.kernel.state_mut().take_pending_dist_group_leaders()
     }
@@ -166,17 +159,10 @@ impl DistOutbox<'_> {
         self.kernel.state_mut().take_pending_dist_spawn_requests()
     }
 
-    /// Claim the replies this scheduler owes peers whose inbound spawn
-    /// requests it handled.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn take_spawn_replies(&mut self) -> Vec<PendingDistSpawnReply> {
-        self.kernel
-            .state_mut()
-            .take_pending_dist_spawn_req_replies()
-    }
+
 
     /// Claim the selected reply FIFO without copying or rebuilding its entries.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn take_spawn_replies(
         &mut self,
     ) -> dreamvm_resources::OwnedBatchDrain<PendingDistSpawnReply> {
@@ -244,7 +230,7 @@ impl DistOutbox<'_> {
     }
 
     /// Commit one selected off-VM request after its remote monitor is live.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn commit_off_vm_channel_call(
         &mut self,
         admission: PreparedOwnedDistSendAdmission,
@@ -255,19 +241,10 @@ impl DistOutbox<'_> {
             .commit_owned_dist_send(admission, payload);
     }
 
-    /// Complete an off-VM channel call whose server is gone, retiring the
-    /// alias and any monitor state that named it.
-    ///
-    /// Returns whether a live channel was completed.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn complete_channel_alias_server_down(&mut self, alias: &DreamRef, reason: Term) -> bool {
-        self.kernel
-            .state_mut()
-            .complete_channel_alias_server_down(alias, reason)
-    }
+
 
     /// Complete one selected channel call with an owned server-down reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn complete_channel_alias_server_down_owned(
         &mut self,
         alias: &DreamRef,

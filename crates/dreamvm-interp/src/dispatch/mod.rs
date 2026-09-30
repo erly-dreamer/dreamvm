@@ -18,12 +18,7 @@
 //! control-flow plumbing.
 
 pub(crate) mod binary;
-pub(crate) mod data;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) mod guards;
-pub(crate) mod maps;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) mod runtime_atom;
+
 pub(crate) mod runtime_code_loading;
 pub(crate) mod runtime_erts_internal;
 pub(crate) mod runtime_native_info;

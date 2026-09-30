@@ -27,15 +27,12 @@
 use std::sync::Arc;
 
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_etf::etf_to_dream;
+
 use dreamvm_nif::OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ExitReason;
+
 #[cfg(test)]
 use dreamvm_process::ProcessStatus;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
+
 use erly_symbols::Atom;
 
 use crate::{EntryPoint, InterpError, RunResult, Scheduler};
@@ -44,11 +41,6 @@ struct BootReasonDisplay<'reason>(&'reason OwnedTerm);
 
 impl std::fmt::Display for BootReasonDisplay<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            write!(formatter, "{}", self.0.borrow().raw())
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             match dreamvm_etf::owned_to_etf(self.0.clone()) {
                 Ok(term) => write!(formatter, "{term:?}"),
@@ -468,8 +460,7 @@ impl<'a> BootExecutor<'a> {
                 // here. Keep it as a term so embedders can inspect the value;
                 // BootExecError's Display still matches init:crash's terminal
                 // line.
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let reason = OwnedTerm::from_raw(&reason);
+
                 Err(BootExecError::NodeTerminated(reason))
             }
             DriveOutcome::Wedged { waiter, snapshot } => {
@@ -500,7 +491,9 @@ fn start_boot_driver(
     // reach code_server:init/3. Repeating this is harmless.
     ensure_prim_loader_config(scheduler)?;
     apply_path_directives(scheduler, script, root_dir, boot_vars);
-    scheduler.code_server().prepare_boot_load_plan(script)
+    scheduler
+        .code_server()
+        .prepare_boot_load_plan(script)
         .map_err(|error| BootExecError::ArgConversion(format!("boot-load plan: {error:?}")))?;
 
     let starts_application_controller = script.instructions.iter().any(|instruction| {
@@ -510,9 +503,7 @@ fn start_boot_driver(
                 if entry.name.as_str() == "application_controller"
         )
     });
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let script_term = build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let script_term = build_script_etf(scheduler, script);
 
     let driver_idx = scheduler
@@ -529,12 +520,7 @@ fn start_boot_driver(
         .atom_table()
         .intern(BOOT_DRIVER_FUNCTION)
         .expect("atom table cap exceeded interning boot driver function");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let entry = EntryPoint {
-        function: function_idx,
-        args: vec![script_term],
-    };
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let entry = scheduler
         .prepare_selected_direct_entry(function_idx, &[script_term])
         .map_err(|error| BootExecError::ArgConversion(error.to_string()))?;
@@ -552,35 +538,6 @@ fn start_boot_driver(
     Ok(driver_pid)
 }
 
-/// Seed `erl_prim_loader`'s loader config persistent_term the way the C
-/// emulator's `erl_prim_loader:start_efile/1` does before `init` runs the boot
-/// script: `persistent_term:put(erl_prim_loader, {efile, undefined})`. Without
-/// it, `erl_prim_loader:get_loader_config/0` (`persistent_term:get(?MODULE)`)
-/// raises `badarg`, crashing the interactive `code_server:init/3`
-/// `create_namedb -> absname -> get_cwd` boot chain. Repeated calls compare
-/// under the persistent-term publication lock and do not publish an identical
-/// replacement.
-///
-/// OTP reference: `erts/preloaded/src/erl_prim_loader.erl` `start_efile/1` ->
-/// `set_loader_config({efile, undefined})`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub fn ensure_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
-    let intern = |s: &str| {
-        Term::atom_indexed(
-            scheduler
-                .atom_table()
-                .intern(s)
-                .expect("atom table cap exceeded interning erl_prim_loader config atom"),
-        )
-    };
-    let key = intern("erl_prim_loader");
-    let value = Term::tuple(vec![intern("efile"), intern("undefined")]);
-    scheduler.persistent_term_table().put_if_changed(key, value);
-    Ok(())
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn ensure_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
     let intern = |name: &str| {
@@ -621,7 +578,6 @@ pub fn ensure_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecEr
         })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_prim_loader_seed_owner(owner: OwnedTerm) -> bool {
     let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)))
     else {
@@ -709,81 +665,8 @@ fn apply_path_directives(
 // Script-term construction
 // ---------------------------------------------------------------------------
 
-/// Build the script Term the boot driver consumes. See [`BootExecutor::run`].
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term, String> {
-    let atom_table = scheduler.arc_atom_table();
-    let intern = |s: &str| {
-        Term::atom_indexed(
-            scheduler
-                .atom_table()
-                .intern(s)
-                .expect("atom table cap exceeded interning boot-script atom"),
-        )
-    };
-    let intern_owned = |a: &Atom| intern(a.as_str());
-    let mut items: Vec<Term> = Vec::with_capacity(script.instructions.len());
-
-    // Mirror `init.erl::eval_script`'s `prim_load` flag. The boot script's
-    // `{kernel_load_completed}` marker separates the kernel bootstrap set
-    // (everything before it, always force-loaded) from the stdlib remainder
-    // (everything after it). Before the marker `prim_load` is true; at the
-    // marker it flips to `(Mode == embedded)`:
-    //
-    //     eval_script([{kernel_load_completed}|T], #es{load_mode=Mode}=Es) ->
-    //         eval_script(T, Es#es{prim_load=(Mode == embedded)});
-    //     eval_script([{primLoad,Mods}|T], #es{prim_load=PrimLoad}=Es) ->
-    //         case PrimLoad of
-    //             true  -> load_modules(Mods, Init);
-    //             false -> ok  %% code_server loads dynamically on first use
-    //         end, ...
-    //
-    // In interactive mode (the OTP default, and what `escript`, `erlc`, and
-    // Elixir launchers use) post-marker `primLoad` directives are skipped and
-    // loaded lazily by the `ModuleNotLoaded` auto-load hook on first call.
-    // This preserves OTP's observable lazy-loading behavior for
-    // `code:is_loaded/1`, `erlang:function_exported/3`, and
-    // `code:all_loaded/0`. Embedded mode keeps eager loading enabled.
-    let embedded = scheduler.env.boot_mode.get() == dreamvm_config::BootMode::Embedded;
-    let mut prim_load = true;
-
-    for instr in &script.instructions {
-        match instr {
-            BootInstruction::PrimLoad(modules) => {
-                if prim_load {
-                    let list = proper_list(modules.iter().map(&intern_owned).collect());
-                    items.push(tuple(vec![intern("prim_load"), list]));
-                }
-                // Interactive mode defers this module to the on-demand loader.
-            }
-            BootInstruction::KernelLoadCompleted => {
-                // Flip to embedded-only loading for the remainder of the script.
-                prim_load = embedded;
-            }
-            BootInstruction::KernelProcess(entry) => {
-                let mfa = build_mfa_term(&atom_table, &entry.module, &entry.function, &entry.args)?;
-                items.push(tuple(vec![
-                    intern("kernel_process"),
-                    intern_owned(&entry.name),
-                    mfa,
-                ]));
-            }
-            BootInstruction::Apply(entry) => {
-                let mfa = build_mfa_term(&atom_table, &entry.module, &entry.function, &entry.args)?;
-                items.push(tuple(vec![intern("apply"), mfa]));
-            }
-            BootInstruction::PreLoaded(_)
-            | BootInstruction::Progress(_)
-            | BootInstruction::Path(_) => {
-                // informational; nothing for the driver to do
-            }
-        }
-    }
-    Ok(proper_list(items))
-}
-
 /// Build the portable selected script source without creating resident words.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_script_etf(scheduler: &Scheduler, script: &BootScript) -> erly_etf::Term {
     let atom = |name: &str| erly_etf::Term::Atom(Atom::known(name));
     let mut items = Vec::with_capacity(script.instructions.len());
@@ -824,7 +707,6 @@ fn build_script_etf(scheduler: &Scheduler, script: &BootScript) -> erly_etf::Ter
     etf_proper_list(items)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_mfa_etf(module: &Atom, function: &Atom, args: &[erly_etf::Term]) -> erly_etf::Term {
     erly_etf::Term::Tuple(vec![
         erly_etf::Term::Atom(module.clone()),
@@ -833,55 +715,11 @@ fn build_mfa_etf(module: &Atom, function: &Atom, args: &[erly_etf::Term]) -> erl
     ])
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn etf_proper_list(elements: Vec<erly_etf::Term>) -> erly_etf::Term {
     erly_etf::Term::List {
         elements,
         tail: Box::new(erly_etf::Term::Nil),
     }
-}
-
-/// Build a `{Mod, Fun, Args}` tuple term from a directive's ETF args.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn build_mfa_term(
-    atom_table: &Arc<dreamvm_atom_table::AtomTable>,
-    module: &Atom,
-    function: &Atom,
-    args: &[erly_etf::Term],
-) -> Result<Term, String> {
-    let module_term = Term::atom_indexed(
-        atom_table
-            .intern(module.as_str())
-            .expect("atom table cap exceeded interning boot-script module"),
-    );
-    let function_term = Term::atom_indexed(
-        atom_table
-            .intern(function.as_str())
-            .expect("atom table cap exceeded interning boot-script function"),
-    );
-    let arg_terms: Vec<Term> = args
-        .iter()
-        .map(|a| etf_to_dream(a, atom_table).map_err(|error| error.to_string()))
-        .collect::<Result<_, _>>()?;
-    let arg_list = proper_list(arg_terms);
-    Ok(tuple(vec![module_term, function_term, arg_list]))
-}
-
-/// Construct a tuple term.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn tuple(elems: Vec<Term>) -> Term {
-    Term::tuple(elems)
-}
-
-/// Construct a proper Erlang list term (cons cells terminated by nil) from a
-/// Rust `Vec<Term>`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn proper_list(items: Vec<Term>) -> Term {
-    let mut acc = Term::nil();
-    for item in items.into_iter().rev() {
-        acc = Term::cons(item, acc);
-    }
-    acc
 }
 
 // ---------------------------------------------------------------------------
@@ -979,9 +817,6 @@ enum DriveOutcome {
     HaltRequested(i32),
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type BootDriveTerm = Term;
-#[cfg(feature = "term-heap-kernel-migration")]
 type BootDriveTerm = OwnedTerm;
 
 /// Park the boot-eval driver thread for up to `wait_ms`, returning early the
@@ -1079,9 +914,7 @@ fn drive_until_exit(
         if let Some(hook) = progress_hook.as_deref_mut() {
             hook(scheduler);
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let result = scheduler.run_one();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let result = loop {
             let result = scheduler.run_one();
             if matches!(
@@ -1093,47 +926,23 @@ fn drive_until_exit(
             }
             break result;
         };
+
         match result {
             RunResult::ProcessCapacityWait(wait) => {
                 scheduler.park_for_process_capacity(wait);
                 continue;
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == *target => {
-                return DriveOutcome::Returned(value);
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Abnormal(reason), _) if pid == *target => {
-                return DriveOutcome::Abnormal(reason);
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Kill, _) if pid == *target => {
-                return DriveOutcome::Crashed("killed".to_string());
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) if pid == *target => {
                 return DriveOutcome::Returned(value);
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             RunResult::Exited(pid, crate::SchedulerExitReason::Abnormal(reason), _)
                 if pid == *target =>
             {
                 return DriveOutcome::Abnormal(reason);
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exception(pid, InterpError::Exception(exc)) if pid == *target => {
-                // The scheduler reports an uncaught exception via
-                // `RunResult::Exception` even when it has already marked the
-                // process Exited(Abnormal). The exit reason at the BEAM
-                // level is the exception's *value* term -- that is OTP's
-                // observable exit reason (the second argument to
-                // `exit/1` / the raised error term). Surface it as
-                // `Abnormal(value)` so `boot_failed_to_error` can pattern-
-                // match on the `{boot_failed, _}` envelope the driver
-                // emits, rather than collapsing to a stringified Crashed.
-                return DriveOutcome::Abnormal(exc.value);
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             RunResult::Exception(pid, InterpError::OwnedUncaughtException(exc))
                 if pid == *target =>
             {
@@ -1400,29 +1209,6 @@ fn drive_until_exit(
 // Reason -> BootExecError extraction
 // ---------------------------------------------------------------------------
 
-/// Translate the driver's `exit({boot_failed, Reason})` envelope into a typed
-/// [`BootExecError`]. Anything that doesn't match the envelope (the driver
-/// crashed in an unanticipated way) collapses to
-/// [`BootExecError::DriverFailed`] with the exact unexpected exit reason.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn boot_failed_to_error(reason: &Term) -> BootExecError {
-    if let Some(inner) = unpack_boot_failed(reason) {
-        if let Some(err) = decode_prim_load(inner) {
-            return err;
-        }
-        if let Some(err) = decode_kernel_process(inner) {
-            return err;
-        }
-        if let Some(err) = decode_apply(inner) {
-            return err;
-        }
-    }
-    BootExecError::DriverFailed {
-        reason: OwnedTerm::from_raw(reason),
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn boot_failed_to_error(reason: &OwnedTerm) -> BootExecError {
     if let Some(inner) = unpack_owned_boot_failed(reason) {
         if let Some(err) = decode_owned_prim_load(&inner) {
@@ -1440,99 +1226,6 @@ fn boot_failed_to_error(reason: &OwnedTerm) -> BootExecError {
     }
 }
 
-/// Match `{boot_failed, Inner}` and return `Inner`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn unpack_boot_failed(reason: &Term) -> Option<&Term> {
-    let ReprView::Tuple(elems) = reason.view() else {
-        return None;
-    };
-    if elems.len() != 2 {
-        return None;
-    }
-    let tag = atom_str(&elems[0])?;
-    if tag != "boot_failed" {
-        return None;
-    }
-    Some(&elems[1])
-}
-
-/// Match `{prim_load, Module, Reason}` from the driver.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decode_prim_load(inner: &Term) -> Option<BootExecError> {
-    let ReprView::Tuple(elems) = inner.view() else {
-        return None;
-    };
-    if elems.len() != 3 || atom_str(&elems[0])? != "prim_load" {
-        return None;
-    }
-    let module = atom_str(&elems[1])?.to_string();
-    let reason = OwnedTerm::from_raw(&elems[2]);
-    Some(BootExecError::PrimLoad { module, reason })
-}
-
-/// Match `{kernel_process, Server, Mod, Fun, Arity, FailReason}`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decode_kernel_process(inner: &Term) -> Option<BootExecError> {
-    let ReprView::Tuple(elems) = inner.view() else {
-        return None;
-    };
-    if elems.len() != 6 || atom_str(&elems[0])? != "kernel_process" {
-        return None;
-    }
-    let server = atom_str(&elems[1])?.to_string();
-    let module = atom_str(&elems[2])?.to_string();
-    let function = atom_str(&elems[3])?.to_string();
-    let arity = small_int(&elems[4])? as usize;
-    let reason = OwnedTerm::from_raw(&elems[5]);
-    Some(BootExecError::KernelProcess {
-        server,
-        module,
-        function,
-        arity,
-        reason,
-    })
-}
-
-/// Match `{apply, Mod, Fun, Arity, FailReason}`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decode_apply(inner: &Term) -> Option<BootExecError> {
-    let ReprView::Tuple(elems) = inner.view() else {
-        return None;
-    };
-    if elems.len() != 5 || atom_str(&elems[0])? != "apply" {
-        return None;
-    }
-    let module = atom_str(&elems[1])?.to_string();
-    let function = atom_str(&elems[2])?.to_string();
-    let arity = small_int(&elems[3])? as usize;
-    let reason = OwnedTerm::from_raw(&elems[4]);
-    Some(BootExecError::ApplyFailed {
-        module,
-        function,
-        arity,
-        reason,
-    })
-}
-
-/// Read an atom term as `&str` for shape matching.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom_str(t: &Term) -> Option<&str> {
-    match t.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str()),
-        _ => None,
-    }
-}
-
-/// Read a small integer term as i64.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn small_int(t: &Term) -> Option<i64> {
-    match t.view() {
-        ReprView::Int(n) => Some(n),
-        _ => None,
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn owned_tuple(source: &OwnedTerm) -> Option<Vec<erly_etf::Term>> {
     match &dreamvm_etf::owned_to_etf(source.clone()).ok()? {
         erly_etf::Term::Tuple(fields) => Some(fields.clone()),
@@ -1540,7 +1233,6 @@ fn owned_tuple(source: &OwnedTerm) -> Option<Vec<erly_etf::Term>> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn owned_tuple_role(source: &OwnedTerm, index: usize) -> Option<OwnedTerm> {
     let path = dreamvm_term::OwnedTermRolePath::root()
         .tuple_field(index)
@@ -1552,7 +1244,6 @@ fn owned_tuple_role(source: &OwnedTerm, index: usize) -> Option<OwnedTerm> {
     selected.into_roles().pop()
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn etf_atom_str(term: &erly_etf::Term) -> Option<&str> {
     match term {
         erly_etf::Term::Atom(atom) => Some(atom.as_str()),
@@ -1560,7 +1251,6 @@ fn etf_atom_str(term: &erly_etf::Term) -> Option<&str> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn etf_small_int(term: &erly_etf::Term) -> Option<i64> {
     match term {
         erly_etf::Term::SmallInteger(value) => Some(i64::from(*value)),
@@ -1569,7 +1259,6 @@ fn etf_small_int(term: &erly_etf::Term) -> Option<i64> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn unpack_owned_boot_failed(reason: &OwnedTerm) -> Option<OwnedTerm> {
     let fields = owned_tuple(reason)?;
     if fields.len() != 2 || etf_atom_str(&fields[0])? != "boot_failed" {
@@ -1578,7 +1267,6 @@ fn unpack_owned_boot_failed(reason: &OwnedTerm) -> Option<OwnedTerm> {
     owned_tuple_role(reason, 1)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_owned_prim_load(inner: &OwnedTerm) -> Option<BootExecError> {
     let fields = owned_tuple(inner)?;
     if fields.len() != 3 || etf_atom_str(&fields[0])? != "prim_load" {
@@ -1590,7 +1278,6 @@ fn decode_owned_prim_load(inner: &OwnedTerm) -> Option<BootExecError> {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_owned_kernel_process(inner: &OwnedTerm) -> Option<BootExecError> {
     let fields = owned_tuple(inner)?;
     if fields.len() != 6 || etf_atom_str(&fields[0])? != "kernel_process" {
@@ -1605,7 +1292,6 @@ fn decode_owned_kernel_process(inner: &OwnedTerm) -> Option<BootExecError> {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_owned_apply(inner: &OwnedTerm) -> Option<BootExecError> {
     let fields = owned_tuple(inner)?;
     if fields.len() != 5 || etf_atom_str(&fields[0])? != "apply" {
@@ -1652,43 +1338,6 @@ mod tests {
                 args: vec![],
             })],
         }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn prim_loader_seed_is_idempotent_and_repairs_a_different_value() {
-        let sched = Scheduler::new(AtomTable::default(), BifTable::new());
-        let intern = |name: &str| {
-            Term::atom_indexed(sched.atom_table().intern(name).expect("fixed boot atom"))
-        };
-        let key = intern("erl_prim_loader");
-        let expected = Term::tuple(vec![intern("efile"), intern("undefined")]);
-
-        assert!(sched.persistent_term_table().get(&key).is_none());
-        ensure_prim_loader_config(&sched).unwrap();
-        assert_eq!(
-            sched.persistent_term_table().get(&key),
-            Some(expected.clone())
-        );
-
-        assert!(
-            !sched
-                .persistent_term_table()
-                .put_if_changed(key.clone(), expected.clone())
-        );
-        ensure_prim_loader_config(&sched).unwrap();
-        assert_eq!(
-            sched.persistent_term_table().get(&key),
-            Some(expected.clone())
-        );
-
-        assert!(
-            sched
-                .persistent_term_table()
-                .put_if_changed(key.clone(), Term::int(17))
-        );
-        ensure_prim_loader_config(&sched).unwrap();
-        assert_eq!(sched.persistent_term_table().get(&key), Some(expected));
     }
 
     /// Register the embedded `user` I/O server before dispatching `-run` or

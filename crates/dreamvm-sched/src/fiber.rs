@@ -23,15 +23,13 @@ use std::sync::Arc;
 
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_code_server::ActivatedExecutionModule;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{BifCostMetadata, BifRegistration};
+
 use dreamvm_interp::{LatencyPolicy, ProcessImpl};
 use dreamvm_ir::{
     DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
 };
 use dreamvm_process::{DirectoryGeneration, ProcessStatus, SpawnOpts};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 
 use crate::{EntryPoint, Scheduler, Task};
 
@@ -46,18 +44,8 @@ pub const FIBER_BOOT_TRAP_FN: &str = "boot_trap";
 /// `BifTable` handed to [`Scheduler::new`] (the table is consumed by
 /// construction, so this cannot be deferred).
 pub fn register_fiber_bif(bif_table: &mut BifTable) {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    bif_table.extend_entries(std::iter::once(BifRegistration::manual(
-        FIBER_MODULE,
-        FIBER_BOOT_TRAP_FN,
-        1u32,
-        0u32,
-        dreamvm_fiber::fiber_bootstrap as BifFn,
-        BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )));
-    #[cfg(feature = "term-heap-kernel-migration")]
+    ;
+
     bif_table.extend_entries(std::iter::once(dreamvm_bif_traits::BifRegistration {
         module: FIBER_MODULE,
         function: FIBER_BOOT_TRAP_FN,
@@ -156,7 +144,7 @@ fn build_fiber_module() -> DreamModule {
 /// more than once.
 pub fn install_fiber_module(sched: &mut Scheduler) {
     let module = Arc::new(build_fiber_module());
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    #[cfg(not (target_pointer_width = "64"))]
     let activated = {
         let mut code_server = sched
             .env
@@ -167,7 +155,7 @@ pub fn install_fiber_module(sched: &mut Scheduler) {
             .activate_default_direct(module)
             .expect("the fixed fiber image activates in its construction VM")
     };
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     let activated = {
         let info = module.loaded_info();
         let mut claim = {
@@ -253,19 +241,8 @@ pub fn spawn_fiber_with_opts(
         .atom_table()
         .intern(FIBER_BOOT_FN)
         .expect("atom table cap: fiber boot");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let pid = sched.spawn_beam_fiber_entry(
-        module,
-        EntryPoint {
-            function: boot_fn,
-            args: vec![Term::int(token)],
-        },
-        {
-            opts.message_queue_data_off_heap = Some(true);
-            opts
-        },
-    );
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     let pid = sched.spawn_selected_beam_fiber_entry(module, boot_fn, token, {
         opts.message_queue_data_off_heap = Some(true);
         opts
@@ -317,11 +294,9 @@ impl Scheduler {
                 }
             };
         let token = dreamvm_fiber::deposit_pending_fiber(fiber);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let mut interp = ProcessImpl::<LatencyPolicy>::new(pid.clone());
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        interp.set_args(&[Term::int(token)]);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+        ;
+
         let mut interp = match lease.with_pending_beam_fiber_bootstrap_term_scope(
             pid,
             generation,

@@ -9,35 +9,29 @@
 //! same collector surface. The poison diagnostic reuses the provider schema.
 //! No caller maintains a parallel field list.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_gc::ProcessHeap;
+
 use dreamvm_gc::Rootset;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_gc::{ProcessRegionPostCollection, ProcessRegionRootAdmission};
 use dreamvm_interp::{
     HibernateContinuation, InterpreterExecutionRootCounts, InterpreterExecutionRootLifecycle,
     InterpreterExecutionRootRole, InterpreterRootAuthorities, LatencyPolicy,
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_interp::{
     LexicalSemanticRootAdmission, MapUpdateSemanticRootAdmission,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{
-    DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
-    OpaqueProcessRootAuthority, ProcessRareState, SeqTraceToken,
-};
+
 use dreamvm_process::{
     OutboundDistributionRootAuthority, Process, ProcessStateDetachedRootAuthority,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::{ProcessExecutionRootKind, ProcessSelectedExecutionRootCensus};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::ExecutionWord as RootWord;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term as RootWord;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{
     PreparedMapUpdateCandidateSemanticWorkspace, RegionRootValidationRejection, TermBuildRootMap,
     TermBuildRootMapRejection,
@@ -48,9 +42,9 @@ use crate::process_kernel::{
     BeamResidentRootAuthorities, TaskNativeOwnerAuthority, TasklessNativeOwnerAuthority,
     TasklessResidentRootAuthorities,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::process_kernel::{RustHostNativeOwnerAuthority, RustHostResidentRootAuthorities};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::resident_store::RustHostResidentStoreRootAuthority;
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 use crate::task::{TaskDetachedRootAuthority, TaskGcRootParts};
@@ -67,7 +61,7 @@ pub(crate) enum RootLifecycle {
     /// Process record with no interpreter task.
     Taskless,
     /// Process record owned by one exact opaque Rust host attachment.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     RustHost,
 }
 
@@ -428,7 +422,7 @@ impl<'roots> CollectorRootsetAdapter<'roots> {
         &mut self.roots
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn into_rootset(self) -> Rootset<'roots> {
         self.roots
     }
@@ -439,16 +433,9 @@ impl<'roots> CollectorRootsetAdapter<'roots> {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct ProcessRootScope<'roots> {
-    inbox: &'roots mut Inbox,
-    active_seq_trace_token: &'roots mut Option<SeqTraceToken>,
-    rare: &'roots mut Option<Box<ProcessRareState>>,
-    opaque: OpaqueProcessRootAuthority<'roots>,
-    detached: DetachedProcessRootAuthority,
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 struct ProcessRootScope<'roots> {
     process: &'roots mut Process,
 }
@@ -463,7 +450,7 @@ struct TableZeroRoots<'scope> {
 enum StoreZeroRoots<'scope> {
     Beam(BeamResidentStoreRootAuthority<'scope>),
     Taskless(TasklessResidentStoreRootAuthority<'scope>),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     RustHost(RustHostResidentStoreRootAuthority<'scope>),
 }
 
@@ -472,7 +459,7 @@ impl StoreZeroRoots<'_> {
         match self {
             Self::Beam(authority) => authority.retain(),
             Self::Taskless(authority) => authority.retain(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::RustHost(authority) => authority.retain(),
         }
     }
@@ -485,61 +472,52 @@ struct InterpreterZeroRoots<'roots> {
 }
 
 struct MapUpdatePostCollectionAuthority<'roots> {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     update_generation: u64,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     roots_len: usize,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     semantic_roots_len: usize,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    _marker: core::marker::PhantomData<&'roots mut ()>,
+
 }
 
 struct MapQueryPostCollectionAuthority<'roots> {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     update_generation: u64,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     roots_len: usize,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     semantic_roots_len: usize,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    _marker: core::marker::PhantomData<&'roots mut ()>,
+
 }
 
 struct LexicalSemanticPostCollectionAuthority<'roots> {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     update_generation: u64,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     roots_len: usize,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     semantic_roots_len: usize,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    _marker: core::marker::PhantomData<&'roots mut ()>,
+
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 type YieldingMapSnapshotPostCollectionAuthority<'roots> =
     dreamvm_gc::ProcessRegionYieldingMapSnapshotPostCollection<'roots>;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 type YieldingSemanticPairPostCollectionAuthority<'roots> =
     dreamvm_gc::ProcessRegionYieldingSemanticPairPostCollection<'roots>;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct YieldingMapSnapshotPostCollectionAuthority<'roots> {
-    _marker: core::marker::PhantomData<&'roots mut ()>,
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct YieldingSemanticPairPostCollectionAuthority<'roots> {
-    _marker: core::marker::PhantomData<&'roots mut ()>,
-}
+
+
 
 type ExecutionPostCollectionAuthorities<'roots> = (
     Option<MapUpdatePostCollectionAuthority<'roots>>,
@@ -575,7 +553,7 @@ impl<'scope> From<TasklessResidentRootAuthorities<'scope>> for TableZeroRoots<'s
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl<'scope> From<RustHostResidentRootAuthorities<'scope>> for TableZeroRoots<'scope> {
     fn from(authorities: RustHostResidentRootAuthorities<'scope>) -> Self {
         let RustHostResidentRootAuthorities { state, store } = authorities;
@@ -627,14 +605,9 @@ impl<'roots> InterpreterZeroRoots<'roots> {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct ProcessZeroRoots<'roots> {
-    opaque: OpaqueProcessRootAuthority<'roots>,
-    detached: DetachedProcessRootAuthority,
-    attached_fragment: InboxFragmentRootAuthority,
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 struct ProcessZeroRoots {
     complete: ProcessSelectedExecutionRootCensus,
 }
@@ -642,7 +615,7 @@ struct ProcessZeroRoots {
 enum ExecutionZeroRoots<'roots> {
     Interpreter(InterpreterZeroRoots<'roots>),
     Taskless(TasklessNativeOwnerAuthority<'roots>),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     RustHost(RustHostNativeOwnerAuthority<'roots>),
 }
 
@@ -652,21 +625,20 @@ enum ExecutionZeroRoots<'roots> {
 /// enumeration. Their owner borrows remain live beside the mutable slots until
 /// the inventory and collector view are dropped.
 pub(crate) struct RetainedZeroRoots<'roots> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    process: ProcessZeroRoots<'roots>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     process: ProcessZeroRoots,
     execution: ExecutionZeroRoots<'roots>,
     table: TableZeroRoots<'roots>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     map_update_post_collection: Option<MapUpdatePostCollectionAuthority<'roots>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     map_query_post_collection: Option<MapQueryPostCollectionAuthority<'roots>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     lexical_semantic_post_collection: Option<LexicalSemanticPostCollectionAuthority<'roots>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     yielding_map_snapshot_post_collection: Vec<YieldingMapSnapshotPostCollectionAuthority<'roots>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     yielding_semantic_pair_post_collection:
         Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
 }
@@ -712,22 +684,9 @@ impl RootZeroCategorySet {
 impl RetainedZeroRoots<'_> {
     fn categories(&self) -> RootZeroCategorySet {
         let mut categories = RootZeroCategorySet::empty();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let ProcessZeroRoots {
-            opaque,
-            detached: process_detached,
-            attached_fragment,
-        } = &self.process;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let _: &OpaqueProcessRootAuthority<'_> = opaque;
-            let _: &DetachedProcessRootAuthority = process_detached;
-            let _: &InboxFragmentRootAuthority = attached_fragment;
-            opaque.retain_current_owning_contract();
-            process_detached.retain();
-            attached_fragment.retain();
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
+
         {
             let ProcessZeroRoots { complete } = &self.process;
             complete.retain_selected();
@@ -766,7 +725,7 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
 
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             ExecutionZeroRoots::RustHost(native_owner) => {
                 let _: &RustHostNativeOwnerAuthority<'_> = native_owner;
                 native_owner.retain();
@@ -804,7 +763,7 @@ enum ExecutionRoots<'roots> {
     Taskless {
         native_owner: TasklessNativeOwnerAuthority<'roots>,
     },
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     RustHost {
         native_owner: RustHostNativeOwnerAuthority<'roots>,
     },
@@ -818,38 +777,9 @@ pub(crate) struct RootScope<'roots> {
 }
 
 impl<'roots> RootScope<'roots> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn split_running(
-        process: &'roots mut Process,
-        task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
-        native_owner: TaskNativeOwnerAuthority<'roots>,
-        x_extent: usize,
-        y_extent: usize,
-        table: BeamResidentRootAuthorities<'roots>,
-    ) -> (&'roots mut ProcessHeap, Self) {
-        let zero = InterpreterZeroRoots::new(
-            task.interp.gc_root_authorities(),
-            &task.detached,
-            native_owner,
-        );
-        let interp = &mut *task.interp;
-        let (heap, process) = split_process(process);
-        (
-            heap,
-            Self {
-                process,
-                execution: ExecutionRoots::Running {
-                    interp,
-                    x_extent,
-                    y_extent,
-                    zero,
-                },
-                table: table.into(),
-            },
-        )
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     pub(crate) fn split_running(
         process: &'roots mut Process,
         task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
@@ -876,45 +806,9 @@ impl<'roots> RootScope<'roots> {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn split_hibernate(
-        process: &'roots mut Process,
-        task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
-        native_owner: TaskNativeOwnerAuthority<'roots>,
-        continuation: HibernateContinuation,
-        table: BeamResidentRootAuthorities<'roots>,
-    ) -> (&'roots mut ProcessHeap, Self) {
-        let zero = InterpreterZeroRoots::new(
-            task.interp.gc_root_authorities(),
-            &task.detached,
-            native_owner,
-        );
-        let interp = &mut *task.interp;
-        let execution = match continuation {
-            HibernateContinuation::ResumeCaller { .. } => ExecutionRoots::Hibernate0 {
-                interp,
-                continuation,
-                zero,
-            },
-            HibernateContinuation::ResumeMfa { arity, .. } => ExecutionRoots::Hibernate3 {
-                interp,
-                continuation,
-                arity,
-                zero,
-            },
-        };
-        let (heap, process) = split_process(process);
-        (
-            heap,
-            Self {
-                process,
-                execution,
-                table: table.into(),
-            },
-        )
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     pub(crate) fn split_hibernate(
         process: &'roots mut Process,
         task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
@@ -948,24 +842,9 @@ impl<'roots> RootScope<'roots> {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn split_taskless(
-        process: &'roots mut Process,
-        table: TasklessResidentRootAuthorities<'roots>,
-        native_owner: TasklessNativeOwnerAuthority<'roots>,
-    ) -> (&'roots mut ProcessHeap, Self) {
-        let (heap, process) = split_process(process);
-        (
-            heap,
-            Self {
-                process,
-                execution: ExecutionRoots::Taskless { native_owner },
-                table: table.into(),
-            },
-        )
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     pub(crate) fn split_rust_host(
         process: &'roots mut Process,
         table: RustHostResidentRootAuthorities<'roots>,
@@ -978,7 +857,7 @@ impl<'roots> RootScope<'roots> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn split_taskless(
         process: &'roots mut Process,
         table: TasklessResidentRootAuthorities<'roots>,
@@ -1002,28 +881,15 @@ impl<'roots> RootScope<'roots> {
             }
             ExecutionRoots::Hibernate3 { arity, .. } => (RootLifecycle::Hibernate3, *arity, 0),
             ExecutionRoots::Taskless { .. } => (RootLifecycle::Taskless, 0, 0),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             ExecutionRoots::RustHost { .. } => (RootLifecycle::RustHost, 0, 0),
         }
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn split_process(process: &mut Process) -> (&mut ProcessHeap, ProcessRootScope<'_>) {
-    let parts = process.split_gc_roots();
-    (
-        parts.heap,
-        ProcessRootScope {
-            inbox: parts.inbox,
-            active_seq_trace_token: parts.active_seq_trace_token,
-            rare: parts.rare,
-            opaque: parts.opaque,
-            detached: parts.detached,
-        },
-    )
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn split_process(process: &mut Process) -> ProcessRootScope<'_> {
     ProcessRootScope { process }
 }
@@ -1072,7 +938,7 @@ pub(crate) struct RootInventoryError {
 
 /// Why an exact running X-register prefix could not become a local build-root
 /// cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum XRegisterTermBuildRootMapRejection {
     /// The requested prefix exceeds the X-register roots in this exact plan.
@@ -1090,7 +956,7 @@ pub(crate) enum XRegisterTermBuildRootMapRejection {
 
 /// Why one resident-exception source could not be mapped into the complete
 /// running inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum ResidentExceptionTermBuildRootMapRejection {
     RegisterOutOfRange,
     Allocation,
@@ -1098,7 +964,7 @@ pub(crate) enum ResidentExceptionTermBuildRootMapRejection {
 }
 
 /// Why one selected map-query result could not become a local build root.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum MapQueryTermBuildRootMapRejection {
     RootOutOfRange,
     Allocation,
@@ -1107,7 +973,7 @@ pub(crate) enum MapQueryTermBuildRootMapRejection {
 
 /// Why the complete exact resident-exception category could not become one
 /// local build-root cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExceptionTermBuildRootMapRejection {
     /// Exact ordinal scratch could not be allocated.
@@ -1117,7 +983,7 @@ pub(crate) enum ExceptionTermBuildRootMapRejection {
 }
 
 /// Why fresh-record inputs could not become one exact local-root cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PutRecordTermBuildRootMapRejection {
     /// The requested prefix exceeds the exact holder category.
@@ -1130,7 +996,7 @@ pub(crate) enum PutRecordTermBuildRootMapRejection {
 
 /// Why exact `update_record` register coordinates could not become one local
 /// build-root cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateRecordTermBuildRootMapRejection {
     /// A logical register lies outside this exact suspended root extent.
@@ -1143,7 +1009,7 @@ pub(crate) enum UpdateRecordTermBuildRootMapRejection {
 
 /// Why process-dictionary coordinates could not become one exact local-root
 /// cohort inside the complete running inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessDictionaryTermBuildRootMapRejection {
     /// One entry coordinate exceeds the dictionary represented by this plan.
@@ -1156,7 +1022,7 @@ pub(crate) enum ProcessDictionaryTermBuildRootMapRejection {
 
 /// Why a root-free scheduler terminal build could not be bound to the
 /// complete running inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TerminalTermBuildRootMapRejection {
     /// The term owner rejected the empty local-root cohort.
@@ -1165,7 +1031,7 @@ pub(crate) enum TerminalTermBuildRootMapRejection {
 
 /// Why one process-owned deferred-message builder could not select its exact
 /// local roots from the complete destination inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeferredMessageTermBuildRootMapRejection {
     /// A builder-local root lies outside that builder's retained range.
@@ -1178,7 +1044,7 @@ pub(crate) enum DeferredMessageTermBuildRootMapRejection {
 
 /// Why continuation-local yielding roots could not join the complete
 /// category-major inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum YieldingBifRootMapRejection {
     /// A local ordinal is outside the occupied yielding-root category.
@@ -1190,7 +1056,7 @@ pub(crate) enum YieldingBifRootMapRejection {
 }
 
 /// Why a writable-holder local root could not join the complete inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WritableConstructionRootOrdinalRejection {
     /// The local ordinal is outside the occupied writable-holder category.
@@ -1200,7 +1066,7 @@ pub(crate) enum WritableConstructionRootOrdinalRejection {
 }
 
 /// Fail-closed rejection from exact execution-word admission.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RootInventoryAdmissionError {
     /// One root word does not belong to the active process RegionSet.
@@ -1213,7 +1079,7 @@ pub(crate) enum RootInventoryAdmissionError {
     Inventory(RootInventoryError),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl From<RootInventoryError> for RootInventoryAdmissionError {
     fn from(error: RootInventoryError) -> Self {
         Self::Inventory(error)
@@ -1298,7 +1164,7 @@ impl RootCountPlan {
         plan
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn rust_host(process: &Process) -> Self {
         let mut plan = Self::new(RootLifecycle::RustHost, 0, 0);
         plan.count_process(process);
@@ -1311,7 +1177,7 @@ impl RootCountPlan {
     /// local ordinal `i` maps to complete ordinal `i`. The method validates
     /// the requested prefix against this immutable plan and prepares exact
     /// move-only ordinal scratch before any heap or holder mutation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn x_register_prefix_term_build_root_map(
         self,
         root_count: usize,
@@ -1344,7 +1210,7 @@ impl RootCountPlan {
     /// while root enumeration visits the backing slice from bottom to top.
     /// Translate that coordinate here, under the immutable complete plan, so
     /// neither a raw word nor a physical stack index leaves the interpreter.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_exception_term_build_root_map(
         self,
         selection: &dreamvm_interp::ResidentExceptionRootSelection,
@@ -1542,7 +1408,7 @@ impl RootCountPlan {
 
     /// Map one holder-local selected map-query result into the complete
     /// running inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn map_query_result_term_build_root_map(
         self,
         local: usize,
@@ -1573,7 +1439,7 @@ impl RootCountPlan {
 
     /// Translate the captured take value and removed map under the complete
     /// existing map-update inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn map_take_term_build_root_map(
         self,
         local: [usize; 2],
@@ -1610,7 +1476,7 @@ impl RootCountPlan {
     /// observes its complete-inventory range. This plan derives every ordinal
     /// from the same category-major reservation later verified by
     /// [`RootInventory::collect`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn exception_term_build_root_map(
         self,
     ) -> Result<TermBuildRootMap, ExceptionTermBuildRootMapRejection> {
@@ -1622,7 +1488,7 @@ impl RootCountPlan {
     }
 
     /// Derive the resident input prefix for one fresh-record build.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn put_record_input_term_build_root_map(
         self,
         input_count: usize,
@@ -1659,7 +1525,7 @@ impl RootCountPlan {
     /// complete inventory enumerates the physical live slice bottom-up. This
     /// translation uses the active frame top within the complete physical scan.
     /// No execution word or mutable slot reference crosses into the request.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn update_record_term_build_root_map(
         self,
         registers: &[dreamvm_ir::Register],
@@ -1712,7 +1578,7 @@ impl RootCountPlan {
     /// interpreter stores each entry as an adjacent pair. Translating the
     /// logical entry coordinates here keeps raw words and root slots private
     /// to the one complete running inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn process_dictionary_term_build_root_map(
         self,
         roots: &[dreamvm_interp::ProcessDictionaryBuildRoot],
@@ -1762,7 +1628,7 @@ impl RootCountPlan {
     /// The build receives no process value as a semantic input. The complete
     /// running inventory is still admitted for the heap transaction, while the
     /// local build-root cohort remains structurally empty.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn terminal_term_build_root_map(
         self,
     ) -> Result<TermBuildRootMap, TerminalTermBuildRootMapRejection> {
@@ -1772,7 +1638,7 @@ impl RootCountPlan {
 
     /// Map one retained deferred builder's local roots into the complete
     /// category-major process inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn deferred_message_term_build_root_map(
         self,
         builder_offset: usize,
@@ -1802,7 +1668,7 @@ impl RootCountPlan {
     }
 
     /// Bind the exact roots retained by the process-owned signal fold.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn resident_signal_fold_term_build_root_map(
         self,
         root_count: usize,
@@ -1834,7 +1700,7 @@ impl RootCountPlan {
 
     /// Translate continuation-local yielding-root ordinals into one exact
     /// term-build cohort inside the complete category-major inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn yielding_bif_term_build_root_map(
         self,
         mut ordinals: Box<[usize]>,
@@ -1859,7 +1725,7 @@ impl RootCountPlan {
     }
 
     /// Translate one yielding-root category ordinal into its complete ordinal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn yielding_bif_complete_ordinal(
         self,
         ordinal: usize,
@@ -1874,7 +1740,7 @@ impl RootCountPlan {
     }
 
     /// Translate one writable-holder local ordinal into its complete ordinal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn writable_construction_complete_ordinal(
         self,
         ordinal: usize,
@@ -1890,7 +1756,7 @@ impl RootCountPlan {
             .ok_or(WritableConstructionRootOrdinalRejection::Allocation)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn exception_term_build_root_ordinals(self) -> Result<Box<[usize]>, ()> {
         let selected = RootCategory::Exception;
         let mut start = 0usize;
@@ -1919,7 +1785,7 @@ impl RootCountPlan {
         Ok(ordinals.into_boxed_slice())
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn category_start(self, selected: RootCategory) -> Option<usize> {
         let mut start = 0usize;
         for category in RootCategory::ALL.into_iter().take(selected.index()) {
@@ -2087,7 +1953,7 @@ impl RootCountPlan {
     }
 
     fn count_process(&mut self, process: &Process) {
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let counts = process.execution_root_counts();
             self.inbox_roots = counts
@@ -2168,25 +2034,7 @@ impl RootCountPlan {
                 self.counts.record_n(category, counts.get(kind));
             }
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            if process.flags.seq_trace_token.is_some() {
-                self.counts.record(RootCategory::ActiveSeqTraceLabel);
-            }
-            self.inbox_roots = process.inbox.gc_root_capacity_hint();
-            if let Some(rare) = process.rare_opt() {
-                let deferred = rare
-                    .deferred_message_builders
-                    .values()
-                    .map(|builder| builder.term_root_count())
-                    .try_fold(0usize, usize::checked_add)
-                    .expect("deferred message root count overflowed");
-                self.counts
-                    .record_n(RootCategory::DeferredMessage, deferred);
-                self.counts
-                    .record_n(RootCategory::IoOption, rare.io_opts.len());
-            }
-        }
+
     }
 
     pub(crate) fn capacity(self) -> usize {
@@ -2202,7 +2050,7 @@ impl RootCountPlan {
             RootLifecycle::Hibernate0 => 1,
             RootLifecycle::Hibernate3 => 2,
             RootLifecycle::Taskless => 3,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             RootLifecycle::RustHost => 4,
         };
         if report.lifecycle != self.lifecycle {
@@ -2497,7 +2345,7 @@ impl<'roots, Word> RootSink<'roots, Word> for RootCategorySeal<'roots, Word> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct ExecutionWordAdmissionSink<'sink, 'roots, 'scan> {
     seal: &'sink mut RootCategorySeal<'roots, RootWord>,
     admission: &'sink mut ProcessRegionRootAdmission<'scan>,
@@ -2505,7 +2353,7 @@ struct ExecutionWordAdmissionSink<'sink, 'roots, 'scan> {
     error: Option<RootInventoryAdmissionError>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl<'roots> RootSink<'roots, RootWord> for ExecutionWordAdmissionSink<'_, 'roots, '_> {
     fn root(&mut self, category: RootCategory, slot: &'roots mut RootWord) {
         let index = category.index();
@@ -2533,7 +2381,7 @@ impl<'roots> RootSink<'roots, RootWord> for ExecutionWordAdmissionSink<'_, 'root
 pub(crate) struct RootInventory<'roots> {
     adapter: CollectorRootsetAdapter<'roots>,
     _zero_roots: RetainedZeroRoots<'roots>,
-    #[cfg(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration"))]
+
     ranges: RootCategoryRanges,
     #[cfg(any(test, feature = "test-observability"))]
     report: RootReport,
@@ -2541,14 +2389,14 @@ pub(crate) struct RootInventory<'roots> {
 
 /// Unadmitted selected running scope retained only until one heap transaction
 /// supplies its narrow owner-bound validator.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct RunningRootInventory<'roots> {
     scope: RootScope<'roots>,
     plan: RootCountPlan,
 }
 
 /// Result of one bounded owner-scoped deferred-message service pass.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum DeferredMessageSliceOutcome {
     Absent,
     Retry,
@@ -2557,7 +2405,7 @@ pub(crate) enum DeferredMessageSliceOutcome {
 }
 
 /// Result of one bounded process-owned signal-fold message build.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum ResidentSignalFoldSliceOutcome {
     Absent,
     Retry,
@@ -2566,13 +2414,13 @@ pub(crate) enum ResidentSignalFoldSliceOutcome {
 
 /// Unadmitted selected hibernate scope retained until the exact collection
 /// supplies its owner-bound root validator.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct HibernateRootInventory<'roots> {
     scope: RootScope<'roots>,
     plan: RootCountPlan,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl<'roots> HibernateRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
@@ -2587,14 +2435,14 @@ impl<'roots> HibernateRootInventory<'roots> {
 }
 
 /// Complete selected process inventory retained by one exact Rust host.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct RustHostRootInventory<'roots> {
     scope: RootScope<'roots>,
     plan: RootCountPlan,
 }
 
 /// Result of one Rust-host-owned destination-plan build.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RustHostOwnedBuildOutcome {
     Ready {
         source: dreamvm_term::OwnedTerm,
@@ -2612,7 +2460,7 @@ pub(crate) enum RustHostOwnedBuildOutcome {
 }
 
 /// Exact precommit refusal which still owns the original native recipe.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RustHostOwnedBuildPrecommitFailure {
     TermDomain(dreamvm_term::TermDomainClockRejection),
     Build(dreamvm_term::OwnedTermTermBuildPreparationRejection<dreamvm_atom_table::AtomTableError>),
@@ -2622,21 +2470,21 @@ pub(crate) enum RustHostOwnedBuildPrecommitFailure {
 }
 
 /// Exact committed failure after the destination heap already changed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RustHostOwnedBuildPostcommitFailure {
     Detach(dreamvm_term::RegionSetDetachedTermDetachRejection),
     Publication(dreamvm_term::OwnedTermPublicationRejection),
 }
 
 /// Exact selected send-source refusal under one RustHost inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct RustHostOwnedSendPreparationFailure {
     pub(crate) source: dreamvm_term::OwnedTerm,
     pub(crate) failure: dreamvm_process::ResidentSendSourcePreparationFailure,
 }
 
 /// One bounded Rust-host send source step under its process-owned slot.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RustHostResidentSendDetachOutcome {
     Retry {
         work_charged: usize,
@@ -2647,7 +2495,7 @@ pub(crate) enum RustHostResidentSendDetachOutcome {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_deferred_message_slice<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &dreamvm_term::SchedulerTermLease,
@@ -2690,7 +2538,7 @@ fn build_deferred_message_slice<'roots>(
     Ok((built, retirement_incident))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn drive_deferred_message_slice(
     scope: RootScope<'_>,
     root_plan: RootCountPlan,
@@ -2790,7 +2638,7 @@ fn drive_deferred_message_slice(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn drive_resident_signal_fold_slice<'roots>(
     scope: RootScope<'roots>,
     root_plan: RootCountPlan,
@@ -2870,7 +2718,7 @@ fn drive_resident_signal_fold_slice<'roots>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl<'roots> RustHostRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
@@ -3260,7 +3108,7 @@ impl<'roots> RustHostRootInventory<'roots> {
 }
 
 /// Why the complete running inventory could not prepare one receive removal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentReceivePreparationFailure {
     /// The task-private candidate request no longer names its register root.
     Candidate(dreamvm_interp::ResidentReceiveFailure),
@@ -3269,14 +3117,14 @@ pub(crate) enum RunningResidentReceivePreparationFailure {
 }
 
 /// Why the complete running inventory could not detach one send cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentSendPreparationFailure {
     Request(dreamvm_interp::SelectedSendFailure),
     Source(dreamvm_process::ResidentSendSourcePreparationFailure),
 }
 
 /// One bounded ordinary-send source step under the complete running holder.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentSendDetachOutcome {
     Retry {
         work_charged: usize,
@@ -3288,21 +3136,21 @@ pub(crate) enum RunningResidentSendDetachOutcome {
 }
 
 /// Why one complete running inventory could not advance Rustler load-info.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentNifInitPreparationFailure {
     Request(dreamvm_interp::ResidentNifInitFailure),
     Source(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
 }
 
 /// One bounded Rustler load-info detach step under its owning interpreter.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentNifInitDetachOutcome {
     Retry { work_charged: usize },
     DocumentReady { work_charged: usize },
 }
 
 /// Why one complete running inventory could not advance persistent-term input.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentPersistentTermDetachFailure {
     Request(dreamvm_interp::ResidentPersistentTermFailure),
     Source {
@@ -3312,7 +3160,7 @@ pub(crate) enum RunningResidentPersistentTermDetachFailure {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn cohort_detach_allocation_failure(
     failure: &dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
 ) -> bool {
@@ -3329,14 +3177,14 @@ fn cohort_detach_allocation_failure(
 }
 
 /// One bounded persistent-term input detach step under its owning interpreter.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentPersistentTermDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
 }
 
 /// Failure while detaching the exact Rustler call argument cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentRustlerCallDetachFailure {
     Request(dreamvm_interp::ResidentStatelessBifFailure),
     Source {
@@ -3347,14 +3195,14 @@ pub(crate) enum RunningResidentRustlerCallDetachFailure {
 }
 
 /// Charged progress of the retained Rustler argument cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentRustlerCallDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
 }
 
 /// Why the exact running inventory could not detach configuration sources.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentConfigFdDetachFailure {
     Request(dreamvm_interp::ResidentStatelessBifFailure),
     Source {
@@ -3365,14 +3213,14 @@ pub(crate) enum RunningResidentConfigFdDetachFailure {
 }
 
 /// One bounded configuration source detach under its current holder.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningResidentConfigFdDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
 }
 
 /// Failure at the exact call-argument detach boundary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningSelectedCallTraceSourceFailure {
     Request(dreamvm_interp::SelectedCallTraceEmissionFailure),
     Source {
@@ -3383,7 +3231,7 @@ pub(crate) enum RunningSelectedCallTraceSourceFailure {
 }
 
 /// Why the complete running inventory could not advance a trace-pattern source.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningSelectedTracePatternDetachFailure {
     Request(dreamvm_interp::SelectedTracePatternSourceFailure),
     Source {
@@ -3394,20 +3242,20 @@ pub(crate) enum RunningSelectedTracePatternDetachFailure {
 }
 
 /// One bounded selected trace-pattern source detach step.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum RunningSelectedTracePatternDetachOutcome {
     Retry { work_charged: usize },
     SourceReady { work_charged: usize },
 }
 
 /// Why the complete running inventory could not qualify one native send.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct RunningResidentOwnedSendPreparationFailure {
     pub(crate) source: dreamvm_term::OwnedTerm,
     pub(crate) failure: dreamvm_process::ResidentSendSourcePreparationFailure,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl<'roots> RunningRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
@@ -5566,31 +5414,17 @@ impl<'roots> RunningRootInventory<'roots> {
 }
 
 impl<'roots> RootInventory<'roots> {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn category_global_ordinal(&self, category: RootCategory, ordinal: usize) -> Option<usize> {
         let range = self.ranges.ranges[category.index()];
         (ordinal < range.len).then(|| range.start + ordinal)
     }
 
-    /// Traverse the schema once and retain the roots for collection.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn collect(
-        scope: RootScope<'roots>,
-        plan: RootCountPlan,
-    ) -> Result<Self, RootInventoryError> {
-        #[cfg(feature = "unsafe-arena")]
-        {
-            Self::collect_with_admission::<true>(scope, plan)
-        }
-        #[cfg(not(feature = "unsafe-arena"))]
-        {
-            Self::collect_with_admission::<false>(scope, plan)
-        }
-    }
+
 
     /// Admit and seal one selected inventory through the heap's narrow
     /// owner-bound validator.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn admit(
         scope: RootScope<'roots>,
         plan: RootCountPlan,
@@ -5622,30 +5456,7 @@ impl<'roots> RootInventory<'roots> {
         })
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn collect_with_admission<const HEAP_BEARING_ONLY: bool>(
-        scope: RootScope<'roots>,
-        plan: RootCountPlan,
-    ) -> Result<Self, RootInventoryError> {
-        let (lifecycle, x_extent, y_extent) = scope.metadata();
-        let mut seal = RootCategorySeal::new(plan);
-        let zero_roots = visit_scope::<HEAP_BEARING_ONLY>(scope, &mut seal);
-        let zero_categories = zero_roots.categories();
-        let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
-        let (adapter, ranges, report) = CollectorRootsetAdapter::from_verified(verified);
-        #[cfg(not(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration")))]
-        let _ = ranges;
-        #[cfg(not(any(test, feature = "test-observability")))]
-        let _ = report;
-        Ok(Self {
-            adapter,
-            _zero_roots: zero_roots,
-            #[cfg(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration"))]
-            ranges,
-            #[cfg(any(test, feature = "test-observability"))]
-            report,
-        })
-    }
+
 
     /// Inspect the already verified exact inventory after collection.
     ///
@@ -5681,7 +5492,7 @@ impl<'roots> RootInventory<'roots> {
     /// The category seal reserves these two categories as one aggregate and
     /// verifies every slot before this inventory exists. This projection adds
     /// no second traversal or independently minted root authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn selected_mailbox_root_range(&self) -> dreamvm_term::RegionSetCollectionRootRange {
         let messages = self.ranges.ranges[RootCategory::InboxMessage.index()];
         let labels = self.ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
@@ -5713,14 +5524,14 @@ impl<'roots> RootInventory<'roots> {
     /// The scheduler keeps the second value live beside the one-shot heap
     /// transaction. No raw RegionSet owner or root-scan identity crosses this
     /// boundary.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn into_process_region_install_parts(
         self,
     ) -> (Rootset<'roots>, RetainedZeroRoots<'roots>) {
         let Self {
             adapter,
             _zero_roots,
-            #[cfg(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration"))]
+
                 ranges: _,
             #[cfg(any(test, feature = "test-observability"))]
                 report: _,
@@ -5734,7 +5545,7 @@ impl<'roots> RootInventory<'roots> {
     /// ranges as the rootset. It retains only the purpose-private semantic
     /// workspace borrow and logical holder geometry until the collector has
     /// rewritten every slot.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn into_process_region_collection_parts(
         self,
     ) -> (
@@ -5836,15 +5647,15 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         table,
     } = scope;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let mut map_update_post_collection = None;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let mut map_query_post_collection = None;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let mut lexical_semantic_post_collection = None;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let mut yielding_map_snapshot_post_collection = Vec::new();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let mut yielding_semantic_pair_post_collection = None;
     let execution = match execution {
         ExecutionRoots::Running {
@@ -5858,7 +5669,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                 ExecutionLifecycle::Running { x_extent, y_extent },
                 sink,
             );
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 map_update_post_collection = retained.0;
                 map_query_post_collection = retained.1;
@@ -5866,14 +5677,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                 yielding_map_snapshot_post_collection = retained.3;
                 yielding_semantic_pair_post_collection = retained.4;
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            assert!(
-                retained.0.is_none()
-                    && retained.1.is_none()
-                    && retained.2.is_none()
-                    && retained.3.is_empty()
-                    && retained.4.is_none()
-            );
+
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate0 {
@@ -5917,7 +5721,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Taskless { native_owner } => ExecutionZeroRoots::Taskless(native_owner),
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         ExecutionRoots::RustHost { native_owner } => ExecutionZeroRoots::RustHost(native_owner),
     };
 
@@ -5926,15 +5730,15 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         process,
         execution,
         table,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         map_update_post_collection,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         map_query_post_collection,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         lexical_semantic_post_collection,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         yielding_map_snapshot_post_collection,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         yielding_semantic_pair_post_collection,
     }
 }
@@ -5953,30 +5757,15 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             InterpreterExecutionRootLifecycle::Hibernate3 { arity }
         }
     };
-    #[cfg_attr(
-        not(feature = "term-heap-kernel-migration"),
-        allow(unused_mut, unused_variables, unused_assignments)
-    )]
+
     let mut map_update_post_collection = None;
-    #[cfg_attr(
-        not(feature = "term-heap-kernel-migration"),
-        allow(unused_mut, unused_variables, unused_assignments)
-    )]
+
     let mut map_query_post_collection = None;
-    #[cfg_attr(
-        not(feature = "term-heap-kernel-migration"),
-        allow(unused_mut, unused_variables, unused_assignments)
-    )]
+
     let mut lexical_semantic_post_collection = None;
-    #[cfg_attr(
-        not(feature = "term-heap-kernel-migration"),
-        allow(unused_mut, unused_variables)
-    )]
+
     let mut yielding_map_snapshot_post_collection = Vec::new();
-    #[cfg_attr(
-        not(feature = "term-heap-kernel-migration"),
-        allow(unused_mut, unused_variables)
-    )]
+
     let mut yielding_semantic_pair_post_collection = None;
     interp.visit_execution_roots_mut(
         lifecycle,
@@ -6046,7 +5835,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 sink.root(category, slot);
             }
         },
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         |update_generation, roots_len, semantic_roots_len, workspace| {
             assert!(
                 map_update_post_collection.is_none(),
@@ -6059,7 +5848,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 workspace,
             });
         },
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         |update_generation, roots_len, semantic_roots_len, workspace| {
             assert!(
                 map_query_post_collection.is_none(),
@@ -6072,7 +5861,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 workspace,
             });
         },
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         |update_generation, roots_len, semantic_roots_len, workspace| {
             assert!(
                 lexical_semantic_post_collection.is_none(),
@@ -6085,7 +5874,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 workspace,
             });
         },
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         |snapshot_generation,
          source_category_ordinal,
          semantic_category_start,
@@ -6101,7 +5890,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 ),
             );
         },
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         |generation,
          left_category_ordinal,
          right_category_ordinal,
@@ -6134,60 +5923,17 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
 
 #[inline]
 fn admit_execution_slot<const HEAP_BEARING_ONLY: bool>(slot: &RootWord) -> bool {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        !HEAP_BEARING_ONLY || !slot.is_immediate()
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     {
         let _ = (HEAP_BEARING_ONLY, slot);
         true
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn visit_process<'roots>(
-    process: ProcessRootScope<'roots>,
-    sink: &mut impl RootSink<'roots, RootWord>,
-) -> ProcessZeroRoots<'roots> {
-    let ProcessRootScope {
-        inbox,
-        active_seq_trace_token,
-        rare,
-        opaque,
-        detached,
-    } = process;
 
-    if let Some(token) = active_seq_trace_token {
-        sink.root(RootCategory::ActiveSeqTraceLabel, &mut token.label);
-    }
-    let fragment_authority = inbox.visit_roots_mut(|kind, slot| {
-        let category = match kind {
-            InboxRootKind::Message => RootCategory::InboxMessage,
-            InboxRootKind::SeqTraceLabel => RootCategory::InboxSeqTraceLabel,
-        };
-        sink.root(category, slot);
-    });
 
-    if let Some(rare) = rare.as_deref_mut() {
-        for builder in rare.deferred_message_builders.values_mut() {
-            for slot in builder.term_roots_mut() {
-                sink.root(RootCategory::DeferredMessage, slot);
-            }
-        }
-        for value in rare.io_opts.values_mut() {
-            sink.root(RootCategory::IoOption, value);
-        }
-    }
 
-    ProcessZeroRoots {
-        opaque,
-        detached,
-        attached_fragment: fragment_authority,
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
     sink: &mut impl RootSink<'roots, RootWord>,
@@ -6242,1651 +5988,9 @@ fn visit_process<'roots>(
     ProcessZeroRoots { complete }
 }
 
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    #[cfg(feature = "unsafe-arena")]
-    use std::sync::Arc;
 
-    use dreamvm_error::{
-        ApplyFunContinuation, ApplyFunExecution, DeferredMessageBuildStep, DeferredMessageBuilder,
-        Exception, YieldingBifContinuation, YieldingBifStep,
-    };
-    use dreamvm_interp::{LatencyPolicy, Process as InterpreterProcess};
-    use dreamvm_process::{MsgToken, PendingApplyFun, SeqTraceToken, SpawnIntent, SpawnOpts};
-    use dreamvm_term::{OffHeapTerm, Pid, Term};
-    use proptest::prelude::*;
 
-    use super::*;
-    use crate::{ProcessKernel, Task};
-
-    struct OneRootYield(Term);
-
-    impl YieldingBifContinuation for OneRootYield {
-        fn resume(&mut self) -> YieldingBifStep {
-            unreachable!("root inventory does not resume yielding work")
-        }
-
-        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-            Box::new(std::iter::once(&mut self.0))
-        }
-
-        fn term_root_count(&self) -> usize {
-            1
-        }
-    }
-
-    struct OneRootBuilder(Term);
-
-    impl DeferredMessageBuilder for OneRootBuilder {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn resume(&mut self) -> DeferredMessageBuildStep {
-            unreachable!("root inventory does not resume deferred builders")
-        }
-
-        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-            Box::new(std::iter::once(&mut self.0))
-        }
-
-        fn term_root_count(&self) -> usize {
-            1
-        }
-    }
-
-    struct ManyRootYield(Vec<Term>);
-
-    impl YieldingBifContinuation for ManyRootYield {
-        fn resume(&mut self) -> YieldingBifStep {
-            unreachable!("root inventory does not resume yielding work")
-        }
-
-        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-            Box::new(self.0.iter_mut())
-        }
-
-        fn term_root_count(&self) -> usize {
-            self.0.len()
-        }
-    }
-
-    struct ManyRootBuilder(Vec<Term>);
-
-    impl DeferredMessageBuilder for ManyRootBuilder {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn resume(&mut self) -> DeferredMessageBuildStep {
-            unreachable!("root inventory does not resume deferred builders")
-        }
-
-        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-            Box::new(self.0.iter_mut())
-        }
-
-        fn term_root_count(&self) -> usize {
-            self.0.len()
-        }
-    }
-
-    struct BadRootCountYield(Term);
-
-    impl YieldingBifContinuation for BadRootCountYield {
-        fn resume(&mut self) -> YieldingBifStep {
-            unreachable!("root inventory does not resume yielding work")
-        }
-
-        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-            Box::new(std::iter::once(&mut self.0))
-        }
-
-        fn term_root_count(&self) -> usize {
-            0
-        }
-    }
-
-    struct Harness {
-        kernel: ProcessKernel,
-        pid: Pid,
-    }
-
-    impl Harness {
-        fn new() -> Self {
-            let mut kernel = ProcessKernel::new();
-            kernel
-                .claim_resident_home()
-                .expect("the root fixture starts on its final thread");
-            let pid = kernel
-                .test_admit_pending_beam(
-                    SpawnOpts::default(),
-                    SpawnIntent::BadFunTuple {
-                        tuple: OffHeapTerm::detach(&Term::nil()),
-                    },
-                )
-                .expect("root fixture pending admission");
-            let module = crate::portable_return_test_module("root_inventory_test");
-            let activated = crate::activate_test_module_for_state(kernel.state(), module);
-            let task = Task::new(pid.clone(), InterpreterProcess::new(pid.clone()), activated);
-            assert!(kernel.activate_pending_beam(&pid, task, |_| {}));
-            Self { kernel, pid }
-        }
-
-        #[cfg(feature = "unsafe-arena")]
-        fn with_task<R>(&self, read: impl FnOnce(&Task<LatencyPolicy>) -> R) -> R {
-            self.kernel
-                .with_beam_task(&self.pid, read)
-                .expect("resident task")
-        }
-
-        fn with_task_mut<R>(&mut self, write: impl FnOnce(&mut Task<LatencyPolicy>) -> R) -> R {
-            self.kernel
-                .with_beam_task_mut(&self.pid, write)
-                .expect("resident task")
-        }
-
-        fn running_report(&mut self, x_extent: usize, y_extent: usize) -> RootReport {
-            if cfg!(feature = "unsafe-arena") {
-                self.running_report_with_admission::<true>(x_extent, y_extent)
-            } else {
-                self.running_report_with_admission::<false>(x_extent, y_extent)
-            }
-        }
-
-        fn running_report_with_admission<const HEAP_BEARING_ONLY: bool>(
-            &mut self,
-            x_extent: usize,
-            y_extent: usize,
-        ) -> RootReport {
-            let plan =
-                self.running_prediction_with_admission::<HEAP_BEARING_ONLY>(x_extent, y_extent);
-            self.with_running_inventory::<HEAP_BEARING_ONLY, _>(
-                x_extent,
-                y_extent,
-                plan,
-                |_, inventory| inventory.report(),
-            )
-        }
-
-        fn with_running_inventory<const HEAP_BEARING_ONLY: bool, R>(
-            &mut self,
-            x_extent: usize,
-            y_extent: usize,
-            plan: RootCountPlan,
-            run: impl for<'roots> FnOnce(
-                &'roots mut dreamvm_gc::ProcessHeap,
-                &mut RootInventory<'roots>,
-            ) -> R,
-        ) -> R {
-            self.with_running_root_scope_for_test(x_extent, y_extent, |heap, scope| {
-                let mut inventory =
-                    RootInventory::collect_with_admission::<HEAP_BEARING_ONLY>(scope, plan)
-                        .expect("count contract matches enumeration");
-                run(heap, &mut inventory)
-            })
-        }
-
-        fn with_running_root_scope_for_test<R>(
-            &mut self,
-            x_extent: usize,
-            y_extent: usize,
-            run: impl for<'roots> FnOnce(&'roots mut dreamvm_gc::ProcessHeap, RootScope<'roots>) -> R,
-        ) -> R {
-            self.kernel
-                .drive_next_beam(|scope| {
-                    let (task, mut resident) = scope.into_parts();
-                    resident
-                        .with_running_root_scope_for_test(task, x_extent, y_extent, run)
-                        .expect("the root fixture has no native execution owner")
-                })
-                .expect("root fixture Store stays coherent")
-                .expect("root fixture is runnable")
-                .value
-        }
-
-        fn running_prediction(&self, x_extent: usize, y_extent: usize) -> RootCountPlan {
-            self.running_prediction_with_admission::<false>(x_extent, y_extent)
-        }
-
-        fn running_prediction_with_admission<const HEAP_BEARING_ONLY: bool>(
-            &self,
-            x_extent: usize,
-            y_extent: usize,
-        ) -> RootCountPlan {
-            self.kernel
-                .with_resident(&self.pid, |process| {
-                    self.kernel
-                        .with_beam_task(&self.pid, |task| {
-                            RootCountPlan::running_with_admission::<HEAP_BEARING_ONLY>(
-                                process,
-                                &task.interp,
-                                x_extent,
-                                y_extent,
-                            )
-                        })
-                        .expect("resident task")
-                })
-                .expect("resident process")
-        }
-
-        fn hibernate_report(&mut self, continuation: HibernateContinuation) -> RootReport {
-            if cfg!(feature = "unsafe-arena") {
-                self.hibernate_report_with_admission::<true>(continuation)
-            } else {
-                self.hibernate_report_with_admission::<false>(continuation)
-            }
-        }
-
-        fn hibernate_report_with_admission<const HEAP_BEARING_ONLY: bool>(
-            &mut self,
-            continuation: HibernateContinuation,
-        ) -> RootReport {
-            let plan = self
-                .kernel
-                .with_resident(&self.pid, |process| {
-                    self.kernel
-                        .with_beam_task(&self.pid, |task| {
-                            RootCountPlan::hibernate_with_admission::<HEAP_BEARING_ONLY>(
-                                process,
-                                &task.interp,
-                                continuation,
-                            )
-                        })
-                        .expect("resident task")
-                })
-                .expect("resident process");
-            self.kernel
-                .drive_next_beam(|scope| {
-                    let (task, mut resident) = scope.into_parts();
-                    resident
-                        .with_hibernate_root_scope_for_test(task, continuation, |_, scope| {
-                            RootInventory::collect_with_admission::<HEAP_BEARING_ONLY>(scope, plan)
-                                .expect("count contract matches enumeration")
-                                .report()
-                        })
-                        .expect("the root fixture has no native execution owner")
-                })
-                .expect("root fixture Store stays coherent")
-                .expect("root fixture is runnable")
-                .value
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    macro_rules! with_running_root_scope {
-        ($harness:expr, |$heap:ident, $scope:ident| $body:block) => {{
-            let harness = &mut *$harness;
-            harness.with_running_root_scope_for_test(0, 0, |$heap, $scope| $body)
-        }};
-    }
-
-    fn heap_term(value: i64) -> Term {
-        Term::cons(Term::int(value), Term::nil())
-    }
-
-    fn expected_filtered_extent(full: usize, heap_terms: usize) -> usize {
-        if cfg!(feature = "unsafe-arena") {
-            heap_terms
-        } else {
-            full
-        }
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    fn assert_singleton(term: &Term, expected: i64) {
-        let (head, tail) = term
-            .as_cons()
-            .expect("root remains a cons after collection");
-        assert_eq!(head.as_int(), Some(expected));
-        assert!(tail.is_nil());
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    fn singleton_value(term: &Term) -> i64 {
-        let (head, tail) = term
-            .as_cons()
-            .expect("root remains a cons after collection");
-        assert!(tail.is_nil());
-        head.as_int().expect("singleton head remains an integer")
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    struct LegacyAppendSink<'roots> {
-        roots: Rootset<'roots>,
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    impl<'roots> RootSink<'roots, Term> for LegacyAppendSink<'roots> {
-        fn root(&mut self, _category: RootCategory, slot: &'roots mut Term) {
-            self.roots.push(slot);
-        }
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    struct LegacyReferenceInventory<'roots> {
-        roots: Rootset<'roots>,
-        _zero_roots: RetainedZeroRoots<'roots>,
-    }
-
-    fn synthetic_interleaved_plan(
-        dictionary_entries: usize,
-        inbox_messages: usize,
-        inbox_labels: usize,
-    ) -> RootCountPlan {
-        let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
-        plan.counts
-            .set_slot_count(RootCategory::ProcessDictionaryKey, dictionary_entries);
-        plan.counts
-            .set_slot_count(RootCategory::ProcessDictionaryValue, dictionary_entries);
-        plan.inbox_roots = inbox_messages
-            .checked_add(inbox_labels)
-            .expect("synthetic inbox root count overflowed");
-        plan
-    }
-
-    fn synthetic_words(seal: &VerifiedRootCategorySeal<'_, u64>) -> Vec<u64> {
-        seal.slots
-            .iter()
-            .map(|slot| **slot.as_ref().expect("verified slot"))
-            .collect()
-    }
-
-    #[test]
-    fn category_table_is_an_exact_ordinal_bijection() {
-        assert_eq!(RootCategory::COUNT, 60);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_eq!(RootZeroCategorySet::current_contract().len(), 12);
-        assert_eq!(RootCategory::ALL.len(), RootCategory::COUNT);
-        let mut seen = [false; RootCategory::COUNT];
-
-        for category in RootCategory::ALL {
-            let ordinal = category.index();
-            assert!(ordinal < RootCategory::COUNT, "{category:?}");
-            assert!(!seen[ordinal], "duplicate ordinal for {category:?}");
-            seen[ordinal] = true;
-        }
-
-        assert!(seen.into_iter().all(|present| present));
-    }
-
-    #[test]
-    fn interpreter_execution_role_table_is_an_exact_ordinal_bijection() {
-        let mut seen = [false; InterpreterExecutionRootRole::ALL.len()];
-
-        for role in InterpreterExecutionRootRole::ALL {
-            let ordinal = role as usize;
-            assert!(ordinal < seen.len(), "{role:?}");
-            assert!(!seen[ordinal], "duplicate ordinal for {role:?}");
-            seen[ordinal] = true;
-        }
-
-        assert!(seen.into_iter().all(|present| present));
-    }
-
-    #[test]
-    fn every_category_has_one_explicit_slot_or_zero_disposition() {
-        let plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-
-        for category in RootCategory::ALL {
-            assert!(plan.counts.is_classified(category), "{category:?}");
-            assert_eq!(
-                plan.counts.has_zero_contract(category),
-                selected_root_category_disposition(category) == RootCategoryDisposition::TypedZero,
-                "{category:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn resident_authorities_classify_state_and_store_once() {
-        let mut harness = Harness::new();
-        let report = harness.running_report(0, 0);
-        let counts = report.counts();
-
-        assert!(counts.has_zero_contract(RootCategory::DetachedProcessBoundary));
-        assert!(counts.has_zero_contract(RootCategory::OutboundDistribution));
-        assert!(counts.has_zero_contract(RootCategory::TimerPayload));
-    }
-
-    #[test]
-    fn category_seal_rejects_a_missing_typed_zero_authority() {
-        let plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        let seal = RootCategorySeal::<u64>::new(plan);
-        let mut zeros = RootZeroCategorySet::current_contract();
-        zeros.categories[RootCategory::TimerPayload.index()] = false;
-
-        assert_eq!(
-            seal.finish(RootLifecycle::Taskless, 0, 0, zeros).err(),
-            Some(RootInventoryError {
-                segment: RootCountSegment::ZeroAuthority(RootCategory::TimerPayload),
-                declared: 1,
-                observed: 0,
-            })
-        );
-    }
-
-    #[test]
-    fn category_seal_rejects_an_extra_typed_zero_authority() {
-        let plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        let seal = RootCategorySeal::<u64>::new(plan);
-        let mut zeros = RootZeroCategorySet::current_contract();
-        zeros.categories[RootCategory::XRegister.index()] = true;
-
-        assert_eq!(
-            seal.finish(RootLifecycle::Taskless, 0, 0, zeros).err(),
-            Some(RootInventoryError {
-                segment: RootCountSegment::ZeroAuthority(RootCategory::XRegister),
-                declared: 0,
-                observed: 1,
-            })
-        );
-    }
-
-    #[test]
-    fn category_seal_rejects_an_ordinary_reserved_hole_without_mutation() {
-        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        plan.counts.set_slot_count(RootCategory::IoOption, 2);
-        let mut present = 0x11_u64;
-        let absent = 0x12_u64;
-        let original = (present, absent);
-        let mut seal = RootCategorySeal::new(plan);
-        seal.root(RootCategory::IoOption, &mut present);
-
-        let error = seal
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .err();
-
-        assert_eq!(
-            error,
-            Some(RootInventoryError {
-                segment: RootCountSegment::Category(RootCategory::IoOption),
-                declared: 2,
-                observed: 1,
-            })
-        );
-        assert_eq!((present, absent), original);
-    }
-
-    #[test]
-    fn category_seal_rejects_an_unclassified_disposition_without_mutation() {
-        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        plan.counts.set_slot_count(RootCategory::IoOption, 1);
-        plan.counts.classified[RootCategory::IoOption.index()] = false;
-        let mut word = 0x21_u64;
-        let original = word;
-        let mut seal = RootCategorySeal::new(plan);
-        seal.root(RootCategory::IoOption, &mut word);
-
-        let error = seal
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .err();
-
-        assert_eq!(
-            error,
-            Some(RootInventoryError {
-                segment: RootCountSegment::Unclassified(RootCategory::IoOption),
-                declared: 1,
-                observed: 0,
-            })
-        );
-        assert_eq!(word, original);
-    }
-
-    #[test]
-    fn category_seal_rejects_an_ordinary_overfill_without_mutation() {
-        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        plan.counts.set_slot_count(RootCategory::IoOption, 1);
-        let mut first = 0x31_u64;
-        let mut second = 0x32_u64;
-        let original = (first, second);
-        let mut seal = RootCategorySeal::new(plan);
-        seal.root(RootCategory::IoOption, &mut first);
-        seal.root(RootCategory::IoOption, &mut second);
-
-        let error = seal
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .err();
-
-        assert_eq!(
-            error,
-            Some(RootInventoryError {
-                segment: RootCountSegment::Category(RootCategory::IoOption),
-                declared: 1,
-                observed: 2,
-            })
-        );
-        assert_eq!((first, second), original);
-    }
-
-    #[test]
-    fn category_seal_rejects_inbox_underfill_without_mutation() {
-        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        plan.inbox_roots = 3;
-        let mut message = 0x41_u64;
-        let mut label = 0x42_u64;
-        let original = (message, label);
-        let mut seal = RootCategorySeal::new(plan);
-        seal.root(RootCategory::InboxMessage, &mut message);
-        seal.root(RootCategory::InboxSeqTraceLabel, &mut label);
-
-        let error = seal
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .err();
-
-        assert_eq!(
-            error,
-            Some(RootInventoryError {
-                segment: RootCountSegment::Inbox,
-                declared: 3,
-                observed: 2,
-            })
-        );
-        assert_eq!((message, label), original);
-    }
-
-    #[test]
-    fn category_seal_rejects_inbox_overfill_without_mutation() {
-        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        plan.inbox_roots = 1;
-        let mut message = 0x51_u64;
-        let mut label = 0x52_u64;
-        let original = (message, label);
-        let mut seal = RootCategorySeal::new(plan);
-        seal.root(RootCategory::InboxMessage, &mut message);
-        seal.root(RootCategory::InboxSeqTraceLabel, &mut label);
-
-        let error = seal
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .err();
-
-        assert_eq!(
-            error,
-            Some(RootInventoryError {
-                segment: RootCountSegment::Inbox,
-                declared: 1,
-                observed: 2,
-            })
-        );
-        assert_eq!((message, label), original);
-    }
-
-    #[test]
-    fn category_seal_accepts_an_empty_inventory() {
-        let plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        let verified = RootCategorySeal::<u64>::new(plan)
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .expect("an empty inventory exactly fills an empty reservation");
-
-        assert!(verified.slots.is_empty());
-        assert_eq!(
-            verified.ranges.get(RootCategory::InboxMessage),
-            RootCategoryRange { start: 0, len: 0 }
-        );
-        assert_eq!(
-            verified.ranges.get(RootCategory::InboxSeqTraceLabel),
-            RootCategoryRange { start: 0, len: 0 }
-        );
-    }
-
-    #[test]
-    fn category_seal_preserves_a_message_only_inbox() {
-        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        plan.inbox_roots = 3;
-        let mut messages = [0x61_u64, 0x62, 0x63];
-        let mut seal = RootCategorySeal::new(plan);
-        for message in &mut messages {
-            seal.root(RootCategory::InboxMessage, message);
-        }
-        let verified = seal
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .expect("messages exactly fill the aggregate inbox reservation");
-
-        assert_eq!(synthetic_words(&verified), [0x61, 0x62, 0x63]);
-        assert_eq!(
-            verified.ranges.get(RootCategory::InboxMessage),
-            RootCategoryRange { start: 0, len: 3 }
-        );
-        assert_eq!(
-            verified.ranges.get(RootCategory::InboxSeqTraceLabel),
-            RootCategoryRange { start: 3, len: 0 }
-        );
-    }
-
-    #[test]
-    fn category_seal_reverses_a_label_only_inbox_into_provider_order() {
-        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        plan.inbox_roots = 3;
-        let mut labels = [0x71_u64, 0x72, 0x73];
-        let mut seal = RootCategorySeal::new(plan);
-        for label in &mut labels {
-            seal.root(RootCategory::InboxSeqTraceLabel, label);
-        }
-        let verified = seal
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .expect("labels exactly fill the aggregate inbox reservation");
-
-        assert_eq!(synthetic_words(&verified), [0x71, 0x72, 0x73]);
-        assert_eq!(
-            verified.ranges.get(RootCategory::InboxMessage),
-            RootCategoryRange { start: 0, len: 0 }
-        );
-        assert_eq!(
-            verified.ranges.get(RootCategory::InboxSeqTraceLabel),
-            RootCategoryRange { start: 0, len: 3 }
-        );
-    }
-
-    #[test]
-    fn category_seal_splits_an_odd_interleaved_inbox_without_reordering() {
-        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
-        plan.inbox_roots = 5;
-        let mut message_a = 0x81_u64;
-        let mut message_b = 0x82_u64;
-        let mut message_c = 0x83_u64;
-        let mut label_a = 0x91_u64;
-        let mut label_b = 0x92_u64;
-        let mut seal = RootCategorySeal::new(plan);
-        seal.root(RootCategory::InboxMessage, &mut message_a);
-        seal.root(RootCategory::InboxSeqTraceLabel, &mut label_a);
-        seal.root(RootCategory::InboxMessage, &mut message_b);
-        seal.root(RootCategory::InboxSeqTraceLabel, &mut label_b);
-        seal.root(RootCategory::InboxMessage, &mut message_c);
-        let verified = seal
-            .finish(
-                RootLifecycle::Taskless,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .expect("front and back placement exactly fill an odd reservation");
-
-        assert_eq!(synthetic_words(&verified), [0x81, 0x82, 0x83, 0x91, 0x92]);
-        assert_eq!(
-            verified.ranges.get(RootCategory::InboxMessage),
-            RootCategoryRange { start: 0, len: 3 }
-        );
-        assert_eq!(
-            verified.ranges.get(RootCategory::InboxSeqTraceLabel),
-            RootCategoryRange { start: 3, len: 2 }
-        );
-        assert_eq!(verified.report.seal().inbox_front_slots(), 3);
-        assert_eq!(verified.report.seal().inbox_back_slots(), 2);
-    }
-
-    #[test]
-    fn interleaved_providers_seal_into_exact_category_major_ranges() {
-        let mut dictionary = [(10_u64, 20_u64), (11, 21), (12, 22)];
-        let mut inbox = [(30_u64, Some(40_u64)), (31, None), (32, Some(42))];
-        let plan = synthetic_interleaved_plan(dictionary.len(), inbox.len(), 2);
-        let mut seal = RootCategorySeal::new(plan);
-
-        for (key, value) in &mut dictionary {
-            seal.root(RootCategory::ProcessDictionaryKey, key);
-            seal.root(RootCategory::ProcessDictionaryValue, value);
-        }
-        for (message, label) in &mut inbox {
-            seal.root(RootCategory::InboxMessage, message);
-            if let Some(label) = label {
-                seal.root(RootCategory::InboxSeqTraceLabel, label);
-            }
-        }
-        let verified = seal
-            .finish(
-                RootLifecycle::Running,
-                0,
-                0,
-                RootZeroCategorySet::current_contract(),
-            )
-            .expect("synthetic counts and zero authorities match");
-        let words: Vec<u64> = verified
-            .slots
-            .iter()
-            .map(|slot| **slot.as_ref().expect("verified slot"))
-            .collect();
-
-        assert_eq!(words, [10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 42]);
-        let dictionary_keys = verified.ranges.get(RootCategory::ProcessDictionaryKey);
-        assert_eq!((dictionary_keys.start(), dictionary_keys.len()), (0, 3));
-        let dictionary_values = verified.ranges.get(RootCategory::ProcessDictionaryValue);
-        assert_eq!((dictionary_values.start(), dictionary_values.len()), (3, 3));
-        let inbox_messages = verified.ranges.get(RootCategory::InboxMessage);
-        assert_eq!((inbox_messages.start(), inbox_messages.len()), (6, 3));
-        let inbox_labels = verified.ranges.get(RootCategory::InboxSeqTraceLabel);
-        assert_eq!((inbox_labels.start(), inbox_labels.len()), (9, 2));
-        assert_eq!(verified.report.seal().enumerations(), 1);
-        assert_eq!(verified.report.seal().placed_slots(), 11);
-        assert_eq!(verified.report.seal().retained_zero_categories(), 11);
-        assert_eq!(verified.report.seal().inbox_front_slots(), 3);
-        assert_eq!(verified.report.seal().inbox_back_slots(), 2);
-    }
-
-    proptest! {
-        #[test]
-        fn representation_neutral_seal_preserves_each_category_order(
-            mut dictionary in prop::collection::vec((any::<u16>(), any::<u16>()), 0..32),
-            mut inbox in prop::collection::vec(
-                (any::<u16>(), prop::option::of(any::<u16>())),
-                0..32,
-            ),
-        ) {
-            let dictionary_keys: Vec<_> = dictionary.iter().map(|(key, _)| *key).collect();
-            let dictionary_values: Vec<_> =
-                dictionary.iter().map(|(_, value)| *value).collect();
-            let inbox_messages: Vec<_> = inbox.iter().map(|(message, _)| *message).collect();
-            let inbox_labels: Vec<_> = inbox
-                .iter()
-                .filter_map(|(_, label)| *label)
-                .collect();
-            let plan = synthetic_interleaved_plan(
-                dictionary.len(),
-                inbox.len(),
-                inbox_labels.len(),
-            );
-            let mut seal = RootCategorySeal::new(plan);
-            for (key, value) in &mut dictionary {
-                seal.root(RootCategory::ProcessDictionaryKey, key);
-                seal.root(RootCategory::ProcessDictionaryValue, value);
-            }
-            for (message, label) in &mut inbox {
-                seal.root(RootCategory::InboxMessage, message);
-                if let Some(label) = label {
-                    seal.root(RootCategory::InboxSeqTraceLabel, label);
-                }
-            }
-
-            let verified = seal
-                .finish(
-                    RootLifecycle::Running,
-                    0,
-                    0,
-                    RootZeroCategorySet::current_contract(),
-                )
-                .expect("generated counts and zero authorities match");
-            let observed: Vec<u16> = verified
-                .slots
-                .iter()
-                .map(|slot| **slot.as_ref().expect("verified slot"))
-                .collect();
-            let expected: Vec<u16> = dictionary_keys
-                .into_iter()
-                .chain(dictionary_values)
-                .chain(inbox_messages)
-                .chain(inbox_labels)
-                .collect();
-
-            prop_assert_eq!(observed, expected);
-            prop_assert_eq!(verified.report.seal().enumerations(), 1);
-            prop_assert_eq!(
-                verified.report.seal().placed_slots(),
-                verified.report.counts().total(),
-            );
-        }
-    }
-
-    #[test]
-    fn running_scope_reports_the_exact_category_matrix_once() {
-        let mut harness = Harness::new();
-        let io_key = harness
-            .kernel
-            .atom_table()
-            .intern("root_inventory_io")
-            .expect("test atom");
-        harness.with_task_mut(|task| {
-            task.interp.x_regs[0] = heap_term(1);
-            task.interp.x_regs[1] = Term::int(2);
-            task.interp.y_stack = vec![heap_term(3), Term::int(4)];
-            task.interp.pdict.push((Term::int(5), heap_term(6)));
-            task.interp.exception = Some(Exception::error(heap_term(7)));
-            task.interp.yielding_bif = Some(Box::new(OneRootYield(heap_term(10))));
-        });
-        {
-            let pid = harness.pid.clone();
-            harness
-                .kernel
-                .with_resident_mut(&pid, |process| {
-                    process.flags.seq_trace_token = Some(SeqTraceToken::default());
-                    process
-                        .inbox
-                        .push_message(heap_term(11), MsgToken::Token(Box::default()));
-                    let rare = process.rare_mut();
-                    rare.io_opts.insert(io_key, heap_term(14));
-                    rare.deferred_message_builders
-                        .insert(1, Box::new(OneRootBuilder(heap_term(15))));
-                })
-                .expect("resident process");
-        }
-
-        let safe_report = harness.running_report_with_admission::<false>(2, 2);
-        let arena_report = harness.running_report_with_admission::<true>(2, 2);
-        assert_eq!(safe_report.counts().total(), 14);
-        assert_eq!(arena_report.counts().total(), 13);
-        let report = harness.running_report(2, 2);
-        let counts = report.counts();
-        assert_eq!(report.lifecycle(), RootLifecycle::Running);
-        assert_eq!(report.x_extent(), 2);
-        assert_eq!(report.y_extent(), 2);
-        assert_eq!(
-            counts.get(RootCategory::XRegister),
-            expected_filtered_extent(2, 1)
-        );
-        assert_eq!(
-            counts.get(RootCategory::YStack),
-            expected_filtered_extent(2, 1)
-        );
-        for category in [
-            RootCategory::ProcessDictionaryKey,
-            RootCategory::ProcessDictionaryValue,
-            RootCategory::CaughtStacktrace,
-            RootCategory::Exception,
-            RootCategory::YieldingBif,
-            RootCategory::ActiveSeqTraceLabel,
-            RootCategory::InboxMessage,
-            RootCategory::InboxSeqTraceLabel,
-            RootCategory::DeferredMessage,
-            RootCategory::IoOption,
-        ] {
-            assert_eq!(counts.get(category), 1, "{category:?}");
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(counts.get(RootCategory::CaughtCatchValue), 0);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_eq!(counts.get(RootCategory::CaughtCatchValue), 1);
-        assert_eq!(counts.get(RootCategory::PendingApply), 0);
-        assert_eq!(counts.total(), expected_filtered_extent(2, 1) * 2 + 12);
-        for category in [
-            RootCategory::OpaqueTrapCapture,
-            RootCategory::OpaqueMailboxAwaitCapture,
-            RootCategory::DetachedProcessBoundary,
-            RootCategory::OutboundDistribution,
-            RootCategory::TimerPayload,
-            RootCategory::PublicCall,
-            RootCategory::AttachedFragment,
-            RootCategory::SchedulerTaskBoundary,
-            RootCategory::NativeFiberResume,
-            RootCategory::OpaqueNativeExecutionOwner,
-        ] {
-            assert!(counts.has_zero_contract(category), "{category:?}");
-        }
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    #[test]
-    #[allow(unsafe_code)]
-    fn running_inventory_rewrites_every_mutable_category_after_a_move() {
-        let mut harness = Harness::new();
-        let io_key = harness
-            .kernel
-            .atom_table()
-            .intern("moving_root_inventory_io")
-            .expect("test atom");
-        let pid = harness.pid.clone();
-        let arena = harness
-            .kernel
-            .with_resident_mut(&pid, |process| {
-                // SAFETY: the guard is dropped before `harness`, this test keeps
-                // the heap alive throughout, and every arena term is installed
-                // in a slot admitted by the inventory before collection.
-                unsafe { process.heap.install_arena() }
-            })
-            .expect("resident process");
-
-        harness.with_task_mut(|task| {
-            task.interp.x_regs[0] = heap_term(61);
-            task.interp.y_stack = vec![heap_term(62)];
-            task.interp.pdict.push((heap_term(63), heap_term(64)));
-            task.interp.caught_stacktrace = heap_term(65);
-            task.interp.exception = Some(Exception::error(heap_term(66)));
-            task.interp.pending_apply_fun.push(PendingApplyFun {
-                continuation: ApplyFunContinuation::MapsUpdateWith3 {
-                    pairs: vec![(heap_term(69), heap_term(70))],
-                    key: heap_term(71),
-                    idx: 0,
-                },
-                execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
-                resume_ip: 0,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                omit_raise_site_frame: false,
-            });
-            task.interp.yielding_bif = Some(Box::new(OneRootYield(heap_term(72))));
-        });
-        harness
-            .kernel
-            .with_resident_mut(&pid, |process| {
-                process.flags.seq_trace_token = Some(SeqTraceToken {
-                    label: heap_term(73),
-                    ..SeqTraceToken::default()
-                });
-                process.inbox.push_message(
-                    heap_term(74),
-                    MsgToken::Token(Box::new(SeqTraceToken {
-                        label: heap_term(75),
-                        ..SeqTraceToken::default()
-                    })),
-                );
-                let rare = process.rare_mut();
-                rare.deferred_message_builders
-                    .insert(1, Box::new(OneRootBuilder(heap_term(76))));
-                rare.io_opts.insert(io_key.clone(), heap_term(79));
-            })
-            .expect("resident process");
-
-        let root_plan = harness.running_prediction_with_admission::<true>(1, 1);
-        harness.with_running_inventory::<true, _>(1, 1, root_plan, |heap, inventory| {
-            assert!(
-                heap.young_len() >= 38,
-                "every seeded singleton root occupies two young words"
-            );
-            heap.gc_minor_roots(inventory.rootset_mut(), None);
-        });
-
-        harness.with_task_mut(|task| {
-            assert_singleton(&task.interp.x_regs[0], 61);
-            assert_singleton(&task.interp.y_stack[0], 62);
-            assert_singleton(&task.interp.pdict[0].0, 63);
-            assert_singleton(&task.interp.pdict[0].1, 64);
-            assert_singleton(&task.interp.caught_stacktrace, 65);
-            assert_singleton(
-                &task.interp.exception.as_ref().expect("exception").value,
-                66,
-            );
-            let mut apply_index = 0usize;
-            task.interp.pending_apply_fun[0].visit_term_roots_mut(|slot| {
-                let expected = [69, 70, 71][apply_index];
-                apply_index += 1;
-                assert_singleton(slot, expected);
-            });
-            assert_eq!(apply_index, 3);
-            let yielding = task
-                .interp
-                .yielding_bif
-                .as_mut()
-                .expect("yielding continuation");
-            let mut yielding_roots = yielding.term_roots_mut();
-            assert_singleton(yielding_roots.next().expect("yielding root"), 72);
-            assert!(yielding_roots.next().is_none());
-        });
-        harness
-            .kernel
-            .with_resident_mut(&pid, |process| {
-                assert_singleton(
-                    &process
-                        .flags
-                        .seq_trace_token
-                        .as_ref()
-                        .expect("active token")
-                        .label,
-                    73,
-                );
-                assert_singleton(&process.inbox.peek_all()[0], 74);
-                assert_singleton(
-                    &process
-                        .inbox
-                        .message_token(0)
-                        .flatten()
-                        .expect("message token")
-                        .label,
-                    75,
-                );
-                let rare = process.rare_opt_mut().expect("seeded rare process state");
-                let builder = rare
-                    .deferred_message_builders
-                    .get_mut(&1)
-                    .expect("deferred builder");
-                let mut builder_roots = builder.term_roots_mut();
-                assert_singleton(builder_roots.next().expect("deferred root"), 76);
-                assert!(builder_roots.next().is_none());
-                drop(builder_roots);
-                assert_singleton(rare.io_opts.get(&io_key).expect("io option"), 79);
-            })
-            .expect("resident process");
-        drop(arena);
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    #[test]
-    #[allow(unsafe_code)]
-    fn category_major_seal_matches_legacy_append_collection_semantics() {
-        fn collect(use_category_seal: bool) -> Vec<i64> {
-            let mut harness = Harness::new();
-            let pid = harness.pid.clone();
-            let arena = harness
-                .kernel
-                .with_resident_mut(&pid, |process| {
-                    // SAFETY: the guard is dropped before `harness`, every
-                    // seeded term belongs to this process heap, and both
-                    // inventories retain every admitted mutable slot through
-                    // collection.
-                    unsafe { process.heap.install_arena() }
-                })
-                .expect("resident process");
-            harness.with_task_mut(|task| {
-                task.interp.x_regs[0] = heap_term(101);
-                task.interp.pdict = vec![
-                    (heap_term(102), heap_term(103)),
-                    (heap_term(104), heap_term(105)),
-                ];
-            });
-            harness
-                .kernel
-                .with_resident_mut(&pid, |process| {
-                    process.flags.seq_trace_token = Some(SeqTraceToken {
-                        label: heap_term(106),
-                        ..SeqTraceToken::default()
-                    });
-                    process.inbox.push_message(
-                        heap_term(107),
-                        MsgToken::Token(Box::new(SeqTraceToken {
-                            label: heap_term(108),
-                            ..SeqTraceToken::default()
-                        })),
-                    );
-                    process
-                        .inbox
-                        .push_message(heap_term(109), MsgToken::Undefined);
-                })
-                .expect("resident process");
-
-            let plan = harness.running_prediction_with_admission::<true>(1, 0);
-            let capacity = plan.capacity();
-            if use_category_seal {
-                harness.with_running_inventory::<true, _>(1, 0, plan, |heap, inventory| {
-                    heap.gc_minor_roots(inventory.rootset_mut(), None);
-                });
-            } else {
-                harness.with_running_root_scope_for_test(1, 0, |heap, scope| {
-                    let mut sink = LegacyAppendSink {
-                        roots: Rootset::with_capacity(capacity),
-                    };
-                    let zero_roots = visit_scope::<true>(scope, &mut sink);
-                    let mut inventory = LegacyReferenceInventory {
-                        roots: sink.roots,
-                        _zero_roots: zero_roots,
-                    };
-                    heap.gc_minor_roots(&mut inventory.roots, None);
-                });
-            }
-
-            let mut values = harness.with_task(|task| {
-                vec![
-                    singleton_value(&task.interp.x_regs[0]),
-                    singleton_value(&task.interp.pdict[0].0),
-                    singleton_value(&task.interp.pdict[0].1),
-                    singleton_value(&task.interp.pdict[1].0),
-                    singleton_value(&task.interp.pdict[1].1),
-                ]
-            });
-            harness
-                .kernel
-                .with_resident(&pid, |process| {
-                    values.extend([
-                        singleton_value(
-                            &process
-                                .flags
-                                .seq_trace_token
-                                .as_ref()
-                                .expect("active token")
-                                .label,
-                        ),
-                        singleton_value(&process.inbox.peek_all()[0]),
-                        singleton_value(
-                            &process
-                                .inbox
-                                .message_token(0)
-                                .flatten()
-                                .expect("message token")
-                                .label,
-                        ),
-                        singleton_value(&process.inbox.peek_all()[1]),
-                    ]);
-                })
-                .expect("resident process");
-            drop(arena);
-            values
-        }
-
-        assert_eq!(collect(true), collect(false));
-    }
-
-    #[test]
-    fn safe_prediction_and_collection_use_the_same_admitted_schema() {
-        fn seed(harness: &mut Harness) {
-            harness.with_task_mut(|task| {
-                task.interp.x_regs[0] = heap_term(41);
-                task.interp.x_regs[1] = Term::int(42);
-                task.interp.y_stack = vec![heap_term(43)];
-                task.interp.pdict.push((Term::int(44), heap_term(45)));
-            });
-        }
-
-        let mut prediction = Harness::new();
-        seed(&mut prediction);
-        let predicted = prediction.running_prediction(2, 1);
-        let mut collection = Harness::new();
-        seed(&mut collection);
-        let collected = collection.running_report_with_admission::<false>(2, 1);
-        assert_eq!(predicted.capacity(), collected.counts().total());
-    }
-
-    #[test]
-    fn bad_dynamic_root_count_fails_closed_before_collection() {
-        let mut harness = Harness::new();
-        harness.with_task_mut(|task| {
-            task.interp.yielding_bif = Some(Box::new(BadRootCountYield(heap_term(50))));
-        });
-        let plan = harness.running_prediction(0, 0);
-        let young_before = harness
-            .kernel
-            .with_resident(&harness.pid, |process| process.heap.young_len())
-            .expect("resident process");
-        let error = harness.with_running_root_scope_for_test(0, 0, |_, scope| {
-            RootInventory::collect(scope, plan).err()
-        });
-        assert_eq!(
-            error,
-            Some(RootInventoryError {
-                segment: RootCountSegment::Category(RootCategory::YieldingBif),
-                declared: 0,
-                observed: 1,
-            })
-        );
-        assert_eq!(
-            harness
-                .kernel
-                .with_resident(&harness.pid, |process| process.heap.young_len())
-                .expect("resident process"),
-            young_before,
-            "a rejected inventory never reaches the moving collector"
-        );
-    }
-
-    #[test]
-    fn root_dense_running_inventory_fills_one_exact_reservation() {
-        const ROOTS: usize = 128;
-        const X_ROOTS: usize = 16;
-
-        let mut harness = Harness::new();
-        let io_keys: Vec<_> = (0..ROOTS)
-            .map(|index| {
-                harness
-                    .kernel
-                    .atom_table()
-                    .intern(&format!("root_dense_io_{index}"))
-                    .expect("test atom")
-            })
-            .collect();
-        harness.with_task_mut(|task| {
-            assert_eq!(task.interp.x_regs.len(), X_ROOTS);
-            for (index, slot) in task.interp.x_regs[..X_ROOTS].iter_mut().enumerate() {
-                *slot = heap_term(index as i64);
-            }
-            task.interp.y_stack = (0..ROOTS)
-                .map(|index| heap_term((1_000 + index) as i64))
-                .collect();
-            task.interp.pdict = (0..ROOTS)
-                .map(|index| {
-                    (
-                        heap_term((2_000 + index) as i64),
-                        heap_term((3_000 + index) as i64),
-                    )
-                })
-                .collect();
-            task.interp.pending_apply_fun.push(PendingApplyFun {
-                continuation: ApplyFunContinuation::MapsUpdateWith3 {
-                    pairs: (0..ROOTS)
-                        .map(|index| {
-                            (
-                                heap_term((6_000 + index) as i64),
-                                heap_term((7_000 + index) as i64),
-                            )
-                        })
-                        .collect(),
-                    key: heap_term(8_000),
-                    idx: 0,
-                },
-                execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
-                resume_ip: 0,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                omit_raise_site_frame: false,
-            });
-            task.interp.yielding_bif = Some(Box::new(ManyRootYield(
-                (0..ROOTS)
-                    .map(|index| heap_term((9_000 + index) as i64))
-                    .collect(),
-            )));
-        });
-        {
-            let pid = harness.pid.clone();
-            harness
-                .kernel
-                .with_resident_mut(&pid, |process| {
-                    for index in 0..ROOTS {
-                        process.inbox.push_message(
-                            heap_term((10_000 + index) as i64),
-                            MsgToken::Token(Box::new(SeqTraceToken {
-                                label: heap_term((11_000 + index) as i64),
-                                ..SeqTraceToken::default()
-                            })),
-                        );
-                    }
-                    let rare = process.rare_mut();
-                    rare.deferred_message_builders.insert(
-                        1,
-                        Box::new(ManyRootBuilder(
-                            (0..ROOTS)
-                                .map(|index| heap_term((12_000 + index) as i64))
-                                .collect(),
-                        )),
-                    );
-                    for (index, key) in io_keys.into_iter().enumerate() {
-                        rare.io_opts.insert(key, heap_term((15_000 + index) as i64));
-                    }
-                })
-                .expect("resident process");
-        }
-
-        let plan = harness.running_prediction(X_ROOTS, ROOTS);
-        let capacity = plan.capacity();
-        assert!(capacity > ROOTS * 10, "fixture must be root dense");
-        let rootset_len =
-            harness.with_running_inventory::<false, _>(X_ROOTS, ROOTS, plan, |_, inventory| {
-                inventory.rootset_mut().len()
-            });
-
-        assert_eq!(rootset_len, capacity);
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    #[test]
-    fn mailbox_capacity_hint_covers_roots_without_reserving_off_heap_entries() {
-        const ON_HEAP: usize = 512;
-        const OFF_HEAP: usize = 512;
-
-        let mut harness = Harness::new();
-        let pid = harness.pid.clone();
-        harness
-            .kernel
-            .with_resident_mut(&pid, |process| {
-                for value in 0..ON_HEAP {
-                    process
-                        .inbox
-                        .push_message(Term::int(value as i64), MsgToken::Undefined);
-                }
-                for value in 0..OFF_HEAP {
-                    process.inbox.push_message_with_residency(
-                        Term::int(value as i64),
-                        MsgToken::Undefined,
-                        true,
-                    );
-                }
-                assert_eq!(process.inbox.message_len(), ON_HEAP + OFF_HEAP);
-                assert_eq!(process.inbox.gc_root_capacity_hint(), ON_HEAP);
-            })
-            .expect("resident process");
-
-        let plan = harness.running_prediction_with_admission::<true>(0, 0);
-        let capacity = plan.capacity();
-        let root_count = harness.with_running_inventory::<true, _>(0, 0, plan, |_, inventory| {
-            let root_count = inventory.report().counts().total();
-            assert_eq!(inventory.rootset_mut().len(), root_count);
-            root_count
-        });
-        assert!(
-            root_count == capacity,
-            "the exact O(1) plan must fill the root vector without growth"
-        );
-        assert!(
-            capacity < ON_HEAP + OFF_HEAP,
-            "off-heap messages must not inflate the root-vector reservation"
-        );
-    }
-
-    #[test]
-    fn safe_prediction_refreshes_after_intervening_inbox_mutation() {
-        let mut harness = Harness::new();
-        let before = harness.running_prediction(0, 0);
-        let pid = harness.pid.clone();
-        harness
-            .kernel
-            .with_resident_mut(&pid, |process| {
-                process
-                    .inbox
-                    .push_message(heap_term(46), MsgToken::Undefined);
-            })
-            .expect("resident process");
-        let refreshed = harness.running_prediction(0, 0);
-        let collected = harness.running_report_with_admission::<false>(0, 0);
-
-        assert_ne!(
-            before, refreshed,
-            "an intervening trace-style inbox delivery changes the root inventory"
-        );
-        assert_eq!(refreshed.capacity(), collected.counts().total());
-    }
-
-    #[test]
-    fn hibernate0_preserves_x0_full_y_and_shared_process_roots() {
-        let mut harness = Harness::new();
-        harness.with_task_mut(|task| {
-            task.interp.x_regs[0] = Term::atom(erly_symbols::Atom::known("ok"));
-            task.interp.x_regs[1] = heap_term(21);
-            task.interp.y_stack = vec![heap_term(22), Term::int(23)];
-        });
-        let continuation = HibernateContinuation::ResumeCaller { resume_ip: 1 };
-        let safe_report = harness.hibernate_report_with_admission::<false>(continuation);
-        let arena_report = harness.hibernate_report_with_admission::<true>(continuation);
-        assert_eq!(safe_report.counts().total(), 4);
-        assert_eq!(arena_report.counts().total(), 2);
-        let report = harness.hibernate_report(continuation);
-        let counts = report.counts();
-        assert_eq!(report.lifecycle(), RootLifecycle::Hibernate0);
-        assert_eq!(report.x_extent(), 1);
-        assert_eq!(report.y_extent(), 2);
-        assert_eq!(
-            counts.get(RootCategory::XRegister),
-            expected_filtered_extent(1, 0)
-        );
-        assert_eq!(
-            counts.get(RootCategory::YStack),
-            expected_filtered_extent(2, 1)
-        );
-        assert_eq!(counts.get(RootCategory::CaughtStacktrace), 1);
-        for category in [
-            RootCategory::CaughtCatchValue,
-            RootCategory::Exception,
-            RootCategory::YieldingBif,
-        ] {
-            assert_eq!(counts.get(category), 0, "{category:?}");
-        }
-        for category in [
-            RootCategory::NativeFiberResume,
-            RootCategory::OpaqueNativeExecutionOwner,
-        ] {
-            assert!(counts.has_zero_contract(category), "{category:?}");
-        }
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    #[test]
-    #[allow(unsafe_code)]
-    fn hibernate0_rewrites_caller_stack_and_pending_apply_roots() {
-        let mut harness = Harness::new();
-        let pid = harness.pid.clone();
-        let arena = harness
-            .kernel
-            .with_resident_mut(&pid, |process| {
-                // SAFETY: the guard and every arena term remain owned by this
-                // harness until after the hibernate collection and assertions.
-                unsafe { process.heap.install_arena() }
-            })
-            .expect("resident process");
-        harness.with_task_mut(|task| {
-            // H0's lifecycle contract requires the literal atom `ok` in X0;
-            // that immediate cannot relocate. Mutable X-prefix relocation is
-            // exercised by running and H3, while H0 exercises its full caller
-            // stack and pending higher-order continuation below.
-            task.interp.x_regs[0] = Term::atom(erly_symbols::Atom::known("ok"));
-            task.interp.y_stack = vec![heap_term(82), heap_term(83)];
-            task.interp.pdict.push((heap_term(84), heap_term(85)));
-            task.interp.caught_stacktrace = heap_term(86);
-            task.interp.install_pending_apply_fun_root_fixture(
-                Arc::clone(&task.module),
-                PendingApplyFun {
-                    continuation: ApplyFunContinuation::MapsUpdateWith3 {
-                        pairs: vec![(heap_term(87), heap_term(88))],
-                        key: heap_term(89),
-                        idx: 0,
-                    },
-                    execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
-                    resume_ip: 1,
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    omit_raise_site_frame: false,
-                },
-            );
-        });
-        let continuation = HibernateContinuation::ResumeCaller { resume_ip: 1 };
-        let root_plan = harness
-            .kernel
-            .with_resident(&pid, |process| {
-                harness.with_task(|task| {
-                    RootCountPlan::hibernate_with_admission::<true>(
-                        process,
-                        &task.interp,
-                        continuation,
-                    )
-                })
-            })
-            .expect("resident process");
-        harness
-            .kernel
-            .drive_next_beam(|scope| {
-                let (task, mut resident) = scope.into_parts();
-                resident
-                    .with_hibernate_root_inventory(
-                        task,
-                        continuation,
-                        root_plan,
-                        |heap, inventory| heap.hibernate_roots(inventory.rootset_mut(), None),
-                    )
-                    .expect("count contract matches enumeration")
-            })
-            .expect("root fixture Store stays coherent")
-            .expect("root fixture is runnable");
-
-        harness.with_task_mut(|task| {
-            assert!(matches!(
-                task.interp.x_regs[0].view(),
-                dreamvm_term::ReprView::Atom(_)
-            ));
-            assert_singleton(&task.interp.y_stack[0], 82);
-            assert_singleton(&task.interp.y_stack[1], 83);
-            assert_singleton(&task.interp.pdict[0].0, 84);
-            assert_singleton(&task.interp.pdict[0].1, 85);
-            assert_singleton(&task.interp.caught_stacktrace, 86);
-            let mut apply_index = 0usize;
-            task.interp.pending_apply_fun[0].visit_term_roots_mut(|slot| {
-                let expected = [87, 88, 89][apply_index];
-                apply_index += 1;
-                assert_singleton(slot, expected);
-            });
-            assert_eq!(apply_index, 3);
-        });
-        drop(arena);
-    }
-
-    #[test]
-    fn hibernate3_preserves_only_the_replacement_mfa_x_prefix() {
-        let mut harness = Harness::new();
-        harness.with_task_mut(|task| {
-            task.interp.x_regs[0] = heap_term(31);
-            task.interp.x_regs[1] = Term::int(32);
-            task.interp.x_regs[2] = heap_term(33);
-            task.interp.y_stack.clear();
-            task.interp.hibernating = true;
-        });
-        let continuation = HibernateContinuation::ResumeMfa {
-            resume_ip: 1,
-            arity: 2,
-        };
-        let safe_report = harness.hibernate_report_with_admission::<false>(continuation);
-        let arena_report = harness.hibernate_report_with_admission::<true>(continuation);
-        assert_eq!(safe_report.counts().total(), 3);
-        assert_eq!(arena_report.counts().total(), 2);
-        let report = harness.hibernate_report(continuation);
-        let counts = report.counts();
-        assert_eq!(report.lifecycle(), RootLifecycle::Hibernate3);
-        assert_eq!(report.x_extent(), 2);
-        assert_eq!(report.y_extent(), 0);
-        assert_eq!(
-            counts.get(RootCategory::XRegister),
-            expected_filtered_extent(2, 1)
-        );
-        assert_eq!(counts.get(RootCategory::YStack), 0);
-        assert_eq!(counts.get(RootCategory::CaughtStacktrace), 1);
-        assert_eq!(counts.get(RootCategory::CaughtCatchValue), 0);
-        assert_eq!(counts.get(RootCategory::PendingApply), 0);
-        for category in [
-            RootCategory::NativeFiberResume,
-            RootCategory::OpaqueNativeExecutionOwner,
-        ] {
-            assert!(counts.has_zero_contract(category), "{category:?}");
-        }
-    }
-
-    #[test]
-    fn one_beam_lease_mints_sequential_running_and_hibernate_store_proofs() {
-        let mut harness = Harness::new();
-        let continuation = HibernateContinuation::ResumeMfa {
-            resume_ip: 1,
-            arity: 0,
-        };
-        harness.with_task_mut(|task| task.interp.hibernating = true);
-        let running_plan = harness.running_prediction(0, 0);
-        let hibernate_plan = harness
-            .kernel
-            .with_resident(&harness.pid, |process| {
-                harness
-                    .kernel
-                    .with_beam_task(&harness.pid, |task| {
-                        RootCountPlan::hibernate(process, &task.interp, continuation)
-                    })
-                    .expect("resident task")
-            })
-            .expect("resident process");
-
-        let (running, hibernate) = harness
-            .kernel
-            .drive_next_beam(|scope| {
-                let (task, mut resident) = scope.into_parts();
-                let running = resident
-                    .with_running_root_inventory(task, 0, 0, running_plan, |_, inventory| {
-                        inventory.report()
-                    })
-                    .expect("running inventory has exact Store authority");
-                let hibernate = resident
-                    .with_hibernate_root_inventory(
-                        task,
-                        continuation,
-                        hibernate_plan,
-                        |_, inventory| inventory.report(),
-                    )
-                    .expect("hibernate inventory remints exact Store authority");
-                (running, hibernate)
-            })
-            .expect("root fixture Store stays coherent")
-            .expect("root fixture is runnable")
-            .value;
-
-        assert_eq!(running.lifecycle(), RootLifecycle::Running);
-        assert_eq!(hibernate.lifecycle(), RootLifecycle::Hibernate3);
-        assert_eq!(running.seal().enumerations(), 1);
-        assert_eq!(hibernate.seal().enumerations(), 1);
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    #[test]
-    #[allow(unsafe_code)]
-    fn hibernate3_rewrites_the_replacement_mfa_prefix() {
-        let mut harness = Harness::new();
-        let pid = harness.pid.clone();
-        let arena = harness
-            .kernel
-            .with_resident_mut(&pid, |process| {
-                // SAFETY: the guard and every arena term remain owned by this
-                // harness until after the hibernate collection and assertions.
-                unsafe { process.heap.install_arena() }
-            })
-            .expect("resident process");
-        harness.with_task_mut(|task| {
-            task.interp.x_regs[0] = heap_term(91);
-            task.interp.x_regs[1] = heap_term(92);
-            task.interp.x_regs[2] = Term::int(93);
-            task.interp.pdict.push((heap_term(94), heap_term(95)));
-            task.interp.caught_stacktrace = heap_term(96);
-            task.interp.y_stack.clear();
-            task.interp.hibernating = true;
-        });
-        let continuation = HibernateContinuation::ResumeMfa {
-            resume_ip: 1,
-            arity: 2,
-        };
-        let root_plan = harness
-            .kernel
-            .with_resident(&pid, |process| {
-                harness.with_task(|task| {
-                    RootCountPlan::hibernate_with_admission::<true>(
-                        process,
-                        &task.interp,
-                        continuation,
-                    )
-                })
-            })
-            .expect("resident process");
-        harness
-            .kernel
-            .drive_next_beam(|scope| {
-                let (task, mut resident) = scope.into_parts();
-                resident
-                    .with_hibernate_root_inventory(
-                        task,
-                        continuation,
-                        root_plan,
-                        |heap, inventory| heap.hibernate_roots(inventory.rootset_mut(), None),
-                    )
-                    .expect("count contract matches enumeration")
-            })
-            .expect("root fixture Store stays coherent")
-            .expect("root fixture is runnable");
-
-        harness.with_task(|task| {
-            assert_singleton(&task.interp.x_regs[0], 91);
-            assert_singleton(&task.interp.x_regs[1], 92);
-            assert_eq!(task.interp.x_regs[2].as_int(), Some(93));
-            assert_singleton(&task.interp.pdict[0].0, 94);
-            assert_singleton(&task.interp.pdict[0].1, 95);
-            assert_singleton(&task.interp.caught_stacktrace, 96);
-        });
-        drop(arena);
-    }
-}
-
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use dreamvm_gc::{ProcessHeap, ProcessRegionCollectionFailure};
     use dreamvm_term::{

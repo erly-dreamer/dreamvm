@@ -922,9 +922,10 @@ impl Drop for CodeServiceWorkerGuard {
 impl CodeServiceOperation {
     fn observation_kind(&self) -> CodeServiceOperationKind {
         match self {
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::NativeInfo(_) => CodeServiceOperationKind::NativeInfo,
-            Self::EnsureLoaded(_) | Self::BootEnsureLoaded { .. } => CodeServiceOperationKind::EnsureLoaded,
+            Self::EnsureLoaded(_) | Self::BootEnsureLoaded { .. } => {
+                CodeServiceOperationKind::EnsureLoaded
+            }
             Self::EnsureModulesLoaded(_) => CodeServiceOperationKind::EnsureModulesLoaded,
             Self::LoadFile(_) => CodeServiceOperationKind::LoadFile,
             Self::LoadAbs { .. } => CodeServiceOperationKind::LoadAbs,
@@ -959,18 +960,17 @@ impl CodeServiceOperation {
 
     fn observation_requested_modules(&self) -> u64 {
         let count = match self {
-            Self::EnsureLoaded(_) | Self::BootEnsureLoaded { .. }
+            Self::EnsureLoaded(_)
+            | Self::BootEnsureLoaded { .. }
             | Self::LoadFile(_)
             | Self::LoadAbs { .. }
             | Self::LoadBinary { .. } => 1,
             Self::EnsureModulesLoaded(modules) => modules.len(),
             Self::AtomicLoad(inputs) => inputs.len(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::FinishLoading { inputs, .. } => inputs.len(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::FinishLoading { handles, .. } => handles.len(),
             Self::FinishAfterOnLoad(_) => 1,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::NativeInfo(_) => 0,
             Self::AllAvailable
             | Self::ModuleStatus(_)

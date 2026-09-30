@@ -26,7 +26,7 @@ fn native_home(type_name: &str) -> &'static str {
 }
 
 /// Ready caller build and the operation-observed work charged at settlement.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub struct SelectedNativeInfoBuild {
     /// Allocation-complete semantic result plan, retaining any continuation.
     pub plan: dreamvm_term::PreparedTermBuildPlan,
@@ -34,14 +34,12 @@ pub struct SelectedNativeInfoBuild {
     pub extra_reductions: u32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedNativeInfoPage {
     rows: Vec<(dreamvm_term::Pid, Atom)>,
     continuation: Option<(dreamvm_term::ResourceRef, usize)>,
     reductions: u32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedNativeInfoPage {
     fn capture(
         snapshot: &dreamvm_resources::Resource<
@@ -104,7 +102,7 @@ impl SelectedNativeInfoPage {
 /// # Errors
 /// Returns `badarg` for a closed snapshot, `system_limit` for allocation or
 /// capacity refusal, and a runtime failure for an invalid build invariant.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn prepare_selected_native_info_page(
     snapshot: &dreamvm_resources::Resource<
         dreamvm_process::process_bif::SelectedNativeInfoSnapshot,
@@ -127,12 +125,10 @@ pub fn prepare_selected_native_info_page(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedNativeInfoPageResume {
     page: std::sync::Arc<SelectedNativeInfoPage>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for SelectedNativeInfoPageResume {
     fn resume(
         self: Box<Self>,
@@ -151,7 +147,7 @@ impl dreamvm_error::ResumeRecipe for SelectedNativeInfoPageResume {
 /// Retain a completed page through caller destination refusals without rescans.
 ///
 /// Operation-observed work is charged once by the existing completion wrapper.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn resume_selected_native_info_page(
     snapshot: dreamvm_resources::Resource<dreamvm_process::process_bif::SelectedNativeInfoSnapshot>,
     offset: usize,
@@ -194,7 +190,7 @@ pub fn resume_selected_native_info_page(
 ///
 /// The strings name registrations owned by that service. This immutable DTO
 /// retains the observation through caller destination allocation retries.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub struct SelectedNativeInfoMetadata {
     /// Dangling native imports, in registry order.
     pub dangling_imports: Vec<(&'static str, &'static str, u32)>,
@@ -202,13 +198,11 @@ pub struct SelectedNativeInfoMetadata {
     pub nif_interceptions: Vec<&'static str>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedNativeInfoLens {
     resident: Option<dreamvm_process::NativeResidentSnapshot>,
     metadata: SelectedNativeInfoMetadata,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn diagnostic_binary<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     text: &str,
@@ -221,7 +215,6 @@ fn diagnostic_binary<'build>(
     builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedNativeInfoLens {
     fn write(
         &self,
@@ -291,12 +284,10 @@ impl SelectedNativeInfoLens {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedNativeInfoLensResume {
     lens: std::sync::Arc<SelectedNativeInfoLens>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for SelectedNativeInfoLensResume {
     fn resume(
         self: Box<Self>,
@@ -316,7 +307,7 @@ impl dreamvm_error::ResumeRecipe for SelectedNativeInfoLensResume {
 ///
 /// An absent native snapshot returns `undefined`. Node metadata work is charged
 /// once, before the existing destination retry mechanism starts.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn resume_selected_native_info_lens(
     resident: Option<dreamvm_process::NativeResidentSnapshot>,
     metadata: SelectedNativeInfoMetadata,

@@ -392,7 +392,7 @@ fn wire_scheduler_refs(
         .collect();
     let routed_senders: Vec<CrossSchedSender<dreamvm_process::RoutedPidSignal>> =
         scheds.iter().map(|s| s.routed_pid_inbox_sender()).collect();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let arrival_senders: Vec<CrossSchedSender<dreamvm_process::ArrivalWakeNotice>> =
         scheds.iter().map(|s| s.arrival_inbox_sender()).collect();
     let dist_routes: Vec<_> = scheds
@@ -401,7 +401,7 @@ fn wire_scheduler_refs(
         .collect();
     let notifies: Vec<Arc<tokio::sync::Notify>> =
         scheds.iter().map(|s| s.scheduler_inbox_notify()).collect();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let trace_delivered_routes: Arc<[crate::io::SelectedTraceDeliveredRoute]> = Arc::from(
         scheds
             .iter()
@@ -432,7 +432,7 @@ fn wire_scheduler_refs(
 
     for scheduler in scheds.iter_mut() {
         scheduler.install_process_capacity_notifies(notifies.clone());
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         scheduler.install_trace_delivered_routes(Arc::clone(&trace_delivered_routes));
     }
 
@@ -478,7 +478,7 @@ fn wire_scheduler_refs(
                 routed_senders.clone(),
                 Box::new(move |pid| placement_override.get(pid)),
             );
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             sched.install_arrival_cross_sched_outbox(arrival_senders.clone());
             sched
                 .process_state_mut()
@@ -532,7 +532,7 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::{AtomLimit, AtomTable};
     use dreamvm_bif_erlang::BifTable;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     use dreamvm_term::{TermPublicationPhase, VmIdentityRuntimeOwner};
 
     fn primary() -> Scheduler {
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(set.primary().scheduler_count(), 4);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn term_domain_lease_cardinality_matches_constructed_schedulers() {
         let one = SchedulerSet::build(primary(), 1);
@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(four_terminal.terminalizations, 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn sibling_drop_releases_only_its_fresh_lease() {
         let set = SchedulerSet::build(primary(), 4);
@@ -672,7 +672,7 @@ mod tests {
         assert!(!identity.accepts_local_identity());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn vm_shutdown_seal_is_concurrent_idempotent_and_worker_drain_is_local() {
         let mut set = SchedulerSet::build(primary(), 4);
@@ -710,7 +710,7 @@ mod tests {
         assert_eq!(terminal.terminalizations, 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn global_halt_publication_enters_the_same_shutdown_authority() {
         let scheduler = primary();
@@ -731,7 +731,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn scheduler_set_startup_failures_release_every_acquired_lease() {
         let invalid_primary = primary();
@@ -765,7 +765,7 @@ mod tests {
         assert!(!partial_identity.accepts_local_identity());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn final_term_lease_terminalizes_before_identity_runtime_ownership() {
         let set = SchedulerSet::build(primary(), 2);

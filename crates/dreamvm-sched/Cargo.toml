@@ -7,8 +7,8 @@ license.workspace = true
 description = "BEAM process scheduling, runtime coordination, and reduction accounting for DREAM"
 
 [features]
-default = ["beam", "term-heap-kernel-migration"]
-native-processes = ["dep:dreamvm-gc", "dep:dreamvm-nif", "dep:dreamvm-messaging", "dep:erly-etf", "term-heap-kernel-migration"]
+default = ["beam"]
+native-processes = ["dep:dreamvm-gc", "dep:dreamvm-nif", "dep:dreamvm-messaging", "dep:erly-etf"]
 beam = [
     "native-processes",
     "dep:core_affinity",
@@ -35,7 +35,6 @@ beam = [
     "dep:erly-io-lib",
     "dreamvm-rust-process/beam",
     "dreamvm-bif-erlang/term-heap-kernel-migration",
-    "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-test-harness/term-heap-kernel-migration",
 ]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
@@ -71,8 +70,6 @@ unsafe-arena = [
 ]
 # Select the one process-term authority for both native-only and BEAM process
 # homes. BEAM-only providers are forwarded by `beam` above.
-term-heap-kernel-migration = [
-]
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is
 # conservatively disabled because the former type-erased scheduler probe could
 # alias an armed Store lease. Default off; enabled transitively by the

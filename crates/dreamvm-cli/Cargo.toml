@@ -195,10 +195,8 @@ unsafe-arena = ["dreamvm/unsafe-arena"]
 term-heap-kernel-migration = [
     "dep:dreamvm-bif-pg",
     "dreamvm/term-heap-kernel-migration",
-    "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-jit-cranelift/term-heap-kernel-migration",
     "dreamvm-node/term-heap-kernel-migration",
-    "dreamvm-sched/term-heap-kernel-migration",
 ]
 # S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
 # (optional dep, compiled only when enabled), turns on the interpreter's

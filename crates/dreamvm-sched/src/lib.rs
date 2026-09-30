@@ -122,7 +122,7 @@ mod process_kernel;
 // The resident store is the scheduler's selected resident-ownership and
 // runnable-lane authority.
 mod resident_store;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod selected_timer_arm;
 mod spawn_child;
 
@@ -132,15 +132,15 @@ pub use process_kernel::{FileDeviceServiceContext, FileDeviceServiceDriver};
 pub use process_kernel::{
     NATIVE_SCHEDULER_STACK_SIZE, ProcessKernel, RootRustHostAdmissionError, RootRustHostConfig,
 };
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[doc(hidden)]
 pub use process_kernel::{
     SelectedFileDeviceMailboxTakeFailure, SelectedFileDeviceReceiveSettlement,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use spawn_child::StartupCloseInterrupted;
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use spawn_child::test_bound_selected_close_raw_disconnect;
 pub use spawn_child::{

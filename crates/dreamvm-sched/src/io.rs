@@ -16,31 +16,30 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Mutex;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dreamvm_node_substrate::NativeApplyPending;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::{
     SelectedApplyMfaSource, SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget,
 };
 use dreamvm_port::{PortIdGenerator, PortTable};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::ArrivalWakeNotice;
 use dreamvm_process::RoutedPidSignal;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::cross_sched::{OwnedBatchDrain, PreparedOwnedBatch};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::os_signal_inbox::{SelectedOsSignalDelivery, SelectedOsSignalFrontClaim};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 
@@ -50,13 +49,13 @@ use crate::code_service::CodeOperationPrepared;
 
 /// Semantic selected trace-delivery marker built only after every physical
 /// scheduler has crossed the request's ingress boundary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedTraceDeliveredMessage {
     pub(crate) target: dreamvm_process::SelectedTraceDeliveredTarget,
     pub(crate) reference: DreamRef,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl dreamvm_nif::Encode for SelectedTraceDeliveredMessage {
     fn selected_owned_role_count(&self) -> usize {
         0
@@ -81,7 +80,7 @@ impl dreamvm_nif::Encode for SelectedTraceDeliveredMessage {
 }
 
 /// One retryable stage after a selected trace barrier completes successfully.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum SelectedTraceDeliveredMarkerState {
     Pending(Arc<SelectedTraceDeliveredResult>),
     Source {
@@ -108,13 +107,13 @@ pub(crate) enum SelectedTraceDeliveredMarkerState {
 
 /// Scheduler-owned completion which retains the exact marker across every
 /// recoverable materialization and stable-ingress publication refusal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedTraceDeliveredCompletion {
     pub(crate) state: Option<SelectedTraceDeliveredMarkerState>,
 }
 
 /// Immutable semantic result shared by participant tokens and the completion.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedTraceDeliveredResult {
     pub(crate) failed: AtomicBool,
     pub(crate) caller: DreamPid,
@@ -123,7 +122,7 @@ pub(crate) struct SelectedTraceDeliveredResult {
 }
 
 /// Shared countdown for one purpose-specific selected trace barrier.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedTraceDeliveredBarrier {
     remaining: AtomicUsize,
     result: Arc<SelectedTraceDeliveredResult>,
@@ -132,7 +131,7 @@ pub(crate) struct SelectedTraceDeliveredBarrier {
     completion: Mutex<Option<PreparedOwnedBatch<SelectedTraceDeliveredCompletion>>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl SelectedTraceDeliveredBarrier {
     fn settle(&self, succeeded: bool) {
         if !succeeded {
@@ -156,12 +155,12 @@ impl SelectedTraceDeliveredBarrier {
 }
 
 /// Move-only participation authority for one physical scheduler.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedTraceDeliveredParticipant {
     barrier: Option<Arc<SelectedTraceDeliveredBarrier>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl SelectedTraceDeliveredParticipant {
     pub(crate) fn acknowledge(mut self) {
         if let Some(barrier) = self.barrier.take() {
@@ -170,7 +169,7 @@ impl SelectedTraceDeliveredParticipant {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Drop for SelectedTraceDeliveredParticipant {
     fn drop(&mut self) {
         if let Some(barrier) = self.barrier.take() {
@@ -180,7 +179,7 @@ impl Drop for SelectedTraceDeliveredParticipant {
 }
 
 /// One physical destination for selected trace-barrier participation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone)]
 pub(crate) struct SelectedTraceDeliveredRoute {
     pub(crate) sender: CrossSchedSender<SelectedTraceDeliveredParticipant>,
@@ -188,14 +187,14 @@ pub(crate) struct SelectedTraceDeliveredRoute {
 }
 
 /// Origin request retained until one token has been admitted to every route.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedTraceDeliveredStart {
     request: Option<dreamvm_process::SelectedTraceDeliveredRequest>,
     barrier: Option<Arc<SelectedTraceDeliveredBarrier>>,
     next_route: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl SelectedTraceDeliveredStart {
     pub(crate) fn new(request: dreamvm_process::SelectedTraceDeliveredRequest) -> Self {
         Self {
@@ -206,11 +205,11 @@ impl SelectedTraceDeliveredStart {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) type SelectedTraceDeliveredStartBatch = PreparedOwnedBatch<SelectedTraceDeliveredStart>;
 
 /// Test-only causal counts for one scheduler's selected trace barriers.
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SelectedTraceDeliveredObservation {
     pub barriers_armed: usize,
@@ -223,12 +222,12 @@ pub struct SelectedTraceDeliveredObservation {
 }
 
 /// Semantic `{notify, Signal}` source retained before selected materialization.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedOsSignalMessage {
     pub(crate) signal: erly_symbols::Atom,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl dreamvm_nif::Encode for SelectedOsSignalMessage {
     fn selected_owned_role_count(&self) -> usize {
         0
@@ -245,7 +244,7 @@ impl dreamvm_nif::Encode for SelectedOsSignalMessage {
 }
 
 /// One bounded selected OS-signal recipient transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum PendingSelectedOsSignalState {
     Source {
         delivery: SelectedOsSignalDelivery,
@@ -274,13 +273,13 @@ pub(crate) enum PendingSelectedOsSignalState {
 }
 
 /// Exact VM-global signal-front claim and its current bounded delivery stage.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct PendingSelectedOsSignalFanout {
     pub(crate) claim: Option<SelectedOsSignalFrontClaim>,
     pub(crate) state: Option<PendingSelectedOsSignalState>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Drop for PendingSelectedOsSignalFanout {
     fn drop(&mut self) {
         if let Some(state) = self.state.take()
@@ -299,13 +298,13 @@ impl Drop for PendingSelectedOsSignalFanout {
 /// Each state owns its predecessor's complete semantic authority. A rejected
 /// preparation, private owner build, or child admission restores the exact
 /// state without decoding ETF again or reconstructing a runtime term.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct PendingSelectedNativeApplyFun {
     pub(crate) state: PendingSelectedNativeApplyFunState,
     pub(crate) route: ApplyResultRoute,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum PendingSelectedNativeApplyFunState {
     Source(SelectedNativeApplyFunSource),
     Build {
@@ -329,13 +328,13 @@ pub(crate) enum PendingSelectedNativeApplyFunState {
 /// Every later state owns the complete predecessor authority, including the
 /// result route, so allocation or child-admission refusal cannot let a later
 /// HostOp overtake this application.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct PendingSelectedApplyMfa {
     pub(crate) state: PendingSelectedApplyMfaState,
     pub(crate) route: ApplyResultRoute,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum PendingSelectedApplyMfaState {
     Source(SelectedApplyMfaSource),
     Build {
@@ -360,7 +359,7 @@ pub(crate) enum PendingSelectedApplyMfaState {
 /// The provider source remains typed and move-only across the off-thread
 /// boundary. The scheduler either installs it in the exact caller task or
 /// drops it, which restores the pre-cutoff active mode.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedInetControlQuiesced {
     pub(crate) caller: DreamPid,
     pub(crate) new_owner: DreamPid,
@@ -374,20 +373,20 @@ pub(crate) struct SelectedInetControlQuiesced {
 /// retained-delivery cursor. A cursor that predates the quiescence barrier may
 /// have to finish first, but completing it does not prove that the registry was
 /// drained after the reader published quiescence.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct PendingSelectedInetControlQuiescence {
     pub(crate) completions: OwnedBatchDrain<SelectedInetControlQuiesced>,
     pub(crate) delivery_barrier: SelectedInetControlDeliveryBarrier,
 }
 
 /// Phase gate for the live-registry drain that follows reader quiescence.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 pub(crate) struct SelectedInetControlDeliveryBarrier {
     fresh_socket_drain_started: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl SelectedInetControlDeliveryBarrier {
     pub(crate) fn begin_ordinary_pass(&mut self, retained_suffix: bool) {
         if !retained_suffix {
@@ -412,7 +411,7 @@ impl SelectedInetControlDeliveryBarrier {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_inet_control_barrier_tests {
     use super::SelectedInetControlDeliveryBarrier;
 
@@ -455,14 +454,14 @@ pub(crate) type DistInboxRoutes = Arc<Vec<(DistInboxSender, Arc<tokio::sync::Not
 /// Restoring `front` is allocation-free, so a destination placeholder refusal
 /// cannot lose or replay the current delivery and cannot let a later delivery
 /// overtake it.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub(crate) struct PendingSelectedSocketDeliveries {
     front: Option<dreamvm_resources::socket_delivery::PendingDelivery>,
     remaining: std::vec::IntoIter<dreamvm_resources::socket_delivery::PendingDelivery>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl PendingSelectedSocketDeliveries {
     pub(crate) fn from_drained(
         deliveries: Vec<dreamvm_resources::socket_delivery::PendingDelivery>,
@@ -485,7 +484,7 @@ impl PendingSelectedSocketDeliveries {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Iterator for PendingSelectedSocketDeliveries {
     type Item = dreamvm_resources::socket_delivery::PendingDelivery;
 
@@ -495,7 +494,7 @@ impl Iterator for PendingSelectedSocketDeliveries {
 }
 
 /// One process subscription retained by a selected node-up fan-out.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedNodeUpSubscriber {
     pub(crate) pid: DreamPid,
@@ -508,7 +507,7 @@ pub(crate) struct SelectedNodeUpSubscriber {
 /// captured before the first sibling or mailbox publication. Each scheduler
 /// pass advances one sibling route or one mailbox destination, so allocation
 /// retry cannot replay an earlier node-up notification.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub(crate) struct PendingSelectedNodeUpFanout {
     pub(crate) node: erly_symbols::NodeName,
@@ -527,7 +526,7 @@ pub(crate) struct PendingSelectedNodeUpFanout {
 /// sender snapshot before publishing the first effect. One pass advances one
 /// route or one sender so a failed wake reservation cannot replay an earlier
 /// resume.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub(crate) struct PendingSelectedDistPortResume {
     pub(crate) dist_port: dreamvm_term::Port,
@@ -538,14 +537,14 @@ pub(crate) struct PendingSelectedDistPortResume {
 }
 
 /// One exact `monitor_node` delivery retained by selected node-down.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedNodeMonitorDown {
     pub(crate) pid: DreamPid,
 }
 
 /// One live selected distributed-spawn reply owned by a disconnected peer.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedNodeDownSpawnReply {
     pub(crate) requester: DreamPid,
@@ -557,7 +556,7 @@ pub(crate) struct SelectedNodeDownSpawnReply {
 /// The connection snapshot remains in the `DistEvent` itself. This holder
 /// retains scheduler-local relationship backstops and observer subscriptions
 /// before the first effect, then advances one exact destination per pass.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) node: erly_symbols::NodeName,
@@ -594,7 +593,7 @@ pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) incident: Option<crate::host_attachment::HostPanic>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl PendingSelectedNodeDownFanout {
     pub(crate) fn retain_incident(&mut self, incident: crate::host_attachment::HostPanic) {
         if self.incident.is_none() {
@@ -605,7 +604,7 @@ impl PendingSelectedNodeDownFanout {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Drop for PendingSelectedNodeDownFanout {
     fn drop(&mut self) {
         while let Some(cleanup) = self.spawn_cleanups.pop().flatten() {
@@ -658,23 +657,23 @@ pub struct SchedulerIo {
     pub dist_inbox_routes: Option<DistInboxRoutes>,
 
     /// Exact selected node-up front retained across bounded fan-out passes.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_nodeup: Option<PendingSelectedNodeUpFanout>,
 
     /// Exact selected busy-dist down-crossing retained across fan-out passes.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_dist_port_resume: Option<PendingSelectedDistPortResume>,
 
     /// Exact selected node-down front retained across bounded cleanup passes.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_nodedown: Option<PendingSelectedNodeDownFanout>,
 
     /// Exact socket delivery and drain suffix retained after admission refusal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_socket_deliveries: Option<PendingSelectedSocketDeliveries>,
 
     /// Exact selected OS-signal front and current recipient transaction.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_os_signal: Option<PendingSelectedOsSignalFanout>,
 
     /// Wake signal for the daemon's idle select.
@@ -723,11 +722,11 @@ pub struct SchedulerIo {
     pub routed_pid_inbox_rx: CrossSchedReceiver<RoutedPidSignal>,
 
     /// Selected exact-ingress notice lane: producer half.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub arrival_inbox_tx: CrossSchedSender<ArrivalWakeNotice>,
 
     /// Selected exact-ingress notice lane: VM-owned consumer half.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub arrival_inbox_rx: CrossSchedReceiver<ArrivalWakeNotice>,
 
     /// Wake signal for the daemon's idle select when a cross-scheduler signal
@@ -738,39 +737,39 @@ pub struct SchedulerIo {
 
     /// Allocation-complete selected trace-barrier starts committed only after
     /// the lexical BIF return becomes visible.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) trace_delivered_start_tx: CrossSchedSender<SelectedTraceDeliveredStart>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) trace_delivered_start_rx: CrossSchedReceiver<SelectedTraceDeliveredStart>,
 
     /// Purpose-specific participant lane owned by this physical scheduler.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) trace_delivered_participant_tx: CrossSchedSender<SelectedTraceDeliveredParticipant>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) trace_delivered_participant_rx:
         CrossSchedReceiver<SelectedTraceDeliveredParticipant>,
 
     /// Successful or failed barrier completions returned to this origin.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) trace_delivered_completion_tx: CrossSchedSender<SelectedTraceDeliveredCompletion>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) trace_delivered_completion_rx: CrossSchedReceiver<SelectedTraceDeliveredCompletion>,
 
     /// Every physical scheduler route, including self and offline workers.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) trace_delivered_routes: Arc<[SelectedTraceDeliveredRoute]>,
 
     /// Tokens claimed before ingress and acknowledged after its complete pass.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) active_trace_delivered_participants:
         Option<OwnedBatchDrain<SelectedTraceDeliveredParticipant>>,
 
     /// One-shot barriers used only by exact selected scheduler tests.
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) delay_trace_delivered_participant_once: bool,
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) refuse_trace_delivered_allocation_once: bool,
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     pub(crate) trace_delivered_observation: SelectedTraceDeliveredObservation,
 
     /// Off-scheduler module preparation results, applied at slot boundaries.
@@ -784,12 +783,12 @@ pub struct SchedulerIo {
     pub(crate) code_operation_rx: CrossSchedReceiver<CodeOperationPrepared>,
 
     /// Typed classic-inet reader-quiescence completions.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) inet_control_tx: CrossSchedSender<SelectedInetControlQuiesced>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) inet_control_rx: CrossSchedReceiver<SelectedInetControlQuiesced>,
     /// Quiescence observed before the post-reader socket-delivery drain.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_inet_control_quiescence: Option<PendingSelectedInetControlQuiescence>,
 
     /// Wake signal for an idle scheduler when a socket reader task pushes an
@@ -884,27 +883,27 @@ pub struct SchedulerIo {
     ///
     /// Links live in the corresponding [`ApplyResultRoute::Device`] entries,
     /// so retry ordering needs no second allocating container.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_device_apply_head: Option<(u32, u32)>,
 
     /// Tail of the selected file-device result retry FIFO.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_device_apply_tail: Option<(u32, u32)>,
 
     /// Head of the selected native-callback result continuation FIFO.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_native_apply_result_head: Option<(u32, u32)>,
 
     /// Tail of the selected native-callback result continuation FIFO.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_native_apply_result_tail: Option<(u32, u32)>,
 
     /// One-shot impossible host reserve used by selected Native-result tests.
-    #[cfg(all(feature = "term-heap-kernel-migration", test))]
+    #[cfg(test)]
     pub(crate) selected_native_apply_capacity_fault: bool,
 
     /// One-shot publication refusal used by the selected Device tests.
-    #[cfg(all(feature = "term-heap-kernel-migration", test))]
+    #[cfg(test)]
     pub(crate) selected_device_apply_publication_fault: Option<SelectedDeviceApplyPublicationFault>,
 
     /// One-shot senders a native caller deposited while awaiting a
@@ -928,15 +927,15 @@ pub struct SchedulerIo {
     pub native_apply_token: Arc<std::sync::atomic::AtomicU64>,
 
     /// Selected fun callback retained before the next HostOp may overtake it.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_native_apply_fun: Option<PendingSelectedNativeApplyFun>,
 
     /// Selected MFA input retained before the next HostOp may overtake it.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) pending_selected_apply_mfa: Option<PendingSelectedApplyMfa>,
 
     /// One-shot source-capacity refusal for selected MFA continuation tests.
-    #[cfg(all(feature = "term-heap-kernel-migration", test))]
+    #[cfg(test)]
     pub(crate) selected_apply_mfa_capacity_fault: bool,
 
     /// The transient runner pid backing each in-flight eval, keyed by its
@@ -975,43 +974,32 @@ pub enum ApplyResultRoute {
         /// The `get_until` token correlating the result to the suspended request.
         token: u64,
         /// Exact selected result retained until destination-owned publication.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         pending: Option<SelectedDeviceApplyOutcome>,
         /// Next retained Device result in scheduler-local FIFO order.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         pending_next: Option<(u32, u32)>,
     },
     /// Native-callback-into-BEAM: ETF-encode the outcome and send it down the
     /// native caller's one-shot channel. The caller `await`s the receiver off
     /// the scheduler thread.
     Native {
-        /// The one-shot sender the native caller awaits.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        reply: dreamvm_node_substrate::NativeCallbackSender,
+
         /// Bounded selected result state and exact reply ownership.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         pending: SelectedNativeApplyResult,
     },
     /// Fiber `global` / `via` destination resolution. The transient applier
     /// runs the registry's `whereis_name/1`; this payload retains the original
     /// operation until its pid result is available.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     FiberResolver(Box<FiberResolverPayload>),
     /// Crash-isolated MFA evaluation requested by a scheduler fiber.
     FiberEval {
         /// The fiber whose parked coroutine receives the outcome.
         fiber: DreamPid,
     },
-    /// Custom `erl_tracer` module `enabled/3` stage: this route is the outcome
-    /// of a `Module:enabled(Tag, State, Tracee)` transient applier. When it
-    /// returns the atom `trace`, the scheduler spawns the follow-on
-    /// `Module:trace(Tag, State, Tracee, TraceTerm, Opts)` applier; `discard`
-    /// (or any non-atom / raised outcome) drops the event; `remove` untraces the
-    /// tracee. The follow-on payload is detached once into VM-owned
-    /// [`dreamvm_term::OffHeapTerm`] values because the enabled applier resolves
-    /// on a later slot.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    ModuleTraceEnabled(Box<ModuleTracePayload>),
+
     /// A transient applier whose outcome is intentionally ignored: the
     /// `erl_tracer` `trace/5` callback returns `ok`, which OTP discards.
     Discard,
@@ -1030,14 +1018,14 @@ pub enum ApplyResultRoute {
 }
 
 /// Catch shape retained while one selected native result is encoded.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedNativeApplyResultKind {
     Return,
     CaughtExit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl SelectedNativeApplyResultKind {
     pub(crate) fn public(self) -> dreamvm_node_substrate::SelectedNativeApplyOutcome {
         match self {
@@ -1048,7 +1036,7 @@ impl SelectedNativeApplyResultKind {
 }
 
 /// One exact bounded stage in a selected native callback result.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum SelectedNativeApplyResultState {
     Awaiting,
     Encoding {
@@ -1058,14 +1046,14 @@ pub(crate) enum SelectedNativeApplyResultState {
 }
 
 /// Contained owner for one selected native callback result continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedNativeApplyResult {
     pub(crate) reply: Option<dreamvm_node_substrate::NativeCallbackSender>,
     pub(crate) state: Option<SelectedNativeApplyResultState>,
     pub(crate) pending_next: Option<(u32, u32)>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl SelectedNativeApplyResult {
     pub(crate) fn awaiting(reply: dreamvm_node_substrate::NativeCallbackSender) -> Self {
         Self {
@@ -1080,7 +1068,7 @@ impl SelectedNativeApplyResult {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Drop for SelectedNativeApplyResult {
     fn drop(&mut self) {
         if let Some(state) = self.state.take()
@@ -1097,13 +1085,13 @@ impl Drop for SelectedNativeApplyResult {
 /// The source remains an immutable owner outside every resident heap. Each
 /// attempt shares one role into the destination transaction, which either
 /// publishes before wake or leaves this exact source installed for retry.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedDeviceApplyOutcome {
     result: Option<OwnedTerm>,
     raised: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl SelectedDeviceApplyOutcome {
     pub(crate) fn returned(result: OwnedTerm) -> Self {
         Self {
@@ -1130,7 +1118,7 @@ impl SelectedDeviceApplyOutcome {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Drop for SelectedDeviceApplyOutcome {
     fn drop(&mut self) {
         let Some(result) = self.result.take() else {
@@ -1145,7 +1133,7 @@ impl Drop for SelectedDeviceApplyOutcome {
 }
 
 /// One-shot selected Device publication failure injected after preparation.
-#[cfg(all(feature = "term-heap-kernel-migration", test))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedDeviceApplyPublicationFault {
     /// Refuse root scratch inside the destination-owned install transaction.
@@ -1171,27 +1159,24 @@ pub(crate) enum PendingHostApply {
     Mfa {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        args: Vec<OffHeapTerm>,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         args: Vec<dreamvm_term::OwnedTerm>,
         route: ApplyResultRoute,
     },
     Fun {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fun: OffHeapTerm,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        args: Vec<OffHeapTerm>,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
+
         target: SelectedNativeApplyFunTarget,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         values: Vec<OwnedTerm>,
         route: ApplyResultRoute,
     },
 }
 
 /// A fiber operation waiting for a BEAM destination resolver callback.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub struct FiberResolverPayload {
     /// The fiber whose trap must be resumed.
     pub fiber: DreamPid,
@@ -1200,7 +1185,7 @@ pub struct FiberResolverPayload {
 }
 
 /// Continuation carried across a fiber's `whereis_name/1` callback.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub enum FiberResolvedOperation {
     /// Route one fire-and-forget message to the resolved pid.
     Send {
@@ -1237,26 +1222,26 @@ impl SchedulerIo {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new_in_domain(identity_domain.clone());
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         let (routed_pid_inbox_tx, routed_pid_inbox_rx) = Channel::<RoutedPidSignal>::new();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let (arrival_inbox_tx, arrival_inbox_rx) = Channel::<ArrivalWakeNotice>::new();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let (trace_delivered_start_tx, trace_delivered_start_rx) =
             Channel::<SelectedTraceDeliveredStart>::new();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let (trace_delivered_participant_tx, trace_delivered_participant_rx) =
             Channel::<SelectedTraceDeliveredParticipant>::new();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let (trace_delivered_completion_tx, trace_delivered_completion_rx) =
             Channel::<SelectedTraceDeliveredCompletion>::new();
         let sched_inbox_notify = Arc::new(tokio::sync::Notify::new());
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let trace_delivered_routes = Arc::from([SelectedTraceDeliveredRoute {
             sender: trace_delivered_participant_tx.clone(),
             notify: Arc::clone(&sched_inbox_notify),
         }]);
         let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
         let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let (inet_control_tx, inet_control_rx) = Channel::<SelectedInetControlQuiesced>::new();
         Self {
             port_table: PortTable::with_vm_resources_and_id_generator(
@@ -1268,57 +1253,57 @@ impl SchedulerIo {
             dist_inbox_tx,
             dist_inbox_rx,
             dist_inbox_routes: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_nodeup: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_dist_port_resume: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_nodedown: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_socket_deliveries: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_os_signal: None,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             sched_inbox_tx,
             sched_inbox_rx,
             routed_pid_inbox_tx,
             routed_pid_inbox_rx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             arrival_inbox_tx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             arrival_inbox_rx,
             sched_inbox_notify,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_delivered_start_tx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_delivered_start_rx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_delivered_participant_tx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_delivered_participant_rx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_delivered_completion_tx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_delivered_completion_rx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_delivered_routes,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             active_trace_delivered_participants: None,
-            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            #[cfg(feature = "test-observability")]
             delay_trace_delivered_participant_once: false,
-            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            #[cfg(feature = "test-observability")]
             refuse_trace_delivered_allocation_once: false,
-            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            #[cfg(feature = "test-observability")]
             trace_delivered_observation: SelectedTraceDeliveredObservation::default(),
             autoload_tx,
             autoload_rx,
             code_operation_tx,
             code_operation_rx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             inet_control_tx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             inet_control_rx,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_inet_control_quiescence: None,
             socket_delivery_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
@@ -1326,25 +1311,25 @@ impl SchedulerIo {
             pending_node_termination: None,
             halt_drain: None,
             apply_result_routes: HashMap::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_device_apply_head: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_device_apply_tail: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_native_apply_result_head: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_native_apply_result_tail: None,
-            #[cfg(all(feature = "term-heap-kernel-migration", test))]
+            #[cfg(test)]
             selected_native_apply_capacity_fault: false,
-            #[cfg(all(feature = "term-heap-kernel-migration", test))]
+            #[cfg(test)]
             selected_device_apply_publication_fault: None,
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_native_apply_fun: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_apply_mfa: None,
-            #[cfg(all(feature = "term-heap-kernel-migration", test))]
+            #[cfg(test)]
             selected_apply_mfa_capacity_fault: false,
             eval_runners: HashMap::new(),
             next_module_load_intent: 1,
@@ -1353,14 +1338,14 @@ impl SchedulerIo {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn trace_delivered_participant_sender(
         &self,
     ) -> CrossSchedSender<SelectedTraceDeliveredParticipant> {
         self.trace_delivered_participant_tx.clone()
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn install_trace_delivered_routes(
         &mut self,
         routes: Arc<[SelectedTraceDeliveredRoute]>,
@@ -1369,7 +1354,7 @@ impl SchedulerIo {
         self.trace_delivered_routes = routes;
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn commit_trace_delivered_start(&self, batch: SelectedTraceDeliveredStartBatch) {
         let _ = self.trace_delivered_start_tx.commit_prepared(batch);
         self.sched_inbox_notify.notify_one();
@@ -1378,7 +1363,7 @@ impl SchedulerIo {
     /// Admit at most one physical participant per pass. Allocation refusal
     /// restores the exact start, and each admitted participant advances that
     /// start's route cursor before the receiver advances to another start.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn drive_trace_delivered_fanout(&mut self) {
         let Some(mut start) = self.trace_delivered_start_rx.take_front() else {
             return;
@@ -1461,7 +1446,7 @@ impl SchedulerIo {
     }
 
     /// Claim participant tokens before any ingress producer runs this pass.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn begin_trace_delivered_ingress_pass(&mut self) {
         if self.active_trace_delivered_participants.is_none() {
             self.active_trace_delivered_participants =
@@ -1472,7 +1457,7 @@ impl SchedulerIo {
     /// Acknowledge only tokens which observed the complete current ingress
     /// pass. Tokens arriving after the begin hook remain queued for a later
     /// slot and can never acknowledge inline with their origin BIF.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn finish_trace_delivered_ingress_pass(&mut self) {
         let Some(participants) = self.active_trace_delivered_participants.as_ref() else {
             return;

@@ -34,7 +34,7 @@ use dreamvm_node_substrate::{
 
 use crate::Scheduler;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn render_selected_port_data(
     data: dreamvm_term::OwnedTerm,
     local_node: &str,
@@ -44,7 +44,7 @@ fn render_selected_port_data(
     render_selected_port_data_etf(term, local_node, atom_table)
 }
 
-#[cfg(any(feature = "term-heap-kernel-migration", test))]
+
 fn render_selected_port_data_etf(
     term: erly_etf::Term,
     local_node: &str,
@@ -393,25 +393,8 @@ impl Scheduler {
         }
         match self.kernel.resident_execution_kind(pid) {
             Some(crate::resident_store::ResidentExecutionKind::Beam) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    let pushed = self.kernel.with_resident_mut(pid, |process| {
-                        process.push_signal(Signal::Exit {
-                            from: pid.clone(),
-                            reason: ExitReason::Kill,
-                            link_exit: false,
-                            normal_kills: false,
-                            trace_token: None,
-                            priority: false,
-                        });
-                    });
-                    if pushed.is_some() {
-                        self.kernel.queue_wakeup(pid.clone());
-                        return true;
-                    }
-                    false
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
+
                 {
                     self.kernel
                         .with_rescheduled_resident_mut(pid, |process| {
@@ -473,7 +456,7 @@ impl Scheduler {
     /// Render the records owned by this scheduler's port table.
     pub(crate) fn render_break_port_entries(&self) -> Vec<BreakInfoEntry> {
         let table = &self.io.port_table;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let local_node = self.kernel.local_node();
         let mut entries = Vec::new();
         for id in table.port_ids() {
@@ -506,13 +489,8 @@ impl Scheduler {
             // `undefined`. The selected table returns its immutable owner and
             // formats its semantic ETF projection directly, without rebuilding
             // a legacy `Term` or exposing a Fragment root.
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            if let Ok(Some(data)) = table.get_port_data(&id)
-                && !matches!(data.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "undefined")
-            {
-                let _ = writeln!(info, "Port Data: {data}");
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
+
             if let Ok(Some(dreamvm_port::SelectedPortDataSnapshot::Value(data))) =
                 table.get_port_data_owned(&id)
                 && let Some(rendered) =
@@ -775,12 +753,7 @@ mod tests {
             sched.kill_process_from_break(&victim_pid),
             "killing a live local process must report the signal was delivered"
         );
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(
-            sched.test_pending_wakeup_nominations(),
-            vec![victim_pid.clone()],
-            "the BEAM signal path nominates the exact target for a wake"
-        );
+
         // The queued signal is an untrappable Kill from the break menu.
         let sig = sched
             .test_with_resident_mut_preserving_membership(&victim, |process| process.next_signal())
@@ -902,7 +875,7 @@ mod tests {
         let _ = sched.port_table_mut().remove_port(&port_id);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn port_info_formats_selected_owned_data_without_rebuilding_a_term() {
         let mut sched = scheduler();

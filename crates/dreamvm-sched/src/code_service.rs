@@ -10,15 +10,14 @@ use dreamvm_code_server::{
     ActivatedExecutionModule, CodePath, CodeServer, LoadedFilename, ModuleActivationRetry,
     StageModuleError, StagedModuleToken,
 };
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[cfg(target_pointer_width = "64")]
 use dreamvm_code_server::{
     ModuleActivationBatchPreparationFailure, ModuleActivationBatchReservationFailure,
     ModuleActivationFailure,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{Class, TrapCompletion};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{Exception, OffHeapException};
+
 #[cfg(feature = "test-observability")]
 use dreamvm_interp::code_service_observation::{
     CodeServiceObservation, CodeServiceObservationTicket, CodeServiceTerminal,
@@ -30,13 +29,11 @@ use dreamvm_interp::{
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::TrapFuture;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
+
 use dreamvm_term::{AtomIndex, Pid as DreamPid};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, Term};
+
 use erly_symbols::Atom;
 use futures_util::task::{ArcWake, waker_ref};
 
@@ -64,29 +61,11 @@ macro_rules! code_server_lock {
 
 pub(crate) type OperationId = u64;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) struct CodeServiceReply {
-    pub(crate) outcome: Result<OffHeapTerm, OffHeapException>,
-    pub(crate) reductions: u32,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct CodeServiceReply {
     pub(crate) completion: TrapCompletion,
     pub(crate) reductions: u32,
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn code_reply(outcome: Result<Term, Exception>, reductions: u32) -> CodeServiceReply {
-    CodeServiceReply {
-        outcome: outcome
-            .map(|term| OffHeapTerm::detach(&term))
-            .map_err(OffHeapException::detach),
-        reductions,
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn code_reply(outcome: CodeServiceOutcome, reductions: u32) -> CodeServiceReply {
     CodeServiceReply {
         completion: selected_code_completion(outcome),
@@ -375,29 +354,13 @@ impl SchedulerCodeService {
             .await;
             match received {
                 Some(reply) => {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        reply
-                            .outcome
-                            .map(OffHeapTerm::into_term)
-                            .map_err(OffHeapException::into_exception)
-                    }
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    {
-                        let TrapCompletion::Resume(recipe) = reply.completion;
-                        TrapCompletion::Resume(dreamvm_error::resume::with_reductions(recipe, reply.reductions))
-                    }
+                    let TrapCompletion::Resume(recipe) = reply.completion;
+                    TrapCompletion::Resume(dreamvm_error::resume::with_reductions(
+                        recipe,
+                        reply.reductions,
+                    ))
                 }
-                None => {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        Err(code_service_exception("cancelled"))
-                    }
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    {
-                        selected_code_completion(Err(code_service_exception("cancelled")))
-                    }
-                }
+                None => selected_code_completion(Err(code_service_exception("cancelled"))),
             }
         })
     }
@@ -595,7 +558,7 @@ struct ActiveOperation {
 
 enum ActivePhase {
     Preparing,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     PreparingFinishLoading,
     AwaitingModuleActivation {
         retry: ModuleActivationRetryFuture,
@@ -659,7 +622,7 @@ enum ModuleActivationAttempt<T> {
     Staged(T),
     Retry(ModuleActivationRetryFuture),
     Rejected(Vec<StageModuleError>),
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     Failed(CodeServiceOutcome),
 }
 
@@ -681,13 +644,8 @@ enum OnLoadContinuation {
     },
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(super) type CodeServiceValue = Term;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(super) type CodeServiceFailure = Exception;
 pub(super) type CodeServiceOutcome = Result<CodeServiceValue, CodeServiceFailure>;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 pub(super) enum CodeServiceValue {
     Atom(Atom),
@@ -703,7 +661,6 @@ pub(super) enum CodeServiceValue {
     NativeImports(Vec<NativeImportMfa>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 pub(super) struct CodeAvailableEntry {
     name: String,
@@ -711,7 +668,6 @@ pub(super) struct CodeAvailableEntry {
     loaded: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 pub(super) enum CodeFilename {
     Atom(Atom),
@@ -719,7 +675,6 @@ pub(super) enum CodeFilename {
     IntegerList(Vec<num_bigint::BigInt>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 pub(super) struct NativeImportMfa {
     module: Atom,
@@ -727,7 +682,6 @@ pub(super) struct NativeImportMfa {
     arity: i64,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 pub(super) struct CodeServiceFailure {
     class: Class,
@@ -738,43 +692,14 @@ fn code_atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("code-service atom")
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom(name: &str) -> CodeServiceValue {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn atom(name: &str) -> CodeServiceValue {
     CodeServiceValue::Atom(code_atom(name))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom_value(value: Atom) -> CodeServiceValue {
-    Term::atom(value)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn tuple(items: Vec<Term>) -> CodeServiceValue {
-    Term::tuple(items)
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn atom_value(value: Atom) -> CodeServiceValue {
     CodeServiceValue::Atom(value)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn charlist(value: &str) -> CodeServiceValue {
-    value
-        .as_bytes()
-        .iter()
-        .rev()
-        .fold(Term::nil(), |tail, byte| {
-            Term::cons(Term::int(*byte as i64), tail)
-        })
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn charlist(value: &str) -> CodeServiceValue {
     CodeServiceValue::Charlist(
         value
@@ -785,24 +710,10 @@ fn charlist(value: &str) -> CodeServiceValue {
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn integer_list(items: Vec<num_bigint::BigInt>) -> CodeServiceValue {
-    items.into_iter().rev().fold(Term::nil(), |tail, item| {
-        Term::cons(Term::bigint_or_int(item), tail)
-    })
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn integer_list(items: Vec<num_bigint::BigInt>) -> CodeServiceValue {
     CodeServiceValue::IntegerList(items)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn tuple2_atoms(first: Atom, second: Atom) -> CodeServiceValue {
-    Term::tuple(vec![Term::atom(first), Term::atom(second)])
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn tuple2_atoms(first: Atom, second: Atom) -> CodeServiceValue {
     CodeServiceValue::Tuple2Atoms { first, second }
 }
@@ -930,7 +841,7 @@ fn repeated_modules<'a>(modules: impl IntoIterator<Item = &'a Atom>) -> Vec<Atom
     repeated
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[cfg(target_pointer_width = "64")]
 fn module_activation_failure_result(error: &ModuleActivationFailure) -> CodeServiceOutcome {
     match error {
         ModuleActivationFailure::Allocation
@@ -944,15 +855,6 @@ fn module_activation_failure_result(error: &ModuleActivationFailure) -> CodeServ
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn code_service_exception(reason: &str) -> CodeServiceFailure {
-    Exception::error(Term::tuple(vec![
-        Term::atom(code_atom("code_service")),
-        Term::atom(code_atom(reason)),
-    ]))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn code_service_exception(reason: &str) -> CodeServiceFailure {
     CodeServiceFailure {
         class: Class::Error,
@@ -960,12 +862,6 @@ fn code_service_exception(reason: &str) -> CodeServiceFailure {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn badarg_code_service_failure() -> CodeServiceFailure {
-    Exception::badarg_no_interner()
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn badarg_code_service_failure() -> CodeServiceFailure {
     CodeServiceFailure {
         class: Class::Error,
@@ -973,12 +869,6 @@ fn badarg_code_service_failure() -> CodeServiceFailure {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn system_limit_code_service_failure() -> CodeServiceFailure {
-    Exception::system_limit_no_interner()
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn system_limit_code_service_failure() -> CodeServiceFailure {
     CodeServiceFailure {
         class: Class::Error,
@@ -997,7 +887,6 @@ fn system_limit_code_service_failure() -> CodeServiceFailure {
 /// code path an in-flight load is resolving against, so they keep their place
 /// in the lane.
 fn is_concurrent_query(operation: &CodeServiceOperation) -> bool {
-    #[cfg(feature = "term-heap-kernel-migration")]
     if matches!(operation, CodeServiceOperation::NativeInfo(_)) {
         // An on_load caller may inspect a native PID while the loading lane
         // waits for that caller. Metadata reads must remain independent.
@@ -1014,18 +903,6 @@ fn is_concurrent_query(operation: &CodeServiceOperation) -> bool {
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn error_list(errors: Vec<(Atom, &'static str)>) -> CodeServiceValue {
-    let list = errors
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, (module, reason)| {
-            Term::cons(tuple(vec![Term::atom(module), atom(reason)]), tail)
-        });
-    tuple(vec![atom("error"), list])
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn error_list(errors: Vec<(Atom, &'static str)>) -> CodeServiceValue {
     CodeServiceValue::ErrorList(
         errors
@@ -1035,23 +912,6 @@ fn error_list(errors: Vec<(Atom, &'static str)>) -> CodeServiceValue {
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn module_exception(
-    tag: &'static str,
-    modules: impl IntoIterator<Item = Atom>,
-) -> CodeServiceValue {
-    let modules = modules
-        .into_iter()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, module| {
-            Term::cons(Term::atom(module), tail)
-        });
-    tuple(vec![atom(tag), modules])
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn module_exception(
     tag: &'static str,
     modules: impl IntoIterator<Item = Atom>,
@@ -1062,30 +922,6 @@ fn module_exception(
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn all_available_value(entries: Vec<(String, LoadedFilename, bool)>) -> CodeServiceValue {
-    entries.into_iter().rev().fold(Term::nil(), |tail, entry| {
-        let filename = match entry.1 {
-            LoadedFilename::Path(path) => charlist(&path.to_string_lossy()),
-            LoadedFilename::IntegerList(items) => {
-                items.iter().rev().fold(Term::nil(), |tail, item| {
-                    Term::cons(Term::bigint_or_int(item.clone()), tail)
-                })
-            }
-            LoadedFilename::Atom(name) => atom(&name),
-        };
-        Term::cons(
-            tuple(vec![
-                charlist(&entry.0),
-                filename,
-                atom(if entry.2 { "true" } else { "false" }),
-            ]),
-            tail,
-        )
-    })
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn all_available_value(entries: Vec<(String, LoadedFilename, bool)>) -> CodeServiceValue {
     CodeServiceValue::AllAvailable(
         entries
@@ -1109,51 +945,14 @@ fn all_available_value(entries: Vec<(String, LoadedFilename, bool)>) -> CodeServ
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn module_statuses_value(statuses: Vec<(Atom, Atom)>) -> CodeServiceValue {
-    statuses
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, (module, status)| {
-            Term::cons(tuple(vec![Term::atom(module), Term::atom(status)]), tail)
-        })
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn module_statuses_value(statuses: Vec<(Atom, Atom)>) -> CodeServiceValue {
     CodeServiceValue::ModuleStatuses(statuses)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom_list_value(atoms: Vec<Atom>) -> CodeServiceValue {
-    atoms
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, atom| Term::cons(Term::atom(atom), tail))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn atom_list_value(atoms: Vec<Atom>) -> CodeServiceValue {
     CodeServiceValue::AtomList(atoms)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn release_install_check_value(mismatch: bool, vsn: &str) -> CodeServiceValue {
-    let vsn = vsn.chars().rev().fold(Term::nil(), |tail, ch| {
-        Term::cons(Term::int(ch as i64), tail)
-    });
-    tuple(vec![
-        atom(RELEASE_INSTALL_CHECK_MARKER),
-        atom(if mismatch {
-            RELEASE_INSTALL_MISMATCH
-        } else {
-            RELEASE_INSTALL_CONTINUE
-        }),
-        vsn,
-    ])
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn release_install_check_value(mismatch: bool, vsn: &str) -> CodeServiceValue {
     CodeServiceValue::ReleaseInstallCheck {
         decision: code_atom(if mismatch {
@@ -1165,7 +964,6 @@ fn release_install_check_value(mismatch: bool, vsn: &str) -> CodeServiceValue {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_code_charlist<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     codepoints: Vec<u32>,
@@ -1178,7 +976,6 @@ fn build_code_charlist<'build>(
     Ok(tail)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_code_integer_list<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     integers: Vec<num_bigint::BigInt>,
@@ -1191,7 +988,6 @@ fn build_code_integer_list<'build>(
     Ok(tail)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_code_atom_list<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     atoms: Vec<Atom>,
@@ -1204,7 +1000,6 @@ fn build_code_atom_list<'build>(
     Ok(tail)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl CodeFilename {
     fn build<'build>(
         self,
@@ -1218,7 +1013,6 @@ impl CodeFilename {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl CodeServiceValue {
     fn build<'build>(
         self,
@@ -1297,7 +1091,6 @@ impl CodeServiceValue {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_code_completion(outcome: CodeServiceOutcome) -> TrapCompletion {
     let recipe = match outcome {
         Ok(value) => dreamvm_error::resume::return_build(move |builder| {
@@ -1314,12 +1107,6 @@ fn selected_code_completion(outcome: CodeServiceOutcome) -> TrapCompletion {
     TrapCompletion::Resume(recipe)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(super) fn code_value_is_true(value: &CodeServiceValue) -> bool {
-    matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "true")
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(super) fn code_value_is_true(value: &CodeServiceValue) -> bool {
     matches!(value, CodeServiceValue::Atom(atom) if atom.as_str() == "true")
 }
@@ -1439,7 +1226,7 @@ fn module_status(record: Option<&StatusRecord>, path: &CodePath) -> &'static str
 
 fn prepare_query(
     operation: CodeServiceOperation,
-    #[cfg(feature = "term-heap-kernel-migration")] native_imports: &dreamvm_nif::imports::NativeImportState,
+    native_imports: &dreamvm_nif::imports::NativeImportState,
     code_server: &Arc<Mutex<CodeServer>>,
     path: &CodePath,
     #[cfg(feature = "test-observability")] observation: &CodeServiceObservation,
@@ -1447,24 +1234,32 @@ fn prepare_query(
     observation_kind: dreamvm_interp::code_service_observation::CodeServiceOperationKind,
 ) -> Option<PreparedCodeOperation> {
     match operation {
-        #[cfg(feature = "term-heap-kernel-migration")]
         CodeServiceOperation::NativeInfo(resident) => {
             let captured = (|| -> Result<_, std::collections::TryReserveError> {
                 let dangling = native_imports.try_dangling_imports()?;
                 let mut imports = Vec::new();
                 imports.try_reserve_exact(dangling.len())?;
-                imports.extend(dangling.into_iter().map(|reg| (reg.module, reg.function, reg.arity)));
+                imports.extend(
+                    dangling
+                        .into_iter()
+                        .map(|reg| (reg.module, reg.function, reg.arity)),
+                );
                 let guard = code_server_lock!(code_server, observation, observation_kind);
                 let observed = guard.observed_nif_interceptions();
                 let mut names = Vec::new();
                 names.try_reserve_exact(observed.len())?;
                 names.extend(observed.iter().copied());
                 names.sort_unstable();
-                Ok(dreamvm_interp::SelectedNativeInfoMetadata { dangling_imports: imports, nif_interceptions: names })
+                Ok(dreamvm_interp::SelectedNativeInfoMetadata {
+                    dangling_imports: imports,
+                    nif_interceptions: names,
+                })
             })();
             let reply = match captured {
                 Ok(metadata) => CodeServiceReply {
-                    completion: TrapCompletion::Resume(dreamvm_interp::resume_selected_native_info_lens(Some(resident), metadata)),
+                    completion: TrapCompletion::Resume(
+                        dreamvm_interp::resume_selected_native_info_lens(Some(resident), metadata),
+                    ),
                     reductions: 0,
                 },
                 Err(_) => code_reply(Err(system_limit_code_service_failure()), 0),
@@ -1753,7 +1548,7 @@ fn prepare_query(
 
 fn prepare_operation(
     operation: CodeServiceOperation,
-    #[cfg(feature = "term-heap-kernel-migration")] native_imports: Arc<dreamvm_nif::imports::NativeImportState>,
+    native_imports: Arc<dreamvm_nif::imports::NativeImportState>,
     code_server: Arc<Mutex<CodeServer>>,
     path: CodePath,
     atom_table: Arc<dreamvm_atom_table::AtomTable>,
@@ -1762,26 +1557,27 @@ fn prepare_operation(
     #[cfg(feature = "test-observability")]
     observation_kind: dreamvm_interp::code_service_observation::CodeServiceOperationKind,
 ) -> Result<PreparedCodeOperation, String> {
-    if is_concurrent_query(&operation) || matches!(
-        operation,
-        CodeServiceOperation::AllAvailable
-            | CodeServiceOperation::ModuleStatus(_)
-            | CodeServiceOperation::ModifiedModules
-            | CodeServiceOperation::StickDir { .. }
-            | CodeServiceOperation::StickModule { .. }
-            | CodeServiceOperation::AddPath { .. }
-            | CodeServiceOperation::AddPaths { .. }
-            | CodeServiceOperation::ReplacePath { .. }
-            | CodeServiceOperation::DelPath(_)
-            | CodeServiceOperation::SetPath(_)
-            | CodeServiceOperation::Delete { .. }
-            | CodeServiceOperation::Which(_)
-            | CodeServiceOperation::WhereIsFile(_)
-            | CodeServiceOperation::ReleaseInstallCheck { .. }
-    ) {
+    if is_concurrent_query(&operation)
+        || matches!(
+            operation,
+            CodeServiceOperation::AllAvailable
+                | CodeServiceOperation::ModuleStatus(_)
+                | CodeServiceOperation::ModifiedModules
+                | CodeServiceOperation::StickDir { .. }
+                | CodeServiceOperation::StickModule { .. }
+                | CodeServiceOperation::AddPath { .. }
+                | CodeServiceOperation::AddPaths { .. }
+                | CodeServiceOperation::ReplacePath { .. }
+                | CodeServiceOperation::DelPath(_)
+                | CodeServiceOperation::SetPath(_)
+                | CodeServiceOperation::Delete { .. }
+                | CodeServiceOperation::Which(_)
+                | CodeServiceOperation::WhereIsFile(_)
+                | CodeServiceOperation::ReleaseInstallCheck { .. }
+        )
+    {
         return prepare_query(
             operation,
-            #[cfg(feature = "term-heap-kernel-migration")]
             &native_imports,
             &code_server,
             &path,
@@ -1795,7 +1591,8 @@ fn prepare_operation(
 
     let mut reductions = 0u32;
     match operation {
-        CodeServiceOperation::EnsureLoaded(module) | CodeServiceOperation::BootEnsureLoaded { module, .. } => {
+        CodeServiceOperation::EnsureLoaded(module)
+        | CodeServiceOperation::BootEnsureLoaded { module, .. } => {
             reductions = reductions.saturating_add(1);
             if code_server_lock!(code_server, observation, observation_kind).is_loaded(&module) {
                 return Ok(PreparedCodeOperation::Reply(code_reply(
@@ -1860,11 +1657,7 @@ fn prepare_operation(
             binary,
         } => {
             reductions = reductions.saturating_add(1);
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let bytes = binary
-                .as_binary()
-                .expect("validated code-service binary changed representation");
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             let bytes = binary.as_slice();
             match prepare_candidate(module, filename, bytes, &atom_table, &bif_table) {
                 Ok(candidate) => Ok(PreparedCodeOperation::Single {
@@ -1904,11 +1697,7 @@ fn prepare_operation(
         CodeServiceOperation::AtomicLoad(inputs) => {
             prepare_atomic_inputs(inputs, &path, &atom_table, &bif_table)
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        CodeServiceOperation::FinishLoading { inputs, claim } => {
-            prepare_finish_loading_inputs(inputs, claim, &atom_table, &bif_table)
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         CodeServiceOperation::FinishLoading { registry, handles } => Ok(
             prepare_finish_loading_handles(registry, handles, &atom_table, &bif_table),
         ),
@@ -1995,48 +1784,10 @@ fn prepare_atomic_inputs(
     })
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn prepare_finish_loading_inputs(
-    inputs: Vec<AtomicLoadInput>,
-    claim: dreamvm_bif_erlang::prepared_code::PreparedCodeBatchClaim,
-    atom_table: &dreamvm_atom_table::AtomTable,
-    bif_table: &dreamvm_bif_erlang::BifTable,
-) -> Result<PreparedCodeOperation, String> {
-    let mut reductions = 0u32;
-    let mut candidates = Vec::new();
-    let mut errors = Vec::new();
-    for input in inputs {
-        reductions = reductions.saturating_add(1);
-        let AtomicLoadInput::Binary {
-            module,
-            filename,
-            bytes,
-        } = input
-        else {
-            return Err("finish_loading received a non-prepared input".to_owned());
-        };
-        match prepare_candidate(module.clone(), filename, &bytes, atom_table, bif_table) {
-            Ok(candidate) => candidates.push(candidate),
-            Err(reason) => errors.push((module, reason)),
-        }
-    }
-    if !errors.is_empty() {
-        return Ok(PreparedCodeOperation::Reply(code_reply(
-            Ok(error_list(errors)),
-            reductions,
-        )));
-    }
-    Ok(PreparedCodeOperation::Finish {
-        candidates,
-        claim,
-        reductions,
-    })
-}
-
 // This worker runs only after the VM's existing loading lane is acquired.
 // Waiting requests retain capabilities, so a preceding rejection restores the
 // same handles before the next operation validates them.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn prepare_finish_loading_handles(
     registry: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
     handles: Vec<dreamvm_term::MagicPayload>,
@@ -2189,7 +1940,7 @@ impl Scheduler {
     /// Reserve, activate, and stage one prepared module without retaining a
     /// portable owner in CodeServer state or holding its lock across term
     /// activation.
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    #[cfg(not(target_pointer_width = "64"))]
     fn activate_code_candidate(
         &mut self,
         candidate: &PreparedCandidate,
@@ -2233,7 +1984,7 @@ impl Scheduler {
         })
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     fn activate_code_candidate(
         &mut self,
         candidate: &PreparedCandidate,
@@ -2350,7 +2101,7 @@ impl Scheduler {
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "module activation rejected".to_owned()),
             ),
-            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+            #[cfg(target_pointer_width = "64")]
             ModuleActivationAttempt::Failed(outcome) => {
                 AutoloadActivationAttempt::Rejected(match outcome {
                     Ok(term) => format!("module activation failed: {term:?}"),
@@ -2363,7 +2114,7 @@ impl Scheduler {
     /// Reserve, activate, and stage one complete prepared batch. The incoming
     /// portable work result remains outside CodeServer and is retained only so
     /// an activation-reservation collision can retry the same operation.
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    #[cfg(not(target_pointer_width = "64"))]
     fn activate_code_candidate_batch(
         &mut self,
         candidates: &[PreparedCandidate],
@@ -2428,7 +2179,7 @@ impl Scheduler {
         ModuleActivationAttempt::Staged(staged)
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     fn activate_code_candidate_batch(
         &mut self,
         candidates: &[PreparedCandidate],
@@ -2620,17 +2371,34 @@ impl Scheduler {
             self.env.code_service_observation,
             self.active_code_service_observation_kind()
         );
-        let boot_notice = if self.code_operations.active.as_ref().is_some_and(|active| active.boot_origin.is_some()) {
-            if activated.len() != 1 { return Err("boot prim-load published a non-single cohort".into()); }
-            match server.prepare_boot_loaded_notification(&tokens[0], self.code_operations.active.as_ref()
-                .and_then(|active| active.boot_position.as_ref()).expect("boot origin retains its script position")) {
+        let boot_notice = if self
+            .code_operations
+            .active
+            .as_ref()
+            .is_some_and(|active| active.boot_origin.is_some())
+        {
+            if activated.len() != 1 {
+                return Err("boot prim-load published a non-single cohort".into());
+            }
+            match server.prepare_boot_loaded_notification(
+                &tokens[0],
+                self.code_operations
+                    .active
+                    .as_ref()
+                    .and_then(|active| active.boot_position.as_ref())
+                    .expect("boot origin retains its script position"),
+            ) {
                 Ok(notice) => notice,
                 Err(error) => {
-                    for token in tokens { let _ = server.abort_staged_module(token); }
+                    for token in tokens {
+                        let _ = server.abort_staged_module(token);
+                    }
                     return Err(format!("boot-loaded notice preparation: {error:?}"));
                 }
             }
-        } else { None };
+        } else {
+            None
+        };
         let (_, generation_receipt) = server
             .commit_staged_modules_for_publication(tokens)
             .map_err(|error| error.to_string())?;
@@ -2653,7 +2421,8 @@ impl Scheduler {
                 panic!("CodeServer activated a foreign dispatch owner: {error}")
             });
         if let Some(notice) = boot_notice {
-            server.commit_boot_loaded_notification(notice)
+            server
+                .commit_boot_loaded_notification(notice)
                 .expect("reserved boot-loaded notice joins its exact module publication");
         }
         for (module, missing) in diagnostics {
@@ -2729,39 +2498,68 @@ impl Scheduler {
                 .complete(self.id, queued.id);
             return;
         }
-        let boot_origin = if let CodeServiceOperation::BootEnsureLoaded { origin, .. } = &queued.operation {
-            let snapshot = self.env.modules.acquire_current_dispatch_snapshot();
-            if !snapshot.dispatch.values().any(|module| origin.matches(module)) {
-                let _ = queued.reply.send(code_reply(Err(code_service_exception("stale boot-load origin")), 0));
-                self.env.code_operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .complete(self.id, queued.id);
-                return;
-            }
-            Some(origin.retain())
-        } else { None };
-        let boot_position = if let CodeServiceOperation::BootEnsureLoaded { module, .. } = &queued.operation {
-            let position = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .admit_boot_load_position(module);
-            match position {
-                Ok(position) => Some(position),
-                Err(error) => {
-                    let _ = queued.reply.send(code_reply(Err(code_service_exception(
-                        &format!("invalid boot-load script position: {error:?}"))), 0));
-                    self.env.code_operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        let boot_origin =
+            if let CodeServiceOperation::BootEnsureLoaded { origin, .. } = &queued.operation {
+                let snapshot = self.env.modules.acquire_current_dispatch_snapshot();
+                if !snapshot
+                    .dispatch
+                    .values()
+                    .any(|module| origin.matches(module))
+                {
+                    let _ = queued.reply.send(code_reply(
+                        Err(code_service_exception("stale boot-load origin")),
+                        0,
+                    ));
+                    self.env
+                        .code_operations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .complete(self.id, queued.id);
                     return;
                 }
-            }
-        } else { None };
+                Some(origin.retain())
+            } else {
+                None
+            };
+        let boot_position =
+            if let CodeServiceOperation::BootEnsureLoaded { module, .. } = &queued.operation {
+                let position = self
+                    .env
+                    .code_server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .admit_boot_load_position(module);
+                match position {
+                    Ok(position) => Some(position),
+                    Err(error) => {
+                        let _ = queued.reply.send(code_reply(
+                            Err(code_service_exception(&format!(
+                                "invalid boot-load script position: {error:?}"
+                            ))),
+                            0,
+                        ));
+                        self.env
+                            .code_operations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .complete(self.id, queued.id);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
         let id = queued.id;
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let phase = if matches!(&queued.operation, CodeServiceOperation::FinishLoading { .. }) {
+
+        let phase = if matches!(
+            &queued.operation,
+            CodeServiceOperation::FinishLoading { .. }
+        ) {
             ActivePhase::PreparingFinishLoading
         } else {
             ActivePhase::Preparing
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let phase = ActivePhase::Preparing;
+
         self.code_operations.active = Some(ActiveOperation {
             id,
             reply: Some(queued.reply),
@@ -2877,7 +2675,6 @@ impl Scheduler {
             queue.claim_concurrent_queries(self.id)
         };
         for queued in claimed {
-            #[cfg(feature = "term-heap-kernel-migration")]
             let native_imports = Arc::clone(&self.env.native_imports);
             let code_server = Arc::clone(&self.env.code_server);
             let path = self
@@ -2911,7 +2708,6 @@ impl Scheduler {
                     accounting.run_tracked(|| {
                         prepare_query(
                             operation,
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             &native_imports,
                             &code_server,
                             &path,
@@ -3006,7 +2802,7 @@ impl Scheduler {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let native_imports = Arc::clone(&self.env.native_imports);
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table = Arc::clone(&self.env.bifs.bif_table);
@@ -3036,7 +2832,6 @@ impl Scheduler {
                 accounting.run_tracked(|| {
                     prepare_operation(
                         operation,
-                        #[cfg(feature = "term-heap-kernel-migration")]
                         native_imports,
                         code_server,
                         path,
@@ -3575,7 +3370,7 @@ impl Scheduler {
                 self.finish_code_operation(code_reply(single_stage_error(error), reductions));
                 return;
             }
-            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+            #[cfg(target_pointer_width = "64")]
             ModuleActivationAttempt::Failed(outcome) => {
                 self.finish_code_operation(code_reply(outcome, reductions));
                 return;
@@ -3813,7 +3608,7 @@ impl Scheduler {
                     self.continue_ensure_hooks(on_load, errors, reductions);
                     return;
                 }
-                #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+                #[cfg(target_pointer_width = "64")]
                 ModuleActivationAttempt::Failed(outcome) => {
                     self.finish_code_operation(code_reply(outcome, reductions));
                     return;
@@ -3911,7 +3706,7 @@ impl Scheduler {
                         )
                     }));
                 }
-                #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+                #[cfg(target_pointer_width = "64")]
                 ModuleActivationAttempt::Failed(outcome) => {
                     self.finish_code_operation(code_reply(outcome, reductions));
                     return;
@@ -3957,7 +3752,7 @@ impl Scheduler {
                 self.finish_code_operation(code_reply(atomic_stage_errors(errors), reductions));
                 return;
             }
-            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+            #[cfg(target_pointer_width = "64")]
             ModuleActivationAttempt::Failed(outcome) => {
                 self.finish_code_operation(code_reply(outcome, reductions));
                 return;
@@ -4108,7 +3903,7 @@ impl Scheduler {
                 ));
                 return;
             }
-            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+            #[cfg(target_pointer_width = "64")]
             ModuleActivationAttempt::Failed(outcome) => {
                 drop(claim);
                 self.finish_code_operation(code_reply(outcome, reductions));
@@ -4152,28 +3947,6 @@ impl Scheduler {
         &self,
         error: &dreamvm_nif::imports::StrictImportViolation,
     ) -> CodeServiceValue {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let targets = error
-                .missing
-                .iter()
-                .rev()
-                .fold(Term::nil(), |tail, registration| {
-                    Term::cons(
-                        tuple(vec![
-                            Term::atom(Atom::known(registration.module)),
-                            Term::atom(Atom::known(registration.function)),
-                            Term::int(registration.arity as i64),
-                        ]),
-                        tail,
-                    )
-                });
-            tuple(vec![
-                atom("error"),
-                tuple(vec![atom("native_imports"), targets]),
-            ])
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             CodeServiceValue::NativeImports(
                 error
@@ -4251,12 +4024,7 @@ impl Scheduler {
             .atom_table
             .existing(function_name)
             .expect("the activated coordinator published its function atom");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let entry = EntryPoint {
-            function,
-            args: vec![Term::atom(module.clone())],
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let entry = EntryPoint {
             function,
             args: vec![OwnedTerm::portable_atom(module.clone())],
@@ -4520,7 +4288,7 @@ impl Scheduler {
         if !cancelled {
             return;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if matches!(active.phase, ActivePhase::PreparingFinishLoading) {
             // The worker can own a claim. Its completion must retire that
             // claim before cancellation releases the VM loading lane.
@@ -4592,9 +4360,7 @@ impl Scheduler {
             let delivered = if let Some(initial_reply) = initial_reply {
                 initial_reply.send(reply).is_ok()
             } else if let Some(control) = load_binary_purge {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                control.complete(reply.outcome, reply.reductions);
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 control.complete(reply.completion, reply.reductions);
                 true
             } else {
@@ -4614,9 +4380,7 @@ impl Scheduler {
         if let Some(initial_reply) = initial_reply {
             let _ = initial_reply.send(reply);
         } else if let Some(control) = load_binary_purge {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            control.complete(reply.outcome, reply.reductions);
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             control.complete(reply.completion, reply.reductions);
         }
         origin_notify.notify_one();
@@ -4654,14 +4418,12 @@ mod tests {
 
     use super::*;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[derive(Default)]
     struct SelectedCodeDestination {
         returns: usize,
         raises: usize,
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     impl dreamvm_error::ResumeDestination for SelectedCodeDestination {
         fn install_return_term(
             &mut self,
@@ -4688,7 +4450,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_code_completion(
         outcome: CodeServiceOutcome,
         destination: &mut SelectedCodeDestination,
@@ -4700,7 +4461,6 @@ mod tests {
             .expect("selected code-service DTO builds at its destination");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_code_reply_dtos_build_every_result_family_and_raise() {
         let module = Atom::known("selected_code_module");
@@ -4736,157 +4496,6 @@ mod tests {
         assert_eq!(destination.raises, 1);
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn two_generation_server(name: &str) -> (Arc<StdMutex<CodeServer>>, Atom) {
-        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut server = CodeServer::new(dreamvm_term::VmIdentityDomain::new(), atoms);
-        let first = Arc::new(crate::portable_return_test_module(name));
-        let first_info = first.loaded_info();
-        let first = server
-            .stage_module(first, first_info, None)
-            .expect("first portable generation stages");
-        assert_eq!(
-            server
-                .commit_staged_module(first)
-                .expect("first portable generation publishes"),
-            dreamvm_code_server::LoadResult::Loaded
-        );
-        let second = Arc::new(crate::portable_return_test_module(name));
-        let second_info = second.loaded_info();
-        let second = server
-            .stage_module(second, second_info, None)
-            .expect("second portable generation stages");
-        assert_eq!(
-            server
-                .commit_staged_module(second)
-                .expect("second portable generation publishes"),
-            dreamvm_code_server::LoadResult::Upgraded
-        );
-        let name = name
-            .parse::<Atom>()
-            .expect("test module name is a canonical atom");
-        (Arc::new(StdMutex::new(server)), name)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn existing_pending_purge_abort_retries_and_claim_survives_requester_drop() {
-        let (pending_server, pending_name) = two_generation_server("pending_load_binary_wait");
-        let pending_token = match pending_server
-            .lock()
-            .expect("code server lock")
-            .prepare_old_callable_purge(&pending_name)
-        {
-            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("expected pending purge token, got {other:?}"),
-        };
-        let pending_retry = match pending_server
-            .lock()
-            .expect("code server lock")
-            .prepare_old_callable_purge(&pending_name)
-        {
-            dreamvm_code_server::PrepareCallablePurge::AlreadyPending(retry) => retry,
-            other => panic!("expected exact pending retry, got {other:?}"),
-        };
-        let (pending_client, pending_service) =
-            dreamvm_interp::load_binary_purge_control(pending_name.clone());
-        assert!(pending_service.wait_for_existing_purge(pending_retry));
-        let pending_barrier = Arc::new(Barrier::new(2));
-        let abort_server = Arc::clone(&pending_server);
-        let abort_barrier = Arc::clone(&pending_barrier);
-        let abort = std::thread::spawn(move || {
-            abort_barrier.wait();
-            abort_server
-                .lock()
-                .expect("code server lock")
-                .abort_old_callable_purge(pending_token)
-                .expect("pending purge aborts");
-        });
-        pending_barrier.wait();
-        abort.join().expect("abort thread");
-        assert_eq!(
-            pending_service.decision(),
-            dreamvm_interp::LoadBinaryPurgeDecision::Waiting,
-            "an aborted existing purge hands the live requester a fresh attempt"
-        );
-        let pending_future = pending_client.service_owned_existing_purge_future();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _ = pending_future.await.expect("pending retry wakes on abort");
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let TrapCompletion::Resume(_) = pending_future.await;
-        assert!(
-            pending_client.needs_purge(),
-            "an aborted existing purge leaves the live requester able to retry"
-        );
-
-        let (killing_server, killing_name) =
-            two_generation_server("pending_then_killing_load_binary_wait");
-        let killing_token = match killing_server
-            .lock()
-            .expect("code server lock")
-            .prepare_old_callable_purge(&killing_name)
-        {
-            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("expected pending purge token, got {other:?}"),
-        };
-        let killing_retry = match killing_server
-            .lock()
-            .expect("code server lock")
-            .load_binary_stage_state(&killing_name)
-        {
-            dreamvm_code_server::LoadBinaryStageState::PurgePending(retry) => retry,
-            other => panic!("expected exact pending retry, got {other:?}"),
-        };
-        let (killing_client, killing_service) =
-            dreamvm_interp::load_binary_purge_control(killing_name);
-        killing_service.install_notify(Arc::new(tokio::sync::Notify::new()));
-        assert!(killing_service.wait_for_existing_purge(killing_retry));
-
-        killing_server
-            .lock()
-            .expect("code server lock")
-            .claim_hard_callable_purge(&killing_token)
-            .expect("observed pending purge becomes irreversible");
-        let drop_client = std::thread::spawn(move || drop(killing_client));
-        drop_client.join().expect("client drop thread");
-        assert_eq!(
-            killing_service.decision(),
-            dreamvm_interp::LoadBinaryPurgeDecision::Waiting,
-            "requester teardown cannot abort an irreversibly claimed exact attempt"
-        );
-        let complete_server = Arc::clone(&killing_server);
-        let complete = std::thread::spawn(move || {
-            let mut server = complete_server.lock().expect("code server lock");
-            server
-                .complete_old_callable_purge(killing_token)
-                .expect("claimed purge completes");
-        });
-        complete.join().expect("completion thread");
-        assert_eq!(
-            killing_service.decision(),
-            dreamvm_interp::LoadBinaryPurgeDecision::Continue,
-            "service ownership from Pending survives claim and requester teardown"
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn staged_generation_exhaustion_maps_to_system_limit() {
-        let module = Atom::from_utf8(b"generation_exhaustion").expect("test atom");
-        let error = StageModuleError::GenerationExhausted {
-            module: module.clone(),
-        };
-        assert_eq!(stage_module_error_reason(&error), "system_limit",);
-        assert_eq!(
-            atomic_stage_errors(vec![error.clone()]),
-            Err(Exception::system_limit_no_interner()),
-        );
-        assert_eq!(
-            finish_loading_stage_errors(vec![error]),
-            Err(Exception::system_limit_no_interner()),
-        );
-    }
-
     #[test]
     fn finish_loading_repeated_modules_match_otp_later_occurrences() {
         let first = Atom::from_utf8(b"first").expect("test atom");
@@ -4894,24 +4503,6 @@ mod tests {
         assert_eq!(
             repeated_modules([&first, &second, &first, &first, &second]),
             vec![first.clone(), first, second],
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn finish_loading_stage_errors_apply_whole_batch_phase_precedence() {
-        let pending = Atom::from_utf8(b"pending").expect("test atom");
-        let sticky = Atom::from_utf8(b"sticky").expect("test atom");
-        let occupied = Atom::from_utf8(b"occupied").expect("test atom");
-        assert_eq!(
-            finish_loading_stage_errors(vec![
-                StageModuleError::NotPurged { module: occupied },
-                StageModuleError::StickyDirectory { module: sticky },
-                StageModuleError::PendingCandidate {
-                    module: pending.clone(),
-                },
-            ]),
-            Ok(module_exception("pending_on_load", [pending])),
         );
     }
 
@@ -4968,7 +4559,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn waiting_finish_validates_after_rejection_and_both_cancellation_phases() {
         fn take_finish(scheduler: &mut Scheduler) -> (OperationId, PreparedCodeOperation) {
@@ -5043,13 +4633,15 @@ mod tests {
         assert_eq!(registry.len(), 1, "waiting requests do not claim images");
 
         let (_, prepared) = take_finish(&mut scheduler);
-        assert!(scheduler
-            .env
-            .code_operations
-            .lock()
-            .unwrap()
-            .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
-            .is_none());
+        assert!(
+            scheduler
+                .env
+                .code_operations
+                .lock()
+                .unwrap()
+                .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
+                .is_none()
+        );
         scheduler.apply_prepared_code_operation(prepared);
         assert_eq!(
             registry.len(),
@@ -5090,13 +4682,15 @@ mod tests {
             scheduler.code_operations.is_active(),
             "preparation cancellation retains the lane until the worker releases its claim"
         );
-        assert!(scheduler
-            .env
-            .code_operations
-            .lock()
-            .unwrap()
-            .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
-            .is_none());
+        assert!(
+            scheduler
+                .env
+                .code_operations
+                .lock()
+                .unwrap()
+                .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
+                .is_none()
+        );
         scheduler.io.code_operation_tx.send(CodeOperationPrepared {
             id,
             result: Ok(prepared),
@@ -5183,10 +4777,7 @@ mod tests {
         // though its sender succeeded.
         std::future::poll_fn(move |cx| {
             for operation in 1..=129 {
-                let mut trap = service.submit(
-                    caller.clone(),
-                    CodeServiceOperation::AllAvailable,
-                );
+                let mut trap = service.submit(caller.clone(), CodeServiceOperation::AllAvailable);
                 let queued = queue
                     .lock()
                     .unwrap()
@@ -5199,15 +4790,6 @@ mod tests {
                 );
 
                 match Future::poll(trap.as_mut(), cx) {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    Poll::Ready(Ok(result)) => assert!(
-                        matches!(result.view(), ReprView::Atom(value) if value.atom().as_str() == "ok")
-                    ),
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    Poll::Ready(Err(error)) => {
-                        panic!("operation {operation} resolved with {error:?}")
-                    }
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     Poll::Ready(TrapCompletion::Resume(_)) => {}
                     Poll::Pending => {
                         panic!("ready operation {operation} was throttled by Tokio coop")

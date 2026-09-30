@@ -160,7 +160,7 @@ fn build_on_load_coordinator_module() -> DreamModule {
 
 pub(crate) fn install_on_load_coordinator_module(sched: &mut Scheduler) {
     let module = Arc::new(build_on_load_coordinator_module());
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    #[cfg(not (target_pointer_width = "64"))]
     let activated = sched
         .env
         .code_server
@@ -169,7 +169,7 @@ pub(crate) fn install_on_load_coordinator_module(sched: &mut Scheduler) {
         .activate_default_direct(module)
         .expect("the fixed on-load coordinator activates in its VM");
 
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     let activated = {
         let info = module.loaded_info();
         let mut claim = {
@@ -207,11 +207,7 @@ pub(crate) fn install_on_load_coordinator_module(sched: &mut Scheduler) {
         .unwrap_or_else(|_| panic!("the hidden on-load coordinator is installed exactly once"));
 }
 
-#[cfg(all(
-    test,
-    feature = "term-heap-kernel-migration",
-    target_pointer_width = "64"
-))]
+#[cfg(all (test , target_pointer_width = "64"))]
 mod tests {
     use super::*;
 

@@ -37,7 +37,7 @@ pub const fn compiled_emulator_type() -> &'static str {
 ///
 /// # Errors
 /// Returns a typed planning allocation or capacity refusal before publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn prepare_system_info_identity(
     query: dreamvm_process::process_bif::SelectedSystemInfoIdentityQuery,
 ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection> {
@@ -85,7 +85,7 @@ pub fn prepare_system_info_identity(
 ///
 /// # Errors
 /// Returns a typed caller-plan storage refusal before publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn prepare_system_info_host(
     query: dreamvm_process::process_bif::SelectedSystemInfoHostQuery,
 ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection> {

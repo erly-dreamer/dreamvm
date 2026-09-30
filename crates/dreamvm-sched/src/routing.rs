@@ -15,8 +15,7 @@
 
 // Re-export the cross-scheduler payload + transport from their layer-5 home so
 // callers reach the whole routing surface through `dreamvm_sched::routing`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dreamvm_resources::cross_sched::IntrospectReply;
+
 pub use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, IntrospectItems, MigrationOverride, Receiver, Sender, StagedToken,
 };
