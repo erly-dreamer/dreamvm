@@ -33,7 +33,6 @@ use dreamvm_ir::DreamModule;
 
 use dreamvm_nif::{CanonicalMapBuildBudget, Encode, SelectedEncodeContext, SelectedEncodeRecipe};
 
-#[cfg(not(feature = "unsafe-arena"))]
 use dreamvm_process::Process;
 use dreamvm_process::{
     CurrentResident, ExitReason, ProcessServices, ProcessStatus, RegName, ReservedProcess,
@@ -45,10 +44,7 @@ use dreamvm_resources::cross_sched::{
 use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
 use dreamvm_term::{AtomIndex, Pid as DreamPid};
 
-
 use dreamvm_term::{BuiltTerm, OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection};
-
-
 
 use crate::process_kernel::RunningResidentMaterialization;
 use crate::resident_store::{ActiveExecution, InitialMembership, ResidentExecution};
@@ -74,7 +70,6 @@ use module_load::{AutoloadFailure, AutoloadRequest};
 /// parks. 100k slots keeps that worst case sub-second-ish in debug builds
 /// while leaving generous room for a deep io fan-out.
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
-
 
 const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 
@@ -148,7 +143,6 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
     }
 }
 
-
 enum PendingResidentMaterializationAttempt {
     Installed,
     MailboxAwaitStarted,
@@ -165,7 +159,6 @@ enum PendingResidentMaterializationAttempt {
     Fatal(InterpError),
 }
 
-
 enum SelectedFiberEvalAdmission {
     Ready(DreamPid),
     Retry(crate::task::PreparedResidentFiberEval),
@@ -173,14 +166,12 @@ enum SelectedFiberEvalAdmission {
     Fatal,
 }
 
-
 enum SelectedFiberEvalJoinedAdmission<P> {
     Ready(DreamPid),
     Retry(crate::task::PreparedResidentFiberEval, P),
     Unavailable(crate::task::PreparedResidentFiberEval, P),
     Fatal(P),
 }
-
 
 enum SelectedFiberResolverAdmission {
     Ready {
@@ -191,7 +182,6 @@ enum SelectedFiberResolverAdmission {
     Unavailable(crate::task::PreparedResidentFiberResolverOperation),
     Fatal,
 }
-
 
 enum SelectedFreshChildImport {
     Installed,
@@ -459,36 +449,6 @@ fn should_collect_at_boundary(
     young_full || allocation_pressure || explicit_gc || heap_capacity_request || binary_vheap_full
 }
 
-#[cfg(feature = "unsafe-arena")]
-fn detach_slot_escape_from_arena(result: Result<Term, InterpError>) -> Result<Term, InterpError> {
-    match result {
-        Ok(value) => Ok(value.copy_into(&mut dreamvm_term::Arena::off_heap())),
-        Err(InterpError::Exception(mut exception)) => {
-            exception.detach_from_arena();
-            Err(InterpError::Exception(exception))
-        }
-        Err(InterpError::ApplyFunRequested {
-            mut execution,
-            resume_ip,
-
-            mut cont,
-        }) => {
-            // The scheduler has not installed either value in the resident
-            // root inventory yet. Detach both before slot-boundary collection,
-            // including the original fun and arguments of AdmissionPending.
-            cont.detach_off_heap();
-            execution.detach_off_heap();
-            Err(InterpError::ApplyFunRequested {
-                execution,
-                resume_ip,
-
-                cont,
-            })
-        }
-        other => other,
-    }
-}
-
 struct RunningGcSnapshot {
     heap_before_gc: usize,
     young_limit: usize,
@@ -533,10 +493,9 @@ struct RunningGcSnapshot {
 /// Clears the snapshot collector's process-local heap-cap state at slot exit.
 ///
 /// The arena collector gets the same restoration from `ProcessArenaGuard`.
-#[cfg(not(feature = "unsafe-arena"))]
+
 struct SnapshotAllocPressureGuard;
 
-#[cfg(not(feature = "unsafe-arena"))]
 impl Drop for SnapshotAllocPressureGuard {
     fn drop(&mut self) {
         dreamvm_gc::clear_alloc_pressure_cap();
@@ -588,7 +547,6 @@ struct BeamSlotDriver<'slot> {
     code_service: &'slot dreamvm_interp::CodeServiceHandle,
     id: crate::SchedulerId,
 
-
     deleted_modules_scratch: &'slot mut Vec<AtomIndex>,
     sched_profile_active: &'slot mut bool,
 
@@ -612,10 +570,6 @@ struct BeamSlotDriver<'slot> {
 /// and exact raw `system_logger` destination without retaining Process or Store
 /// authority beyond the lease.
 pub(crate) struct PendingEmulatorErrorReport {
-
-
-
-
     system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
 
     recipe: SelectedEncodeRecipe,
@@ -633,7 +587,6 @@ struct SelectedEmulatorErrorReportEncode {
     distributed: bool,
     timestamp_us: i64,
 }
-
 
 impl Encode for SelectedEmulatorErrorReportEncode {
     fn selected_owned_role_count(&self) -> usize {
@@ -701,8 +654,6 @@ impl Encode for SelectedEmulatorErrorReportEncode {
 }
 
 impl PendingEmulatorErrorReport {
-
-
     /// Prepare the complete selected emulator message before the dying owner
     /// closes. Only its rootless destination and one owned exit-reason role
     /// survive into post-close settlement.
@@ -741,23 +692,18 @@ pub(crate) enum PostBeamSlotEffect {
     ApplyResult {
         pid: DreamPid,
 
-
         result: OwnedTerm,
     },
     ApplyException {
         pid: DreamPid,
         class: ExceptionClass,
 
-
         reason: OwnedTerm,
-
 
         stacktrace: OwnedTerm,
 
-
         caught_reason: OwnedTerm,
         log_if_undelivered: bool,
-
 
         emulator_report: Option<PendingEmulatorErrorReport>,
     },
@@ -790,12 +736,10 @@ pub(crate) struct PendingActiveBeamCompletion {
     post_effect: PostBeamSlotEffect,
 }
 
-
 enum PendingActiveBeamOutcome {
     Returned(OwnedTerm),
     Uncaught(dreamvm_interp::OwnedUncaughtException),
 }
-
 
 impl PendingActiveBeamCompletion {
     pub(crate) fn new(pid: DreamPid, result: OwnedTerm, post_effect: PostBeamSlotEffect) -> Self {
@@ -831,15 +775,9 @@ impl PendingActiveBeamCompletion {
 }
 
 impl BeamSlotDriver<'_> {
-
-
-
     fn take_default_message_wakes(&mut self) -> Vec<dreamvm_interp::Wake> {
         Vec::new()
     }
-
-
-
 
     fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
         assert!(
@@ -848,15 +786,9 @@ impl BeamSlotDriver<'_> {
         );
     }
 
-
-
-
     fn take_default_signal_wakes(&mut self) -> Vec<DreamPid> {
         Vec::new()
     }
-
-
-
 
     fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
         assert!(
@@ -864,7 +796,6 @@ impl BeamSlotDriver<'_> {
             "selected resident callbacks publish no raw signal wake"
         );
     }
-
 
     fn select_active_uncaught_exception(
         &mut self,
@@ -928,7 +859,6 @@ impl BeamSlotDriver<'_> {
     }
 }
 
-
 #[inline(never)]
 fn settle_running_pending_send<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
@@ -984,7 +914,6 @@ fn settle_running_pending_send<'scope>(
         }
     }
 }
-
 
 #[inline(never)]
 fn settle_running_non_send_materialization<'scope>(
@@ -1571,7 +1500,6 @@ fn settle_running_non_send_materialization<'scope>(
     }
 }
 
-
 impl Scheduler {
     fn settle_active_beam_completion(
         &mut self,
@@ -1668,8 +1596,6 @@ impl BeamSlotDriver<'_> {
     ) -> RunResult {
         let pid = active.process().pid.clone();
 
-
-
         task.interp.prepare_hibernate_collection(continuation);
         if !active.process().inbox.message_is_empty() || active.process().has_pending_signals() {
             active.process_mut().status = ProcessStatus::Runnable;
@@ -1677,8 +1603,6 @@ impl BeamSlotDriver<'_> {
         }
 
         let plan = RootCountPlan::hibernate(active.process(), &task.interp, continuation);
-
-
 
         let stats = {
             let commit = active
@@ -1724,17 +1648,6 @@ impl BeamSlotDriver<'_> {
         RunResult::Waiting(pid)
     }
 
-
-
-
-
-
-
-
-
-
-
-
     fn close_owned_ports(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -1743,7 +1656,6 @@ impl BeamSlotDriver<'_> {
         let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
         self.close_owned_ports_with_reason(active, pid, &normal)
     }
-
 
     fn close_owned_ports_with_reason(
         &mut self,
@@ -1865,8 +1777,6 @@ impl BeamSlotDriver<'_> {
         }
     }
 
-
-
     fn cleanup_owned_resources(&mut self, pid: &DreamPid) {
         self.env
             .autoload
@@ -1879,9 +1789,6 @@ impl BeamSlotDriver<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancel_caller(pid);
     }
-
-
-
 
     fn apply_application_controller_exit_policy(
         &self,
@@ -1936,11 +1843,6 @@ impl BeamSlotDriver<'_> {
             }
         }
     }
-
-
-
-
-
 
     fn flush_port_monitor_downs(
         &mut self,
@@ -2018,7 +1920,7 @@ impl BeamSlotDriver<'_> {
 /// start trace can deliver a message to the collecting process between this
 /// prediction and collection, so callers refresh the plan after such a runtime
 /// mutation.
-#[cfg(not(feature = "unsafe-arena"))]
+
 fn plan_running_gc_roots(
     process: &Process,
     task: &Task<LatencyPolicy>,
@@ -2067,7 +1969,6 @@ struct ProcessSlotAttributionGuard<'slot> {
     async_bif_vm_state: &'slot async_bif::AsyncBifVmState,
 }
 
-
 impl<'slot> ProcessSlotAttributionGuard<'slot> {
     fn install(async_bif_vm_state: &'slot async_bif::AsyncBifVmState, pid: DreamPid) -> Self {
         debug_assert!(
@@ -2080,7 +1981,6 @@ impl<'slot> ProcessSlotAttributionGuard<'slot> {
         guard
     }
 }
-
 
 impl Drop for ProcessSlotAttributionGuard<'_> {
     fn drop(&mut self) {
@@ -2168,7 +2068,10 @@ impl Scheduler {
                         return false;
                     }
                     payloads.push((port, bytes));
-                    let batch = match self.io.port_table.prepare_selected_trace_port_batch(payloads)
+                    let batch = match self
+                        .io
+                        .port_table
+                        .prepare_selected_trace_port_batch(payloads)
                     {
                         Ok(batch) => batch,
                         Err(_) => return false,
@@ -2224,7 +2127,6 @@ impl Scheduler {
             id,
             logical_slot_clock: _,
 
-
             deleted_modules_scratch,
             sched_profile_active,
 
@@ -2258,7 +2160,6 @@ impl Scheduler {
                 code_service,
                 id: *id,
 
-
                 deleted_modules_scratch,
                 sched_profile_active,
 
@@ -2275,13 +2176,6 @@ impl Scheduler {
             },
         )
     }
-
-
-
-
-
-
-
 
     fn resolve_selected_system_logger_destination(
         &mut self,
@@ -2316,10 +2210,6 @@ impl Scheduler {
             }
         })
     }
-
-
-
-
 
     /// Publish one allocation-complete selected emulator report after physical
     /// owner close. Destination resolution is the only remaining observation;
@@ -2642,8 +2532,6 @@ impl Scheduler {
         reserved.publish(&mut self.kernel)
     }
 
-
-
     /// Admit one selected hidden fiber entry without constructing a legacy
     /// `Term` argument vector.
     ///
@@ -2692,7 +2580,6 @@ impl Scheduler {
             }
         }
     }
-
 
     fn reserve_selected_beam_fiber_process<'placement>(
         kernel: &mut crate::ProcessKernel,
@@ -2781,9 +2668,6 @@ impl Scheduler {
             task: Task::new(pid, interp, module),
         })
     }
-
-
-
 
     fn reserve_direct_beam_process<'placement>(
         kernel: &mut crate::ProcessKernel,
@@ -3329,7 +3213,6 @@ impl Scheduler {
         }
     }
 
-
     /// Picks the highest-priority runnable process, runs it for one
     /// scheduler slot, and returns the outcome. Returns `RunResult::Drained`
     /// if no runnable processes remain.
@@ -3402,7 +3285,6 @@ impl Scheduler {
         VmGlobalGuard
     }
 
-    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn finish_empty_run_queue(&mut self, process_dispatch_allowed: bool) -> Option<RunResult> {
         self.drain_spawn_intents();
         // A completed spawn-intent load can activate and front-enqueue its
@@ -3421,8 +3303,7 @@ impl Scheduler {
         if self.has_runnable_on_load_terminal_effect() {
             self.drive_runnable_on_load_terminal_effect();
             return None;
-        }
-        ;
+        };
 
         {
             if self.sched_profile_active {
@@ -3484,7 +3365,6 @@ impl Scheduler {
         Some(RunResult::Drained)
     }
 
-    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn run_one_slot(&mut self, outer_drive_loop: bool) -> RunResult {
         let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
         let _vm_global_guard = if !outer_drive_loop {
@@ -3496,7 +3376,6 @@ impl Scheduler {
             .claim_resident_home()
             .expect("a scheduler run entry keeps its fixed Store home");
 
-
         // A retry restored during this external scheduler call must cross a
         // real scheduling boundary before it is polled again. Retain only its
         // PID across inner stale-lane retries; the process owns the exact
@@ -3504,13 +3383,11 @@ impl Scheduler {
         let mut selected_trap_retry_exclusions = Vec::new();
 
         loop {
-
             if !self.drain_selected_profile_events() {
                 return RunResult::ProfileDeliveryWait;
             }
 
             self.io.begin_trace_delivered_ingress_pass();
-
 
             if dreamvm_bif_erlang::trace::drain_selected_trace_session_retirements_on(
                 &self.env.vm_registries,
@@ -3651,11 +3528,7 @@ impl Scheduler {
                 // in the heap, and those still need the normal expiry sweep when they
                 // reach their deadline.
                 if self.kernel.state().timers().has_scheduled_slots() || {
-
-                    {
-                        self.kernel.has_pending_selected_timer_delivery()
-                    }
-
+                    { self.kernel.has_pending_selected_timer_delivery() }
                 } {
                     let now = dreamvm_timer::now_ms();
                     self.kernel.expire_timers(now);
@@ -3681,11 +3554,9 @@ impl Scheduler {
                 self.finish_selected_inet_control_delivery_barrier();
 
                 self.settle_selected_inet_control_quiescence();
-
                 // Serve purge live-frame scans for tasks parked in a trapping BIF before
                 // polling trap completions. Ordinary cross-process introspection still
                 // runs in the target's interpreter slot.
-                ;
 
                 // Resume any process whose blocking-I/O BIF trap has completed: its
                 // driver task pushed the result, so write it into X[0] and unpark the
@@ -3700,7 +3571,6 @@ impl Scheduler {
                 self.enforce_fiber_pending_work_limits();
 
                 self.resume_completed_traps(&mut selected_trap_retry_exclusions);
-                ;
 
                 if self
                     .env
@@ -3771,9 +3641,7 @@ impl Scheduler {
                 // the no-drain form of that check, so a scheduler with no
                 // trapped process never builds the candidate list at all.
                 if inbound_signal_applied && self.kernel.has_pending_trap_candidates() {
-
                     self.resume_completed_traps(&mut selected_trap_retry_exclusions);
-                    ;
                 }
 
                 // The first wakeup drain at the top of this slot ran before the
@@ -3994,7 +3862,6 @@ impl Scheduler {
                     sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
                 }
 
-
                 let pending_purge = proc
                     .rare_opt()
                     .and_then(|rare| rare.pending_purge_scan.as_ref());
@@ -4171,7 +4038,6 @@ impl Scheduler {
                      process with {{signal_queue_overflow, N}}"
                 );
 
-
                 let reason = slot.build_pending_work_overflow_reason(
                     &mut active_kernel,
                     task,
@@ -4227,8 +4093,6 @@ impl Scheduler {
             // If the slot-boundary shape moves, keep these two emit points at
             // the true schedule-in and schedule-out edges.
 
-
-
             // system_profile(runnable_procs / scheduler) schedule-IN hook.
             //
             // OTP emits `{profile, Pid, active, {M,F,A}|0, Ts}` when a process
@@ -4254,7 +4118,6 @@ impl Scheduler {
             // (mirroring OTP, where the state is tracked and only the message is
             // dropped at delivery), so the paired schedule-OUT `inactive` is likewise
             // suppressed for the profiler and never leaks a self-message.
-
 
             if !task.profile_runnable {
                 let module = task
@@ -4304,28 +4167,7 @@ impl Scheduler {
             // scheduler capability: a lexical heap borrow cannot span the slot
             // because BIFs reach this process through scoped resident operations.
             // Its Drop still guarantees context-out on early return or unwind.
-            #[cfg(feature = "unsafe-arena")]
-            let arena_guard = {
-                let proc = active_kernel.process_mut();
-                // SAFETY: this scheduler owns the process exclusively for the
-                // slot. `arena_guard` drops before any exit arm can reclaim the
-                // heap, and every live term is in the process root
-                // set at collection boundaries.
-                let arena_guard = unsafe { proc.heap.install_arena() };
-                // Arena context-in also publishes this heap's allocation-
-                // pressure cap. The guard restores both pieces of TLS together.
-                // The optional cross-process leak diagnostic registers live
-                // region ranges so a per-op foreign-pointer check can attribute a
-                // dangling cons pointer to the producing process. Gated behind the
-                // poison environment so normal execution pays nothing when unset.
-                if dreamvm_term::leak_poison_enabled() {
-                    let owner = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
-                    proc.heap.record_region_ranges(owner);
-                }
-                arena_guard
-            };
 
-            #[cfg(not (feature = "unsafe-arena"))]
             let _alloc_pressure_guard = {
                 let observation = heap_scope.observation();
                 dreamvm_gc::arm_alloc_pressure_cap(
@@ -4360,7 +4202,6 @@ impl Scheduler {
             let mut lexical_semantic_read_used = false;
 
             let mut selected_native_fiber_wait = false;
-
 
             let (
                 result,
@@ -6759,8 +6600,6 @@ impl Scheduler {
             let post_slot_trace_flags = task.interp.trace_flags;
             let post_slot_ip = task.interp.ip;
 
-
-
             let mut post_long_schedule_mfa = long_schedule_timing_on.then(|| {
                 task.interp
                     .current_dispatch_activated_module()
@@ -6825,7 +6664,6 @@ impl Scheduler {
             // (`erl_trace.c:703`). Keep this at the true schedule-out edge if
             // the loop changes.
 
-
             // system_profile(runnable_procs / scheduler) schedule-OUT hook.
             //
             // Paired with the schedule-IN emit above: `{profile, Pid, inactive,
@@ -6849,7 +6687,6 @@ impl Scheduler {
             // Self-drop (OTP `from == receiver`): the registered profiler never
             // receives an `inactive` about itslot. The flag is still cleared so a
             // later re-activation edge is detected cleanly, but no message is built.
-
 
             {
                 let stays_runnable = matches!(
@@ -6994,7 +6831,6 @@ impl Scheduler {
                     ),
                 }
 
-
             }
 
             // system_monitor({long_message_queue, {Off, On}}) hook (observability O3).
@@ -7018,10 +6854,7 @@ impl Scheduler {
             // (`erl_proc_sig_queue.h:1979-1993`).
             if dreamvm_bif_erlang::trace::system_monitor_long_msgq_on(&slot.env.vm_registries) {
 
-
-
             }
-
 
             if dreamvm_bif_erlang::trace::system_monitor_msgq_edges_on(&slot.env.vm_registries)
                 || active_kernel
@@ -7069,7 +6902,6 @@ impl Scheduler {
             // otherwise the events are discarded, matching OTP's
             // `erts_system_monitor_busy_port_cnt` guard.
 
-
             // `port` monitor DOWNs from ports that terminated during this slot
             // via `port_close/1` or child EOF -- the two death modes that leave
             // the slot's process still running. Flushing them here rather than
@@ -7105,7 +6937,6 @@ impl Scheduler {
                     "mailbox hard cap (max_message_queue_len) breached; terminating \
                      process with {{message_queue_overflow, N}}"
                 );
-
 
                 let reason = slot.build_pending_work_overflow_reason(
                     &mut active_kernel,
@@ -7264,8 +7095,6 @@ impl Scheduler {
             // usual (preserving `max_heap_size` enforcement + GC accounting in
             // lockstep). The exit arms below re-detach idempotently (off-heap copy
             // of an already-off-heap term is a no-op-shaped deep copy).
-            #[cfg(feature = "unsafe-arena")]
-            let result = detach_slot_escape_from_arena(result);
 
             {
                 // Collect live register values as roots. x_regs and y_stack are the
@@ -7286,8 +7115,6 @@ impl Scheduler {
                 // terminal return / park / trap leaves the register file in a state
                 // the resume-op bound does not describe, so those take the
                 // conservative full scan. Flip-OFF ignores this entirely.
-                #[cfg(feature = "unsafe-arena")]
-                let slot_yielded = matches!(result, Err(InterpError::Yielded { .. }));
 
                 let (x_root_extent, y_gc_extent): (usize, usize) = {
                         let live_hint = task.interp.take_gc_live_hint();
@@ -7328,8 +7155,7 @@ impl Scheduler {
 
                         let effective_hint: Option<u16> = {
                             let _ = live_hint;
-                            #[cfg(feature = "unsafe-arena")]
-                            let _ = slot_yielded;
+
                             // None => `gc_x_root_extent` falls back to the full bank.
                             None::<u16>
                         };
@@ -7388,24 +7214,18 @@ impl Scheduler {
                     (x_root_extent, y_gc_extent)
                 };
 
-
                 let selected_heap_observation = heap_scope.observation();
                 let gc_snapshot: RunningGcSnapshot = active_kernel
                     .with_process(&erl_pid, |p| RunningGcSnapshot {
 
-
                         heap_before_gc: selected_heap_observation.young_len,
 
-
                         young_limit: selected_heap_observation.young_limit,
-
 
                         binary_vheap_full: selected_heap_observation.bin_vheap
                             > selected_heap_observation.bin_vheap_size,
 
-
                         old_before_gc: selected_heap_observation.old_len,
-
 
                         minor_escalates: selected_heap_observation.minor_gcs
                             >= selected_heap_observation.max_minor_gcs
@@ -7420,7 +7240,6 @@ impl Scheduler {
                         // OTP's collapsed `all_trace_flags`.
                         trace_flags: p.flags.effective_trace_flags(),
                         tracer: p.flags.tracer.clone(),
-
 
                         gc_info: dreamvm_process::ProcessHeapObservation::from_gc(
                             selected_heap_observation,
@@ -7450,14 +7269,14 @@ impl Scheduler {
                 // deciding whether that push crossed the limit. The production
                 // arena collector decides from physical occupancy and does not
                 // count or enumerate a non-collecting slot's roots.
-                #[cfg(not(feature = "unsafe-arena"))]
+
                 let predicted_root_plan = plan_running_gc_roots(
                     active_kernel.process(),
                     task,
                     x_root_extent,
                     y_gc_extent,
                 );
-                #[cfg(not(feature = "unsafe-arena"))]
+
                 let predicted_roots_len = predicted_root_plan.capacity();
 
                 // Chain B trace + system_monitor hooks both need state from inside
@@ -7485,21 +7304,12 @@ impl Scheduler {
                 // start/end trace pair stays balanced. The arena reads physical
                 // young occupancy directly. The safe model includes the root
                 // snapshots it is about to push into its compatibility Vec.
-                #[cfg(feature = "unsafe-arena")]
-                let will_gc = should_collect_at_boundary(
-                    gc_snapshot.heap_before_gc > gc_snapshot.young_limit
-                        || gc_snapshot.minor_escalates,
-                    allocation_pressure,
-                    gc_snapshot.gc_request.is_some(),
-                    heap_capacity_request.is_some(),
-                    gc_snapshot.binary_vheap_full,
-                );
-                #[cfg(not(feature = "unsafe-arena"))]
+
                 let predicted_heap_full = gc_snapshot
                     .heap_before_gc
                     .checked_add(predicted_roots_len)
                     .is_none_or(|occupancy| occupancy > gc_snapshot.young_limit);
-                #[cfg(not(feature = "unsafe-arena"))]
+
                 let will_gc = allocation_pressure
                     || heap_capacity_request.is_some()
                     || gc_snapshot.gc_request.is_some()
@@ -7541,7 +7351,7 @@ impl Scheduler {
                 // enumeration contract describe the same root-stable interval
                 // as the actual traversal. The initial plan remains
                 // only the pre-trace collection-trigger prediction.
-                #[cfg(not(feature = "unsafe-arena"))]
+
                 let collection_root_plan = if will_gc && gc_tracer.is_some() {
                     plan_running_gc_roots(
                         active_kernel.process(),
@@ -7590,7 +7400,6 @@ impl Scheduler {
                 let mut gc_heap_young: usize = 0;
                 let mut gc_heap_old: usize = 0;
 
-
                 // The exact Store lease projects the interpreter Task and Process
                 // together while the slot driver holds only disjoint non-kernel I/O.
                 // This is what lets the
@@ -7608,32 +7417,13 @@ impl Scheduler {
                 // Task+Process root projection. A second request can be armed only
                 // after this slot releases its lease.
                 let explicit_gc = active_kernel.process_mut().take_gc_request();
-                #[cfg(feature = "unsafe-arena")]
-                let enter_gc_inventory = {
-                    let process = active_kernel.process();
-                    should_collect_at_boundary(
-                        process.heap.young_full(),
-                        allocation_pressure,
-                        explicit_gc.is_some(),
-                        heap_capacity_request.is_some(),
-                        process.heap.binary_vheap_full(),
-                    )
-                };
-                #[cfg(not(feature = "unsafe-arena"))]
+
                 let enter_gc_inventory = true;
 
                 if enter_gc_inventory {
                     let current_stack_words = task.interp.stack_words;
-                    #[cfg(feature = "unsafe-arena")]
-                    let root_plan = RootCountPlan::running(
-                        active_kernel.process(),
-                        &task.interp,
-                        x_root_extent,
-                        y_gc_extent,
-                    );
-                    #[cfg(not(feature = "unsafe-arena"))]
-                    let root_plan = collection_root_plan;
 
+                    let root_plan = collection_root_plan;
 
                     let lexical_authority = task
                         .interp
@@ -7755,14 +7545,6 @@ impl Scheduler {
                         // count from zero against the current limit. The arena guard
                         // remains installed across collection; only the independent
                         // cap needs re-arming. Inert under the snapshot build.
-                        #[cfg(feature = "unsafe-arena")]
-                        if did_gc_cell.get() {
-                            dreamvm_gc::arm_alloc_pressure_cap(
-                                proc.heap.young_limit(),
-                                proc.heap.young_len(),
-                            );
-                            dreamvm_gc::set_stack_words(task.interp.stack_words);
-                        }
 
                         // max_heap_size enforcement: after GC, check if the total
                         // live heap (young + old) or a heap check's prospective
@@ -7801,8 +7583,6 @@ impl Scheduler {
                         // The register documents the residual gap: with an EMPTY
                         // mailbox DREAM has no prospective-block surrogate and
                         // under-kills live-data-heavy processes relative to C BEAM.
-
-
 
                         if let Some(limit) = gc_snapshot.max_heap_size {
                             // OTP keeps an `off_heap` mailbox in message
@@ -7911,7 +7691,6 @@ impl Scheduler {
                         // Capture heap sizes for the system_monitor GC hooks below.
                         // Must happen inside this `proc` borrow before the borrow ends.
 
-
                         {
                             let observation = heap_scope.observation();
                             gc_heap_young = observation.young_len;
@@ -7919,7 +7698,6 @@ impl Scheduler {
                         }
 
                 }
-
 
                 if did_gc_cell.get() {
                     if active_kernel
@@ -7933,7 +7711,6 @@ impl Scheduler {
                 // A successful system-GC notification is causally after the
                 // collection and its accounting update. `deliver_send` handles
                 // both resident and sibling-owned requesters.
-
 
                 // system_monitor GC hooks (sm-1: large_heap, sm-2: long_gc).
                 //
@@ -8020,7 +7797,6 @@ impl Scheduler {
                 // ran (`erl_gc.c:822`, `:835`); `major_sweep` is that same branch
                 // decision, so the pair is always minor/minor or major/major.
 
-
                 // Truncate y_stack latent slots: anything above y_gc_extent is
                 // now unreachable (no active catch frame can restore y_top above
                 // it) and was not a GC root, so dropping it here is safe.
@@ -8037,7 +7813,7 @@ impl Scheduler {
                 // discard a live cell the trace just relocated. The "max-seen ->
                 // current" shrink optimisation is unavailable with arena collection (a minor
                 // memory over-approximation, paired with the full-stack rooting).
-                #[cfg(not(feature = "unsafe-arena"))]
+
                 {
                     task.interp.truncate_suspended_y_roots(y_gc_extent);
                 }
@@ -8059,8 +7835,7 @@ impl Scheduler {
             // Region replacement during GC keeps the young field's
             // address stable, so the original guard remains authoritative; no
             // collection path re-installs thread-local state behind its back.
-            #[cfg(feature = "unsafe-arena")]
-            drop(arena_guard);
+            ;
 
             // max_heap_size kill intercept.
             //
@@ -8079,7 +7854,6 @@ impl Scheduler {
             // monitors and EXIT signals to linked processes, so observers receive
             // the correct reason rather than never receiving anything.
             if max_heap_killed {
-
 
                 let killed_atom =
                     OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"));
@@ -8113,7 +7887,6 @@ impl Scheduler {
                     // The return value escapes the dying process, but its
                     // cons cells are arena-resident in the heap `exit_process` drops
                     // below, so detach it into the off-heap form first.
-
 
                     let return_value = owned_return_value
                         .take()
@@ -8152,7 +7925,6 @@ impl Scheduler {
 
                     // A master exiting `normal` only takes the node down for a
                     // `permanent` app; check before exit_process consumes the pid.
-
 
                 }
                 Err(InterpError::WaitingForMessage { resume_ip }) => {
@@ -8370,7 +8142,6 @@ impl Scheduler {
                     RunResult::Waiting(erl_pid)
                 }
 
-
                 Err(InterpError::Hibernate { continuation }) => {
                     // Both hibernate forms use one scheduler operation. The typed
                     // continuation makes the lifecycle difference executable:
@@ -8455,8 +8226,6 @@ impl Scheduler {
                     RunResult::Waiting(erl_pid)
                 }
 
-
-
                 Err(InterpError::HaltCalled) => {
                     // The halt-caller process
                     // terminates WITHOUT signal propagation.
@@ -8469,7 +8238,6 @@ impl Scheduler {
                     // sockets, ETS tables) because those are external and must be
                     // released, but resident removal is done via
                     // `remove_process_halted` which skips signal propagation.
-
 
                     {
                         let port_close = std::panic::catch_unwind(
@@ -8512,7 +8280,6 @@ impl Scheduler {
                     if let Some(drain) = slot.io.halt_drain.take() {
                         finish_slot!(RunResult::HaltRequested(drain.code));
                     }
-
 
                     let result = OwnedTerm::portable_nil();
                     RunResult::Exited(
@@ -8649,8 +8416,6 @@ impl Scheduler {
                     log_if_undelivered,
                     emulator_report,
                 } => {
-
-
                     let delivered = self.route_transient_apply_exception(
                         &pid,
                         class,
@@ -8658,7 +8423,6 @@ impl Scheduler {
                         stacktrace,
                         caught_reason.clone(),
                     );
-
 
                     if !delivered && log_if_undelivered {
                         if let Some(report) = emulator_report {
@@ -9091,7 +8855,6 @@ impl Scheduler {
         loop {
             match self.run_one_slot(true) {
                 RunResult::Drained => {
-
                     if self.selected_native_continuation_pending() {
                         self.park_for_selected_native_continuation();
                         continue;
@@ -9215,7 +8978,6 @@ impl Scheduler {
         loop {
             match self.run_one_slot(true) {
                 RunResult::Drained => {
-
                     if self.selected_native_continuation_pending() {
                         self.park_for_selected_native_continuation();
                         continue;
@@ -9239,8 +9001,6 @@ impl Scheduler {
                     // Node went down: surface it as an exit-class exception
                     // carrying the `{application_terminated, App, Reason}` term.
                     if let Some(reason) = node_termination {
-                        ;
-
                         return Err(InterpError::OwnedExit { reason });
                     }
                     // The run queue and the timer wheel both drained without the
@@ -9339,7 +9099,6 @@ impl Scheduler {
                 // init:stop/reboot intercept: propagate immediately.
                 RunResult::HaltRequested(code) => {
                     self.begin_vm_shutdown();
-                    ;
 
                     return Err(InterpError::OwnedExit {
                         reason: OwnedTerm::portable_small(i64::from(code))
@@ -9350,8 +9109,6 @@ impl Scheduler {
         }
     }
 }
-
-
 
 #[cfg(test)]
 mod gc_boundary_tests {
@@ -9417,140 +9174,6 @@ mod selected_hibernate_source_tests {
             "the scheduler split cannot name the retired lease field"
         );
         assert!(split.contains("_identity_runtime_owner: _"));
-    }
-}
-
-#[cfg(all(test, feature = "unsafe-arena"))]
-mod apply_fun_slot_escape_tests {
-    use super::*;
-    use dreamvm_error::{ApplyFunContinuation, ApplyFunExecution};
-
-    fn singleton(value: i64) -> Term {
-        Term::cons(Term::int(value), Term::nil())
-    }
-
-    fn assert_singleton(term: &Term, expected: i64) {
-        let (head, tail) = term.as_cons().expect("term remains a singleton list");
-        assert_eq!(head.as_int(), Some(expected));
-        assert!(tail.is_nil());
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn initial_admission_pending_detaches_before_slot_boundary_collection() {
-        let mut heap = dreamvm_gc::ProcessHeap::new();
-        // SAFETY: the heap outlives the guard, this test performs no collection
-        // before the escape value is detached, and the guard drops before heap
-        // teardown.
-        let arena = unsafe { heap.install_arena() };
-        let result = Err(InterpError::ApplyFunRequested {
-            execution: ApplyFunExecution::AdmissionPending {
-                fun_term: singleton(101),
-                args: vec![singleton(102)],
-            },
-            resume_ip: 7,
-
-            cont: Box::new(ApplyFunContinuation::MapsUpdateWith3 {
-                pairs: vec![(singleton(103), singleton(104))],
-                key: singleton(105),
-                idx: 0,
-            }),
-        });
-
-        let escaped = detach_slot_escape_from_arena(result);
-        let mut no_roots = dreamvm_gc::Rootset::with_capacity(0);
-        heap.gc_major_roots(&mut no_roots, None);
-
-        let Err(InterpError::ApplyFunRequested {
-            execution: ApplyFunExecution::AdmissionPending { fun_term, args },
-            cont,
-            resume_ip: 7,
-
-        }) = escaped
-        else {
-            panic!("the exact admission wait must survive the boundary");
-        };
-        assert_singleton(&fun_term, 101);
-        assert_singleton(&args[0], 102);
-        let ApplyFunContinuation::MapsUpdateWith3 { pairs, key, .. } = *cont else {
-            panic!("the higher-order continuation shape is preserved");
-        };
-        assert_singleton(&pairs[0].0, 103);
-        assert_singleton(&pairs[0].1, 104);
-        assert_singleton(&key, 105);
-        drop(arena);
-    }
-
-
-}
-
-#[cfg(all(test, feature = "unsafe-arena"))]
-mod hibernate_lifecycle_tests {
-    use dreamvm_atom_table::AtomTable;
-    use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
-    use dreamvm_process::SpawnOpts;
-
-    use super::*;
-
-    fn parked_process(scheduler: &mut Scheduler) -> DreamPid {
-        let module_atom = "hibernate_root_test"
-            .parse::<erly_symbols::Atom>()
-            .expect("test module name is a canonical atom");
-        let function_atom = erly_symbols::Atom::known("run");
-        let atom_image = dreamvm_ir::PortableModuleAtomImage::new(vec![
-            module_atom.clone(),
-            function_atom.clone(),
-        ])
-        .expect("hibernate fixture atom image contains unique identities");
-        let module_locus = atom_image
-            .locus_of(&module_atom)
-            .expect("module atom belongs to its image");
-        let function_locus = atom_image
-            .locus_of(&function_atom)
-            .expect("function atom belongs to its image");
-        let function = scheduler.atom_table().intern("run").unwrap();
-        let mut labels = LabelOffsets::new();
-        labels.insert(Label(1), 0);
-        let module = DreamModule::with_defaults(
-            atom_image,
-            module_locus,
-            vec![FunctionIr {
-                name: function_locus,
-                arity: 0,
-                entry: Label(1),
-            }],
-            vec![Instruction::Label { n: 1 }, Instruction::Return],
-            labels,
-        );
-        let module = scheduler
-            .activate_portable_module(Arc::new(module))
-            .expect("activate the parked hibernate fixture");
-        scheduler.spawn_activated_module(
-            module,
-            EntryPoint {
-                function,
-                args: Vec::new(),
-            },
-            SpawnOpts::default(),
-        )
-    }
-
-    /// A quiet arena slot must decide from physical occupancy before proving
-    /// that no opaque native execution owner exists. The proof counter is
-    /// test-only and compile-time absent from production.
-    #[test]
-    fn noncollecting_arena_slot_skips_native_owner_registry_proof() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-        let _pid = parked_process(&mut scheduler);
-
-        assert_eq!(scheduler.kernel.native_gc_owner_proof_checks(), 0);
-        let _ = scheduler.run_one();
-        assert_eq!(
-            scheduler.kernel.native_gc_owner_proof_checks(),
-            0,
-            "physical occupancy must reject collection before native-owner proof"
-        );
     }
 }
 
@@ -9751,12 +9374,10 @@ mod suspended_signal_service_tests {
             .unwrap_or(0)
     }
 
-
     fn poll_liveness(wait: &mut dreamvm_resources::ProcessLivenessWait) -> std::task::Poll<bool> {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         std::future::Future::poll(std::pin::Pin::new(wait), &mut context)
     }
-
 
     fn stage_liveness_request(
         sched: &mut Scheduler,
@@ -9787,7 +9408,6 @@ mod suspended_signal_service_tests {
         wait
     }
 
-
     #[test]
     fn trap_waiting_liveness_barrier_drains_without_resuming_trap() {
         let mut sched = new_scheduler();
@@ -9812,7 +9432,6 @@ mod suspended_signal_service_tests {
             .expect("the barrier does not retire the target");
     }
 
-
     #[test]
     fn suspended_liveness_barrier_is_owner_served_without_bytecode() {
         let mut sched = new_scheduler();
@@ -9820,13 +9439,16 @@ mod suspended_signal_service_tests {
         let suspender = sched.test_admit_resident(SpawnOpts::default());
         let requester = sched.test_admit_resident(SpawnOpts::default());
         assert_eq!(
-            sched.test_with_resident_mut_rescheduled(&target, |process| {
-                let hold = process.prepare_selected_suspend_hold(suspender.clone())
-                    .expect("the fixture admits its suspension hold");
-                let count = process.commit_selected_suspend_hold(hold);
-                process.status = ProcessStatus::Suspended;
-                count
-            }).expect("the suspension target remains seated"),
+            sched
+                .test_with_resident_mut_rescheduled(&target, |process| {
+                    let hold = process
+                        .prepare_selected_suspend_hold(suspender.clone())
+                        .expect("the fixture admits its suspension hold");
+                    let count = process.commit_selected_suspend_hold(hold);
+                    process.status = ProcessStatus::Suspended;
+                    count
+                })
+                .expect("the suspension target remains seated"),
             1
         );
         let mut wait = stage_liveness_request(&mut sched, &requester, &target);
@@ -9836,7 +9458,6 @@ mod suspended_signal_service_tests {
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
     }
-
 
     #[test]
     fn fatal_signal_prefix_retires_liveness_barrier_as_false() {
@@ -9865,7 +9486,6 @@ mod suspended_signal_service_tests {
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
         assert!(!sched.test_contains_resident(&target));
     }
-
 
     #[test]
     fn hibernated_liveness_barrier_is_served_off_lane() {
@@ -9908,13 +9528,16 @@ mod suspended_signal_service_tests {
         let requester = sched.test_admit_resident(SpawnOpts::default());
 
         assert_eq!(
-            sched.test_with_resident_mut_rescheduled(&target, |process| {
-                let hold = process.prepare_selected_suspend_hold(suspender.clone())
-                    .expect("the fixture admits its suspension hold");
-                let count = process.commit_selected_suspend_hold(hold);
-                process.status = ProcessStatus::Suspended;
-                count
-            }).expect("the suspension target remains seated"),
+            sched
+                .test_with_resident_mut_rescheduled(&target, |process| {
+                    let hold = process
+                        .prepare_selected_suspend_hold(suspender.clone())
+                        .expect("the fixture admits its suspension hold");
+                    let count = process.commit_selected_suspend_hold(hold);
+                    process.status = ProcessStatus::Suspended;
+                    count
+                })
+                .expect("the suspension target remains seated"),
             1
         );
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
@@ -9975,13 +9598,16 @@ mod suspended_signal_service_tests {
         let target = park_receiver(&mut sched, "svc_kill_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
         assert_eq!(
-            sched.test_with_resident_mut_rescheduled(&target, |process| {
-                let hold = process.prepare_selected_suspend_hold(suspender.clone())
-                    .expect("the fixture admits its suspension hold");
-                let count = process.commit_selected_suspend_hold(hold);
-                process.status = ProcessStatus::Suspended;
-                count
-            }).expect("the suspension target remains seated"),
+            sched
+                .test_with_resident_mut_rescheduled(&target, |process| {
+                    let hold = process
+                        .prepare_selected_suspend_hold(suspender.clone())
+                        .expect("the fixture admits its suspension hold");
+                    let count = process.commit_selected_suspend_hold(hold);
+                    process.status = ProcessStatus::Suspended;
+                    count
+                })
+                .expect("the suspension target remains seated"),
             1
         );
 
@@ -10031,13 +9657,16 @@ mod suspended_signal_service_tests {
             })
             .expect("target is live");
         assert_eq!(
-            sched.test_with_resident_mut_rescheduled(&target, |process| {
-                let hold = process.prepare_selected_suspend_hold(suspender.clone())
-                    .expect("the fixture admits its suspension hold");
-                let count = process.commit_selected_suspend_hold(hold);
-                process.status = ProcessStatus::Suspended;
-                count
-            }).expect("the suspension target remains seated"),
+            sched
+                .test_with_resident_mut_rescheduled(&target, |process| {
+                    let hold = process
+                        .prepare_selected_suspend_hold(suspender.clone())
+                        .expect("the fixture admits its suspension hold");
+                    let count = process.commit_selected_suspend_hold(hold);
+                    process.status = ProcessStatus::Suspended;
+                    count
+                })
+                .expect("the suspension target remains seated"),
             1
         );
 
@@ -10087,13 +9716,16 @@ mod suspended_signal_service_tests {
         let target = park_receiver(&mut sched, "svc_resume_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
         assert_eq!(
-            sched.test_with_resident_mut_rescheduled(&target, |process| {
-                let hold = process.prepare_selected_suspend_hold(suspender.clone())
-                    .expect("the fixture admits its suspension hold");
-                let count = process.commit_selected_suspend_hold(hold);
-                process.status = ProcessStatus::Suspended;
-                count
-            }).expect("the suspension target remains seated"),
+            sched
+                .test_with_resident_mut_rescheduled(&target, |process| {
+                    let hold = process
+                        .prepare_selected_suspend_hold(suspender.clone())
+                        .expect("the fixture admits its suspension hold");
+                    let count = process.commit_selected_suspend_hold(hold);
+                    process.status = ProcessStatus::Suspended;
+                    count
+                })
+                .expect("the suspension target remains seated"),
             1
         );
 
@@ -10107,13 +9739,15 @@ mod suspended_signal_service_tests {
         );
 
         assert_eq!(
-            sched.test_with_resident_mut_rescheduled(&target, |process| {
-                let remaining = process.remove_suspender(&suspender);
-                if remaining == Some(0) {
-                    process.status = ProcessStatus::Runnable;
-                }
-                remaining
-            }).expect("the resumed target remains seated"),
+            sched
+                .test_with_resident_mut_rescheduled(&target, |process| {
+                    let remaining = process.remove_suspender(&suspender);
+                    if remaining == Some(0) {
+                        process.status = ProcessStatus::Runnable;
+                    }
+                    remaining
+                })
+                .expect("the resumed target remains seated"),
             Some(0)
         );
         assert!(

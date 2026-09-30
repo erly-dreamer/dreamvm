@@ -26,6 +26,13 @@ historical performance reports. Their compiled candidate kernels and Cargo
 features were deleted after selection. They are not runtime shapes and grant
 no production scheduling, directory, PID, inbox, or movement authority.
 
+Pending child activation retains its directory publication write guard through
+private heap installation. The Store leases, validates roots, and restores an
+aborted child against that same pinned activation token, without resolving the
+locked PID route again. Successful task publication consumes the activation
+before the ordinary queued or parked disposition validates the active route.
+
+The retired arena copying collector and its feature forwards are absent.
 The ordinary BEAM scheduler uses the sole process heap, execution words, and
 complete root inventory. The retired inverse owning-term collectors, callback
 routes and completion branches are physically deleted; current source and

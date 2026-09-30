@@ -136,14 +136,11 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 // fires `large_heap` only when the data is live across the GC (a dead `_Big`
 // does NOT fire, verified against real `erl`).
 #[test]
-#[cfg_attr(
-    not(feature = "unsafe-arena"),
-    ignore = "the safe snapshot collector counts stored values, not BEAM heap \
+#[ignore = "the safe snapshot collector counts stored values, not BEAM heap \
               words, so the fixture's 40000 live words stay far below the \
               OTP-clamped 16384-word threshold and large_heap cannot fire; \
               see the value-denominated safe-arm row in \
-              docs/reference/otp-parity-gaps.md"
-)]
+              docs/reference/otp-parity-gaps.md"]
 fn system_monitor_large_heap_fires() {
     // The fixture requests a small threshold; OTP clamps `large_heap` to a
     // 16384-word minimum, and the child keeps ~40000 words live across an

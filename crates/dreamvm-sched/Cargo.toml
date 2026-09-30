@@ -62,12 +62,6 @@ test-observability = [
 ]
 # Legacy arena selectors still forwarded by unconverted scheduler consumers.
 # The GC arena collector has been retired in favor of the selected ProcessHeap.
-unsafe-arena = [
-    "beam",
-    "dreamvm-process/unsafe-arena",
-    "dreamvm-bif-erlang/unsafe-arena",
-    "dreamvm-interp/unsafe-arena",
-]
 # Select the one process-term authority for both native-only and BEAM process
 # homes. BEAM-only providers are forwarded by `beam` above.
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is

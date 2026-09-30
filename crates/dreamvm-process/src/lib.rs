@@ -97,7 +97,7 @@
 //!   physical-authority counters. It is off by default and adds no feature-off
 //!   hot-path work.
 
-#![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 
 pub mod alias_registry;
 #[cfg(feature = "test-observability")]

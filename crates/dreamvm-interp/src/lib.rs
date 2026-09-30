@@ -16683,7 +16683,6 @@ fn decode_selected_process_trace_flags(
     .map_err(|_| SelectedProcessTraceFlagsRejection::Badarg)?
 }
 
-
 #[cfg(test)]
 mod selected_process_trace_flag_tests {
     use super::{
@@ -52594,7 +52593,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 batch.push(pid);
             }
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-
                 match ctx.resident_ops.publish_hard_purge_kills(&batch) {
                     Ok(retirement_incident) => {
                         if retirement_incident {
@@ -54709,7 +54707,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
             if !site.is_direct() {
-
                 return Some(Err(self
                     .process
                     .request_bif_badarg_materialization("dreamvm_on_load_coordinator", "finish", 2)
@@ -54759,7 +54756,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let recovering_failed_purge =
                 !keep && self.process.resume_failed_on_load_purge(&module);
             if !recovering_failed_purge && !self.process.classify_on_load_result(&module, keep) {
-
                 return Some(Err(self
                     .process
                     .request_bif_badarg_materialization("dreamvm_on_load_coordinator", "finish", 2)
@@ -67038,7 +67034,6 @@ mod tests {
     use dreamvm_loader::parse_beam;
     use dreamvm_term::AtomIndex;
 
-
     fn portable_test_atoms<const N: usize>(
         atoms: [erly_symbols::Atom; N],
     ) -> (PortableModuleAtomImage, [ModuleAtomIndex; N]) {
@@ -67168,7 +67163,6 @@ mod tests {
         }
     }
 
-
     // -----------------------------------------------------------------------
     // R6 -- the inline-apply suspend fault (native-boundary-substrate 2.3)
     // -----------------------------------------------------------------------
@@ -67180,7 +67174,6 @@ mod tests {
     /// carries no `debug_assert`, it behaves identically in debug and release
     /// (the "both profiles" contract), which running this test in a debug build
     /// demonstrates.
-
 
     #[cfg(target_pointer_width = "64")]
     fn inline_containment_test_owner(
@@ -67934,14 +67927,12 @@ mod tests {
 
     /// Build a proper Erlang list of mode atoms from `&str`s.
 
-
     // -----------------------------------------------------------------------
     // is_prim_file_descriptor_term -- the predicate gating the file:pread /
     // file:pwrite intercept. Only a `{file_descriptor, prim_file, _}` fd may be
     // handed to the `prim_file` BIF; a pid (io-server device) or a
     // `raw_file_io_list` wrapper must fall through to interpreted `file.erl`.
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // init_get_argument_answer -- pure helper covering dispatch_init's
@@ -67952,7 +67943,6 @@ mod tests {
     // `mode` / `nouser` arms; and the `init_args`-driven path that
     // returns OTP's `{ok, [[Value, ...]]}` shape for command-line flags.
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // InitArgs plumbing: command-line flags read back through
@@ -67966,7 +67956,6 @@ mod tests {
     //   `peer:supervision_child_spec/0` relies on).
     // -----------------------------------------------------------------------
 
-
     // -----------------------------------------------------------------------
     // init:get_argument(user) -- -user flag wins over synthesised default.
     //
@@ -67977,7 +67966,6 @@ mod tests {
     // `{user, ["dreamvm_user_io"]}` and calls `dreamvm_user_io:start/0`.
     // -----------------------------------------------------------------------
 
-
     // -----------------------------------------------------------------------
     // Interactive-shell gate: when `InitArgs::interactive_shell` is true and
     // no explicit `-user` flag was passed, drop the synthesised
@@ -67985,7 +67973,6 @@ mod tests {
     // `{user_drv, start, []}` -- the real OTP shell stack on top of
     // `prim_tty`. See `docs/design/observability/interactive-erl-shell.md`.
     // -----------------------------------------------------------------------
-
 
     /// The synthesised `{user, ["dreamvm_user_io"]}` entry must come AFTER a
     /// `-noshell` suppressor so it wins `user_sup:check_flags/3`'s
@@ -67996,7 +67983,6 @@ mod tests {
     /// printing `~ts` latin1 codepoints as UTF-8 where C BEAM down-codes to the
     /// bare byte. Pins the boot-side half of
     /// `dream_escript_noshell_latin1_downcodes_like_otp` without an OTP install.
-
 
     // -----------------------------------------------------------------------
     // net_kernel:longnames/0 -- dispatch_net_kernel unit tests.
@@ -68096,7 +68082,6 @@ mod tests {
     //   - `None` = not intercepted (fell through).
     //   - `Option<i32>` = halt code set during the call (None = not set).
 
-
     thread_local! {
         static LOADED_RESOURCE_ROUTE_OBSERVATION:
             std::cell::RefCell<Option<dreamvm_resources::LoadedResourceCallCapability>> =
@@ -68154,7 +68139,6 @@ mod tests {
         });
     }
 
-
     #[rustler::nif]
     fn rustler_consume_timeslice(env: rustler::Env<'_>, percent: i32) -> bool {
         observe_loaded_resource_route();
@@ -68207,7 +68191,6 @@ mod tests {
             .with(|retained| retained.borrow().get(index).cloned())
             .ok_or(rustler::Error::BadArg)
     }
-
 
     fn rustler_static_test_cost_metadata() -> dreamvm_error::BifCostMetadata {
         dreamvm_error::BifCostMetadata::declared(
@@ -68279,11 +68262,9 @@ mod tests {
         (module, info)
     }
 
-
     /// Drive a normal Rustler NIF through the production Env registration and
     /// retain one process across calls, matching OTP's cumulative timeslice
     /// accounting within a scheduler activation.
-
 
     /// A local BEAM call into a Rustler NIF stub reaches the function's
     /// `nif_start` marker instead of the shared external-MFA funnel. Lowering
@@ -68294,19 +68275,13 @@ mod tests {
     /// `mise exec -- erlc +deterministic -o crates/dreamvm-interp/tests/fixtures
     /// crates/dreamvm-interp/tests/fixtures/dreamvm_rustler_timeslice_test.erl`.
 
-
     /// A real dispatcher `CallExt` reaches the shared MFA process-BIF funnel
     /// and installs the target module's current resource generation. This is
     /// intentionally not composed from the route and dispatch helpers in the
     /// test: it pins the production instruction-to-body path end to end.
 
-
     /// Process-BIF wrapper policy marks only the exact Rustler-authored owner;
     /// a DREAM-native slot stays independent even in the intercepted module.
-
-
-
-
 
     #[test]
     fn wrapper_dispatch_table_remains_authoritative_without_a_code_server() {
@@ -68361,24 +68336,18 @@ mod tests {
     /// fully-qualified MFA and named external fun resolves current code even
     /// when old same-module code or a retained-old native frame initiated it.
 
-
     /// Certify the value-level `ResourceArc` contract through the same exact
     /// code-server and process-BIF routes used by a running VM. A retained old
     /// allocation may be encoded again by a later generation in the same VM,
     /// but exact decoding remains generation-scoped and another VM is never a
     /// valid encoding destination.
 
-
     // These test-only registrations land in this test binary's inventories, so
     // `ProcessBifTable::new()` sees them without adding test MFAs to production.
-
-
-
 
     /// Exercises registration, dynamic reduction accounting, `Env`
     /// construction, and a real message delivery through the production
     /// process-BIF dispatch helper.
-
 
     // NIF-1: prove the `Env` verbs route through `ProcessImpl<P>`'s `BifProcess`
     // impl into the real `ProcessTable` -- not just the borrow-structure the
@@ -68506,13 +68475,11 @@ mod tests {
     // one sanctioned silence). Before the fix the native seam returned Ok for
     // all three -- a native sender could not observe a misspelled name.
 
-
     // C6 (seq_trace): the native `env.send` seam emits the seq_trace SEND event
     // with the caller's ambient token -- the same `{seq_trace, Label, {send,
     // {Lastcnt, Serial}, Sender, Receiver, Msg}}` event `op_send` and the
     // `erlang:send/2,3` BIF emit -- so a native send is indistinguishable from a
     // BEAM send to a system seq tracer (token propagates AND the event fires).
-
 
     // C6 (dist wraps): a native `env.send` to a remote `{Name, Node}` or a
     // remote pid routes into the distribution send queue -- the SAME
@@ -68520,12 +68487,10 @@ mod tests {
     // native processes with no extra wiring. The routing already exists at
     // `deliver_send_prio`; this proves the native `Env` reaches it.
 
-
     // C6 (dist wraps): the native `env.monitor_name` verb accepts only a remote
     // `{Name, Node}` target -- a non-tuple or a local-node target is badarg, and
     // a well-formed remote target routes to the shared monitor/2 remote-arm setup
     // (rejected NOT_ALIVE here since distribution is not started in this harness).
-
 
     // C7: the `monitor_nodes` Env verb routes through `ProcessImpl` to arm the
     // node-topology subscription flag + the native NODES classifier bit on the
@@ -68621,29 +68586,23 @@ mod tests {
     // OTP source: init.erl stop/1 -- only integer and list are accepted;
     // the catch-all clause raises erlang:error(badarg).
 
-
     // OTP: init:stop("reason") with a valid bytelist (all bytes 0..=255) ->
     // halt(Status) -> ERTS_DUMP_EXIT -> exit(1).
     // DREAM logs the slogan to stderr and exits with code 1 (matching ERTS).
     // OTP source: init.erl stop/1, is_bytelist/1; bif.c:4376 ERTS_DUMP_EXIT;
     // erl_init.c:2738 ERTS_EXIT_AFTER_DUMP(1).
 
-
     // OTP: init:stop("reason") with bytes all 0..=255 (latin-1 high byte) ->
     // valid bytelist; same as above.
-
 
     // OTP: init:stop(List) where List contains a codepoint > 255 -> badarg.
     // OTP source: init.erl is_bytelist/1 -- `B >= 0, B < 256` guard.
 
-
     // OTP: init:stop(<<"binary">>) -> badarg (binary is not a list or integer).
     // OTP source: init.erl stop/1 catch-all.
 
-
     // OTP: init:stop({error, reason}) -> badarg (tuple is not a list or integer).
     // OTP source: init.erl stop/1 catch-all.
-
 
     // init:script_id/0 -- CT startup unblock (B2).
     //
@@ -68654,7 +68613,6 @@ mod tests {
     // OTP source: `erts/preloaded/src/init.erl:400-403` (script_id/0 spec).
     // Boot script shape: `{script, {"Erlang/OTP", "29"}, [...]}` from
     // `erts/preloaded/src/init.erl:1292`.
-
 
     // -----------------------------------------------------------------------
     // init:get_plain_arguments/0 -- dispatch_init unit tests.
@@ -68668,7 +68626,6 @@ mod tests {
     // mirrors `call_dispatch_init_with_halt` but accepts an explicit
     // `InitArgs` so tests can supply different plain_args.
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // derive_otp_root_from_code_path -- the OTP-layout root detector. Pins
@@ -68941,7 +68898,6 @@ mod tests {
 
     /// Convenience: run call_function with all the wiring.
 
-
     /// Run a real fixture through scheduler-shaped reduction slots.
     ///
     /// Unlike [`run_fixture`], this drives [`Dispatcher`] repeatedly after
@@ -68949,14 +68905,12 @@ mod tests {
     /// continuation while replenishing only the slot budget. Use it for
     /// fixtures whose purpose includes crossing a fairness boundary.
 
-
     /// Test-only single-process runner for fixtures that call an Env/process BIF.
     ///
     /// The public `call_function*` conveniences deliberately omit
     /// `ProcessBifCtx`. This harness installs a process and table in one exact
     /// VM domain so real BEAM such as `erlang:make_ref/0` exercises its
     /// production `#[bif(wants_env = true)]` registration.
-
 
     // -----------------------------------------------------------------------
     // Constructed-input unit tests: opcode-level coverage
@@ -70189,16 +70143,13 @@ mod tests {
     /// invoked it. The continuation and its parallel caller-module entry must
     /// be dropped with the rest of the old stack before the process parks.
 
-
     /// `hibernate/0` returns to its exact caller, including a higher-order BIF
     /// callback that invoked it. Preparing the park must leave both parallel
     /// continuation stacks untouched and make exactly the `ok` result live.
 
-
     /// An interpreter exception and a hibernate handoff cannot own the process
     /// at the same time. Treat that state as an implementation-invariant
     /// violation rather than silently omitting the exception from the sweep.
-
 
     struct TripleBifCostPolicy;
 
@@ -70215,7 +70166,6 @@ mod tests {
         const USE_OS_THREADS: bool = false;
     }
 
-
     #[cfg(target_pointer_width = "64")]
     fn poll_callable_wait(
         future: &mut dreamvm_process::TrapFuture,
@@ -70223,7 +70173,6 @@ mod tests {
         let waker = std::task::Waker::noop();
         std::future::Future::poll(future.as_mut(), &mut std::task::Context::from_waker(waker))
     }
-
 
     // -----------------------------------------------------------------------
     // X-register lazy allocation -- the per-process footprint lever.
@@ -70239,11 +70188,9 @@ mod tests {
     /// paid per process. (Failing-first against the old eager allocation, which
     /// initialised `x_regs` to `X_REG_COUNT` slots.)
 
-
     /// A high-index write within the logical bound grows the bank and reads
     /// back exactly; an unwritten high index reads nil, not a panic and not an
     /// out-of-bounds error -- the contract is preserved across the shrink.
-
 
     /// Regression: `make_fun3` writing its closure to a high X register must
     /// grow the on-demand bank, not panic on a raw index.
@@ -70257,10 +70204,8 @@ mod tests {
     /// destination (X[900], well past `X_REG_INITIAL`) and asserts the bank
     /// grew and the closure read back -- no panic, the eager-1024 behaviour.
 
-
     /// An index AT or beyond the logical register count is genuinely out of
     /// bounds -- read and write both surface RegisterOutOfBounds, never grow.
-
 
     /// `ensure_x` is the grow primitive: a no-op within the current length, a
     /// cap at X_REG_COUNT, and a nil-filling grow in between.
@@ -70280,12 +70225,9 @@ mod tests {
 
     // Move: literal-to-X copy
 
-
     // Move: Literal to Y
 
-
     // Allocate + Deallocate: stack grows and shrinks correctly
-
 
     #[test]
     fn allocate_reserves_y_slots_and_saved_cp_before_opening_frame() {
@@ -70324,7 +70266,6 @@ mod tests {
     /// therefore use the boundary's current `stack_words` as the logical peak
     /// for max-heap enforcement instead of maintaining a second peak counter.
 
-
     // Regression: y_stack watermark preserves Y-slots across inner-catch shrink.
     //
     // Scenario:
@@ -70339,7 +70280,6 @@ mod tests {
     // length 1, discarding the data at y_stack[0] (Y(2) at depth 3).  The
     // outer catch's defensive resize would then pad with NIL, and Y(2) = NIL.
 
-
     // raw_raise with an invalid class atom returns the atom `badarg` as a
     // VALUE, it does not raise.
     //
@@ -70351,69 +70291,50 @@ mod tests {
     // `catch erlang:raise(foo, bar, [])` returns `badarg` -- the value, not a
     // raised exception.
 
-
     // IsEqExact: equal values advance IP
-
 
     // IsEqExact: unequal values branch to fail label
 
-
     // IsEqExact: NO_FAIL + unequal => GuardFailedNoBranch
-
 
     // GcBif2: success path
 
-
     // GcBif2: BIF failure with a fail label branches
-
 
     // GcBif2: BIF failure with NO_FAIL raises InterpError::Exception
 
-
     // SelectVal: matching case
-
 
     // SelectVal: no match falls through to fail label
 
-
     // Call / Return: call pushes frame and returns to correct IP
-
 
     // CallOnly: tail call does not push a return frame
 
-
     // IsInteger: pass
-
 
     // IsInteger: a bignum is an integer. The guard delegated to an
     // Int-only match before the 2026-06-11 fix and silently failed
     // is_integer/1 guards for BigInt terms.
-
 
     // IsMap: a >MAP_SMALL_MAP_LIMIT map (Repr::HamtMap) is a map. The
     // guard matched Repr::Map only before the 2026-06-11 fix, which made
     // io_ansi's 100+-key capability map fail is_map/1 and crashed
     // user_drv's prompt redraw with {badmap, Map} under a real pty.
 
-
     // IsInteger: fail
-
 
     // IsAtom: pass
 
-
     // IsAtom: fail for integer
-
 
     // -----------------------------------------------------------------------
     // Real-fixture tests: factorial
     // -----------------------------------------------------------------------
 
-
     // -----------------------------------------------------------------------
     // Real-fixture tests: arith
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // Real-fixture tests: compare
@@ -70424,9 +70345,7 @@ mod tests {
 
     /// Helper: make the atom `true` term using a freshly-interned table.
 
-
     /// Helper: make the atom `false` term.
-
 
     // -----------------------------------------------------------------------
     // Real-fixture tests: guards
@@ -70434,11 +70353,9 @@ mod tests {
     // Exercises the `guards` fixture: is_int/1, is_atom_/1, classify/1.
     // -----------------------------------------------------------------------
 
-
     // -----------------------------------------------------------------------
     // Real-fixture tests: exceptions
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // Reduction counter: factorial(5) decrements fcalls
@@ -70447,7 +70364,6 @@ mod tests {
     // delta is not asserted against an OTP oracle (that is C2 work); we only
     // assert that the counter moved in the correct direction.
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // GAP-9 regression: set_args deep-copies a spawn arg (no boxed-Arc share)
@@ -70469,7 +70385,6 @@ mod tests {
     // `dreamvm-term::tagged::tests::copy_into_independently_counts_a_fun_inside_a_list_gap9`,
     // where `boxed_strong_count` is reachable.
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // SchedulingPolicy: LatencyPolicy slot budget matches BEAM CONTEXT_REDS
@@ -70494,7 +70409,6 @@ mod tests {
             "Process::new must initialise fcalls to SLOT_BUDGET"
         );
     }
-
 
     // -----------------------------------------------------------------------
     // Error variant coverage
@@ -70562,9 +70476,7 @@ mod tests {
 
     // RegisterOutOfBounds: Move to an X-register beyond the 1024 allocation.
 
-
     // FunctionNotFound: call_function with a name not in the module.
-
 
     // Exception: already tested via exceptions_raise_error_surfaces_as_interp_error_exception.
 
@@ -70574,7 +70486,6 @@ mod tests {
     // Substantive #6: verifies CallExt does NOT push a return frame (BIF
     // returns inline via Result) and that the result lands in X[0].
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // ProcessImpl field / method unit tests
@@ -70623,7 +70534,6 @@ mod tests {
     ///   ip 1: CallExt(0, erlang:self/0)  -- X[0] = caller Pid; advance to ip 2
     ///   ip 2: Return                     -- pop empty stack; return X[0]
 
-
     // -----------------------------------------------------------------------
     // D.7: backtrace depth cap.
     //
@@ -70664,7 +70574,6 @@ mod tests {
     // error.h:126 (EXC_ERROR_3); beam_common.c:1030-1051, 1253, 1285.
     // -----------------------------------------------------------------------
 
-
     /// Finding 1 (differential vs OTP 29.0.5): a native `erlang`-module BIF
     /// fault names the BIF itself as the stacktrace top frame, with the actual
     /// args and an `erl_erts_errors` `error_info` tag -- NOT the caller.
@@ -70678,7 +70587,6 @@ mod tests {
     /// Before the fix, DREAM's top frame was the caller (no BIF frame, no
     /// `error_info`), which dropped the `*** argument N: ...` hint that
     /// `erl_error:format_exception/3` prints from the `error_info` map.
-
 
     /// Differential vs OTP 29.0.5: a faulting STDLIB BIF (`binary:part/2` on a
     /// bad range) names the BIF as the top frame with the `erl_stdlib_errors`
@@ -70695,7 +70603,6 @@ mod tests {
     /// `inject_erlang_bif_fault` bailed on `module != "erlang"`, so DREAM emitted
     /// the caller as the top frame (no BIF frame, no stdlib `error_info`), losing
     /// the EEP-54 hint `erl_error:format_exception/3` prints.
-
 
     /// `bif_format_module` mirrors OTP `save_stacktrace`'s per-module switch
     /// (`beam_common.c:937-988`) exactly: the three error-info modules and the
@@ -70781,7 +70688,6 @@ mod tests {
     /// value-visible reason. This asserts `captured_stack` (the propagated
     /// stack) carries no `{ip, _}` in any frame.
 
-
     // -----------------------------------------------------------------------
     // A.9: erlang:process_info(self(), Key) -- execution-state keys served
     // from the running call stack by the interpreter intercept.
@@ -70835,15 +70741,12 @@ mod tests {
     /// `{current_function, {pi_test, caller, 0}}` -- the MFA of the function
     /// that called process_info, matching OTP's "calling function" semantics.
 
-
     /// `process_info(self(), current_location)` returns the MFA item with a
     /// (v0.4-empty) location list: `{current_location, {pi_test, caller, 0, []}}`.
-
 
     /// `process_info(self(), current_stacktrace)` returns
     /// `{current_stacktrace, [{pi_test, caller, 0, []} | _]}` -- the live trace
     /// built from the running call stack, head frame = the calling function.
-
 
     // -----------------------------------------------------------------------
     // process_info(self(), {dictionary, Key}) -- interp intercept
@@ -70858,10 +70761,8 @@ mod tests {
     /// `process_info(self(), {dictionary, mykey})` returns
     /// `{{dictionary, mykey}, myval}` when `mykey` is in the live pdict.
 
-
     /// `process_info(self(), {dictionary, absent_key})` returns
     /// `{{dictionary, absent_key}, undefined}` when the key is not in the pdict.
-
 
     // -----------------------------------------------------------------------
     // BifProcess::apply_fun stub: Process
@@ -70875,7 +70776,6 @@ mod tests {
     ///
     /// The stub that raised `apply_fun_not_yet_implemented` was replaced at A1c;
     /// this test pins the new contract.
-
 
     // -----------------------------------------------------------------------
     // apply_fun native-stack guard.
@@ -70897,12 +70797,10 @@ mod tests {
     /// closure body that is the identity `Return` runs at depth 1 and leaves
     /// no residue.
 
-
     /// When the depth is already at the cap, the next `apply_fun` raises
     /// `error:system_limit` WITHOUT recursing, and the counter is left exactly
     /// at the cap (not stuck at cap+1) so a caught system_limit does not poison
     /// later calls. This pins the exception-unwind decrement path directly.
-
 
     // -----------------------------------------------------------------------
     // v0.4 A1c follow-up: `apply` opcode raises catchable error:undef rather
@@ -70917,10 +70815,8 @@ mod tests {
     /// existed locally, otherwise returned the non-catchable
     /// `InterpError::FunctionNotFound`.  Both are BEAM-compat divergences.
 
-
     /// `apply/3` to an unknown F/arity in the loaded module raises a catchable
     /// `error:undef` (not the non-catchable `InterpError::FunctionNotFound`).
-
 
     /// A `bif0` naming an MFA no BIF table serves raises a catchable
     /// `error:undef` carrying `{M, F, []}`, not an interpreter fault.
@@ -70931,48 +70827,36 @@ mod tests {
     /// arm and aborted the whole VM; `undef` is what OTP shows a program that
     /// calls a function the node does not have.
 
-
     // -----------------------------------------------------------------------
     // v0.4 A1a: constructed-IR unit tests for the 14 structural opcodes
     // -----------------------------------------------------------------------
 
     // Jump: unconditional branch skips fall-through
 
-
     // CaseEnd: raises error:{case_clause, V}
-
 
     // CaseEnd inside a catch frame must be caught, not escape to the scheduler.
     // OTP routes case_clause through handle_error / the catch stack like any
     // other in-loop exception (beam_emu.c handle_error). A case_clause raised
     // inside try/catch is therefore catchable.
 
-
     // GetHd: extracts head from a cons cell
-
 
     // GetTl: extracts tail from a cons cell
 
-
     // GetList: splits cons into head and tail
-
 
     // IsMap: branches to fail on non-map
 
-
     // IsTuple: branches to fail on non-tuple
-
 
     // is_reference/1 returns true for NIF resources. In OTP a resource is a
     // magic reference (carries _TAG_HEADER_REF), so is_ref() -- and the
     // is_reference guard -- accept it. OTP ref: erl_term.h:1001-1002,1024.
 
-
     // SelectTupleArity: dispatches on tuple arity
 
-
     // Trim: shrinks Y-register frame by words slots
-
 
     // Trim must nil the slots it drops -- the shrink-side mirror of Allocate's
     // grow-side clear. The default copying collector roots the ENTIRE live
@@ -70981,23 +70865,17 @@ mod tests {
     // space leak vs C BEAM, whose `i_trim N` (`E += N`) physically releases the
     // words. A heap-bearing tuple in the dropped slot makes a stale root real.
 
-
     // GetMapElements: extracts values by key
-
 
     // GetMapElements publishes each pair in order. A later miss preserves the
     // earlier writes, and a destination that aliases the source cannot change
     // the original map used for later lookups.
 
-
     // PutMapAssoc: inserts/updates key in map
-
 
     // UpdateRecord: produces a new tuple with selected fields updated
 
-
     // Fixture-level tests: load real .beam files and run them
-
 
     // OTP compiles `test(a) -> hit_a; test(b) -> hit_b.` to `select_val` with
     // default label pointing to `func_info`. Reaching `func_info` with a
@@ -71008,29 +70886,22 @@ mod tests {
     //
     // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
 
-
     // -----------------------------------------------------------------------
     // v0.4 A1b: constructed-IR unit tests for 7 try/catch + guard opcodes
     // -----------------------------------------------------------------------
 
     // IsNonemptyList: falls through on Cons; branches to fail on non-Cons
 
-
     // BadRecord: raises error:{badrecord, Src} via catch frame; the exception
     // is routed to the catch handler if one is installed.
 
-
     // Catch + CatchEnd: normal path (no exception) just pops frame; X[0] unchanged.
-
 
     // CatchEnd exception path: throw class -> X[0] = thrown value (X[1]).
 
-
     // Try + TryEnd: normal path (no exception) pops frame; X[0] unchanged.
 
-
     // Try + TryCase: on exception path, TryCase sets X[0] = X[3] (class atom).
-
 
     // -----------------------------------------------------------------------
     // try_catch_test.beam fixture tests -- exercises all 5 try/catch opcodes
@@ -71040,19 +70911,15 @@ mod tests {
     // catch_throw/1: `catch throw(V)` returns V directly (throw class).
     // Exercises: catch / catch_end on the throw path (X[0] = X[1]).
 
-
     // try_error/1: `try erlang:error(R) catch error:R -> {caught,R} end`
     // returns {caught, Reason}.
     // Exercises: try / try_case on the error path; X[0]=X[3] (class atom).
 
-
     // safe_divide/2 normal path: returns {ok, Q}.
     // Exercises: try / try_end on the non-exception path.
 
-
     // safe_divide/2 divide-by-zero path: returns {error, badarith}.
     // Exercises: try / try_case when gc_bif raises error:badarith.
-
 
     // crash_capture_stack/0: `try error(boom) catch C:R:S -> {C,R,S} end`
     // returns {error, boom, [{Mod, Fun, Arity, Loc} | _]}. Exercises the
@@ -71065,7 +70932,6 @@ mod tests {
     // pins the opcode's contract to the simplest possible fixture so a
     // regression fails one assertion instead of a multi-process boot.
 
-
     // -----------------------------------------------------------------------
     // Stacktrace fidelity: {file, line} location slots + raise/3 verbatim
     // -----------------------------------------------------------------------
@@ -71074,7 +70940,6 @@ mod tests {
     /// (`[{file, File}, {line, Line} | _]`). Panics if either entry is absent
     /// or malformed -- the assertion is that line info is present and shaped
     /// as OTP emits it.
-
 
     // catch_local_error/0: `try boom() catch C:R:S -> {C,R,S} end` where
     // `boom() -> error(deliberate)`.  Asserts each frame's Loc slot carries
@@ -71091,7 +70956,6 @@ mod tests {
     //         [{file, "stacktrace_fidelity.erl"}, {line, 27}]} | _]}
     // (DREAM runs the compiled code directly, so it lacks OTP's erl_eval
     // frames; the two stacktrace_fidelity frames are byte-identical.)
-
 
     // catch_function_clause/0: `try fc_target(nope) catch C:R:S -> {C,R,S} end`
     // where `fc_target(matches) -> ok.` -- the non-matching arg falls through
@@ -71115,7 +70979,6 @@ mod tests {
     //
     // OTP source: erts/emulator/beam/beam_emu.c OpCase(func_info).
 
-
     // raise_with_custom_trace/0: catches an exception then re-raises it via
     // `erlang:raise(error, my_reason, CustomTrace)`, where CustomTrace names
     // a frame (`my_mod:my_fun/2`) that is NOT on the live call stack.  The
@@ -71128,7 +70991,6 @@ mod tests {
     // unchanged when it fits in `erts_backtrace_depth`; `try ... catch C:R:S`
     // returns it.  This pins DREAM's `provided_stacktrace` round-trip.
 
-
     // undef_capture_stack/0: `try apply(nonexistent, missing_fn, [arg])
     // catch C:R:S -> {C,R,S} end` -- exercises undef raised from a missing
     // dispatch. OTP synthesises a top frame `{nonexistent, missing_fn,
@@ -71138,7 +71000,6 @@ mod tests {
     //
     // This test pins DREAM's BEAM-compat on that synthesised top frame.
 
-
     // -----------------------------------------------------------------------
     // v0.4 A1c -- fun_call_test fixture exercises
     // -----------------------------------------------------------------------
@@ -71146,14 +71007,11 @@ mod tests {
     // make_fun/0: `F = fun() -> 42 end, F()` returns 42.
     // Exercises: make_fun3 (0 free vars) + call_fun arity 0.
 
-
     // make_fun_env/1: `F = fun() -> X + 1 end, F()` returns X+1.
     // Exercises: make_fun3 with 1 captured free variable + call_fun arity 0.
 
-
     // call_local_fun/1: `F = fun(X) -> X * X end, F(N)` returns N*N.
     // Exercises: make_fun3 (1-arg closure, 0 free vars) + call_fun arity 1.
-
 
     // compose/2: `F(V)` applies a fun to a value.
     // Exercises: call_fun2 via higher-order function argument.
@@ -71164,7 +71022,6 @@ mod tests {
     // verifying call_fun2 dispatches correctly through compose.
     // For simplicity: run make_fun/0 result cannot be passed cross-test;
     // instead test that compose raises badfun when passed a non-fun.
-
 
     // apply_local/2: erlang:apply(Fun, Args) invokes Fun with Args.
     // Exercises: erlang:apply/2 BIF path.
@@ -71177,7 +71034,6 @@ mod tests {
     // is a separate entry point that compiles to call_ext for erlang:apply/2.
     // Full erlang:apply/2 support lands when the BIF table gains an apply/2 entry.
 
-
     // -----------------------------------------------------------------------
     // v0.4 A1d -- recv_marker_test fixture exercises
     // -----------------------------------------------------------------------
@@ -71185,7 +71041,6 @@ mod tests {
     // recv_with_timeout/0 loads and executes through the recv_marker opcode
     // sequence. The mailbox is empty, so reserve returns the `undefined`
     // sentinel and the receive falls through to the timeout arm.
-
 
     // Verify all four recv_marker_* opcodes lower without error.
     // This exercises recv_marker_bind, recv_marker_use, and recv_marker_clear
@@ -71204,7 +71059,6 @@ mod tests {
     // badfun_raises/0: `try NotAFun() catch error:{badfun,_} -> badfun_caught end`
     // returns the atom `badfun_caught` after catching the error.
     // Exercises: call_fun raising badfun caught by try/catch.
-
 
     // -----------------------------------------------------------------------
     // B.8: erlang:apply/2 interpreter intercept
@@ -71278,18 +71132,14 @@ mod tests {
     /// `erlang:apply(Fun, [Arg])` on a 1-arity intra-module closure expands the
     /// list, binds X[0]=Arg, dispatches the closure body, and returns its result.
 
-
     /// `erlang:apply(Fun, NotAList)` raises error:badarg when Args is not a
     /// proper list (improper tail). OTP: bif.c apply_2 list-walk badarg.
-
 
     /// `erlang:apply(NotAFun, Args)` raises error:badfun when the first arg is
     /// not a fun. OTP raises badfun for a non-callable apply target.
 
-
     /// `erlang:apply(Fun, Args)` raises error:badarity when the expanded arg
     /// count does not match the fun's arity. OTP carries {Fun, Args}.
-
 
     // -----------------------------------------------------------------------
     // B.4 follow-up: `Name ! Msg` (Instruction::Send) by registered name
@@ -71399,14 +71249,11 @@ mod tests {
     /// total is seven. OTP source: `emu/bif_instrs.tab::send` (the initial
     /// `FCALLS - 1`) and `bif.c::erl_send` (`ERTS_VBUMP_REDS(p, 4)`).
 
-
     /// `Name ! Msg` to a registered name delivers the message to the registered
     /// pid and returns the message (the value of `Dest ! Msg` is `Msg`).
 
-
     /// `Name ! Msg` to an unregistered local name raises error:badarg, matching
     /// OTP's SEND_BADARG (bif.c do_send, atom branch with no live process).
-
 
     /// The C6 coverage-wrap verbs route through `ProcessImpl`'s `BifProcess`
     /// impl to the real per-VM machinery: the node-global name registry (with
@@ -71414,7 +71261,6 @@ mod tests {
     /// process's live `Process`, and the per-VM `persistent_term` store. This is
     /// the real-machinery counterpart to the stub-forwarding test in
     /// `dreamvm-bif-traits`.
-
 
     /// Stacktrace-fidelity (differential vs OTP 29.0.5): the `!` operator
     /// (`Instruction::Send` -> `op_send`) on an unregistered atom target must
@@ -71443,7 +71289,6 @@ mod tests {
     /// 29.0.5 oracle `{erlang, send, [Name, Msg], [{error_info, #{module =>
     /// erl_erts_errors}}]}`.
 
-
     /// `ProcessBifCtx::flush_mailbox_matching` is the in-VM `tcp_sync_input/3`:
     /// it sweeps the caller's own mailbox and forwards the messages a predicate
     /// selects to a new owner, FIFO-preserved, leaving the rest in place.
@@ -71459,7 +71304,6 @@ mod tests {
     /// is pinned in `dreamvm-bif-inet`'s `is_sync_input_message_*` test). This
     /// test owns the mailbox + cross-process forward that the inet crate cannot
     /// reach.
-
 
     // -----------------------------------------------------------------------
     // B.9 -- signal-queue drain order at LoopRec (receive entry point)
@@ -71526,7 +71370,6 @@ mod tests {
     /// user message and return it. The Kill-induced Exception proves drain came
     /// first.
 
-
     /// An abnormal exit signal kills a non-trapping process with the SIGNAL'S
     /// reason, not a hardcoded `killed`.
     ///
@@ -71537,7 +71380,6 @@ mod tests {
     /// monitors observe the real reason; mislabelling every signal death as
     /// `killed` would corrupt that propagation.
 
-
     /// A `Signal::Down` with an empty mailbox: `LoopRec` drains the signal
     /// FIRST, injecting `{'DOWN', Ref, process, Pid, Reason}` into the
     /// mailbox, THEN the scan finds it and returns it.
@@ -71547,7 +71389,6 @@ mod tests {
     ///
     /// OTP: `erts_proc_sig_receive_helper` (erl_proc_sig_queue.c:7716) is
     /// called unconditionally at `loop_rec__` before the inner-queue scan.
-
 
     /// A `Signal::Down` for a remote `monitor(process, {Name, Node})` name-target
     /// monitor reports `{Name, Node}` as the DOWN object, NOT the resolved pid.
@@ -71561,7 +71402,6 @@ mod tests {
     /// name object, so both inbound `MONITOR_P_EXIT` and nodedown-synthesised
     /// paths report it without a parallel-map override.
 
-
     /// With `trap_exit = true`, an Exit signal (abnormal reason 99) and a prior
     /// user message (1) both pending: `LoopRec` drains the Exit signal, which
     /// appends `{'EXIT', From, 99}` to the mailbox BEFORE the scan. The scan
@@ -71574,7 +71414,6 @@ mod tests {
     ///
     /// The module collects two messages: first into X(0) (returned), second
     /// into X(1) (inspected after the call).
-
 
     // -----------------------------------------------------------------------
     // EEP-76 priority monitor/link exit conversion (w20)
@@ -71592,11 +71431,9 @@ mod tests {
     /// decides this from the observer's origin monitor flag
     /// (`erl_proc_sig_queue.c:5178` -> `insert_prepared_prio_msg`).
 
-
     /// Control: an ORDINARY `monitor(process, T)` DOWN folds in BEHIND a prior
     /// message (arrival-slot order) -- NORMAL FIFO is untouched by the priority
     /// class.
-
 
     /// #173 -- a `{alias, demonitor}` alias (what `gen:call/3` mints) DEACTIVATES
     /// when its monitor fires the DOWN. After the DOWN, a send to the alias ref is
@@ -71608,7 +71445,6 @@ mod tests {
     /// deletes the monitor together with its alias). Pre-fix DREAM left the alias
     /// active and delivered the post-DOWN send -- a BEAM-compat divergence.
 
-
     /// #173 control -- an `{alias, explicit_unalias}` alias SURVIVES its monitor's
     /// DOWN. It stays active (deliverable) until an explicit `unalias/1`.
     ///
@@ -71618,13 +71454,11 @@ mod tests {
     /// `ERTS_MON_TYPE_ALIAS` monitor -- the alias persists). An explicit_unalias
     /// alias is absent from `alias_monitors_out`, so the drain leaves it alone.
 
-
     /// RECEIVER-SIDE alias model, the happy path: an `AliasMsg` signal whose alias
     /// is still ACTIVE converts to a mailbox message at the owner's drain (OTP
     /// `handle_altact_msg` -> `convert_to_msg`, `erl_proc_sig_queue.c:6019,6113`).
     /// This is the ordinary `gen_server:call` reply / `Task.await` delivery: sent
     /// to a live alias, received as a message.
-
 
     /// RECEIVER-SIDE alias model, THE SERVING FIX: the migration reorder that puts
     /// a monitor DOWN AHEAD of the `gen:call` reply. The DOWN is drained first and
@@ -71635,14 +71469,12 @@ mod tests {
     /// message whose alias flag is gone). Pre-fix DREAM committed the reply
     /// sender-side, so it orphaned into `handle_info` -- the serving-core misroute.
 
-
     /// RECEIVER-SIDE alias model, the NORMAL order (reply before DOWN): the reply
     /// arrives first, the alias is still active, so it CONVERTS to a message; the
     /// DOWN that follows converts too. Both land -- the gen-level `receive` matches
     /// the reply and flushes the DOWN, but at the raw drain both are delivered.
     /// This pins that the fix does NOT regress ordinary delivery when no reorder
     /// occurs (the overwhelming common case, and every `+S 1` case).
-
 
     /// `{alias, reply_demonitor}` (OTP `ERTS_ML_STATE_ALIAS_ONCE`): the FIRST
     /// message delivered via the alias deactivates the alias AND auto-removes the
@@ -71655,12 +71487,10 @@ mod tests {
     /// server sends two replies via the alias back-to-back; the client receives
     /// only the first and killing the server afterwards yields no DOWN.
 
-
     /// `link(Peer, [priority])` + `trap_exit`: when Peer dies, the
     /// `{'EXIT', Peer, Reason}` message is inserted ahead of an already-queued
     /// ordinary message. OTP reads the receiver's own link flag
     /// (`erl_proc_sig_queue.c:4709` -> `insert_prepared_prio_msg` at `:4746`).
-
 
     /// EEP-76 alias-exit priority: an `exit(PriorityAlias, R, [priority])`
     /// arrives as a `Signal::Exit { link_exit: false, priority: true }` (the
@@ -71671,13 +71501,10 @@ mod tests {
     /// of `priority_link_exit_jumps_ahead_of_prior_message`, using the signal's
     /// own `priority` flag rather than the receiver's `priority_links`.
 
-
     /// Control: a DIRECT exit with `priority: false` (an ordinary
     /// `exit(Alias, R)` or plain-pid `exit/2`) folds in BEHIND a prior message.
 
-
     /// Control: an ORDINARY `link(Peer)` EXIT folds in BEHIND a prior message.
-
 
     /// A link-propagated exit (`link_exit = true`) drains with the link
     /// removed from the receiver's link set, matching OTP
@@ -71687,7 +71514,6 @@ mod tests {
     /// The receiver traps exits so the abnormal exit becomes a mailbox
     /// message rather than killing it, letting the drain run to completion
     /// and the link state be inspected afterwards.
-
 
     /// A link-propagated Exit (`link_exit = true`) whose `from` pid is NOT in
     /// the receiver's link set has no effect: the receiver is neither
@@ -71704,7 +71530,6 @@ mod tests {
     /// The receiver does NOT trap exits, so were the signal acted on it would
     /// terminate with the abnormal reason; instead it parks on its empty
     /// mailbox (`WaitingForMessage`), proving the signal was dropped.
-
 
     /// Unlink-before-kill BEAM-compat invariant: a link-propagated kill
     /// (`link_exit = true`, `reason = Kill`) whose `from` pid IS still in the
@@ -71859,7 +71684,6 @@ mod tests {
     /// (`link_exit = false`) path -- a link-propagated `normal` never carries
     /// it, matching OTP (`exit2_suicide` requires `c_p->common.id == id`).
 
-
     // -----------------------------------------------------------------------
     // A4 -- wait_timeout timeout-value classification.
     //
@@ -71906,7 +71730,6 @@ mod tests {
 
     /// Drive `wait_timeout_module` through one slot against an empty mailbox.
 
-
     // -----------------------------------------------------------------------
     // Float-arithmetic family (v0.5 A3): fconv / fmove / fadd / fsub / fmul /
     // fdiv / fnegate + the per-op finite-check badarith model.
@@ -71919,9 +71742,7 @@ mod tests {
 
     /// Assert a float-fixture function returns the atom `true`.
 
-
     /// Assert a float-fixture function raises `error:badarith`.
-
 
     #[test]
     fn float_register_bank_grows_on_demand() {
@@ -71935,14 +71756,11 @@ mod tests {
         assert_eq!(read_freg(&process, FReg(2)), 3.5);
     }
 
-
     // -----------------------------------------------------------------------
     // K3: per-BIF reduction cost charging
     // -----------------------------------------------------------------------
 
-
     /// A BIF body returning a constant; used to register a known-cost ext BIF.
-
 
     /// K3: a BIF's construction-resolved reduction cost is charged to `fcalls`.
     ///
@@ -71952,7 +71770,6 @@ mod tests {
     /// registers an ext BIF with a known cost, calls it through the dispatch
     /// loop, and asserts `fcalls` dropped by the CallExt's own cost plus the
     /// BIF's declared cost.
-
 
     /// `Deallocate` is zero-cost so a tail call costs one reduction, not two.
     ///
@@ -71970,7 +71787,6 @@ mod tests {
     /// This builds a function whose body is a lowered tail call and asserts the
     /// reductions consumed equal the count of *charged* instructions, with the
     /// `Deallocate` contributing nothing.
-
 
     // -----------------------------------------------------------------------
     // H1b: bs_set_position bounds guard
@@ -71996,7 +71812,6 @@ mod tests {
     /// X[1] with the caller-supplied `bad_pos`, and BsSetPosition tries to
     /// apply it.
 
-
     // -----------------------------------------------------------------------
     // bs_init_writable returns X(0) as an empty binary whose active
     // writable allocation retains either the exact OTP i60 hint or OTP's
@@ -72016,13 +71831,11 @@ mod tests {
         activated_empty_test_module("bs_init_writable_test", instructions, label_offsets)
     }
 
-
     // -----------------------------------------------------------------------
     // bs_skip_bits2 -- legacy skip-bits opcode. Advances the match context
     // by Sz*Unit bits; shortfalls branch to fail without mutating the
     // context register.
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // bs_get_binary2 -- legacy fixed-size / all-remaining binary extract.
@@ -72034,12 +71847,10 @@ mod tests {
     // mutating the source register.
     // -----------------------------------------------------------------------
 
-
     // -----------------------------------------------------------------------
     // bs_get_utf8 -- one UTF-8 code point per call; bad sequences and
     // truncated buffers branch to fail without committing.
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // bs_get_utf16 -- one UTF-16 code point per call; surrogate pairs join,
@@ -72047,13 +71858,11 @@ mod tests {
     // selected by the BsFieldFlags `little` bit.
     // -----------------------------------------------------------------------
 
-
     // -----------------------------------------------------------------------
     // bs_get_utf32 -- single 32-bit codepoint read + validate fold. The
     // shape mirrors bs_get_utf16 (with Flags); commit-on-success means a
     // non-codepoint value leaves the context unchanged.
     // -----------------------------------------------------------------------
-
 
     // -----------------------------------------------------------------------
     // Chain T: large-map HAMT representation + bounded iteration fixtures.
@@ -72073,7 +71882,6 @@ mod tests {
     /// `lib/stdlib/src/maps.erl` `to_list/1`.
     ///
 
-
     /// Chain T: maps with same logical content compare equal across construction paths.
     ///
     /// Exercises `Repr::Map` and `Repr::HamtMap` equality: maps built from
@@ -72083,7 +71891,6 @@ mod tests {
     /// OTP source: map equality semantics per `erts/emulator/beam/utils.c`
     /// `compare_terms` flatmap / hashmap arms.
     ///
-
 
     // -----------------------------------------------------------------------
     // `erlang:length/1` as a YIELDING `gc_bif` opcode.
@@ -72106,9 +71913,7 @@ mod tests {
     /// One slice is 4,000 reductions x 16 cells; 200,000 cells therefore takes
     /// four, so the walk crosses at least three slot boundaries.
 
-
     /// Drive a constructed module across yields the way the scheduler would.
-
 
     fn length_bif(bif_table: &BifTable) -> BifRef {
         bif_table
@@ -72123,7 +71928,6 @@ mod tests {
     /// passed by accident. This one names `X(3)` so even the `X` arm depends on
     /// the operand travelling with the park.
 
-
     /// A parked `gc_bif` resumes into a `Y` destination.
     ///
     /// This is the reason the completion path needed widening at all: the
@@ -72131,32 +71935,26 @@ mod tests {
     /// destination, and `store_register` resolves `Y(n)` against the live
     /// `y_top` -- which the park must therefore leave untouched.
 
-
     /// A parked `gc_bif` that faults branches to its fail label.
     ///
     /// A guard-context BIF opcode never raises: it branches. The fault happens
     /// slices after the opcode handler returned, so the label has to be
     /// resolved from the resume trampoline instead.
 
-
     /// `fairness_length:measure/1` -- the real `gc_bif length` the OTP compiler
     /// emits, driven across slot boundaries.
-
 
     /// A partial walk that then meets a non-list tail must still raise
     /// `badarg`, not report the cells it managed to count.
 
-
     /// `length/1` in a guard compiles to a `gc_bif` with a real fail label.
     /// The pinned OTP answers `other` for an improper list of any length.
-
 
     /// `apply_fun_inner` is the synchronous fun-apply re-entry -- how a
     /// `fun erlang:length/1` reaches the BIF from inside `lists:map/2`. It has
     /// no scheduler to yield into, so it drives the continuation to completion
     /// instead. Answering uninterruptibly is the pre-slicing behaviour; the
     /// alternative is aborting the VM on an ordinary program.
-
 
     // -----------------------------------------------------------------------
     // Task #43: trace-flag PCB fast-path
@@ -72298,7 +72096,6 @@ mod tests {
     /// After the yield the process is resumed (with a fresh fcalls budget) and
     /// must eventually return `go`.
 
-
     // -----------------------------------------------------------------------
     // #sr-2 -- Selective receive installs the MATCHED message's seq_trace token
     //
@@ -72326,7 +72123,6 @@ mod tests {
     // The label survives `apply_inbound_seq_trace_token` unchanged (only the
     // serial counters are rewritten), so the label is an unambiguous witness for
     // WHICH message's token was installed.
-
 
     /// Helper: make a test PID in the same authority domain as both registries.
     fn test_owner_pid(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Pid {
@@ -72618,7 +72414,6 @@ mod tests {
     // `lib/kernel/src/code.erl:541-542` delegates to `init:objfile_extension/0`.
     // -----------------------------------------------------------------------
 
-
     // code:add_patha/2, OTP 26 cache flag form.
     //
     // Elixir `Code.prepend_path(path, cache: true)` calls this arity when it
@@ -72627,7 +72422,6 @@ mod tests {
     // `code:add_patha/1`.
     //
     // OTP source: lib/kernel/src/code.erl:add_patha/2.
-
 
     // code:which/1 of a loaded module consults is_loaded FIRST.
     //
@@ -72643,7 +72437,6 @@ mod tests {
     // the recorded advisory filename `"fact_fake.beam"`, never placed on the
     // empty code path.
 
-
     // `code:load_binary/3` with an *atom* filename: which/1 + is_loaded/1 must
     // return the atom verbatim, not a charlist. The `cover` tool loads
     // instrumented modules via `code:load_binary(Mod, cover_compiled, Bin)`
@@ -72651,7 +72444,6 @@ mod tests {
     // module set on `code:which(Module) =:= cover_compiled`; coercing the atom to
     // a string breaks `cover:modules/0` and `cover:is_compiled/1`. OTP records
     // `File` verbatim in `?moddb` (`code_server.erl:55`).
-
 
     #[cfg(target_pointer_width = "64")]
     fn writable_phase_one_test_holder(
@@ -73014,7 +72806,6 @@ mod tests {
     // fallback sees them only when service submission is unavailable and must
     // never load either module synchronously.
 
-
     // -----------------------------------------------------------------------
     // dispatch_file_bif -- file:copy/{2,3} (v4 F2, F3, F4)
     //
@@ -73029,9 +72820,7 @@ mod tests {
 
     // F2: file:copy(Pid, Path) -> falls through (None) so file.beam handles it.
 
-
     // F2: file:copy(Path, Pid) -> falls through (None) so file.beam handles it.
-
 
     // F2: file:copy(Path, {Path, Modes}) -> falls through (None) so file.beam's
     // copy_int routes the `{Name, Opts}` form through the file_server. Probed
@@ -73040,20 +72829,15 @@ mod tests {
     // into prim_file:read_file, which yields `{error, badarg}` -- a silent
     // BEAM divergence that broke Elixir's `File.cp/cp!/cp_r`.
 
-
     // F2: file:copy({Path, Modes}, Path) -> falls through (None).
 
-
     // F3: file:copy({Path, Modes}, {Path, Modes}, infinity) -> falls through.
-
 
     // F3: file:copy(Src, Dst, ByteCount) with integer limit < file_size
     //     returns {ok, ByteCount} (slices to the limit).
 
-
     // F3: file:copy(Src, Dst, ByteCount) with integer limit >= file_size
     //     returns {ok, file_size} (entire file copied).
-
 
     // Build a unique temp path under /tmp keyed on pid + nanos, so parallel
     // test runs never collide on a shared fixed filename.
@@ -73079,16 +72863,13 @@ mod tests {
     // OTP oracle (escript, OTP 29.0.5):
     //   write "abcdefgh"; file:copy(F, F) -> {ok, 0}; file:read_file(F) = {ok, <<>>}
 
-
     // Copy-onto-self via /3 with a byte limit: OTP still returns {ok, 0} and
     // empties the file (the dest-write truncation happens regardless of the
     // ByteCount). Probed OTP 29.0.5: file:copy(F, F, 3) -> {ok, 0}, file empty.
 
-
     // Regression: distinct source/dest copy must STILL preserve the full
     // content + byte count (the ct_logs priv-file consumer depends on this).
     // The same-file truncate branch must not touch this path.
-
 
     // -----------------------------------------------------------------------
     // dispatch_file_bif -- path-op error-atom parity vs OTP 29.0.5.
@@ -73113,7 +72894,6 @@ mod tests {
     //   file:write_file(F,B,[exclusive]) over existing -> {error, eexist}
     // -----------------------------------------------------------------------
 
-
     // -----------------------------------------------------------------------
     // dispatch_file_bif -- copy/2 + copy/3 directory + byte-cap edge cases vs
     // OTP 29.0.5. The path-to-path helper opens and transfers both files in one
@@ -73127,7 +72907,6 @@ mod tests {
     //   file:copy(File, Out, -5)     -> {error, badarg}
     // -----------------------------------------------------------------------
 
-
     // -----------------------------------------------------------------------
     // dispatch_erl_prim_loader -- set_primary_archive/4 (v4 F9)
     //
@@ -73136,7 +72915,6 @@ mod tests {
     //
     // OTP source: erl_prim_loader.erl:363-373 (set_primary_archive/4).
     // -----------------------------------------------------------------------
-
 
     // PutRecord: raises error:{badrecord, Id} (opcode 189 stub).
     //
@@ -73150,13 +72928,11 @@ mod tests {
     // OTP source: `lib/compiler/src/genop.tab` opcode 189.
     // See `dreamvm_ir::Instruction::PutRecord`.
 
-
     /// A `BifFn` that traps -- the shape `prim_tty:read_nif/3` had before the
     /// 2026-06-11 sync-read reshape, and the shape any future async
     /// NIF-intercepted BIF reached via a LOCAL call will hit. The future
     /// resolves to a sentinel integer so the test can confirm it survived the
     /// trap rather than being dropped.
-
 
     /// A trap-returning BIF reached via the `-nifs([...])` LOCAL-call intercept
     /// (`Instruction::NifStartBifIntercept`) must suspend+resume like any
@@ -73173,7 +72949,6 @@ mod tests {
     /// frame, then jumps to the callee whose entry instruction is
     /// `NifStartBifIntercept` -- exactly what `dreamvm-ir::lower` emits at the
     /// head of a `-nifs([...])` function reached via a local `call`.
-
 
     // -----------------------------------------------------------------------
     // gc_live_hint: BEAM `live` operand threading
@@ -73222,7 +72997,6 @@ mod tests {
         // the conservative full-register scan.
         assert_eq!(process.take_gc_live_hint(), None);
     }
-
 
     #[test]
     fn allocate_records_live_hint() {
@@ -73384,7 +73158,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn resume_live_x_extent_unknown_op_is_none() {
         // An op with no compiler-guaranteed live bound falls back to the
@@ -73427,7 +73200,6 @@ mod tests {
 
     // code:is_loaded on a register_preloaded module returns {file, preloaded}.
 
-
     // A malformed argument to the guarded `code:*` intercepts raises
     // `function_clause`, not `badarg`.
     //
@@ -73449,13 +73221,11 @@ mod tests {
     // divergence on the error CLASS (a `catch error:function_clause` consumer
     // would miss it).
 
-
     // code:all_loaded/0 includes register_preloaded modules as {M, preloaded}.
     //
     // OTP: `code:all_loaded/0` includes `{erlang, preloaded}` in its result.
     // DREAM gap: only modules with a `curr` code-server entry appeared; ERTS
     // preloaded modules (no `.beam` loaded) were omitted.
-
 
     // code:module_status/1 accepts a LIST of modules as well as a single atom.
     //
@@ -73468,7 +73238,6 @@ mod tests {
     // list, raises `function_clause` on a non-atom element (via `is_loaded/1`'s
     // `is_atom` guard), and raises `{bad_generator, Tail}` on an improper tail.
     // The scalar form (regression-guarded here) is unchanged.
-
 
     // -----------------------------------------------------------------------
     // code:is_sticky/1 -- OTP lib-dir startup stickiness (item 1)
@@ -73487,5 +73256,4 @@ mod tests {
 
     // This exercises both halves of the startup registration: preloaded_set
     // counts as loaded and register_preloaded installs the sticky flag.
-
 }

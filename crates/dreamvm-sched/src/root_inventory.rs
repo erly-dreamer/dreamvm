@@ -9,7 +9,6 @@
 //! same collector surface. The poison diagnostic reuses the provider schema.
 //! No caller maintains a parallel field list.
 
-
 use dreamvm_gc::Rootset;
 
 use dreamvm_gc::{ProcessRegionPostCollection, ProcessRegionRootAdmission};
@@ -19,9 +18,7 @@ use dreamvm_interp::{
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
 
-use dreamvm_interp::{
-    LexicalSemanticRootAdmission, MapUpdateSemanticRootAdmission,
-};
+use dreamvm_interp::{LexicalSemanticRootAdmission, MapUpdateSemanticRootAdmission};
 
 use dreamvm_process::{
     OutboundDistributionRootAuthority, Process, ProcessStateDetachedRootAuthority,
@@ -30,7 +27,6 @@ use dreamvm_process::{
 use dreamvm_process::{ProcessExecutionRootKind, ProcessSelectedExecutionRootCensus};
 
 use dreamvm_term::ExecutionWord as RootWord;
-
 
 use dreamvm_term::{
     PreparedMapUpdateCandidateSemanticWorkspace, RegionRootValidationRejection, TermBuildRootMap,
@@ -61,7 +57,6 @@ pub(crate) enum RootLifecycle {
     /// Process record with no interpreter task.
     Taskless,
     /// Process record owned by one exact opaque Rust host attachment.
-
     RustHost,
 }
 
@@ -98,12 +93,7 @@ macro_rules! define_root_categories {
                 }
             }
 
-            #[cfg(feature = "unsafe-arena")]
-            pub(crate) const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$category => $name),+
-                }
-            }
+
         }
     };
     (@one $category:ident) => {
@@ -422,19 +412,14 @@ impl<'roots> CollectorRootsetAdapter<'roots> {
         &mut self.roots
     }
 
-
     fn into_rootset(self) -> Rootset<'roots> {
         self.roots
     }
 
-    #[cfg(not(feature = "unsafe-arena"))]
     pub(crate) fn rootset(&self) -> &Rootset<'roots> {
         &self.roots
     }
 }
-
-
-
 
 struct ProcessRootScope<'roots> {
     process: &'roots mut Process,
@@ -472,7 +457,6 @@ struct InterpreterZeroRoots<'roots> {
 }
 
 struct MapUpdatePostCollectionAuthority<'roots> {
-
     update_generation: u64,
 
     roots_len: usize,
@@ -480,11 +464,9 @@ struct MapUpdatePostCollectionAuthority<'roots> {
     semantic_roots_len: usize,
 
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
-
 }
 
 struct MapQueryPostCollectionAuthority<'roots> {
-
     update_generation: u64,
 
     roots_len: usize,
@@ -492,11 +474,9 @@ struct MapQueryPostCollectionAuthority<'roots> {
     semantic_roots_len: usize,
 
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
-
 }
 
 struct LexicalSemanticPostCollectionAuthority<'roots> {
-
     update_generation: u64,
 
     roots_len: usize,
@@ -504,20 +484,13 @@ struct LexicalSemanticPostCollectionAuthority<'roots> {
     semantic_roots_len: usize,
 
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
-
 }
-
 
 type YieldingMapSnapshotPostCollectionAuthority<'roots> =
     dreamvm_gc::ProcessRegionYieldingMapSnapshotPostCollection<'roots>;
 
-
 type YieldingSemanticPairPostCollectionAuthority<'roots> =
     dreamvm_gc::ProcessRegionYieldingSemanticPairPostCollection<'roots>;
-
-
-
-
 
 type ExecutionPostCollectionAuthorities<'roots> = (
     Option<MapUpdatePostCollectionAuthority<'roots>>,
@@ -552,7 +525,6 @@ impl<'scope> From<TasklessResidentRootAuthorities<'scope>> for TableZeroRoots<'s
         }
     }
 }
-
 
 impl<'scope> From<RustHostResidentRootAuthorities<'scope>> for TableZeroRoots<'scope> {
     fn from(authorities: RustHostResidentRootAuthorities<'scope>) -> Self {
@@ -605,9 +577,6 @@ impl<'roots> InterpreterZeroRoots<'roots> {
     }
 }
 
-
-
-
 struct ProcessZeroRoots {
     complete: ProcessSelectedExecutionRootCensus,
 }
@@ -625,8 +594,6 @@ enum ExecutionZeroRoots<'roots> {
 /// enumeration. Their owner borrows remain live beside the mutable slots until
 /// the inventory and collector view are dropped.
 pub(crate) struct RetainedZeroRoots<'roots> {
-
-
     process: ProcessZeroRoots,
     execution: ExecutionZeroRoots<'roots>,
     table: TableZeroRoots<'roots>,
@@ -685,8 +652,6 @@ impl RetainedZeroRoots<'_> {
     fn categories(&self) -> RootZeroCategorySet {
         let mut categories = RootZeroCategorySet::empty();
 
-
-
         {
             let ProcessZeroRoots { complete } = &self.process;
             complete.retain_selected();
@@ -712,7 +677,6 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
-
             }
             ExecutionZeroRoots::Taskless(native_owner) => {
                 let _: &TasklessNativeOwnerAuthority<'_> = native_owner;
@@ -723,7 +687,6 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
-
             }
 
             ExecutionZeroRoots::RustHost(native_owner) => {
@@ -733,7 +696,6 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
-
             }
         }
 
@@ -777,9 +739,6 @@ pub(crate) struct RootScope<'roots> {
 }
 
 impl<'roots> RootScope<'roots> {
-
-
-
     pub(crate) fn split_running(
         process: &'roots mut Process,
         task: &'roots mut TaskGcRootParts<'_, LatencyPolicy>,
@@ -805,9 +764,6 @@ impl<'roots> RootScope<'roots> {
             table: table.into(),
         }
     }
-
-
-
 
     pub(crate) fn split_hibernate(
         process: &'roots mut Process,
@@ -842,9 +798,6 @@ impl<'roots> RootScope<'roots> {
         }
     }
 
-
-
-
     pub(crate) fn split_rust_host(
         process: &'roots mut Process,
         table: RustHostResidentRootAuthorities<'roots>,
@@ -856,7 +809,6 @@ impl<'roots> RootScope<'roots> {
             table: table.into(),
         }
     }
-
 
     pub(crate) fn split_taskless(
         process: &'roots mut Process,
@@ -886,9 +838,6 @@ impl<'roots> RootScope<'roots> {
         }
     }
 }
-
-
-
 
 fn split_process(process: &mut Process) -> ProcessRootScope<'_> {
     ProcessRootScope { process }
@@ -1079,7 +1028,6 @@ pub(crate) enum RootInventoryAdmissionError {
     Inventory(RootInventoryError),
 }
 
-
 impl From<RootInventoryError> for RootInventoryAdmissionError {
     fn from(error: RootInventoryError) -> Self {
         Self::Inventory(error)
@@ -1093,14 +1041,7 @@ impl RootCountPlan {
         x_extent: usize,
         y_extent: usize,
     ) -> Self {
-        #[cfg(feature = "unsafe-arena")]
-        {
-            Self::running_with_admission::<true>(process, interp, x_extent, y_extent)
-        }
-        #[cfg(not(feature = "unsafe-arena"))]
-        {
-            Self::running_with_admission::<false>(process, interp, x_extent, y_extent)
-        }
+        { Self::running_with_admission::<false>(process, interp, x_extent, y_extent) }
     }
 
     fn running_with_admission<const HEAP_BEARING_ONLY: bool>(
@@ -1123,14 +1064,7 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         continuation: HibernateContinuation,
     ) -> Self {
-        #[cfg(feature = "unsafe-arena")]
-        {
-            Self::hibernate_with_admission::<true>(process, interp, continuation)
-        }
-        #[cfg(not(feature = "unsafe-arena"))]
-        {
-            Self::hibernate_with_admission::<false>(process, interp, continuation)
-        }
+        { Self::hibernate_with_admission::<false>(process, interp, continuation) }
     }
 
     fn hibernate_with_admission<const HEAP_BEARING_ONLY: bool>(
@@ -1163,7 +1097,6 @@ impl RootCountPlan {
         plan.count_process(process);
         plan
     }
-
 
     pub(crate) fn rust_host(process: &Process) -> Self {
         let mut plan = Self::new(RootLifecycle::RustHost, 0, 0);
@@ -1756,7 +1689,6 @@ impl RootCountPlan {
             .ok_or(WritableConstructionRootOrdinalRejection::Allocation)
     }
 
-
     fn exception_term_build_root_ordinals(self) -> Result<Box<[usize]>, ()> {
         let selected = RootCategory::Exception;
         let mut start = 0usize;
@@ -1784,7 +1716,6 @@ impl RootCountPlan {
         ordinals.extend(start..end);
         Ok(ordinals.into_boxed_slice())
     }
-
 
     fn category_start(self, selected: RootCategory) -> Option<usize> {
         let mut start = 0usize;
@@ -1953,7 +1884,6 @@ impl RootCountPlan {
     }
 
     fn count_process(&mut self, process: &Process) {
-
         {
             let counts = process.execution_root_counts();
             self.inbox_roots = counts
@@ -2034,7 +1964,6 @@ impl RootCountPlan {
                 self.counts.record_n(category, counts.get(kind));
             }
         }
-
     }
 
     pub(crate) fn capacity(self) -> usize {
@@ -2345,14 +2274,12 @@ impl<'roots, Word> RootSink<'roots, Word> for RootCategorySeal<'roots, Word> {
     }
 }
 
-
 struct ExecutionWordAdmissionSink<'sink, 'roots, 'scan> {
     seal: &'sink mut RootCategorySeal<'roots, RootWord>,
     admission: &'sink mut ProcessRegionRootAdmission<'scan>,
     ordinals: [usize; RootCategory::COUNT],
     error: Option<RootInventoryAdmissionError>,
 }
-
 
 impl<'roots> RootSink<'roots, RootWord> for ExecutionWordAdmissionSink<'_, 'roots, '_> {
     fn root(&mut self, category: RootCategory, slot: &'roots mut RootWord) {
@@ -2419,7 +2346,6 @@ pub(crate) struct HibernateRootInventory<'roots> {
     scope: RootScope<'roots>,
     plan: RootCountPlan,
 }
-
 
 impl<'roots> HibernateRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
@@ -2495,7 +2421,6 @@ pub(crate) enum RustHostResidentSendDetachOutcome {
     },
 }
 
-
 fn build_deferred_message_slice<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &dreamvm_term::SchedulerTermLease,
@@ -2537,7 +2462,6 @@ fn build_deferred_message_slice<'roots>(
     drop(retained_zero_roots);
     Ok((built, retirement_incident))
 }
-
 
 fn drive_deferred_message_slice(
     scope: RootScope<'_>,
@@ -2638,7 +2562,6 @@ fn drive_deferred_message_slice(
     }
 }
 
-
 fn drive_resident_signal_fold_slice<'roots>(
     scope: RootScope<'roots>,
     root_plan: RootCountPlan,
@@ -2717,7 +2640,6 @@ fn drive_resident_signal_fold_slice<'roots>(
         retirement_incident,
     }
 }
-
 
 impl<'roots> RustHostRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
@@ -3160,7 +3082,6 @@ pub(crate) enum RunningResidentPersistentTermDetachFailure {
     },
 }
 
-
 fn cohort_detach_allocation_failure(
     failure: &dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
 ) -> bool {
@@ -3254,7 +3175,6 @@ pub(crate) struct RunningResidentOwnedSendPreparationFailure {
     pub(crate) source: dreamvm_term::OwnedTerm,
     pub(crate) failure: dreamvm_process::ResidentSendSourcePreparationFailure,
 }
-
 
 impl<'roots> RunningRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
@@ -3897,7 +3817,10 @@ impl<'roots> RunningRootInventory<'roots> {
             "a direct process-BIF detach retains its complete running root plan"
         );
         let detached = interp.detach_direct_process_bif_suspend_tag(
-            call, heap_scope, term_lease, option_index,
+            call,
+            heap_scope,
+            term_lease,
+            option_index,
         );
         drop((process, zero, table));
         detached
@@ -3933,7 +3856,10 @@ impl<'roots> RunningRootInventory<'roots> {
             "a direct process-BIF detach retains its complete running root plan"
         );
         let detached = interp.detach_direct_process_bif_monitor_tag(
-            call, heap_scope, term_lease, option_index,
+            call,
+            heap_scope,
+            term_lease,
+            option_index,
         );
         drop((process, zero, table));
         detached
@@ -4490,10 +4416,8 @@ impl<'roots> RunningRootInventory<'roots> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         call: &dreamvm_interp::ResidentProcessBifCall,
-    ) -> Result<
-        RunningResidentRustlerCallDetachOutcome,
-        RunningResidentRustlerCallDetachFailure,
-    > {
+    ) -> Result<RunningResidentRustlerCallDetachOutcome, RunningResidentRustlerCallDetachFailure>
+    {
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -4523,13 +4447,11 @@ impl<'roots> RunningRootInventory<'roots> {
             let start = interp.start_resident_rustler_call_detach(call, heap_scope, term_lease);
             start
                 .map_err(RunningResidentRustlerCallDetachFailure::Request)?
-                .map_err(
-                    |failure| RunningResidentRustlerCallDetachFailure::Source {
-                        retry_safe: cohort_detach_allocation_failure(&failure),
-                        failure,
-                        work_charged: 0,
-                    },
-                )?;
+                .map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                })?;
             drop((process, zero, table));
             return Ok(RunningResidentRustlerCallDetachOutcome::Retry { work_charged: 0 });
         }
@@ -4539,25 +4461,21 @@ impl<'roots> RunningRootInventory<'roots> {
                 heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
             })
             .map_err(RunningResidentRustlerCallDetachFailure::Request)?
-            .map_err(
-                |failure| RunningResidentRustlerCallDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                    work_charged: 0,
-                },
-            )?;
+            .map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: 0,
+            })?;
         let progress = interp
             .with_resident_rustler_call_detach_mut(call, |detach| {
                 heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
             })
             .map_err(RunningResidentRustlerCallDetachFailure::Request)?
-            .map_err(
-                |failure| RunningResidentRustlerCallDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                    work_charged: refresh_work,
-                },
-            )?;
+            .map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: refresh_work,
+            })?;
         let charged = |work| {
             refresh_work
                 .checked_add(work)
@@ -4579,13 +4497,11 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
                     })
                     .map_err(RunningResidentRustlerCallDetachFailure::Request)?
-                    .map_err(
-                        |failure| RunningResidentRustlerCallDetachFailure::Source {
-                            retry_safe: cohort_detach_allocation_failure(&failure),
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 RunningResidentRustlerCallDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
@@ -4606,13 +4522,11 @@ impl<'roots> RunningRootInventory<'roots> {
                         }
                     })
                     .map_err(RunningResidentRustlerCallDetachFailure::Request)?
-                    .map_err(
-                        |failure| RunningResidentRustlerCallDetachFailure::Source {
-                            retry_safe: cohort_detach_allocation_failure(&failure),
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 RunningResidentRustlerCallDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
@@ -4623,16 +4537,14 @@ impl<'roots> RunningRootInventory<'roots> {
                     .map_err(RunningResidentRustlerCallDetachFailure::Request)?;
                 let cohort = heap_scope
                     .finish_owned_term_cohort_detach(term_lease, detach)
-                    .map_err(
-                        |failure| RunningResidentRustlerCallDetachFailure::Source {
-                            // The lower finish consumes its session. Its receipt
-                            // proves that every allocation need was already
-                            // satisfied, so any failure here is terminal.
-                            retry_safe: false,
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
+                        // The lower finish consumes its session. Its receipt
+                        // proves that every allocation need was already
+                        // satisfied, so any failure here is terminal.
+                        retry_safe: false,
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 let finish = interp.finish_resident_rustler_call_detach(call, cohort);
                 if let Err((failure, cohort)) = finish {
                     drop(cohort);
@@ -4654,10 +4566,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         target: dreamvm_interp::PreparedResidentStatelessBifTarget,
         updated_map: bool,
-    ) -> Result<
-        RunningResidentConfigFdDetachOutcome,
-        RunningResidentConfigFdDetachFailure,
-    > {
+    ) -> Result<RunningResidentConfigFdDetachOutcome, RunningResidentConfigFdDetachFailure> {
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -4691,13 +4600,11 @@ impl<'roots> RunningRootInventory<'roots> {
             };
             start
                 .map_err(RunningResidentConfigFdDetachFailure::Request)?
-                .map_err(
-                    |failure| RunningResidentConfigFdDetachFailure::Source {
-                        retry_safe: cohort_detach_allocation_failure(&failure),
-                        failure,
-                        work_charged: 0,
-                    },
-                )?;
+                .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                })?;
             drop((process, zero, table));
             return Ok(RunningResidentConfigFdDetachOutcome::Retry { work_charged: 0 });
         }
@@ -4707,25 +4614,21 @@ impl<'roots> RunningRootInventory<'roots> {
                 heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
             })
             .map_err(RunningResidentConfigFdDetachFailure::Request)?
-            .map_err(
-                |failure| RunningResidentConfigFdDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                    work_charged: 0,
-                },
-            )?;
+            .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: 0,
+            })?;
         let progress = interp
             .with_init_config_fd_detach_mut(target, |detach| {
                 heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
             })
             .map_err(RunningResidentConfigFdDetachFailure::Request)?
-            .map_err(
-                |failure| RunningResidentConfigFdDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                    work_charged: refresh_work,
-                },
-            )?;
+            .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: refresh_work,
+            })?;
         let charged = |work| {
             refresh_work
                 .checked_add(work)
@@ -4747,13 +4650,11 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
                     })
                     .map_err(RunningResidentConfigFdDetachFailure::Request)?
-                    .map_err(
-                        |failure| RunningResidentConfigFdDetachFailure::Source {
-                            retry_safe: cohort_detach_allocation_failure(&failure),
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 RunningResidentConfigFdDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
@@ -4774,13 +4675,11 @@ impl<'roots> RunningRootInventory<'roots> {
                         }
                     })
                     .map_err(RunningResidentConfigFdDetachFailure::Request)?
-                    .map_err(
-                        |failure| RunningResidentConfigFdDetachFailure::Source {
-                            retry_safe: cohort_detach_allocation_failure(&failure),
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 RunningResidentConfigFdDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
@@ -4791,16 +4690,14 @@ impl<'roots> RunningRootInventory<'roots> {
                     .map_err(RunningResidentConfigFdDetachFailure::Request)?;
                 let cohort = heap_scope
                     .finish_owned_term_cohort_detach(term_lease, detach)
-                    .map_err(
-                        |failure| RunningResidentConfigFdDetachFailure::Source {
-                            // The lower finish consumes its session. Its receipt
-                            // proves that every allocation need was already
-                            // satisfied, so any failure here is terminal.
-                            retry_safe: false,
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentConfigFdDetachFailure::Source {
+                        // The lower finish consumes its session. Its receipt
+                        // proves that every allocation need was already
+                        // satisfied, so any failure here is terminal.
+                        retry_safe: false,
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 let finish = if updated_map {
                     interp.finish_init_config_fd_result_detach(target, cohort)
                 } else {
@@ -5414,13 +5311,10 @@ impl<'roots> RunningRootInventory<'roots> {
 }
 
 impl<'roots> RootInventory<'roots> {
-
     fn category_global_ordinal(&self, category: RootCategory, ordinal: usize) -> Option<usize> {
         let range = self.ranges.ranges[category.index()];
         (ordinal < range.len).then(|| range.start + ordinal)
     }
-
-
 
     /// Admit and seal one selected inventory through the heap's narrow
     /// owner-bound validator.
@@ -5454,32 +5348,6 @@ impl<'roots> RootInventory<'roots> {
             #[cfg(any(test, feature = "test-observability"))]
             report,
         })
-    }
-
-
-
-    /// Inspect the already verified exact inventory after collection.
-    ///
-    /// This keeps the poison diagnostic inside the same withdrawn-resident
-    /// proof as the collection. It must not mint a second, unkeyed authority.
-    #[cfg(feature = "unsafe-arena")]
-    pub(crate) fn diagnose_retained(
-        &self,
-        mut callback: impl FnMut(RootCategory, usize, &RootWord),
-    ) {
-        for category in RootCategory::ALL {
-            let range = self.ranges.ranges[category.index()];
-            for (ordinal, slot) in self
-                .adapter
-                .roots
-                .iter()
-                .skip(range.start)
-                .take(range.len)
-                .enumerate()
-            {
-                callback(category, ordinal, slot);
-            }
-        }
     }
 
     pub(crate) fn rootset_mut(&mut self) -> &mut Rootset<'roots> {
@@ -5532,7 +5400,7 @@ impl<'roots> RootInventory<'roots> {
             adapter,
             _zero_roots,
 
-                ranges: _,
+            ranges: _,
             #[cfg(any(test, feature = "test-observability"))]
                 report: _,
         } = self;
@@ -5626,7 +5494,6 @@ impl<'roots> RootInventory<'roots> {
         (adapter.into_rootset(), _zero_roots, post_collection)
     }
 
-    #[cfg(not(feature = "unsafe-arena"))]
     pub(crate) fn rootset(&self) -> &Rootset<'roots> {
         self.adapter.rootset()
     }
@@ -5646,7 +5513,6 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         execution,
         table,
     } = scope;
-
 
     let mut map_update_post_collection = None;
 
@@ -5835,7 +5701,6 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 sink.root(category, slot);
             }
         },
-
         |update_generation, roots_len, semantic_roots_len, workspace| {
             assert!(
                 map_update_post_collection.is_none(),
@@ -5848,7 +5713,6 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 workspace,
             });
         },
-
         |update_generation, roots_len, semantic_roots_len, workspace| {
             assert!(
                 map_query_post_collection.is_none(),
@@ -5861,7 +5725,6 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 workspace,
             });
         },
-
         |update_generation, roots_len, semantic_roots_len, workspace| {
             assert!(
                 lexical_semantic_post_collection.is_none(),
@@ -5874,7 +5737,6 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 workspace,
             });
         },
-
         |snapshot_generation,
          source_category_ordinal,
          semantic_category_start,
@@ -5890,7 +5752,6 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 ),
             );
         },
-
         |generation,
          left_category_ordinal,
          right_category_ordinal,
@@ -5923,16 +5784,11 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
 
 #[inline]
 fn admit_execution_slot<const HEAP_BEARING_ONLY: bool>(slot: &RootWord) -> bool {
-
-
     {
         let _ = (HEAP_BEARING_ONLY, slot);
         true
     }
 }
-
-
-
 
 fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
@@ -5987,8 +5843,6 @@ fn visit_process<'roots>(
     });
     ProcessZeroRoots { complete }
 }
-
-
 
 #[cfg(test)]
 mod selected_tests {
@@ -6130,8 +5984,7 @@ mod selected_tests {
         plan.counts
             .set_slot_count(RootCategory::CaughtStacktrace, 1);
         plan.counts.set_slot_count(RootCategory::Exception, 3);
-        plan.counts
-            .set_slot_count(RootCategory::PendingApply, 2);
+        plan.counts.set_slot_count(RootCategory::PendingApply, 2);
 
         assert_eq!(
             plan.exception_term_build_root_ordinals().unwrap().as_ref(),

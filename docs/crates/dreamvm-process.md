@@ -1,5 +1,8 @@
 # dreamvm-process
 
+The retired arena collector selector is absent; `ProcessHeap` is the sole
+heap authority.
+
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ADR 0049 selects the C1 resident-message target in this scope. Slice 5b stores

@@ -99,7 +99,7 @@ pub mod native_text_corpus_diagnostic {
                         target_triple: option_env!("DREAMVM_NATIVE_TEXT_TARGET_TRIPLE"),
                         relevant_features: NativeTextCorpusFeatureBasis {
                             unsafe_jit: cfg!(feature = "unsafe-jit"),
-                            unsafe_arena: cfg!(feature = "unsafe-arena"),
+                            unsafe_arena: false,
                             term_heap_kernel_migration: cfg!(
                                 feature = "term-heap-kernel-migration"
                             ),
@@ -232,13 +232,10 @@ pub use code_observation::{
     JitNativeSemanticExitSite,
 };
 pub use compiler::{
-    JitError,
-    NativeDiagnosticBatch, StaticArtifactEmissionError, StaticDefinitionProjection,
+    JitError, NativeDiagnosticBatch, StaticArtifactEmissionError, StaticDefinitionProjection,
     StaticEntryRejection, StaticModuleAotProjection, StaticModuleArtifact,
     StaticSourceEntryAdmission, StaticSourceEntryProjection, emit_static_module_artifact,
     emit_static_module_artifact_with_diagnostics, project_static_module_aot, static_artifact_key,
 };
 
-pub use static_catalog::{
-    StaticBifInventoryError, static_bif_abi_fingerprint,
-};
+pub use static_catalog::{StaticBifInventoryError, static_bif_abi_fingerprint};

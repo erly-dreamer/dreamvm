@@ -66,7 +66,6 @@ unsafe-jit = ["dreamvm-interp/unsafe-jit"]
 
 # The older owning-term profile can exercise its arena-sensitive tests with
 # this explicit forwarding. It cannot be combined with the selected heap.
-unsafe-arena = ["dreamvm-interp/unsafe-arena"]
 
 # Preserve safe lowering and AOT object inspection while selecting the
 # interpreter-only V0 term-kernel vertical. Enabling `unsafe-jit` alongside

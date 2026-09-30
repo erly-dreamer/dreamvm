@@ -111,9 +111,7 @@ fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
     assert_eq!(roots.y_stack_root_slots(), 2);
     assert_eq!(roots.other_root_slots(), 1);
     assert_eq!(roots.running_process_root_slots(), expected_x_slots + 2 + 1);
-    #[cfg(feature = "unsafe-arena")]
-    let expected_x_extent = 16;
-    #[cfg(not(feature = "unsafe-arena"))]
+
     let expected_x_extent = 1;
     assert_eq!(roots.max_x_register_extent(), expected_x_extent);
     assert_eq!(roots.max_y_stack_extent(), 2);

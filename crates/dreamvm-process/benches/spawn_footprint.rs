@@ -71,7 +71,6 @@ fn bench_spawn_footprint(c: &mut Criterion) {
     for batch in [1usize, 64, 256, 1024] {
         group.throughput(criterion::Throughput::Elements(batch as u64));
         group.bench_function(format!("batch_{batch}"), |b| {
-
             b.iter_batched(
                 SelectedProcessFactory::new,
                 |factory| {
@@ -106,7 +105,6 @@ fn bench_table_spawn(c: &mut Criterion) {
                 || ProcessTable::new(Arc::new(AtomTable::default())),
                 |mut table| {
                     for _ in 0..batch {
-
                         {
                             let reserved = table
                                 .reserve_direct_process(SpawnOpts::default())

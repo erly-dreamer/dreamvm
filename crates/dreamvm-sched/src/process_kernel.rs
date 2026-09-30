@@ -49715,15 +49715,6 @@ impl ProcessKernel {
         }
     }
 
-    /// Number of native-owner absence proofs requested from this kernel.
-    ///
-    /// The counter exists only in scheduler unit tests. Production builds have
-    /// neither the field nor the recording statement.
-    #[cfg(all(test, feature = "unsafe-arena"))]
-    pub(crate) const fn native_gc_owner_proof_checks(&self) -> u64 {
-        self.native_gc_owner_proof_checks
-    }
-
     /// Retain a VM-owned pid only after proving it belongs to this kernel.
     fn local_pid_key(&self, pid: &DreamPid) -> Option<DreamPid> {
         pid.local_parts(self.state().identity_domain())?;
@@ -61853,11 +61844,15 @@ impl ProcessKernel {
         let term_lease = state.term_domain_lease();
         let state_roots = state.gc_root_authorities();
         let atom_table = state.arc_atom_table();
-        let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
+        let Some(mut lease) = residents
+            .lease_pending_activation(pid, &activation)
+            .ok()
+            .flatten()
+        else {
             return SelectedPendingBeamActivation::Stale;
         };
         if lease.execution_kind() != ResidentExecutionKind::PendingSpawn {
-            let _ = lease.restore_origin();
+            let _ = lease.restore_origin_pinned_activation(&activation);
             return SelectedPendingBeamActivation::Stale;
         }
         let mut claim = lease
@@ -61872,7 +61867,7 @@ impl ProcessKernel {
         else {
             claim.restore_intent(intent);
             drop(claim);
-            let _ = lease.restore_origin();
+            let _ = lease.restore_origin_pinned_activation(&activation);
             return SelectedPendingBeamActivation::Stale;
         };
         if &intent_module != expected_module
@@ -61885,7 +61880,7 @@ impl ProcessKernel {
                 args,
             });
             drop(claim);
-            let _ = lease.restore_origin();
+            let _ = lease.restore_origin_pinned_activation(&activation);
             return SelectedPendingBeamActivation::Stale;
         }
         let restored_status = claim.process().status.clone();
@@ -61900,7 +61895,7 @@ impl ProcessKernel {
                 args,
             });
             drop(claim);
-            let _ = lease.restore_origin();
+            let _ = lease.restore_origin_pinned_activation(&activation);
             return SelectedPendingBeamActivation::Stale;
         }
 
@@ -61989,14 +61984,14 @@ impl ProcessKernel {
                     args,
                 });
                 drop(claim);
-                let _ = lease.restore_origin();
+                let _ = lease.restore_origin_pinned_activation(&activation);
                 SelectedPendingBeamActivation::Retry
             }
             SelectedPendingBeamBuild::Fatal => {
                 drop(owned);
                 drop(plan);
                 claim.commit_taskless();
-                lease.finish_parked();
+                lease.finish_parked_pinned_activation(&activation);
                 SelectedPendingBeamActivation::Fatal
             }
             SelectedPendingBeamBuild::Ready {
@@ -66952,9 +66947,7 @@ mod tests {
     use super::*;
 
     macro_rules! test_fiber_normal_completion {
-        () => {{
-            selected_normal_completion()
-        }};
+        () => {{ selected_normal_completion() }};
     }
     #[cfg(feature = "beam")]
     use dreamvm_interp::ProcessImpl as InterpreterProcess;
@@ -72360,34 +72353,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
-    struct TasklessRootBuilder(Term);
-
-    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
-    impl dreamvm_error::DeferredMessageBuilder for TasklessRootBuilder {
-        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-            Box::new(std::iter::once(&mut self.0))
-        }
-
-        fn term_root_count(&self) -> usize {
-            1
-        }
-    }
-
-    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
-    fn taskless_heap_term(value: i64) -> Term {
-        Term::cons(Term::int(value), Term::nil())
-    }
-
-    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
-    fn assert_taskless_singleton(term: &Term, expected: i64) {
-        let (head, tail) = term
-            .as_cons()
-            .expect("root remains a cons after collection");
-        assert_eq!(head.as_int(), Some(expected));
-        assert!(tail.is_nil());
-    }
-
     fn inbox_root_count(process: &mut dreamvm_process::Process) -> usize {
         let mut count = 0usize;
         let _authority = process.inbox.visit_roots_mut(|_, _| count += 1);
@@ -72423,85 +72388,6 @@ mod tests {
             .expect("plain taskless process has no opaque native owner")
             .expect("the taskless resident remains present");
         assert_eq!(stats.total_dropped(), 0);
-    }
-
-    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
-    #[test]
-    #[allow(unsafe_code)]
-    fn taskless_collection_rewrites_every_mutable_process_root_category() {
-        let mut kernel = claimed_kernel();
-        let pid = kernel.spawn_resident(SpawnOpts::default());
-        let io_key = kernel
-            .atom_table()
-            .intern("taskless_moving_root_io")
-            .expect("test atom");
-        let arena = kernel
-            .with_resident_mut(&pid, |process| {
-                // SAFETY: this test exclusively owns the kernel, keeps the
-                // heap alive through collection, and installs every arena term
-                // in a process slot exposed by the taskless inventory.
-                unsafe { process.heap.install_arena() }
-            })
-            .expect("resident process");
-        kernel
-            .with_resident_mut(&pid, |process| {
-                process.flags.seq_trace_token = Some(dreamvm_process::SeqTraceToken {
-                    label: taskless_heap_term(101),
-                    ..dreamvm_process::SeqTraceToken::default()
-                });
-                process.inbox.push_message(
-                    taskless_heap_term(102),
-                    dreamvm_process::MsgToken::Token(Box::new(dreamvm_process::SeqTraceToken {
-                        label: taskless_heap_term(103),
-                        ..dreamvm_process::SeqTraceToken::default()
-                    })),
-                );
-                let rare = process.rare_mut();
-                rare.deferred_message_builders
-                    .insert(1, Box::new(TasklessRootBuilder(taskless_heap_term(104))));
-                rare.io_opts.insert(io_key.clone(), taskless_heap_term(107));
-            })
-            .expect("resident process");
-
-        kernel
-            .collect_taskless_process(&pid, dreamvm_process::GcRequest::Minor)
-            .expect("plain taskless process has no opaque owner")
-            .expect("resident taskless process collects");
-
-        kernel
-            .with_resident_mut(&pid, |process| {
-                assert_taskless_singleton(
-                    &process
-                        .flags
-                        .seq_trace_token
-                        .as_ref()
-                        .expect("active token")
-                        .label,
-                    101,
-                );
-                assert_taskless_singleton(&process.inbox.peek_all()[0], 102);
-                assert_taskless_singleton(
-                    &process
-                        .inbox
-                        .message_token(0)
-                        .flatten()
-                        .expect("message token")
-                        .label,
-                    103,
-                );
-                let rare = process.rare_opt_mut().expect("seeded rare process state");
-                let builder = rare
-                    .deferred_message_builders
-                    .get_mut(&1)
-                    .expect("deferred builder");
-                let mut builder_roots = builder.term_roots_mut();
-                assert_taskless_singleton(builder_roots.next().expect("deferred root"), 104);
-                assert!(builder_roots.next().is_none());
-                drop(builder_roots);
-                assert_taskless_singleton(rare.io_opts.get(&io_key).expect("io option"), 107);
-            })
-            .expect("resident process");
-        drop(arena);
     }
 
     #[cfg(feature = "beam")]
@@ -72846,12 +72732,6 @@ mod tests {
             .with_resident_mut(&pid, |process| {
                 let young_before = process.heap.young_len();
                 let off_heap = process.deferred_message_stored_off_heap();
-                #[cfg(feature = "unsafe-arena")]
-                assert!(
-                    off_heap,
-                    "the production arena collector honours off_heap msgq"
-                );
-                #[cfg(not(feature = "unsafe-arena"))]
                 assert!(
                     !off_heap,
                     "the snapshot collector forces the residency marker off"
@@ -72930,9 +72810,6 @@ mod tests {
         assert!(kernel.drain_native_process_signals(&pid));
         kernel
             .with_resident_mut(&pid, |process| {
-                #[cfg(feature = "unsafe-arena")]
-                assert_eq!(process.heap.young_len() - young_before, 512);
-                #[cfg(not(feature = "unsafe-arena"))]
                 assert_eq!(process.heap.young_len(), young_before);
                 assert!(deferred_builder_root_count(process) > 0);
             })
@@ -72941,13 +72818,6 @@ mod tests {
         assert!(kernel.drain_native_process_signals(&pid));
         kernel
             .with_resident_mut(&pid, |process| {
-                #[cfg(feature = "unsafe-arena")]
-                assert_eq!(
-                    process.heap.young_len() - young_before,
-                    607,
-                    "completion adds only its 7 tuple words and reuses the 300 owner cons cells"
-                );
-                #[cfg(not(feature = "unsafe-arena"))]
                 assert_eq!(process.heap.young_len(), young_before);
                 assert_eq!(inbox_root_count(process), 1);
                 assert_eq!(process.inbox.message_len(), 1);

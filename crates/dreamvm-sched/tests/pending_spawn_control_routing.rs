@@ -4,7 +4,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_node_substrate::SubstrateQuery;
 use dreamvm_process::{SpawnIntent, SpawnOpts};
-use dreamvm_sched::{Scheduler, SchedulerExitReason, SchedulerSet, home_index};
+use dreamvm_sched::{Scheduler, SchedulerSet, home_index};
 use dreamvm_term::Pid;
 use std::sync::Arc;
 
@@ -113,7 +113,15 @@ fn pending_non_base_queries_follow_exact_owner_before_static_placement() {
         .expect("the exact owner answers summary")
         .expect("the live pending child has an owner-side summary");
     assert_eq!(summary.pid, target.to_erly());
-    owner.terminate_process(&target, SchedulerExitReason::Kill);
+    owner.terminate_process(&target, dreamvm_process::ExitReason::Kill);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while owner.test_contains_resident(&target) {
+        let _ = owner.run_one();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the exact owner did not finish the selected target exit"
+        );
+    }
     assert!(!owner.test_contains_resident(&target));
     assert_eq!(
         owner.migration_override().get(&target),

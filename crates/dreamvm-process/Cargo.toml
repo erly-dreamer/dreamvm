@@ -15,8 +15,6 @@ fault-inject = ["dreamvm-resources/fault-inject"]
 test-observability = ["dreamvm-resources/test-observability"]
 # Legacy arena selectors still forwarded by unconverted process consumers.
 # The GC arena collector has been retired in favor of the selected ProcessHeap.
-unsafe-arena = [
-]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

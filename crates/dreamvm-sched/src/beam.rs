@@ -101,15 +101,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-
-
 type RoutedHostOpSender = dreamvm_node_substrate::HostOpSender;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_erlang::VmRegistries;
 
-#[cfg(any (test , not (target_pointer_width = "64")))]
+#[cfg(any(test, not(target_pointer_width = "64")))]
 use dreamvm_code_server::StageModuleError;
 use dreamvm_code_server::{
     ActivatedExecutionModule, CodePath, CodeServer, GenerationCommitError, StagedModuleToken,
@@ -128,7 +126,6 @@ use dreamvm_ets::{
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
-
 
 use dreamvm_process::PendingOwnedDistSend;
 use dreamvm_process::{
@@ -300,7 +297,9 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         let staged = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message)
             .into_local_message_with_storage(
                 false,
-                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("undefined")),
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                    "undefined",
+                )),
                 roles,
             );
         let delivery = match route.prepare_user_message_recover(staged) {
@@ -321,16 +320,6 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
 
 // ---------------------------------------------------------------------------
 // Pillar-3 virtual time: the test-side clock verbs
@@ -496,7 +485,6 @@ pub struct EntryPoint {
     pub function: AtomIndex,
 
     /// Canonical argument owners imported into the unpublished child heap.
-
     pub args: Vec<OwnedTerm>,
 }
 
@@ -564,7 +552,7 @@ pub enum PortableModuleBatchActivationError {
         module: erly_symbols::Atom,
     },
     /// Default-runtime staging rejected the complete portable cohort.
-    #[cfg(not (target_pointer_width = "64"))]
+    #[cfg(not(target_pointer_width = "64"))]
     #[error("portable module batch staging failed: {source}")]
     Staging {
         /// Exact code-server staging failure.
@@ -682,7 +670,6 @@ impl std::error::Error for DirectSpawnError {}
 // RunResult
 // ---------------------------------------------------------------------------
 
-
 /// Heap-independent value surfaced by a completed scheduler drive.
 #[doc(hidden)]
 
@@ -704,7 +691,6 @@ pub enum SchedulerExitReason {
     Abnormal(dreamvm_term::OwnedTerm),
 }
 
-
 impl SchedulerExitReason {
     pub(crate) fn from_owned(reason: dreamvm_term::OwnedTerm) -> Self {
         if reason
@@ -717,8 +703,6 @@ impl SchedulerExitReason {
         }
     }
 }
-
-
 
 /// The outcome of a `Scheduler::run_one()` or `Scheduler::run()` call.
 #[derive(Debug)]
@@ -757,11 +741,9 @@ pub enum RunResult {
     /// bounded fallback prevents a missed notification from stranding work.
     /// Direct one-slot callers can observe the exact resident that withheld
     /// quiescence without treating the empty run lane as fully drained.
-
     ResidentActionWait(dreamvm_term::Pid),
     /// A retained OTP system-profile event could not be published yet.
     /// Drive loops park briefly, then retry it before another BEAM slot.
-
     ProfileDeliveryWait,
     /// The given process used its full reduction budget and was re-enqueued.
     ///
@@ -777,8 +759,7 @@ pub enum RunResult {
     Exited(
         dreamvm_term::Pid,
         SchedulerExitReason,
-
-         dreamvm_term::OwnedTerm,
+        dreamvm_term::OwnedTerm,
     ),
     /// The given process raised an uncaught exception.
     Exception(dreamvm_term::Pid, InterpError),
@@ -797,10 +778,7 @@ pub enum RunResult {
     /// `permanent` app (or `transient` with a non-`normal` reason), which
     /// terminates the `application_controller` `gen_server` and thus the node
     /// (`application_controller.erl:1251`).
-    NodeTerminated(
-
-         dreamvm_term::OwnedTerm,
-    ),
+    NodeTerminated(dreamvm_term::OwnedTerm),
     /// A BEAM process called `init:stop(N)`, `init:stop()`, or `init:reboot()`.
     ///
     /// The integer payload is the requested OS exit code:
@@ -825,11 +803,8 @@ pub(crate) struct PendingSelectedSystemProfiles {
     vm: std::sync::Weak<dreamvm_bif_erlang::vm_registries::VmRegistries>,
 }
 
-
 impl PendingSelectedSystemProfiles {
-    pub(crate) fn new(
-        vm: &Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
-    ) -> Self {
+    pub(crate) fn new(vm: &Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>) -> Self {
         Self {
             entries: std::array::from_fn(|_| None),
             len: 0,
@@ -837,11 +812,11 @@ impl PendingSelectedSystemProfiles {
         }
     }
 
-    pub(crate) fn push(
-        &mut self,
-        event: dreamvm_bif_erlang::system_profile::SelectedProfileEvent,
-    ) {
-        assert!(self.len < self.entries.len(), "one slot exceeded its profile event seats");
+    pub(crate) fn push(&mut self, event: dreamvm_bif_erlang::system_profile::SelectedProfileEvent) {
+        assert!(
+            self.len < self.entries.len(),
+            "one slot exceeded its profile event seats"
+        );
         self.entries[self.len] = Some(event);
         self.len += 1;
     }
@@ -861,7 +836,6 @@ impl PendingSelectedSystemProfiles {
         self.len -= 1;
     }
 }
-
 
 impl Drop for PendingSelectedSystemProfiles {
     fn drop(&mut self) {
@@ -1078,10 +1052,6 @@ pub struct Scheduler {
     /// scheduler-local cadence counter, not resident movement authority.
     logical_slot_clock: u64,
 
-
-
-
-
     /// Per-scheduler scratch backing `ProcessBifCtx.deleted_modules`.
     /// Carries module atoms queued by `code:delete/1`.
     deleted_modules_scratch: Vec<AtomIndex>,
@@ -1109,7 +1079,6 @@ pub struct Scheduler {
     /// Fixed, source-free profile FIFO. One process slot emits at most its
     /// runnable-in, scheduler-busy, and runnable-out edges; the next slot
     /// drains these before producing more, so eight inline seats suffice.
-
     pending_profile_events: PendingSelectedSystemProfiles,
 
     /// Debug-only count of wedge-sentinel detections on this scheduler (a
@@ -1225,7 +1194,6 @@ impl Drop for Scheduler {
         // cleanup unwind can make their typed destinations unreachable.
         let mut effects = std::mem::take(&mut self.on_load_terminal_effects);
 
-
         self.retire_arrival_notices_for_shutdown();
 
         {
@@ -1318,7 +1286,6 @@ impl Drop for Scheduler {
                 }));
                 retain_first_panic(terminal, &mut first_panic);
             }
-
 
             {
                 let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1447,7 +1414,6 @@ struct ProcessSnapshotRow {
     pending_signals: usize,
     staged_messages: usize,
 }
-
 
 fn wedge_status_name(status: &str) -> &'static str {
     match status {
@@ -1717,8 +1683,6 @@ impl Scheduler {
         // OTP ordinary `receive` tracing fires when a message becomes visible
         // in the receiver's mailbox. The resident owner owns that visibility
         // point; trace term construction and routing remain in bif-erlang.
-        ;
-        ;
 
         // Spawn a task-less local pid for runtime-owned ETS operations.
         let mut kernel = ProcessKernel::from_state(Arc::clone(&atom_table), state, 0);
@@ -1768,8 +1732,6 @@ impl Scheduler {
         // safety-net timeout. Dropping the scheduler receiver closes either
         // channel and turns shutdown into a loud NIF failure instead of a
         // stranded worker.
-        ;
-        ;
         // The identity runtime-owner group can claim exactly one term domain.
         // Claim before publishing Environment so there is never a shared
         // environment without its owner, and retain the atomically returned
@@ -1783,7 +1745,6 @@ impl Scheduler {
             vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
             kernel.state().identity_domain().clone(),
-
             term_domain_owner,
         ));
         // OTP's trace_pattern takes effect through a code barrier, so already-
@@ -1828,21 +1789,25 @@ impl Scheduler {
             },
         );
 
-        io.port_table.id_generator().bind_selected_port_close_observer({
-            let vm_registries = Arc::downgrade(&env.vm_registries);
-            let domain = kernel.state().identity_domain().clone();
-            Arc::new(move |id| {
-                if let Some(vm_registries) = vm_registries.upgrade() {
-                    let port = domain
-                        .mint_port(id)
-                        .expect("a retired port ID was minted in this VM");
-                    dreamvm_bif_erlang::trace::retire_selected_system_profile_target_on(
-                        &vm_registries,
-                        &dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget::Port(port),
-                    );
-                }
-            })
-        });
+        io.port_table
+            .id_generator()
+            .bind_selected_port_close_observer({
+                let vm_registries = Arc::downgrade(&env.vm_registries);
+                let domain = kernel.state().identity_domain().clone();
+                Arc::new(move |id| {
+                    if let Some(vm_registries) = vm_registries.upgrade() {
+                        let port = domain
+                            .mint_port(id)
+                            .expect("a retired port ID was minted in this VM");
+                        dreamvm_bif_erlang::trace::retire_selected_system_profile_target_on(
+                            &vm_registries,
+                            &dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget::Port(
+                                port,
+                            ),
+                        );
+                    }
+                })
+            });
         // Finish both sides of the controller transfer/exit handshake before
         // any BEAM process can open or transfer a socket in this VM.
         let live_set = kernel.state().live_set_handle();
@@ -1932,8 +1897,6 @@ impl Scheduler {
             logical_slot_clock: 0,
             // Empty until the first slot fills + drains them; thereafter each
             // retains its capacity across slots (clear-don't-realloc).
-
-
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
 
@@ -2021,7 +1984,6 @@ impl Scheduler {
             Arc::clone(&env.vm_registries.spawn_defaults),
             self.kernel.state().pending_work_defaults_store(),
             identity_domain.clone(),
-
             term_domain_lease,
         );
         state.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
@@ -2030,8 +1992,7 @@ impl Scheduler {
         }
         if let Some(barrier) = self.kernel.state().trace_code_barrier() {
             state.set_trace_code_barrier(barrier);
-        }
-        ;
+        };
         // Join the primary's node-global registered-name registry. BEAM's
         // registered-name namespace is one node-global table; a name
         // registered by a process homed on any scheduler must be visible to a
@@ -2140,8 +2101,6 @@ impl Scheduler {
             // or other siblings): a pid pushed into a slot's ProcessBifCtx is
             // homed on this scheduler, so draining it back here is correct and
             // never crosses a sibling's table.
-
-
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
 
@@ -2269,7 +2228,6 @@ impl Scheduler {
             return;
         }
 
-
         {
             let sender = self.host_op_sender();
             for pid in subscribers {
@@ -2289,8 +2247,6 @@ impl Scheduler {
                 }
             }
         }
-
-
     }
 
     /// BEAM-visible scalar settings owned by this VM.
@@ -2762,10 +2718,7 @@ impl Scheduler {
     /// `erts_internal:dynamic_node_name/{0,1}` are preloaded BEAM functions.
     /// Host startup and shutdown use this same key instead of a second flag.
 
-    pub fn set_dynamic_node_name_key(
-        &self,
-        enabled: bool,
-    ) -> Result<(), DynamicNodeNameKeyError> {
+    pub fn set_dynamic_node_name_key(&self, enabled: bool) -> Result<(), DynamicNodeNameKeyError> {
         let module = self
             .atom_table()
             .intern("erts_internal")
@@ -2899,7 +2852,6 @@ impl Scheduler {
                 || self.io.pending_selected_native_apply_fun.is_some()
                 || self.kernel.selected_host_op_cutoff_active()
         }
-
     }
 
     /// Whether this scheduler is currently online per `schedulers_online`.
@@ -2933,7 +2885,7 @@ impl Scheduler {
                 DreamModule::native_entry_module(&module_name, mfas.clone())
                     .expect("the canonical native inventory builds one portable module"),
             );
-            #[cfg(not (target_pointer_width = "64"))]
+            #[cfg(not(target_pointer_width = "64"))]
             let activated = self
                 .env
                 .code_server
@@ -3025,7 +2977,7 @@ impl Scheduler {
 
     /// Stage a complete portable batch without publishing callable current or
     /// scheduler dispatch state.
-    #[cfg(not (target_pointer_width = "64"))]
+    #[cfg(not(target_pointer_width = "64"))]
     fn stage_portable_module_batch(
         &mut self,
         modules: Vec<Arc<DreamModule>>,
@@ -3591,8 +3543,6 @@ impl Scheduler {
                     let pending_messages = summary
                         .as_ref()
                         .map_or(0, |summary| summary.pending_message_count);
-
-
 
                     let (status, mailbox_len, messages, initial_call) =
                         summary.as_ref().map_or_else(
@@ -4178,8 +4128,6 @@ impl Scheduler {
         self.kernel.resident_count()
     }
 
-
-
     /// Expire due process timers through the production state owner for a test.
     #[doc(hidden)]
     pub fn test_expire_timers(&mut self, now: u64) -> usize {
@@ -4248,8 +4196,6 @@ impl Scheduler {
         self.kernel
             .test_selected_owner_exit_monitor_tag_reservation_failure_pending()
     }
-
-
 
     /// Install one channel alias in this scheduler owner's alias registry.
     ///
@@ -4512,8 +4458,6 @@ impl Scheduler {
         self.kernel.state_mut()
     }
 
-
-
     /// Publish selected arrival-cell routes without eagerly installing ingress.
 
     pub(crate) fn publish_initial_resident_routes(&mut self, home: usize) {
@@ -4693,8 +4637,6 @@ impl Scheduler {
         }
     }
 
-
-
     /// Observe selected canonical owned distribution sends before claim.
 
     pub fn pending_dist_sends(&self) -> &[PendingOwnedDistSend] {
@@ -4746,8 +4688,6 @@ impl Scheduler {
     pub fn is_alive(&self, pid: &DreamPid) -> bool {
         self.kernel.is_alive(pid)
     }
-
-
 
     /// Register `name` for a process homed on this scheduler.
     ///
@@ -4862,9 +4802,6 @@ impl Scheduler {
         self.kernel.host_op_sender()
     }
 
-
-
-
     pub(crate) fn raw_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
         self.kernel.raw_host_op_sender()
     }
@@ -4902,9 +4839,6 @@ impl Scheduler {
     pub fn spawn_child_sender(&self) -> crate::ChildRequestSender {
         self.kernel.spawn_child_sender()
     }
-
-
-
 
     /// Clone the selected bounded external-ingress `HostOp` sender.
     ///
@@ -4999,10 +4933,6 @@ impl Scheduler {
         self.kernel.off_vm_eval_pending_count()
     }
 
-
-
-
-
     /// Admit one scheduler-owned root Rust host without exposing resident
     /// storage or a separate attachment-install phase.
     #[doc(hidden)]
@@ -5081,13 +5011,11 @@ impl Scheduler {
         self.io.sched_inbox_tx.clone()
     }
 
-
     pub(crate) fn trace_delivered_participant_sender(
         &self,
     ) -> dreamvm_resources::cross_sched::Sender<crate::io::SelectedTraceDeliveredParticipant> {
         self.io.trace_delivered_participant_sender()
     }
-
 
     pub(crate) fn install_trace_delivered_routes(
         &mut self,
@@ -5318,11 +5246,7 @@ impl Scheduler {
     /// Whether this scheduler's cross-scheduler inbox is currently empty.
     pub fn cross_sched_inbox_is_empty(&self) -> bool {
         self.io.sched_inbox_rx.is_empty() && self.io.routed_pid_inbox_rx.is_empty() && {
-
-            {
-                self.io.arrival_inbox_rx.is_empty()
-            }
-
+            { self.io.arrival_inbox_rx.is_empty() }
         }
     }
 
@@ -5456,7 +5380,6 @@ impl Scheduler {
         }
     }
 
-
     fn selected_shutdown_func_atoms(value: OwnedTerm) -> Option<(String, String)> {
         use dreamvm_term::{OwnedTermRolePath, OwnedTermRoleSelectionRejection};
 
@@ -5484,7 +5407,6 @@ impl Scheduler {
             roles.next()?.as_portable_atom()?.as_str().to_owned(),
         ))
     }
-
 
     fn selected_positive_shutdown_ms(value: OwnedTerm) -> Option<u64> {
         use dreamvm_term::{
@@ -5579,8 +5501,6 @@ impl Scheduler {
         if self.has_application_controller_shutdown_path() {
             return true;
         }
-
-
 
         let application_masters = match self.running_application_masters() {
             Ok(masters) => masters,
@@ -6257,8 +6177,6 @@ impl Scheduler {
     /// kernel deadline covers the whole graceful shutdown, not only the
     /// application-master teardown which follows it.
     pub fn apply_kernel_shutdown_timeout(&self, shutdown_time_ms: &mut Option<u64>) {
-
-
         let timeout_val = self
             .application_env_value("kernel", "shutdown_timeout")
             .and_then(Self::selected_positive_shutdown_ms);
@@ -6297,7 +6215,6 @@ impl Scheduler {
         //    BEAM process that calls Mod:Fun(shutdown) and drive it to
         //    completion before the caller hands off to begin_shutdown_drain.
         //    OTP: `catch M:F(Reason)` -- errors are non-fatal.
-
 
         let shutdown_func = self
             .application_env_value("kernel", "shutdown_func")
@@ -6351,7 +6268,6 @@ impl Scheduler {
 
         // Build the `shutdown` atom argument (OTP passes `Reason`).
 
-
         let shutdown_arg = OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"));
 
         // Spawn Mod:Fun(shutdown) as an ordinary transient process.
@@ -6379,8 +6295,6 @@ impl Scheduler {
         // from hanging the node indefinitely.
         const SHUTDOWN_FUNC_SLOT_BUDGET: usize = 500_000;
         for _ in 0..SHUTDOWN_FUNC_SLOT_BUDGET {
-
-
             let result = loop {
                 let result = self.run_one();
                 if matches!(
@@ -6472,7 +6386,7 @@ pub(crate) fn activate_test_module_for_state(
     let module = Arc::new(module);
     let mut code_server = CodeServer::new(state.identity_domain().clone(), state.arc_atom_table());
 
-    #[cfg(not (target_pointer_width = "64"))]
+    #[cfg(not(target_pointer_width = "64"))]
     {
         code_server
             .activate_default_direct(module)
@@ -6511,7 +6425,7 @@ pub(crate) fn activate_test_module_for_table(
     let module = Arc::new(module);
     let mut code_server = CodeServer::new(table.identity_domain().clone(), table.arc_atom_table());
 
-    #[cfg(not (target_pointer_width = "64"))]
+    #[cfg(not(target_pointer_width = "64"))]
     {
         code_server
             .activate_default_direct(module)
@@ -6581,7 +6495,6 @@ mod tests {
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
     use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
 
-
     #[test]
     fn host_dynamic_name_uses_otp_persistent_term_key() {
         let scheduler = Scheduler::new(AtomTable::default(), BifTable::default());
@@ -6598,23 +6511,49 @@ mod tests {
                 .unwrap()
         };
         scheduler.set_dynamic_node_name_key(true).unwrap();
-        let value = scheduler.persistent_term_table().lookup(key()).unwrap().unwrap();
-        assert_eq!(value.as_portable_atom().map(|atom| atom.as_str()), Some("true"));
+        let value = scheduler
+            .persistent_term_table()
+            .lookup(key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            value.as_portable_atom().map(|atom| atom.as_str()),
+            Some("true")
+        );
 
         scheduler
             .persistent_term_table()
-            .put(key(), OwnedTerm::portable_atom(erly_symbols::Atom::known("false")))
+            .put(
+                key(),
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("false")),
+            )
             .unwrap();
         scheduler.set_dynamic_node_name_key(false).unwrap();
-        let value = scheduler.persistent_term_table().lookup(key()).unwrap().unwrap();
-        assert_eq!(value.as_portable_atom().map(|atom| atom.as_str()), Some("false"));
+        let value = scheduler
+            .persistent_term_table()
+            .lookup(key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            value.as_portable_atom().map(|atom| atom.as_str()),
+            Some("false")
+        );
 
         scheduler
             .persistent_term_table()
-            .put(key(), OwnedTerm::portable_atom(erly_symbols::Atom::known("marker")))
+            .put(
+                key(),
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("marker")),
+            )
             .unwrap();
         scheduler.set_dynamic_node_name_key(false).unwrap();
-        assert!(scheduler.persistent_term_table().lookup(key()).unwrap().is_none());
+        assert!(
+            scheduler
+                .persistent_term_table()
+                .lookup(key())
+                .unwrap()
+                .is_none()
+        );
     }
 
     static LIVE_PORT_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
@@ -6642,7 +6581,6 @@ mod tests {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         drop(value);
     }
-
 
     fn selected_callback_local_fun_document(
         identity_domain: &dreamvm_term::VmIdentityDomain,
@@ -6789,8 +6727,6 @@ mod tests {
         );
     }
 
-
-
     #[test]
     fn sibling_process_exit_queues_resource_down_on_shared_vm_domain() {
         let mut primary = make_scheduler_with_atom_table(AtomTable::default());
@@ -6881,7 +6817,6 @@ mod tests {
         assert!(!domain.has_pending_finalizers());
     }
 
-
     #[test]
     fn selected_callback_send_refusal_retires_the_exact_source_clone() {
         let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
@@ -6915,7 +6850,6 @@ mod tests {
         drop(source);
         assert!(weak.upgrade().is_none());
     }
-
 
     #[test]
     fn selected_callback_send_publishes_a_local_fun_before_containing_a_routed_wake_panic() {
@@ -6952,14 +6886,6 @@ mod tests {
             "the accepted callback value remains published"
         );
     }
-
-
-
-
-
-
-
-
 
     struct PortOwnerProbe(mpsc::Sender<DreamPid>);
 
@@ -7136,8 +7062,6 @@ mod tests {
         )
     }
 
-
-
     /// Build a tail-recursive loop that calls a multi-cost BIF every iteration,
     /// aligned so the slot's reduction boundary falls *inside* the BIF charge.
     ///
@@ -7210,8 +7134,6 @@ mod tests {
     }
 
     fn drain_os_signal_queue(scheduler: &mut Scheduler) {
-        ;
-
         {
             for _ in 0..64 {
                 scheduler.deliver_async_io_messages();
@@ -7557,9 +7479,6 @@ mod tests {
         assert!(Arc::ptr_eq(&after, &second));
     }
 
-
-
-
     #[test]
     fn selected_wedge_snapshot_uses_the_owned_process_summary() {
         let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
@@ -7890,7 +7809,6 @@ mod tests {
             .expect("direct spawn publishes one callable owner");
         assert!(Arc::ptr_eq(&dispatch, &callable));
     }
-
 
     #[test]
     fn selected_direct_entry_imports_owned_arguments_before_publication() {
@@ -8944,8 +8862,6 @@ mod tests {
     // `i_yield` instruction, so the next instruction trips the reduction
     // boundary and the process surrenders the slot. On the following slot the
     // budget is reset and the process runs `Move ok` / `Return` to completion.
-
-
 
     // -----------------------------------------------------------------------
     // Test: RunResult::Drained when no processes are present
@@ -10983,7 +10899,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn selected_signal_fanout_routes_to_a_sibling_in_event_order_after_wake_incidents() {
         use dreamvm_process::SpawnOpts;
@@ -11028,7 +10943,6 @@ mod tests {
         assert!(sender.io.pending_selected_os_signal.is_none());
     }
 
-
     #[test]
     fn selected_signal_fanout_prunes_dead_native_targets_after_advancing() {
         use dreamvm_process::SpawnOpts;
@@ -11051,7 +10965,6 @@ mod tests {
         );
         assert!(!scheduler.vm_registries().os_signal_inbox.has_pending());
     }
-
 
     #[test]
     fn dropping_a_signal_holder_releases_the_exact_suffix_to_a_sibling() {
@@ -11099,7 +11012,10 @@ mod tests {
         let mut primary = make_scheduler_with_atom_table(AtomTable::default());
         primary.io.port_table.set_max_ports(32_768);
         let sibling = primary.new_sibling(SchedulerId(2));
-        assert_eq!(sibling.io.port_table.max_ports(), primary.io.port_table.max_ports());
+        assert_eq!(
+            sibling.io.port_table.max_ports(),
+            primary.io.port_table.max_ports()
+        );
         let independent = make_scheduler_with_atom_table(AtomTable::default());
 
         let domain = primary.vm_identity_domain();
@@ -13714,7 +13630,6 @@ mod tests {
         sched
             .activate_portable_module(Arc::new(module))
             .expect("activate exact factorial owner");
-
 
         let argument = dreamvm_term::OwnedTerm::portable_small(0)
             .expect("the factorial argument is one portable small integer");

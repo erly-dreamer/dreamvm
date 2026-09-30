@@ -109,10 +109,7 @@
 //! feature installs the native-resume probe used by the JIT. Both are off by
 //! default in this crate and enabled by the top-level facade.
 
-#![cfg_attr(
-    not(any(feature = "unsafe-jit", feature = "unsafe-arena")),
-    deny(unsafe_code)
-)]
+#![cfg_attr(not(feature = "unsafe-jit"), deny(unsafe_code))]
 
 #[cfg(not(any(feature = "native-processes", feature = "beam")))]
 compile_error!("enable either the `native-processes` feature or the additive `beam` feature");

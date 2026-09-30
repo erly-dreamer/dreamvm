@@ -10,7 +10,6 @@ description = "Low-level embeddable BEAM-compatible virtual machine for DREAM"
 default = []
 # Forwards to `dreamvm-sched/unsafe-arena` so a flip crate's whole differential
 # runs under the arena collector.
-unsafe-arena = ["dreamvm-sched/unsafe-arena"]
 # TEST-ONLY leaf-JIT wiring. The VM library (layer 7) must NOT depend on
 # `dreamvm-jit-cranelift` (layer 8) in its RUNTIME graph -- the production factory
 # is wired at the `dreamvm-cli` composition root (layer 9). But the JIT
@@ -52,7 +51,7 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 inventory = { workspace = true }
-dreamvm-ets = { path = "../dreamvm-ets", features = ["term-heap-kernel-migration"] }
+dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }

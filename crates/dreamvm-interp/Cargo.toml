@@ -7,9 +7,6 @@ license.workspace = true
 description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 
 [features]
-unsafe-arena = [
-    "dreamvm-bif-erlang/unsafe-arena",
-]
 unsafe-jit = []
 # Compile focused binary-match dispatch counters. The normal interpreter and
 # shipped JIT omit both the counters and their hot-path recording calls. The
@@ -63,7 +60,7 @@ dreamvm-code-server = { path = "../dreamvm-code-server" }
 # (both layer 7; config does not depend on interp -- no cycle).
 dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-ets = { path = "../dreamvm-ets", features = ["term-heap-kernel-migration"] }
+dreamvm-ets = { path = "../dreamvm-ets" }
 # Node-wide GC aggregate for `erlang:statistics(garbage_collection)` ->
 # `{NumGcs, WordsReclaimed, 0}`. Downward edge (L7 -> L6); the recorder lives
 # in dreamvm-sched at the GC trigger site, the reader (`gc_totals`) here.

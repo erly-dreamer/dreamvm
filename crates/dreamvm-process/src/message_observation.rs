@@ -563,19 +563,6 @@ impl MessageCounters {
     }
 
     #[inline]
-    #[cfg(feature = "unsafe-arena")]
-    pub(crate) fn record_alias_signal_detach(&mut self, words: u64) {
-        self.snapshot.alias_signal_detach_operations = self
-            .snapshot
-            .alias_signal_detach_operations
-            .saturating_add(1);
-        self.snapshot.alias_signal_detach_words = self
-            .snapshot
-            .alias_signal_detach_words
-            .saturating_add(words);
-    }
-
-    #[inline]
     pub(crate) fn record_alias_revalidation(&mut self, converted: bool, words: u64) {
         self.snapshot.alias_receiver_revalidations =
             self.snapshot.alias_receiver_revalidations.saturating_add(1);

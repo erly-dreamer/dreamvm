@@ -29,18 +29,6 @@ fn trapping_bif(_args: &[Term]) -> NativeOutcome {
     NativeOutcome::Trap(future)
 }
 
-#[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
-fn generic_compound_trapping_bif(_args: &[Term]) -> NativeOutcome {
-    NativeOutcome::Trap(Box::pin(async {
-        Ok([1_i64, 2, 3]
-            .into_iter()
-            .rev()
-            .fold(Term::nil(), |tail, value| {
-                Term::cons(Term::int(value), tail)
-            }))
-    }))
-}
-
 #[cfg(feature = "test-observability")]
 fn process_local_trapping_bif(_args: &[Term]) -> NativeOutcome {
     fn dead() -> Result<Term, dreamvm_error::Exception> {
@@ -49,24 +37,6 @@ fn process_local_trapping_bif(_args: &[Term]) -> NativeOutcome {
 
     dreamvm_resources::native_trap::trap_future_with_process_local_build(
         async { [1_i64, 2, 3] },
-        |values| {
-            Ok(values.into_iter().rev().fold(Term::nil(), |tail, value| {
-                Term::cons(Term::int(value), tail)
-            }))
-        },
-        dead,
-    )
-    .expect("test runs inside an entered Tokio runtime")
-}
-
-#[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
-fn large_process_local_trapping_bif(_args: &[Term]) -> NativeOutcome {
-    fn dead() -> Result<Term, dreamvm_error::Exception> {
-        Ok(Term::nil())
-    }
-
-    dreamvm_resources::native_trap::trap_future_with_process_local_build(
-        async { (0_i64..512).collect::<Vec<_>>() },
         |values| {
             Ok(values.into_iter().rev().fold(Term::nil(), |tail, value| {
                 Term::cons(Term::int(value), tail)
@@ -282,69 +252,4 @@ fn process_local_compound_trap_result_is_adopted_once() {
     assert_eq!(ownership.certified_local_adoptions(), 1);
     assert_eq!(ownership.home_copy_operations(), 0);
     assert_eq!(ownership.home_copy_words(), 0);
-}
-
-/// A generic compound trap remains copy-by-default even when its future happens
-/// to build while the process arena is installed. Only the explicit
-/// process-local constructor may certify direct adoption.
-#[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
-#[test]
-fn generic_compound_trap_result_keeps_home_copy_boundary() {
-    let (mut sched, pid) = scheduler_with_trap_bif(generic_compound_trapping_bif as BifFn);
-    assert!(matches!(sched.run_one(), RunResult::Waiting(_)));
-    let exit_val = drive_to_exit(&mut sched, &pid, 10);
-    assert!(
-        exit_val.as_cons().is_some(),
-        "generic compound result survives"
-    );
-
-    let ownership = sched.trap_result_ownership_observation();
-    assert_eq!(ownership.certified_local_adoptions(), 0);
-    assert_eq!(ownership.home_copy_operations(), 1);
-    assert!(
-        ownership.home_copy_words() >= 6,
-        "three generic cons cells must allocate at least six home-copy words"
-    );
-}
-
-/// Adopting a process-local result removes only the redundant ownership copy.
-/// Its physical young-region words remain visible to the ordinary GC peak and
-/// `max_heap_size` enforcement.
-#[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
-#[test]
-fn process_local_adoption_still_enforces_max_heap_size() {
-    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
-    let _entered = runtime.enter();
-    let (mut sched, pid) = scheduler_with_trap_bif(large_process_local_trapping_bif as BifFn);
-    sched
-        .test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.flags.max_heap_size = Some(128);
-            process.flags.max_heap_size_kill = true;
-            process.flags.max_heap_size_error_logger = false;
-        })
-        .expect("spawned process");
-
-    assert!(matches!(sched.run_one(), RunResult::Waiting(_)));
-    let mut killed = false;
-    for _ in 0..20 {
-        match sched.run_one() {
-            RunResult::Exited(exited, dreamvm_process::ExitReason::Abnormal(reason), _)
-                if exited == pid
-                    && matches!(reason.view(), dreamvm_term::ReprView::Atom(atom)
-                    if atom.atom().as_str() == "killed") =>
-            {
-                killed = true;
-                break;
-            }
-            RunResult::Drained => std::thread::yield_now(),
-            _ => {}
-        }
-    }
-    assert!(
-        killed,
-        "the adopted 1,024-word list must exceed max_heap_size=128"
-    );
-    let ownership = sched.trap_result_ownership_observation();
-    assert_eq!(ownership.certified_local_adoptions(), 1);
-    assert_eq!(ownership.home_copy_operations(), 0);
 }

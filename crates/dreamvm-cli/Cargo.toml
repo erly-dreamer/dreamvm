@@ -188,7 +188,6 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 # mutually exclusive; omitting both selects the system allocator.
 default = ["term-heap-kernel-migration", "embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
 # Forwards to `dreamvm/unsafe-arena`.
-unsafe-arena = ["dreamvm/unsafe-arena"]
 # The selected C1 heap, word, and root authority is the ordinary interpreter
 # composition. Generated native entry remains closed until its later authority
 # cutover.

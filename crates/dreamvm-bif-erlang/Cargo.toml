@@ -18,9 +18,6 @@ test-observability = [
 
 # Forward the optional arena-backed term representation through the runtime
 # types used by BIFs. The safe representation remains the default.
-unsafe-arena = [
-    "dreamvm-process/unsafe-arena",
-]
 
 # Use PCRE2 for pattern features that the default pure-Rust backend cannot
 # represent faithfully, including recursion, subroutine calls, duplicate names,

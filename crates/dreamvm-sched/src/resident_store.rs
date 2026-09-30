@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
-
 use dreamvm_gc::{ProcessHeap, ProcessTermScope};
 #[cfg(feature = "beam")]
 use dreamvm_process::PendingSpawnActivation;
@@ -198,7 +197,6 @@ enum Membership {
 }
 
 impl Membership {
-
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Parked => {}
@@ -236,7 +234,6 @@ impl Lane {
         head: SlotId::NONE,
         tail: SlotId::NONE,
     };
-
 
     fn assert_gc_field_contract(&self) {
         let Self { head, tail } = self;
@@ -416,7 +413,6 @@ pub(crate) struct CurrentPendingResidentAction<'scope> {
     address: ResidentAddress,
 }
 
-
 impl CurrentPendingResidentAction<'_> {
     pub(crate) fn complete(self) {
         assert!(
@@ -457,18 +453,17 @@ impl TasklessResidentStoreRootAuthority<'_> {
 /// Exact Store-side zero-root proof for a native-only selected resident.
 /// The withdrawn body owns its sole ProcessHeap; native attachment payloads
 /// retain destination-independent owners outside that heap.
-#[cfg(not (feature = "beam"))]
+#[cfg(not(feature = "beam"))]
 pub(crate) struct NativeSelectedResidentStoreRootAuthority<'scope> {
     _scope: PhantomData<&'scope mut ()>,
 }
 
-#[cfg(not (feature = "beam"))]
+#[cfg(not(feature = "beam"))]
 impl NativeSelectedResidentStoreRootAuthority<'_> {
     pub(crate) fn retain(&self) {}
 }
 
 impl ResidentExecution {
-
     fn assert_gc_field_contract(&self) {
         match self {
             Self::PendingSpawn(plan) => {
@@ -495,7 +490,6 @@ impl ResidentExecution {
 }
 
 impl PendingPlan {
-
     fn assert_gc_field_contract(&self) {
         match self {
             #[cfg(feature = "beam")]
@@ -537,7 +531,6 @@ impl PendingPlan {
 }
 
 impl ActiveExecution {
-
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Taskless => {}
@@ -634,7 +627,6 @@ impl ResidentExecution {
         }
         Ok(())
     }
-
 
     fn commit_selected_terminal_holder_reprojection(
         &mut self,
@@ -753,20 +745,16 @@ pub(crate) struct ResidentBody {
     pending_self_system_task: bool,
     pending_self_signal_drain: bool,
     /// Move-only scheduler attachment half of one selected owner-exit retry.
-
     pub(crate) pending_owner_exit: Option<crate::process_kernel::PendingSelectedResidentTerminal>,
     /// Coalesced stable-ingress and selected system-task retry nomination.
-
     pending_service: Option<PendingResidentServiceRetry>,
     /// Fully prepared selected close retained while a Rust host finishes one
     /// deferred terminal callback. This heap-independent owner drops before
     /// the resident process and its heap.
-
     pub(crate) deferred_owner_exit: Option<crate::process_kernel::PreparedSelectedResidentTerminal>,
     /// The nonheap lifecycle record follows every execution-word holder.
     pub(crate) process: Process,
     /// The sole process heap is deliberately the final dropped field.
-
     heap: ProcessHeap,
 }
 
@@ -799,7 +787,6 @@ pub(crate) struct PendingResidentServiceObservation {
     pid: Pid,
     pub(crate) retry: PendingResidentServiceRetry,
 }
-
 
 impl PendingResidentServiceObservation {
     pub(crate) fn pid(&self) -> &Pid {
@@ -888,11 +875,7 @@ fn selected_exit_trace_observation(
 
 impl ResidentBody {
     fn heap_observation(&self) -> dreamvm_process::ProcessHeapObservation {
-
-        {
-            dreamvm_process::ProcessHeapObservation::from_gc(self.heap.observation())
-        }
-
+        { dreamvm_process::ProcessHeapObservation::from_gc(self.heap.observation()) }
     }
 
     #[cfg(feature = "test-observability")]
@@ -928,7 +911,6 @@ impl ResidentBody {
 
         self.heap
             .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
-        ;
         prior
     }
 
@@ -939,7 +921,6 @@ impl ResidentBody {
 
         prior
     }
-
 
     fn assert_gc_field_contract(&self) {
         let Self {
@@ -986,12 +967,11 @@ impl ResidentBody {
         let _: fn(&ResidentExecution) = ResidentExecution::assert_gc_field_contract;
         let _: fn(&ExactChildCleanup) = ExactChildCleanup::assert_gc_field_contract;
         let _: fn(&ChildDriveGate) = ChildDriveGate::assert_gc_field_contract;
-
     }
 
     pub(crate) fn new(
         process: Process,
-         heap: ProcessHeap,
+        heap: ProcessHeap,
         mut execution: ResidentExecution,
     ) -> Box<Self> {
         let (startup_cleanup, startup_drive_gate) = match &mut execution {
@@ -1094,7 +1074,6 @@ impl ResidentSlot {
             slot_generation: SlotGeneration::INITIAL,
         }
     }
-
 
     fn assert_gc_field_contract(&self) {
         let Self {
@@ -1225,7 +1204,6 @@ pub(crate) struct PreparedPendingResident {
 }
 
 impl PreparedPendingResident {
-
     pub(crate) fn address(&self) -> ResidentAddress {
         self.address
     }
@@ -1248,7 +1226,6 @@ struct PendingResidentIndex {
 }
 
 impl PendingResidentIndex {
-
     fn assert_gc_field_contract(&self) {
         let Self { order, members } = self;
         let _: &Vec<ResidentAddress> = order;
@@ -1268,7 +1245,6 @@ impl PendingResidentIndex {
         Ok(true)
     }
 
-
     fn prepare_live_resident_bound(
         &mut self,
         live_residents: usize,
@@ -1286,7 +1262,6 @@ impl PendingResidentIndex {
         let _ = self.members.insert(address.slot);
         self.order.push(address);
     }
-
 
     fn restore_prepared_front(&mut self, address: ResidentAddress) {
         debug_assert!(
@@ -1327,7 +1302,6 @@ impl PendingResidentIndex {
         self.order = drained;
     }
 
-
     fn take_front(&mut self) -> Option<ResidentAddress> {
         if self.order.is_empty() {
             return None;
@@ -1343,7 +1317,6 @@ impl PendingResidentIndex {
         );
         Some(address)
     }
-
 
     fn rotate_front_to_back(&mut self) {
         if self.order.len() > 1 {
@@ -1483,7 +1456,6 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
             pending_spawn,
         } = self;
 
-
         let (mut process, heap) = candidate
             .into_process_parts(publication)
             .expect("a prepared runtime seat retains its exact candidate");
@@ -1503,12 +1475,7 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
             }
             _ => unreachable!("a prepared runtime seat validated its phase"),
         };
-        let body = ResidentBody::new(
-            process,
-
-            heap,
-            execution,
-        );
+        let body = ResidentBody::new(process, heap, execution);
         let PreparedResidentSeat {
             store,
             #[cfg(test)]
@@ -1726,8 +1693,6 @@ pub(crate) struct ResidentStore {
     next_resident_generation: ResidentGeneration,
     recovery: Option<RecoveryMarker>,
 
-
-
     pending_fiber_apply_cancels: OwnedBatchQueue<Pid>,
     limited_residents: HashSet<SlotId>,
     pending_spawn: PendingResidentIndex,
@@ -1752,8 +1717,6 @@ pub(crate) struct ResidentStore {
 }
 
 impl ResidentStore {
-
-
     pub(crate) fn new(
         identity_domain: VmIdentityDomain,
         directory: Arc<PidDirectory>,
@@ -1773,8 +1736,6 @@ impl ResidentStore {
             next_lease_generation: LeaseGeneration(1),
             next_resident_generation: ResidentGeneration::INITIAL,
             recovery: None,
-
-
 
             pending_fiber_apply_cancels: OwnedBatchQueue::new(),
             limited_residents: HashSet::new(),
@@ -1920,8 +1881,6 @@ impl ResidentStore {
 
     #[cfg(feature = "beam")]
     pub(crate) fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
-
-
         let pending = self.pending_fiber_apply_cancels.drain().collect();
         pending
     }
@@ -1936,7 +1895,6 @@ impl ResidentStore {
     pub(crate) fn queue_fiber_apply_cancel(&mut self, runner: Pid) {
         self.pending_fiber_apply_cancels.push(runner);
     }
-
 
     pub(crate) fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
         self.pending_fiber_apply_cancels.commit_prepared(runners);
@@ -2162,7 +2120,6 @@ impl ResidentStore {
             return false;
         }
         let defaults = state.spawn_defaults().get();
-
 
         let process = match Process::new_with_defaults_in_term_domain(
             state.identity_domain().clone(),
@@ -2490,6 +2447,65 @@ impl ResidentStore {
         self.lease(address).map(Some)
     }
 
+    /// Lease the exact child already pinned by its directory activation.
+    ///
+    /// The activation owns the publication shard write guard. Qualify local
+    /// slot coordinates with that token instead of reacquiring the route lock.
+    #[cfg(feature = "beam")]
+    pub(crate) fn lease_pending_activation(
+        &mut self,
+        pid: &Pid,
+        activation: &PendingSpawnActivation<'_>,
+    ) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        let key = ResidentKey::from_pid(&self.identity_domain, pid)
+            .ok_or(ResidentSeatError::ForeignPid)?;
+        let Some(slot_id) = self.index.get(&key).copied() else {
+            return Ok(None);
+        };
+        let slot = self
+            .arena
+            .get(slot_id.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let directory = slot
+            .directory_generation
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != key
+            || &body.process.pid != pid
+            || !body
+                .execution
+                .attachments_match(&self.identity_domain, pid, directory)
+            || !activation.validates_pending_route(pid, directory, slot.route_epoch, self.home)
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let address = ResidentAddress {
+            key,
+            directory,
+            route: slot.route_epoch,
+            resident: slot.resident_generation,
+            slot: slot_id,
+            slot_generation: slot.slot_generation,
+        };
+        match slot.membership {
+            Membership::Parked => {}
+            Membership::Queued(gap) => self.prevalidate_gap(slot_id, gap)?,
+            _ => return Err(ResidentSeatError::StaleDirectory),
+        }
+        self.next_lease_generation
+            .0
+            .checked_add(1)
+            .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
+        Ok(Some(self.lease_prevalidated(address)))
+    }
+
     /// Snapshot resident PID addresses without granting body authority.
     pub(crate) fn resident_pids(&self) -> Result<Vec<Pid>, ResidentSeatError> {
         self.index
@@ -2523,8 +2539,6 @@ impl ResidentStore {
         !self.limited_residents.is_empty()
     }
 
-
-
     /// Hand a drained wake buffer back so the steady state reuses one
     /// allocation.
     ///
@@ -2538,7 +2552,6 @@ impl ResidentStore {
             buffer.is_empty(),
             "a restored wake buffer is already drained"
         );
-
 
         drop(buffer);
     }
@@ -2641,8 +2654,6 @@ impl ResidentStore {
         })
     }
 
-
-
     /// Observe the rootless identity and arity of the selected spawn FIFO
     /// front without moving its retained owned roles.
     #[cfg(feature = "beam")]
@@ -2739,7 +2750,6 @@ impl ResidentStore {
         };
         let value = lease
             .with_active_beam(|scope| {
-
                 let (task, _heap_scope, _roots, _resident) = scope.into_parts();
 
                 write(task)
@@ -3288,18 +3298,10 @@ impl ResidentStore {
         Ok(PreparedResidentReconcile::Semantic { address, cause })
     }
 
-
-
-
-
-
-
     #[cfg(test)]
     pub(crate) fn stopped_len(&self) -> usize {
         self.index.len()
     }
-
-
 
     #[cfg(feature = "beam")]
     pub(crate) fn stopped_resident_routes(&self) -> Vec<(Pid, DirectoryGeneration)> {
@@ -3658,7 +3660,6 @@ impl ResidentStore {
             retry_not_before_ms,
         )
     }
-
 
     fn nominate_pending_service_kind(
         &mut self,
@@ -4063,7 +4064,6 @@ impl ResidentStore {
         self.lease(address).map(Some)
     }
 
-
     fn deferred_selected_closing_address(
         &self,
         pid: &Pid,
@@ -4353,7 +4353,6 @@ impl ResidentStore {
         Ok(())
     }
 
-
     fn prevalidate_closing_installed(
         &self,
         address: ResidentAddress,
@@ -4408,7 +4407,6 @@ impl ResidentStore {
         Ok(())
     }
 
-
     fn prevalidate_closing_extracted(
         &self,
         address: ResidentAddress,
@@ -4443,7 +4441,6 @@ impl ResidentStore {
         }
         Ok(())
     }
-
 
     fn prevalidate_closing_claim(
         &self,
@@ -5042,7 +5039,6 @@ impl<'store> RunLease<'store> {
         }
     }
 
-
     fn prevalidate_closing(
         &self,
         closing: &PreparedClosingResident,
@@ -5092,7 +5088,6 @@ impl<'store> RunLease<'store> {
     pub(crate) fn terminal_attachment(&self) -> ResidentTerminalAttachment {
         self.body().execution.terminal_attachment()
     }
-
 
     pub(crate) fn execution_kind(&self) -> ResidentExecutionKind {
         self.body().execution.kind()
@@ -5147,7 +5142,6 @@ impl<'store> RunLease<'store> {
         }
     }
 
-
     fn remove_pending(&mut self, kind: PendingResidentKind) {
         let slot = self.address.slot;
         self.store_mut().pending_index_mut(kind).remove(slot);
@@ -5157,14 +5151,12 @@ impl<'store> RunLease<'store> {
     /// withdrawn.
 
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
-
         if prepared.kind == PendingResidentKind::OwnerExit {
             self.remove_pending(PendingResidentKind::Service);
             self.body_mut().pending_service = None;
         }
         self.store_mut().commit_prepared_pending(prepared);
     }
-
 
     fn restore_pending_front(&mut self, prepared: PreparedPendingResident) {
         assert!(
@@ -5203,7 +5195,6 @@ impl<'store> RunLease<'store> {
     pub(crate) fn retain_immediate_receive_removal_service(&mut self) -> bool {
         self.retain_immediate_service(PendingResidentServiceKind::ReceiveRemoval)
     }
-
 
     fn retain_immediate_service(&mut self, kind: PendingResidentServiceKind) -> bool {
         if self.body().pending_owner_exit.is_some()
@@ -5251,16 +5242,13 @@ impl<'store> RunLease<'store> {
         true
     }
 
-
     pub(crate) fn origin_is_queued(&self) -> bool {
         matches!(self.origin, LeaseOrigin::Queued(_))
     }
 
-
     fn validate_gc_root_authority(&self) -> Result<(), ResidentRootAuthorityBlock> {
         self.validate_gc_root_authority_with(Self::prevalidate)
     }
-
 
     fn validate_gc_root_authority_with(
         &self,
@@ -5327,8 +5315,6 @@ impl<'store> RunLease<'store> {
         let _: &ResidentGeneration = next_resident_generation;
         let _: &Option<RecoveryMarker> = recovery;
 
-
-
         let _: &OwnedBatchQueue<Pid> = pending_fiber_apply_cancels;
         let _: &HashSet<SlotId> = limited_residents;
         let _: &PendingResidentIndex = pending_spawn;
@@ -5366,14 +5352,14 @@ impl<'store> RunLease<'store> {
             pending_self_system_task,
             pending_self_signal_drain,
 
-                pending_owner_exit: _,
+            pending_owner_exit: _,
 
             pending_service,
 
-                deferred_owner_exit: _,
+            deferred_owner_exit: _,
             process: _,
 
-                heap: _,
+            heap: _,
         } = self.body();
         #[cfg(test)]
         let _: &Option<Arc<std::sync::atomic::AtomicBool>> = terminal_status_drop_probe;
@@ -5438,11 +5424,11 @@ impl<'store> RunLease<'store> {
             pending_self_system_task,
             pending_self_signal_drain,
 
-                pending_owner_exit: _,
+            pending_owner_exit: _,
 
             pending_service,
 
-                deferred_owner_exit: _,
+            deferred_owner_exit: _,
             process,
 
             heap,
@@ -5457,7 +5443,6 @@ impl<'store> RunLease<'store> {
             .flags
             .is_fiber
             .then_some(crate::spawn_child::ChildExecutionKind::BeamFiber);
-
 
         return Ok(heap.with_term_scope(|heap_scope| {
             run(ActiveBeamLeaseScope {
@@ -5485,13 +5470,12 @@ impl<'store> RunLease<'store> {
                 },
             })
         }));
-
     }
 
     /// Consume one native selected GC scope beside its pending Action token.
     /// The exact withdrawn body retains the ProcessHeap while the caller
     /// admits every process word and holds the Store proof through publication.
-    #[cfg(not (feature = "beam"))]
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn with_native_selected_action_gc_scope<R>(
         &mut self,
         run: impl for<'scope> FnOnce(
@@ -5739,10 +5723,6 @@ impl<'store> RunLease<'store> {
         }))
     }
 
-
-
-
-
     /// Project exact resident semantics beside its sole process heap scope.
     ///
     /// The two borrows come from one withdrawn resident body. The higher-ranked
@@ -5780,7 +5760,6 @@ impl<'store> RunLease<'store> {
         assert!(slot.body.is_none());
         self.with_resident_projection(Some(prepared), run)
     }
-
 
     fn with_resident_projection<R>(
         &mut self,
@@ -5890,8 +5869,6 @@ impl<'store> RunLease<'store> {
             .as_ref()
             .is_some_and(|cleanup| cleanup.matches_claimed_close(pid, generation, ticket))
     }
-
-
 
     /// Commit one prepared move-only startup reason after owner-exit fanout.
 
@@ -6574,6 +6551,17 @@ impl<'store> RunLease<'store> {
         self.finish_parked_unchecked();
     }
 
+    /// Restore a terminal child while its unpublished activation still pins
+    /// the exact directory route.
+    #[cfg(feature = "beam")]
+    pub(crate) fn finish_parked_pinned_activation(
+        mut self,
+        activation: &PendingSpawnActivation<'_>,
+    ) {
+        self.prevalidate_pinned_activation(activation);
+        self.finish_parked_unchecked();
+    }
+
     /// Restore one claim-validated closing resident to parked membership.
 
     pub(crate) fn finish_parked_closing(mut self, prepared: PreparedClosingLeaseDisposition) {
@@ -6622,8 +6610,22 @@ impl<'store> RunLease<'store> {
         true
     }
 
-    pub(crate) fn restore_origin(mut self) -> Result<(), ResidentSeatError> {
+    pub(crate) fn restore_origin(self) -> Result<(), ResidentSeatError> {
         self.prevalidate();
+        self.restore_origin_prevalidated()
+    }
+
+    /// Roll back membership before releasing the pinned activation guard.
+    #[cfg(feature = "beam")]
+    pub(crate) fn restore_origin_pinned_activation(
+        self,
+        activation: &PendingSpawnActivation<'_>,
+    ) -> Result<(), ResidentSeatError> {
+        self.prevalidate_pinned_activation(activation);
+        self.restore_origin_prevalidated()
+    }
+
+    fn restore_origin_prevalidated(mut self) -> Result<(), ResidentSeatError> {
         if let LeaseOrigin::Queued(gap) = self.origin {
             let slot = self.address.slot;
             self.store_mut().prevalidate_withdrawn_gap(slot, gap)?;
@@ -6807,7 +6809,6 @@ pub(crate) struct ActiveBeamLeaseScope<'scope> {
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamLeaseScope<'scope> {
-
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -6824,8 +6825,6 @@ impl<'scope> ActiveBeamLeaseScope<'scope> {
         } = self;
         (task, heap_scope, store_roots, resident)
     }
-
-
 }
 
 /// Resident semantics split from one active BEAM lease.
@@ -6929,7 +6928,6 @@ impl ActiveBeamResidentScope<'_> {
         pid: &Pid,
     ) -> Result<Option<dreamvm_process::ProcessHeapObservation>, ResidentSeatError> {
         if self.addresses_pid(pid) {
-            ;
 
             return Ok(None);
         }
@@ -6945,8 +6943,6 @@ impl ActiveBeamResidentScope<'_> {
         value: u32,
     ) -> Result<Option<u32>, ResidentSeatError> {
         if self.addresses_pid(pid) {
-
-
             return Ok(None);
         }
         self.with_peer_body_mut(pid, |_, peer| {
@@ -6961,8 +6957,6 @@ impl ActiveBeamResidentScope<'_> {
         vm_floor: usize,
     ) -> Result<Option<usize>, ResidentSeatError> {
         if self.addresses_pid(pid) {
-
-
             return Ok(None);
         }
         self.with_peer_body_mut(pid, |_, peer| {
@@ -6987,7 +6981,6 @@ impl ActiveBeamResidentScope<'_> {
         self.process
     }
 
-
     pub(crate) fn process_mut(&mut self) -> &mut Process {
         self.process
     }
@@ -7007,7 +7000,6 @@ impl ActiveBeamResidentScope<'_> {
         self.address
     }
 
-
     pub(crate) fn prevalidate_close(&self) -> Result<(), ResidentSeatError> {
         self.prevalidate()
     }
@@ -7022,8 +7014,6 @@ impl ActiveBeamResidentScope<'_> {
         };
         cleanup.matches(&self.process.pid, self.address.directory, kind)
     }
-
-
 
     #[cfg(feature = "beam")]
     pub(crate) fn select_owned_startup_terminal(
@@ -7088,7 +7078,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     fn prevalidate(&self) -> Result<(), ResidentSeatError> {
-
         let directory_matches = match self.closing {
             Some(closing) => {
                 closing.address == self.address
@@ -7353,7 +7342,6 @@ impl ActiveBeamResidentScope<'_> {
         })
     }
 
-
     pub(crate) fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,
@@ -7389,7 +7377,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
-
         if prepared.kind == PendingResidentKind::OwnerExit {
             let slot = self.address.slot;
             self.store
@@ -7399,7 +7386,6 @@ impl ActiveBeamResidentScope<'_> {
         }
         self.store.commit_prepared_pending(prepared);
     }
-
 
     fn remove_pending(&mut self, kind: PendingResidentKind) {
         self.store.pending_index_mut(kind).remove(self.address.slot);
@@ -7433,16 +7419,9 @@ impl ActiveBeamResidentScope<'_> {
         pids
     }
 
-
-
-
-
-
-
     pub(crate) fn queue_fiber_apply_cancel(&mut self, runner: Pid) {
         self.store.queue_fiber_apply_cancel(runner);
     }
-
 
     pub(crate) fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
         self.store.commit_prepared_fiber_apply_cancels(runners);
@@ -7596,8 +7575,6 @@ impl ActiveBeamResidentScope<'_> {
             Err(payload) => std::panic::resume_unwind(payload),
         }
     }
-
-
 
     /// Join one already-reserved local BEAM child to its exact parent lease.
     ///
@@ -9049,10 +9026,6 @@ mod tests {
         (pid, generation)
     }
 
-
-
-
-
     #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[test]
     fn false_beam_child_publication_rolls_back_parent_pending_and_admission() {
@@ -9225,10 +9198,8 @@ mod tests {
     /// `Process` is eight bytes larger and that delta is not absorbed by
     /// `ResidentBody` padding. `Process` retains its independent exact
     /// 808/816-byte guards.
-    #[cfg(not(feature = "unsafe-arena"))]
+
     const RECORDED_LIVE_RESIDENT_BYTES: usize = 1240;
-    #[cfg(feature = "unsafe-arena")]
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1248;
 
     /// D1's density reading, taken with the switch fresh rather than only at
     /// the density slice.
@@ -10138,7 +10109,6 @@ mod tests {
         assert_eq!(fixture.store.stopped_len(), 0);
     }
 
-
     #[test]
     fn resident_admission_reserves_every_future_terminal_and_service_nomination() {
         let mut fixture = Fixture::new();
@@ -10194,7 +10164,6 @@ mod tests {
         assert_eq!(fixture.store.pending_service.order.len(), pids.len());
         assert_eq!(fixture.store.pending_service.members.len(), pids.len());
     }
-
 
     #[test]
     fn stale_service_observation_cannot_renew_or_complete_another_front() {
@@ -10269,7 +10238,6 @@ mod tests {
         assert_eq!(current_second.retry.retry_not_before_ms, 5);
     }
 
-
     #[test]
     fn general_service_dominates_specialized_work_and_immediate_resets_backoff() {
         let mut fixture = Fixture::new();
@@ -10312,7 +10280,6 @@ mod tests {
         assert_eq!(immediate.retry.retry_not_before_ms, 0);
     }
 
-
     #[test]
     fn owner_exit_cancels_service_without_scheduling_suspended_work() {
         let mut fixture = Fixture::new();
@@ -10353,7 +10320,6 @@ mod tests {
             PendingResidentKind::Spawn,
             PendingResidentKind::Introspect,
             PendingResidentKind::Trap,
-
             PendingResidentKind::Action,
         ] {
             assert!(
@@ -10379,7 +10345,6 @@ mod tests {
             PendingResidentKind::Spawn,
             PendingResidentKind::Introspect,
             PendingResidentKind::Trap,
-
             PendingResidentKind::Action,
         ] {
             assert!(fixture.store.take_pending(kind).is_empty());
