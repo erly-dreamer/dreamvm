@@ -40011,6 +40011,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
 
         let source = holder.values[0];
+        // OTP select_val compares scalar case words directly. A valid source
+        // from another family misses every case, including a closure or list.
+        let source_class = scope
+            .with_term_ref(source, |value| value.class())
+            .map_err(|_| SelectValMaterializationFailure::Projection)?
+            .map_err(|_| SelectValMaterializationFailure::Projection)?;
+        if !matches!(
+            source_class,
+            LexicalTermClass::Integer | LexicalTermClass::Float | LexicalTermClass::Atom
+        ) {
+            holder.target = Some(holder.fail);
+            return Ok(());
+        }
+
         let indexed = if holder.labels.len() >= DreamModule::SELECT_VAL_INDEX_MIN_CASES {
             let small = scope
                 .with_term_ref(source, |value| value.as_small())
