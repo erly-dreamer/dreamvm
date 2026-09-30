@@ -21158,18 +21158,6 @@ fn dispatch_runtime_bif(
             extra_reductions: 0,
         });
     }
-    // Route dreamvm:native_info/{0,1} to the layer-7 native-tier lens; every
-    // other dreamvm:* name returns None here and falls through to the layer-6
-    // `dreamvm_mod` BIF table (the gate in `runtime_bif_may_intercept` already
-    // filtered to native_info, so this branch only ever sees native_info).
-    if module_name == "dreamvm" {
-        return dispatch::runtime_native_info::dispatch(func_name, arity, args, ctx).map(
-            |outcome| RuntimeBifDispatch {
-                result: RuntimeBifResult::complete(outcome.result),
-                extra_reductions: outcome.extra_reductions,
-            },
-        );
-    }
     // `erlang:statistics/1` has two scheduler-proportional snapshot arms.
     // Keep their observed work attached to the runtime-intercept outcome; the
     // generic Erlang fan-out below carries only a `Result` and is intentionally

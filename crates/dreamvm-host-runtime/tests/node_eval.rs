@@ -27,12 +27,14 @@ use erly_symbols::{AtomError, Mfa};
 /// via `SchedulerRuntime`, the same off-VM embedding shape used by the facade.
 fn scheduler() -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let bytes = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
-    let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
-    sched
-        .activate_portable_module(Arc::new(module))
-        .expect("activate eval probe through the canonical module owner");
+    for name in ["node_eval_probe", "native_spawn_contract"] {
+        let bytes = dreamvm_test_fixtures::fixture_bytes(name);
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
+        let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate eval probe through the canonical module owner");
+    }
 
     sched
 }
@@ -441,4 +443,43 @@ fn eval_blocking_waits_for_ingress_capacity_without_an_async_runtime() {
 
     starter.join().expect("starter thread completes");
     drop(runtime_rx.recv().expect("started VM remains alive"));
+}
+
+#[test]
+fn native_info_joins_real_owner_and_metadata_through_beam_eval() {
+    use dreamvm_host_runtime::ProcessSpec;
+
+    let vm = boot();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let process = vm.node().spawn_process_blocking(ProcessSpec::async_task(
+        move |mut context| async move {
+            context.ready();
+            let _ = release_rx.await;
+            Ok(())
+        },
+    )).expect("native process starts");
+    let pid = process.pid().clone();
+    let observed: bool = vm.node().eval_blocking(
+        "native_spawn_contract", "native_info_contract", &[pid.clone()],
+        Duration::from_secs(5),
+    ).expect("real BEAM diagnostic contract");
+    assert!(observed);
+
+    let other_vm = boot();
+    let foreign: bool = other_vm.node().eval_blocking(
+        "native_spawn_contract", "native_info_undefined", &[pid.clone()],
+        Duration::from_secs(5),
+    ).expect("foreign VM lookup is a legitimate query");
+    assert!(foreign);
+    release_tx.send(()).expect("release native process");
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while process.summary_blocking().expect("owner answers").is_some() {
+        assert!(std::time::Instant::now() < deadline, "native process retires");
+        std::thread::yield_now();
+    }
+    let dead: bool = vm.node().eval_blocking(
+        "native_spawn_contract", "native_info_undefined", &[pid],
+        Duration::from_secs(5),
+    ).expect("dead native lookup is a legitimate query");
+    assert!(dead);
 }

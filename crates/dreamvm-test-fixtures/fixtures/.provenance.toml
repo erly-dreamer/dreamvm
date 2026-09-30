@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-09-29T23:48:08Z"
-git_commit       = "8a757edba244c684f8e399170ab7f2e674ac6504"
+generated_at     = "2026-09-30T04:36:26Z"
+git_commit       = "b1c48fad8b29dbf799f9120f5162796c06c3f6eb"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -259,7 +259,7 @@ native_get_state_probe = "819adb38a5e00b13a4ea6ca740c4de171b17f5253c830b5ee30aaf
 native_ho_native_callback = "6080b8eb659f23c543273d1f3d749d5bae8f0d9a5e6a2f0e1d0d6f85c8f75521"
 native_ho_native_target = "fa5163d1030982ce6388c55d2455e4b4fbbaa23cb047491b81a47da4c69c2b0b"
 native_records = "7dda7bca27da22e92af339f54eea782885d11c5ea4352cffa1a9b2b25b97994b"
-native_spawn_contract = "f065ec13b8a2693557ffdc6f273ac291cad6ea03f5323c3e5931c5d6d79afe6b"
+native_spawn_contract = "82fc53516fdef50c693c1f3fc91ee75da61ebf845ae31af1910c7b46969b4bc6"
 native_wrapper_call = "d11ecec92c6a462736bca7960359659e44acc34b14b1a52918fca5b3487d3804"
 nested_ho_bif_test = "f8832c1c170937f599cef3e1c96190efc62fe4936919a69e3b9fa876d0a6ee43"
 nested_receive_saveptr = "2a94d982eaa49c6319f6d1c0a6c9b803260e632c4b96d3f59d58211adb0fa9dc"
