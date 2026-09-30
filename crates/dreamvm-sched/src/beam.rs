@@ -6719,8 +6719,38 @@ mod tests {
             panic!("activated task must publish a frame snapshot");
         };
         let snapshot = snapshot.into_owned().unwrap();
-        assert!(snapshot.as_portable_atom().is_none(),
-            "current_function must contain the task MFA, not undefined");
+        use dreamvm_term::{OwnedTermBoundedVisitEvent as Event, OwnedTermBoundedVisitor,
+            OwnedTermVisitCursor, OwnedTermVisitCursorProgress};
+        struct Frame(usize);
+        impl OwnedTermBoundedVisitor for Frame {
+            type Error = core::convert::Infallible;
+            fn visit(&mut self, event: Event) -> Result<(), Self::Error> {
+                let correct = match (self.0, event) {
+                    (0, Event::BeginTuple { arity: 2 }) => true,
+                    (1, Event::Atom(atom)) => atom.as_str() == "current_function",
+                    (2, Event::BeginTuple { arity: 3 }) => true,
+                    (3, Event::Atom(atom)) => atom.as_str() == "factorial",
+                    (4, Event::Atom(atom)) => atom.as_str() == "fact",
+                    (5, Event::Small(1)) => true,
+                    _ => false,
+                };
+                assert!(correct, "current_function must contain the exact factorial:fact/1 frame");
+                self.0 += 1;
+                Ok(())
+            }
+        }
+        let mut cursor = OwnedTermVisitCursor::new(snapshot);
+        let mut frame = Frame(0);
+        loop {
+            match cursor.resume(&mut frame, 1).unwrap_or_else(|_| panic!("frame snapshot projection")) {
+                OwnedTermVisitCursorProgress::Pending { .. } => {}
+                OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                    cursor.reserve_work_capacity(required).unwrap_or_else(|_| panic!("frame cursor capacity"));
+                }
+                OwnedTermVisitCursorProgress::Ready { .. } => break,
+            }
+        }
+        assert_eq!(frame.0, 6);
     }
 
     #[test]

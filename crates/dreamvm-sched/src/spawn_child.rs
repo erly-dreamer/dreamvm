@@ -4463,14 +4463,14 @@ impl std::fmt::Debug for ActiveChildReceipt {
 mod tests {
     use super::*;
     use dreamvm_process::SpawnOpts;
-    use dreamvm_term::{OffHeapTerm, Term};
+    use dreamvm_term::OwnedTerm;
     use erly_symbols::Atom;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct IdleProcess;
 
     impl dreamvm_rust_process::RustProcess for IdleProcess {
-        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
             Vec::new()
         }
     }
@@ -4484,7 +4484,7 @@ mod tests {
     }
 
     impl dreamvm_rust_process::RustProcess for DropTrackedProcess {
-        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
             Vec::new()
         }
     }
@@ -4499,7 +4499,7 @@ mod tests {
     }
 
     impl dreamvm_rust_process::RustProcess for PanicDropProcess {
-        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
             Vec::new()
         }
     }
@@ -4605,17 +4605,22 @@ mod tests {
             });
         assert!(slot.accept_ready());
         assert!(matches!(
-            cleanup.select_runtime_terminal(dreamvm_process::ExitReason::Kill),
+            cleanup.select_selected_runtime_terminal(
+                dreamvm_process::SelectedStartupCloseReason::from_owned(
+                    OwnedTerm::portable_atom(Atom::known("killed")),
+                ),
+            ),
             Ok(StartupTerminalSelection::ReadyWon)
         ));
-        assert!(
+        assert!(matches!(
             cleanup
                 .ticket
                 .runtime_binding
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .selected
-                .is_none(),
+                .terminal,
+            SelectedStartupBindingTerminal::Armed
+        ),
             "ready does not arm a second startup terminal"
         );
         assert!(!cleanup.ticket.is_completed());
@@ -4631,7 +4636,11 @@ mod tests {
                 )
             });
         assert!(matches!(
-            cleanup.select_runtime_terminal(dreamvm_process::ExitReason::Kill),
+            cleanup.select_selected_runtime_terminal(
+                dreamvm_process::SelectedStartupCloseReason::from_owned(
+                    OwnedTerm::portable_atom(Atom::known("killed")),
+                ),
+            ),
             Ok(StartupTerminalSelection::CloseSelected)
         ));
         assert!(
@@ -4652,7 +4661,11 @@ mod tests {
                 )
             });
         assert!(matches!(
-            cleanup.select_runtime_terminal(dreamvm_process::ExitReason::Kill),
+            cleanup.select_selected_runtime_terminal(
+                dreamvm_process::SelectedStartupCloseReason::from_owned(
+                    OwnedTerm::portable_atom(Atom::known("killed")),
+                ),
+            ),
             Ok(StartupTerminalSelection::CloseSelected)
         ));
         assert!(matches!(
@@ -5216,16 +5229,20 @@ mod tests {
         let (ready_slot, ready_requests) = armed_slot();
         assert!(ready_slot.accept_ready(), "ready wins from Armed");
         assert!(
-            !ready_slot.close_with_reason(ChildCloseReason::Exit(OffHeapTerm::detach(
-                &Term::atom(Atom::known("late_failure")),
-            ))),
+            !ready_slot.close_with_reason(ChildCloseReason::Owned(
+                dreamvm_process::SelectedStartupCloseReason::from_owned(
+                    OwnedTerm::portable_atom(Atom::known("late_failure")),
+                ),
+            )),
             "a post-ready initialization failure is not a second terminal"
         );
         assert!(ready_requests.try_recv().is_err());
 
         let (failed_slot, failed_requests) = armed_slot();
-        let reason = OffHeapTerm::detach(&Term::atom(Atom::known("init_failed")));
-        assert!(failed_slot.close_with_reason(ChildCloseReason::Exit(reason)));
+        let reason = dreamvm_process::SelectedStartupCloseReason::from_owned(
+            OwnedTerm::portable_atom(Atom::known("init_failed")),
+        );
+        assert!(failed_slot.close_with_reason(ChildCloseReason::Owned(reason)));
         assert!(
             !failed_slot.accept_ready(),
             "the selected failure beats ready"
@@ -5233,12 +5250,15 @@ mod tests {
         let direct = failed_slot
             .claim_close_for_owner(ChildCloseReason::Kill)
             .expect("the owner can apply the selected close in its current drain");
-        assert!(matches!(
-            direct.reason(),
-            ChildCloseReason::Exit(reason)
-                if reason.as_term() == &Term::atom(Atom::known("init_failed"))
-        ));
-        direct.complete();
+        let (reason, ticket) = direct.into_parts();
+        let ChildCloseReason::Owned(reason) = reason else {
+            panic!("the selected initialization failure retains its reason");
+        };
+        assert_eq!(
+            reason.into_owned().as_portable_atom(),
+            Some(&Atom::known("init_failed")),
+        );
+        ticket.complete();
         let request = failed_requests
             .recv()
             .expect("failure queues its exact owner request");
@@ -5462,7 +5482,7 @@ mod tests {
 
     #[test]
     fn sealed_child_lane_returns_a_late_ready_request_without_publication() {
-        let scheduler = crate::Scheduler::new(
+        let mut scheduler = crate::Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
         );
@@ -5497,7 +5517,7 @@ mod tests {
         let Err((ChildReadyError::LinkFailed, Some(close))) = result else {
             panic!("link failure must return its same-drain close authority");
         };
-        assert!(matches!(close.reason(), ChildCloseReason::Kill));
+        assert!(matches!(close.reason.as_ref(), Some(ChildCloseReason::Kill)));
         close.complete();
         assert!(!slot.accept_ready());
         assert!(requests.try_recv().is_err());

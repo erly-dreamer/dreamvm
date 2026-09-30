@@ -11,7 +11,7 @@ use dreamvm_code_server::{CodePath, LoadedFilename};
 use dreamvm_process::SpawnOpts;
 
 #[cfg(test)]
-use dreamvm_term::Term;
+use dreamvm_term::OwnedTerm;
 use dreamvm_term::{AtomIndex, Pid as DreamPid};
 
 use crate::Scheduler;
@@ -728,7 +728,6 @@ mod tests {
         dreamvm_code_server::nif_interception::ModuleNifInterception {
             module: INTERCEPTED_WRAPPER,
             native_impl: env!("CARGO_PKG_NAME"),
-            load: None,
             verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
                 provenance: "scheduler uncommitted wrapper test",
                 min: "0.0.0",
@@ -800,18 +799,7 @@ mod tests {
 
     fn bif_table_with_persistent_term() -> dreamvm_bif_erlang::BifTable {
         let mut table = dreamvm_bif_erlang::BifTable::new();
-        table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|entry| {
-            dreamvm_error::BifRegistration::manual(
-                entry.module,
-                entry.function,
-                entry.arity,
-                entry.cost,
-                entry.func,
-                entry.cost_metadata,
-                "dreamvm-persistent-term",
-                "dreamvm_persistent_term::dispatch::BIF_REGISTRY",
-            )
-        }));
+        table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().copied());
         table
     }
 
@@ -959,7 +947,7 @@ mod tests {
                 Arc::clone(&module),
                 crate::EntryPoint {
                     function: function.clone(),
-                    args: vec![Term::from(1_i64)],
+                    args: vec![OwnedTerm::portable_small(1).expect("portable fixture argument")],
                 },
                 SpawnOpts::default(),
             )
@@ -1007,7 +995,7 @@ mod tests {
         let (kernel, mut slot) = scheduler.split_beam_slot_driver();
         let driven = kernel
             .drive_next_beam(|scope| {
-                let (task, active) = scope.into_parts();
+                let (task, _heap_scope, active) = scope.into_parts();
                 assert_eq!(active.process().pid, target);
                 slot.apply_autoload_completion(&active, task, &target);
                 assert!(task.interp.failed_autoload.is_none());
@@ -1237,13 +1225,11 @@ mod tests {
             other => panic!("unexpected flight result: {other:?}"),
         };
         let prepared = prepared_fixture(&scheduler, "on_load_ok");
-        let _pending_token = scheduler
-            .env
-            .code_server
-            .lock()
-            .unwrap()
-            .stage_module(Arc::clone(&prepared.candidate), prepared.info.clone(), None)
-            .unwrap();
+        let AutoloadActivationAttempt::Staged(_pending) = scheduler.activate_autoload_candidate(
+            Arc::clone(&prepared.candidate), prepared.info.clone(), None,
+        ) else {
+            panic!("the exact pending fixture activation must stage");
+        };
 
         scheduler.install_prepared_autoload(module, flight, prepared);
 
@@ -1307,13 +1293,12 @@ mod tests {
             .atom_table
             .intern(info.name.as_str())
             .expect("wrapper module atom belongs to the scheduler VM");
-        let current_token = scheduler
-            .env
-            .code_server
-            .lock()
-            .unwrap()
-            .stage_module(Arc::clone(&current), info, None)
-            .expect("wrapper generation stages");
+        let AutoloadActivationAttempt::Staged(staged) = scheduler.activate_autoload_candidate(
+            Arc::clone(&current), info, None,
+        ) else {
+            panic!("the exact wrapper activation must stage");
+        };
+        let current_token = staged.token;
         assert_eq!(
             scheduler
                 .env
