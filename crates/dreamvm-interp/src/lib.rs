@@ -9442,6 +9442,7 @@ enum ResidentMapQueryBifOperation {
     MapsGet,
     MapsGetDefault,
     MapsFind,
+    MapsTake,
     MapsIsKey,
 }
 
@@ -9465,6 +9466,7 @@ impl ResidentMapQueryBifOperation {
             Self::ErlangIsMapKey => ("erlang", "is_map_key"),
             Self::MapsGet | Self::MapsGetDefault => ("maps", "get"),
             Self::MapsFind => ("maps", "find"),
+            Self::MapsTake => ("maps", "take"),
             Self::MapsIsKey => ("maps", "is_key"),
         }
     }
@@ -9472,7 +9474,7 @@ impl ResidentMapQueryBifOperation {
     fn error_format_module(self) -> &'static str {
         match self {
             Self::ErlangMapGet | Self::ErlangIsMapKey => "erl_erts_errors",
-            Self::MapsGet | Self::MapsGetDefault | Self::MapsFind | Self::MapsIsKey => {
+            Self::MapsGet | Self::MapsGetDefault | Self::MapsFind | Self::MapsTake | Self::MapsIsKey => {
                 "erl_stdlib_errors"
             }
         }
@@ -9716,6 +9718,11 @@ enum ResidentMapUpdateSelectedRoute {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResidentMapUpdateCompletion {
     Opcode,
+    Take {
+        value_semantic_ordinal: usize,
+        wrapped: bool,
+        site: ResidentStatelessBifSite,
+    },
     InitConfigFd {
         generation: core::num::NonZeroU64,
         imported: bool,
@@ -10287,6 +10294,8 @@ pub enum MapUpdateSettlementAction {
     },
     /// Exact source lookup settled and mutation preparation may begin.
     QueryReady,
+    /// The removed map and captured value need their final take tuple.
+    TakeWrap,
     /// One exact group is absent from the retained source map.
     BadKey,
     /// The retained original source is not a map.
@@ -10947,6 +10956,8 @@ pub enum GetMapElementsSettlementAction {
         literals: PreparedModuleLiteralValueBatch,
     },
     BifFindWrap,
+    /// A take value is retained and may transfer into the point-delete owner.
+    BifTakeDelete,
 }
 
 /// Terminal disposition for one missing GetMapElements key.
@@ -29777,7 +29788,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 || !matches!(
                     kind,
                     ResidentMapQueryKind::Bif {
-                        operation: ResidentMapQueryBifOperation::MapsFind,
+                        operation: ResidentMapQueryBifOperation::MapsFind
+                            | ResidentMapQueryBifOperation::MapsTake,
                         ..
                     }
                 )
@@ -29789,7 +29801,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             {
                 return Err(GetMapElementsSettlementFailure::StaleRequest);
             }
-            return Ok(GetMapElementsSettlementAction::BifFindWrap);
+            return Ok(if matches!(kind, ResidentMapQueryKind::Bif { operation: ResidentMapQueryBifOperation::MapsTake, .. }) {
+                GetMapElementsSettlementAction::BifTakeDelete
+            } else { GetMapElementsSettlementAction::BifFindWrap });
         }
         if retained_missing {
             let holder = self
@@ -29805,7 +29819,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             return match kind {
                 ResidentMapQueryKind::Bif {
-                    operation: ResidentMapQueryBifOperation::MapsFind,
+                    operation: ResidentMapQueryBifOperation::MapsFind
+                            | ResidentMapQueryBifOperation::MapsTake,
                     ..
                 } => Ok(GetMapElementsSettlementAction::BifAtom("error")),
                 ResidentMapQueryKind::Bif {
@@ -30634,6 +30649,235 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Transfer a completed take query into the existing point-delete owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn bridge_map_take_query(
+        &mut self,
+        request: &GetMapElementsSettlementRequest,
+    ) -> Result<(), GetMapElementsSettlementFailure> {
+        let query = self
+            .resident_get_map_elements
+            .as_ref()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        let site = match query.kind {
+            ResidentMapQueryKind::Bif {
+                operation: ResidentMapQueryBifOperation::MapsTake,
+                site,
+            } => site,
+            _ => return Err(GetMapElementsSettlementFailure::StaleRequest),
+        };
+        if query.generation != request.generation
+            || query.resume_ip != self.ip
+            || query.resume_ip != request.resume_ip
+            || !query.owner.same_dispatch_owner(&request.owner)
+            || !query.result_initialized
+            || query.result_complete
+            || query.missing
+            || query.keys.len() != 1
+            || query.next_pair != 1
+            || query.destinations.len() != 1
+            || query.selection.is_some()
+            || query.semantic_root_admission.is_some()
+            || !query.semantic_roots.is_empty()
+            || !query.candidate_semantics.is_clear()
+            || self.resident_map_update.is_some()
+        {
+            return Err(GetMapElementsSettlementFailure::StaleRequest);
+        }
+        let (destination, dst) = query.destinations[0];
+        let generation = self
+            .next_map_update_generation
+            .ok_or(GetMapElementsSettlementFailure::Allocation)?;
+        let next_ip = self
+            .ip
+            .checked_add(1)
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        let prior = self
+            .resident_process_word(destination)
+            .map_err(|_| GetMapElementsSettlementFailure::RootInventory)?;
+        let mut coordinates = Vec::new();
+        let mut roots = Vec::new();
+        let mut semantics = Vec::new();
+        let mut pairs = Vec::new();
+        let mut pair_order = Vec::new();
+        let mut pair_scratch = Vec::new();
+        let mut resolved = Vec::new();
+        let mut selections = Vec::new();
+        coordinates
+            .try_reserve_exact(query.resident_coordinates.len() + 1)
+            .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        roots
+            .try_reserve_exact(query.roots.len() + 1)
+            .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        semantics
+            .try_reserve_exact(1)
+            .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        pairs
+            .try_reserve_exact(1)
+            .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        pair_order
+            .try_reserve_exact(1)
+            .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        pair_scratch
+            .try_reserve_exact(1)
+            .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        resolved
+            .try_reserve_exact(query.activated_values.len())
+            .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        selections
+            .try_reserve_exact(1)
+            .map_err(|_| GetMapElementsSettlementFailure::Allocation)?;
+        coordinates.extend_from_slice(&query.resident_coordinates);
+        roots.extend_from_slice(&query.roots);
+        let destination_root_ordinal = match coordinates
+            .iter()
+            .position(|register| *register == destination)
+        {
+            Some(ordinal) => ordinal,
+            None => {
+                let ordinal = roots.len();
+                coordinates.push(destination);
+                roots.push(prior);
+                ordinal
+            }
+        };
+        semantics.push(query.result);
+        pairs.push((query.keys[0], query.keys[0]));
+        pair_order.push(0);
+        pair_scratch.push(0);
+        resolved.resize(query.activated_values.len(), None);
+        // All storage is ready before moving the sole query authority. The
+        // captured value becomes an ordinary inventoried semantic-prefix seat.
+        let query = self
+            .resident_get_map_elements
+            .take()
+            .expect("validated take query");
+        self.resident_map_update = Some(ResidentMapUpdateHolder {
+            completion: ResidentMapUpdateCompletion::Take {
+                value_semantic_ordinal: 0,
+                wrapped: false,
+                site,
+            },
+            generation,
+            resume_ip: query.resume_ip,
+            next_ip,
+            bif_tail: site == ResidentStatelessBifSite::CallExtOnly,
+            owner: query.owner,
+            operation: ResidentMapUpdateOperation::Remove,
+            fail: query.fail,
+            fail_ip: query.fail_ip,
+            destination,
+            dst,
+            live: self.x_regs.len(),
+            y_extent: self.y_top,
+            source: query.source,
+            resolved_source_role: match query.source {
+                ResidentMapUpdateOperandLocus::Resident(role) => Some(role),
+                _ => None,
+            },
+            pairs: pairs.into_boxed_slice(),
+            resident_coordinates: coordinates.into_boxed_slice(),
+            activated_values: query.activated_values,
+            resolved_activated_roles: resolved.into_boxed_slice(),
+            destination_root_ordinal,
+            roots: roots.into_boxed_slice(),
+            semantic_roots: semantics,
+            semantic_root_prefix: 1,
+            semantic_root_admission: None,
+            result: self.nil_word,
+            result_initialized: false,
+            pair_order: pair_order.into_boxed_slice(),
+            pair_scratch: pair_scratch.into_boxed_slice(),
+            selections,
+            semantic_plan: None,
+            source_kind: None,
+            candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+            resident_candidate_root: None,
+            flat_promotion_hashes: Vec::new(),
+            flat_promotion_roles: Vec::new(),
+            flat_promotion_order: Vec::new(),
+            current_result_semantic_ordinal: None,
+            stage: ResidentMapUpdateStage::ClassifySource,
+        });
+        self.next_map_update_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        Ok(())
+    }
+
+    /// Locate the retained take value and removed map in the full inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn map_take_result_root_ordinals(
+        &self,
+        request: &MapUpdateSettlementRequest,
+    ) -> Result<[usize; 2], MapUpdateSettlementFailure> {
+        let holder = self
+            .resident_map_update
+            .as_ref()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        let value = match holder.completion {
+            ResidentMapUpdateCompletion::Take {
+                value_semantic_ordinal,
+                wrapped: false,
+                ..
+            } => value_semantic_ordinal,
+            _ => return Err(MapUpdateSettlementFailure::StaleRequest),
+        };
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || self.ip != request.resume_ip
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || holder.live != request.live
+            || holder.y_extent != request.y_extent
+            || holder.stage != ResidentMapUpdateStage::PointsComplete
+            || !holder.result_initialized
+            || holder.semantic_roots.len() != holder.semantic_root_prefix
+            || value >= holder.semantic_root_prefix
+            || holder.semantic_root_admission.is_some()
+            || holder.resident_candidate_root.is_some()
+            || holder.current_result_semantic_ordinal.is_some()
+            || !holder.candidate_semantics.is_clear()
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        Ok([
+            holder
+                .roots
+                .len()
+                .checked_add(value)
+                .ok_or(MapUpdateSettlementFailure::RootInventory)?,
+            holder
+                .roots
+                .len()
+                .checked_add(holder.semantic_roots.len())
+                .ok_or(MapUpdateSettlementFailure::RootInventory)?,
+        ])
+    }
+
+    /// Publish the prepared take tuple into the sole map transaction result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_map_take_wrap(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+        result: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), MapUpdateSettlementFailure> {
+        self.map_take_result_root_ordinals(request)?;
+        let holder = self
+            .resident_map_update
+            .as_mut()
+            .expect("validated take tuple target");
+        result.publish_into(&mut holder.result);
+        let ResidentMapUpdateCompletion::Take { wrapped, .. } = &mut holder.completion else {
+            unreachable!()
+        };
+        *wrapped = true;
+        Ok(())
+    }
+
     /// Resolve the complete-inventory ordinal of a retained `maps:find/2`
     /// value before constructing its `{ok, Value}` result.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -30748,7 +30992,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.result_complete = !matches!(
                 holder.kind,
                 ResidentMapQueryKind::Bif {
-                    operation: ResidentMapQueryBifOperation::MapsFind,
+                    operation: ResidentMapQueryBifOperation::MapsFind
+                            | ResidentMapQueryBifOperation::MapsTake,
                     ..
                 }
             );
@@ -33843,7 +34088,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return self.start_or_resume_hamt_map_update_point(request, terms, lease);
             }
             ResidentMapUpdateStage::PointsComplete => {
-                return Ok(MapUpdateSettlementAction::QueryReady);
+                return Ok(if matches!(self.resident_map_update.as_ref().map(|holder| holder.completion), Some(ResidentMapUpdateCompletion::Take { wrapped: false, .. })) {
+                    MapUpdateSettlementAction::TakeWrap
+                } else { MapUpdateSettlementAction::QueryReady });
             }
             ResidentMapUpdateStage::BadKey { .. } => {
                 return Ok(MapUpdateSettlementAction::BadKey);
@@ -35050,6 +35297,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
+        if matches!(holder.completion, ResidentMapUpdateCompletion::Take { wrapped: false, .. }) {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
         let restored = holder
             .roots
             .get(holder.destination_root_ordinal)
@@ -35189,7 +35439,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.semantic_roots.truncate(holder.semantic_root_prefix);
             holder.current_result_semantic_ordinal = None;
             holder.stage = ResidentMapUpdateStage::PointsComplete;
-            Ok(true)
+            Ok(!matches!(
+                holder.completion,
+                ResidentMapUpdateCompletion::Take { wrapped: false, .. }
+            ))
         } else {
             Err(MapUpdateSettlementFailure::InvalidInstruction)
         }
@@ -52591,6 +52844,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("maps", "get", 2) => Some(ResidentMapQueryBifOperation::MapsGet),
             ("maps", "get", 3) => Some(ResidentMapQueryBifOperation::MapsGetDefault),
             ("maps", "find", 2) => Some(ResidentMapQueryBifOperation::MapsFind),
+            ("maps", "take", 2) => Some(ResidentMapQueryBifOperation::MapsTake),
             ("maps", "is_key", 2) => Some(ResidentMapQueryBifOperation::MapsIsKey),
             _ => None,
         }
@@ -52669,6 +52923,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(ResidentStatelessBifFailure::Dispatch.into());
         }
         let owner = self.cur_module.owner().dispatch_borrow();
+        if operation == ResidentMapQueryBifOperation::MapsTake {
+            if let Some(holder) = self.process.resident_map_update.as_ref() {
+                if !matches!(holder.completion, ResidentMapUpdateCompletion::Take { site: retained, .. } if retained == site)
+                    || holder.resume_ip != self.process.ip
+                    || !holder.owner.same_dispatch_owner(&owner)
+                    || holder.destination != destination
+                    || holder.fail != fail
+                    || holder.pairs.len() != 1
+                    || !Self::selected_map_update_locus_matches(holder, &operands[1], holder.source)
+                    || !Self::selected_map_update_locus_matches(
+                        holder,
+                        &operands[0],
+                        holder.pairs[0].0,
+                    )
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest.into());
+                }
+                return Err(InterpError::MapUpdateSettlementRequested {
+                    request: MapUpdateSettlementRequest {
+                        generation: holder.generation,
+                        resume_ip: holder.resume_ip,
+                        live: holder.live,
+                        y_extent: holder.y_extent,
+                        owner: holder.owner.shared_dispatch_borrow(),
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                });
+            }
+        }
+
         if self
             .process
             .resident_get_map_elements
@@ -52832,7 +53116,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && matches!(
                 holder.kind,
                 ResidentMapQueryKind::Bif {
-                    operation: ResidentMapQueryBifOperation::MapsFind,
+                    operation: ResidentMapQueryBifOperation::MapsFind
+                            | ResidentMapQueryBifOperation::MapsTake,
                     ..
                 }
             )

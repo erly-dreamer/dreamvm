@@ -24395,6 +24395,129 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // or allocation must retry at the next Service boundary.
                 RunningMapUpdateSettlement::Retry { allocation_retry }
             }
+            Action::TakeWrap => {
+                use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+                let plan = match dreamvm_term::PreparedTermBuildPlan::build(2, |builder, roots| {
+                    let value = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let map = builder.existing(
+                        roots
+                            .get(1)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let result = builder.tuple(&[value, map])?;
+                    builder.select_result(result)
+                }) {
+                    Ok(plan) => plan,
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                        return RunningMapUpdateSettlement::Retry {
+                            allocation_retry: true,
+                        };
+                    }
+                    Err(_) => {
+                        return match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => RunningMapUpdateSettlement::Fatal(Failure::InvalidInstruction),
+                            Err(failure) => RunningMapUpdateSettlement::Fatal(failure),
+                        };
+                    }
+                };
+                let local = match task.interp.map_take_result_root_ordinals(&request) {
+                    Ok(local) => local,
+                    Err(failure) => return RunningMapUpdateSettlement::Fatal(failure),
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let root_map = match root_plan.map_take_term_build_root_map(local) {
+                    Ok(root_map) => root_map,
+                    Err(crate::root_inventory::MapQueryTermBuildRootMapRejection::Allocation) => {
+                        return RunningMapUpdateSettlement::Retry {
+                            allocation_retry: true,
+                        };
+                    }
+                    Err(_) => {
+                        return match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => RunningMapUpdateSettlement::Fatal(Failure::RootInventory),
+                            Err(failure) => RunningMapUpdateSettlement::Fatal(failure),
+                        };
+                    }
+                };
+                let atom_table = self.context.state.arc_atom_table();
+                let built = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let mut retained_zero_roots = None;
+                            let prepared = heap_scope.prepare_term_build(
+                                term_lease,
+                                plan,
+                                root_map,
+                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                                },
+                            );
+                            let prepared = match prepared {
+                                Ok(prepared) => prepared,
+                                Err(PreparationFailure::RootScratchAllocationFailure)
+                                | Err(PreparationFailure::Plan(
+                                    dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                                )) => return Err(Failure::Allocation),
+                                Err(PreparationFailure::Inventory(_)) => {
+                                    return Err(Failure::RootInventory);
+                                }
+                                Err(PreparationFailure::Plan(_))
+                                | Err(PreparationFailure::TermDomain(_))
+                                | Err(PreparationFailure::Pins(_)) => {
+                                    return Err(Failure::InvalidInstruction);
+                                }
+                            };
+                            let retained_zero_roots = retained_zero_roots
+                                .expect("a maps:take result admitted its complete inventory");
+                            let commit = prepared.build().map_err(|rejection| match rejection {
+                                dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                                    Failure::Allocation
+                                }
+                                _ => Failure::InvalidInstruction,
+                            })?;
+                            let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                            drop(retained_zero_roots);
+                            if retirement_incident {
+                                return Err(Failure::InvalidInstruction);
+                            }
+                            Ok::<_, Failure>(built)
+                        },
+                    )
+                    .map_err(|_| Failure::RootInventory)
+                    .and_then(core::convert::identity);
+                return match built {
+                    Ok(results) => match task.interp.finish_map_take_wrap(&request, results) {
+                        Ok(()) => RunningMapUpdateSettlement::Continue,
+                        Err(failure) => RunningMapUpdateSettlement::Fatal(failure),
+                    },
+                    Err(Failure::Allocation) => RunningMapUpdateSettlement::Retry {
+                        allocation_retry: true,
+                    },
+                    Err(failure) => {
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        RunningMapUpdateSettlement::Fatal(failure)
+                    }
+                };
+            }
             Action::QueryReady => match task.interp.finish_map_update_settlement(&request) {
                 Ok(()) => RunningMapUpdateSettlement::Completed,
                 Err(failure) => {
@@ -25208,6 +25331,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         };
                         RunningGetMapElementsSettlement::Fatal(failure)
                     }
+                };
+            }
+            Action::BifTakeDelete => {
+                return match task.interp.bridge_map_take_query(&request) {
+                    Ok(()) => RunningGetMapElementsSettlement::Installed,
+                    Err(Failure::Allocation) => RunningGetMapElementsSettlement::Retry,
+                    Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
                 };
             }
             Action::BifFindWrap => {

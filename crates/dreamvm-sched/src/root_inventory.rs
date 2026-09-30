@@ -1571,6 +1571,38 @@ impl RootCountPlan {
         .map_err(MapQueryTermBuildRootMapRejection::Map)
     }
 
+    /// Translate the captured take value and removed map under the complete
+    /// existing map-update inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn map_take_term_build_root_map(
+        self,
+        local: [usize; 2],
+    ) -> Result<TermBuildRootMap, MapQueryTermBuildRootMapRejection> {
+        let selected = RootCategory::ResidentMapUpdate;
+        let start = self
+            .category_start(selected)
+            .ok_or(MapQueryTermBuildRootMapRejection::Allocation)?;
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(2)
+            .map_err(|_| MapQueryTermBuildRootMapRejection::Allocation)?;
+        for ordinal in local {
+            if ordinal >= self.counts.get(selected) {
+                return Err(MapQueryTermBuildRootMapRejection::RootOutOfRange);
+            }
+            ordinals.push(
+                start
+                    .checked_add(ordinal)
+                    .ok_or(MapQueryTermBuildRootMapRejection::Allocation)?,
+            );
+        }
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(MapQueryTermBuildRootMapRejection::Map)
+    }
+
     /// Derive the local build-root map for the complete exact Exception
     /// category.
     ///

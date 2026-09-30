@@ -5,7 +5,14 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 ## Purpose
 
 `dreamvm-bif-maps` registers the selected lexical `maps:*` BIF admissions
-and owns the bounded continuation for `maps:from_list/1` and `maps:from_keys/2` retain the actual list argument in the existing yielding
+and owns the bounded continuation for `maps:take/2` performs an exact resident query, then transfers its found
+value and original operand roots into the existing point-delete holder.
+Missing keys return `error`. The captured value remains an inventoried
+semantic-prefix seat while deletion retries. The same complete inventory
+builds `{Value, MapWithoutKey}` before ordinary destination publication;
+non-map input raises `{badmap, Map}` through the lexical admission body.
+
+`maps:from_list/1` and `maps:from_keys/2` retain the actual list argument in the existing yielding
 root slab. It validates proper-list structure and exact pair arity before
 publishing a map through the current canonical map service. Fresh key and
 value seats retain source ordinals. Bounded stable ordering and adjacent

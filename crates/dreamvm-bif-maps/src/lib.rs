@@ -27,6 +27,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         access::maps_put_selected_shim as *const (),
         access::maps_update_selected_shim as *const (),
         access::maps_remove_selected_shim as *const (),
+        access::maps_take_selected_shim as *const (),
         iteration::maps_keys_selected_shim as *const (),
         iteration::maps_values_selected_shim as *const (),
         next::map_next_selected_shim as *const (),

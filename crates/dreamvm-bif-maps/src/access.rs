@@ -95,3 +95,15 @@ pub fn maps_remove_selected<'call>(
     call.raise(ExceptionSpec::RustPanic)
         .expect("an unconsumed remove/2 row retains its exception terminal")
 }
+
+/// Take one exact-key association, returning `error` when it is absent.
+///
+/// The interpreter retains the found value through its resident point-delete
+/// transaction. This body raises `{badmap, Map}` for a non-map operand.
+#[dreamvm_bif_macro::bif(module = "maps", name = "take", arity = 2, cost = 2)]
+pub fn maps_take_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    maps_get_2_selected(call, args)
+}
