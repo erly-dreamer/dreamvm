@@ -25,8 +25,7 @@ term-heap-kernel-migration = [
 ]
 
 [dependencies]
-# The typed conversion codec (TermRef / Decode / DecodeRef / Encode + derives /
-# Bytes / ConvError / BigInt / IoData) and the resource re-exports.
+# Canonical owned conversion, typed Encode/Decode derives, and resource APIs.
 dreamvm-nif = { path = "../dreamvm-nif" }
 # Facade-specific macro entry points. They generate paths through
 # `dreamvm-native` explicitly, so dev or target dependencies cannot redirect
@@ -34,7 +33,7 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
 # The messaging vocabulary (Delivery / classify / ReplyTo / Request / Dest).
 dreamvm-messaging = { path = "../dreamvm-messaging" }
-# The native BIF call context (`EnvOps` plus its non-suspending concrete form).
+# Lexical NativeCall and BifArgs contracts.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # Facade-owned BIF authoring. The proc macro routes its generated component
 # paths through this crate's hidden `__private` module for external consumers.

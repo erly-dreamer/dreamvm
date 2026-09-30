@@ -86,7 +86,7 @@
 //!
 //! - [`codec`] converts Rust values to and from BEAM terms. Use
 //!   [`Bytes`](crate::codec::Bytes) for binaries; `Vec<u8>` encodes as a BEAM
-//!   list. The legacy codec also exposes `ByteList` for an explicit byte list.
+//!   list.
 //! - [`messaging`] provides typed requests, destinations, deliveries, and reply
 //!   capabilities.
 //! - [`process`] provides typed and ETF-level services, supervision, and async,
@@ -96,7 +96,7 @@
 //! - [`introspection`] reads process and memory information.
 //!
 //! With the default `beam` feature, the `bif` and `imports` modules add
-//! BEAM-facing authoring APIs. Legacy builds also expose `env` and `config`.
+//! BEAM-facing authoring APIs.
 //!
 //! Use [`process::TypedGenServer`] for request/reply services. Use
 //! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
@@ -195,8 +195,6 @@ pub mod __private {
     pub use dreamvm_error as error;
     pub use dreamvm_messaging as messaging;
     pub use dreamvm_nif as nif;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use dreamvm_nif::__private::resources;
     pub use dreamvm_process as process;
     #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_resources as resources;
@@ -204,17 +202,6 @@ pub mod __private {
     pub use erly_symbols as symbols;
     pub use inventory;
     pub use tokio;
-
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub fn read_app_env<T: nif::Decode>(
-        env: &mut dyn bif_traits::EnvOps,
-        registration: &nif::app_env::AppEnvRegistration,
-    ) -> Result<T, nif::AppEnvError> {
-        nif::app_env::decode_lookup_result(
-            env.application_env(registration.app, registration.key),
-            registration,
-        )
-    }
 }
 
 mod fixed_atom {
@@ -248,27 +235,9 @@ pub mod codec {
     //! [`Decode`]. The selected codec installs values through a destination
     //! owned recipe and decodes from an exact owned result.
     //!
-    //! The legacy codec additionally exposes `ByteList`, `IoData`, borrowed
-    //! `TermRef` and `DecodeRef`, `TermBuilder`, and `Inspect` for its older
-    //! callback shape.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use dreamvm_nif::{
-        BeamException, BigInt, ByteList, Bytes, ConvError, ConvErrorKind, ConvErrorPathSegment,
-        ExceptionClass, IoData, OwnedTerm, TermBuilder, TermRef,
-    };
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_nif::selected_traits::{Decode, Encode};
-    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use dreamvm_nif_derive::{
-        NativeDecode as Decode, NativeDecodeRef as DecodeRef, NativeEncode as Encode,
-        NativeInspect as Inspect,
-    };
 }
 
 pub mod messaging {
@@ -283,29 +252,17 @@ pub mod messaging {
     //! traffic only. [`Request`] and its `#[reply(T)]` derive associate a call shape
     //! with its reply. [`ReplyTo`] is the capability answered through the
     //! receiving process context or a VM-scoped [`Node`](crate::process::Node).
-    //! Its `reply_in_env` method is only for a raw envelope classified inside
-    //! an in-scheduler native call.
+    //! Classification and replies retain the canonical owned value and exact
+    //! receiving VM scope.
     //! [`Dest`] and [`IntoDest`] describe destinations inside a VM; off-VM
     //! [`Node`](crate::process::Node) operations use VM-scoped
     //! [`NodeDest`](crate::process::NodeDest) values instead.
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
-        Delivery, Dest, DestError, DownObject, IntoDest, KernelMask, NodeDownReason, NodeInfo,
-        NodeType, ReplyError, ReplyScopeError, ReplyTo, Sig, classify,
+        Delivery, Dest, DownObject, IntoDest, KernelMask, NodeDownReason, NodeInfo, NodeType,
+        ReplyError, ReplyScopeError, ReplyTo, Sig, classify,
     };
     pub use dreamvm_nif_derive::NativeRequest as Request;
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-pub mod env {
-    //! Native BIF call contexts.
-    //!
-    //! **Stability: candidate.** BIF authors receive `&mut dyn `[`EnvOps`]. The
-    //! runtime owns the concrete call context; application code neither names
-    //! nor constructs it. Every operation is non-suspending. Rust code that
-    //! needs to park and resume uses [`Fiber`](crate::process::Fiber).
-    //!
-    pub use dreamvm_bif_traits::EnvOps;
 }
 
 #[cfg(feature = "beam")]
@@ -330,14 +287,10 @@ pub mod bif {
     //! arguments and install a result inside the executing process's term
     //! scope. It returns `NativeOutcome` and declares its BEAM arity
     //! explicitly. A conversion failure raises BEAM's ordinary `badarg`
-    //! before the body runs. Legacy callbacks instead accept codec types,
-    //! including borrowed `DecodeRef` views or raw `Term` values, and return
-    //! values implementing [`Encode`](crate::codec::Encode).
+    //! before the body runs.
     //!
-    //! In a legacy build, `wants_env = true` supplies
-    //! `&mut dyn EnvOps` for non-suspending process
-    //! effects. The selected callback uses its scoped `NativeCall` instead.
-    //! Dirty BIF registration is unavailable in the selected build.
+    //! The scoped `NativeCall` is the only callback environment. Dirty BIF
+    //! registration is unavailable.
     //!
     //! ```
     //! # #[cfg(feature = "term-heap-kernel-migration")]
@@ -360,22 +313,11 @@ pub mod bif {
     //! panic isolation, and link-time registration. A selected declaration
     //! uses the lexical callback shape above with an explicit BEAM arity.
     //!
-    //! ## Cancellation
-    //!
-    //! In a legacy build, dirty work is cooperative. Poll
-    //! [`CancelToken::is_cancelled`] at bounded intervals. Dropping or killing
-    //! the waiting BEAM process flips the token; it cannot forcibly stop
-    //! arbitrary Rust code.
     pub use dreamvm_bif_macro::{bif, bif_module};
     #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
     pub use dreamvm_code_server::register_nif_interception;
-    pub use dreamvm_error::Exception;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use dreamvm_nif::{decode_arg, encode_return};
     pub use dreamvm_resources::cancel::CancelToken;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use dreamvm_term::{ReprView, Term};
 }
 
 pub mod embed {
@@ -680,8 +622,6 @@ pub mod process {
     pub use dreamvm_host_runtime::HibernateAfter;
     #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_host_runtime::SelectedNativeExitSource;
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AtomInternError, AutoShutdown, CallError, Child, ChildType, DetachedReplyError,
         EvalError, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node, NodeDest,
@@ -694,8 +634,6 @@ pub mod process {
         SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
         TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use dreamvm_host_runtime::{ExitReason, ExitReasonExt};
 
     /// A reusable specification for a process hosted on a Tokio task.
     pub type AsyncProcessSpec =
@@ -739,10 +677,6 @@ pub mod process {
             Call, CallReply, CastReply, Context, ContinueReply, EffectError, GenServer, Hibernate,
             InfoReply, ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
         };
-        #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-        pub use dreamvm_host_runtime::{
-            NativeFiber, register_native_fiber, register_native_gen_server,
-        };
         pub use erly_etf::Term as EtfTerm;
     }
 }
@@ -779,80 +713,19 @@ pub mod imports {
     //! Plain `#[import]` generates an async wrapper with the declared name plus
     //! explicit `_blocking` and `_fiber` wrappers. Each takes a timeout and
     //! uses an isolated BEAM process through [`Node`](crate::process::Node).
-    //! The legacy `#[import(inline)]` form generates only the declared function
-    //! and requires an `EnvImportHost`, constructed from a BIF body's
-    //! `EnvOps` call context. Every wrapper returns
-    //! `Result<T, `[`ImportError`]`>`. The macro also registers each target for
-    //! boot and reload validation.
+    //! Every wrapper returns `Result<T, `[`ImportError`]`>`. The macro also
+    //! registers each target for boot and reload validation.
     //!
     //! Dropping an async call or exiting a waiting fiber cancels its isolated
-    //! helper process. Inline imports instead share the current BEAM process
-    //! and return [`ImportError::InlineSuspended`] if the callee tries to
-    //! suspend.
+    //! helper process.
     //!
     //! Import targets are checked when the VM starts. A loaded module that is
     //! missing an imported export fails boot. A module that is not loaded yet
     //! is checked when it loads, and the generated wrapper reports
     //! [`ImportError`] if the target is unavailable when called. Strict mode
     //! additionally rejects a reload that would remove an imported export.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use dreamvm_messaging::EnvImportHost;
     pub use dreamvm_nif::ImportError;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-pub mod config {
-    //! Read the live BEAM application environment through typed accessors.
-    //!
-    //! **Stability: experimental.**
-    //!
-    //! [`macro@app_env`] turns `#[env]` signatures into typed
-    //! `application:get_env/2` readers. Call them from a native BIF that requests
-    //! [`EnvOps`](crate::env::EnvOps). Each call reads the live application
-    //! environment; it does not cache values.
-    //!
-    //! ```
-    //! use dreamvm_native::bif::{Exception, Term, bif};
-    //! use dreamvm_native::config::{AppEnvError, app_env};
-    //! use dreamvm_native::env::EnvOps;
-    //! use dreamvm_native::process::atom;
-    //!
-    //! #[app_env("my_app")]
-    //! mod config {
-    //!     #[env]
-    //!     pub fn pool_size() -> u64;
-    //! }
-    //!
-    //! #[bif(
-    //!     module = "Elixir.MyApp.Native",
-    //!     name = "pool_size",
-    //!     arity = 0,
-    //!     cost = 1,
-    //!     wants_env = true
-    //! )]
-    //! fn pool_size(env: &mut dyn EnvOps) -> Result<u64, Exception> {
-    //!     config::pool_size(env).map_err(|error| match error {
-    //!         AppEnvError::Undefined { .. } => Exception::error(Term::atom(atom("undefined"))),
-    //!         AppEnvError::Decode { .. } => Exception::error(Term::atom(atom("bad_config"))),
-    //!         AppEnvError::Lookup { .. } => Exception::error(Term::atom(atom("config_unavailable"))),
-    //!     })
-    //! }
-    //! ```
-    //!
-    //! # Generated API
-    //!
-    //! Each `#[env]` declaration becomes a function with the same visibility
-    //! and name. The generated function takes `&mut dyn EnvOps` and returns
-    //! `Result<T, AppEnvError>`, where `T` is the declaration's return type.
-    //! The macro also registers the application and key for boot diagnostics.
-    //!
-    //! Accessors return [`AppEnvError::Undefined`] for an unset key,
-    //! [`AppEnvError::Decode`] when the BEAM value does not match the declared
-    //! Rust type, and [`AppEnvError::Lookup`] when the VM cannot read the live
-    //! application environment.
-    pub use dreamvm_nif::{AppEnvError, AppEnvLookupError};
-    pub use dreamvm_nif_derive::native_app_env as app_env;
 }
 
 pub mod resources {
@@ -922,13 +795,11 @@ pub mod introspection {
 /// running receive-loop processes, and embedding a VM. More specialized APIs
 /// remain available through [`embed`], [`process`], [`resources`], and the
 /// other named modules. BEAM-capable builds additionally provide `bif`,
-/// `imports`, and `config`.
+/// and `imports`.
 ///
 /// Stability: each item keeps its home module's tier (`candidate` or
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use crate::codec::{ByteList, DecodeRef, TermRef};
     pub use crate::codec::{Bytes, Decode, Encode, OwnedTerm};
     #[cfg(feature = "beam")]
     pub use crate::embed::DistributedSpawnCleanupLimit;
@@ -946,6 +817,4 @@ pub mod prelude {
         ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction, TypedCallReply,
         TypedGenServer, atom, calls,
     };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub use crate::process::{ExitReason, ExitReasonExt};
 }

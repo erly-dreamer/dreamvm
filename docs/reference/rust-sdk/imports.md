@@ -70,13 +70,11 @@ name is converted to canonical snake case for the BEAM function name, and the
 number of arguments determines the arity. For example, `HTTPStatus` targets
 `http_status`, while a raw Rust identifier such as `r#type` targets `type`.
 
-Every item inside the module needs `#[import]` or `#[import(inline)]`. The
-body-less declarations cannot be async, take `self`, or be generic. Plain
-imports generate the async `quote` function plus `quote_blocking` and
-`quote_fiber`. The declaration remains an ordinary function signature because
-the macro owns all three implementations. Inline imports are synchronous and
-generate only their declared name. Visibility and rustdoc comments on the
-module and functions are preserved.
+Every item inside the module needs `#[import]`. The body-less declarations
+cannot be async, take `self`, or be generic. Imports generate the async `quote`
+function plus `quote_blocking` and `quote_fiber`. The declaration remains an
+ordinary function signature because the macro owns all three implementations.
+Visibility and rustdoc comments on the module and functions are preserved.
 
 The checked [embedded-rules example](../../../examples/embedded-rules) uses this
 declaration against an Erlang module compiled into a live DREAM VM. That module
@@ -272,46 +270,6 @@ async wrapper because the rest of that task pauses. A direct call on a
 current-thread runtime panics. A DREAM scheduler slot or fiber also panics; use
 the generated async or `_fiber` wrapper there.
 
-### Inline apply is an in-scheduler integration tool
-
-`#[import(inline)]` declares that a target runs on the calling BEAM process's
-stack and reductions:
-
-```rust
-#[beam_module("Elixir.MyApp.Units")]
-mod units {
-    #[import(inline)]
-    pub fn millimetres_to_inches(value: f64) -> f64;
-}
-```
-
-Inline code cannot receive, trap, or otherwise suspend. If it tries, DREAM
-returns `ImportError::InlineSuspended` naming the MFA. Raised exceptions are
-returned as `ImportError::Raised` to the Rust integration that invoked it.
-
-Inline wrappers accept `EnvImportHost`, which is constructed from the
-environment available to a native BIF:
-
-```rust
-use dreamvm_native::env::EnvOps;
-use dreamvm_native::imports::{EnvImportHost, ImportError};
-
-fn convert(
-    env: &mut dyn EnvOps,
-    value: f64,
-) -> Result<f64, ImportError> {
-    let host = EnvImportHost::new(env);
-    units::millimetres_to_inches(&host, value)
-}
-```
-
-They do not accept `Node`, and plain imports do not accept `EnvImportHost`.
-Those mismatches fail to compile. This keeps the declaration's execution mode
-consistent at every call site instead of silently substituting another mode.
-Inline imports do not generate `_blocking` or `_fiber` siblings. Their declared
-function is synchronous because it completes on the current scheduler turn or
-fails with `InlineSuspended`.
-
 ## Handle import errors
 
 Match `ImportError` rather than parsing its display text:
@@ -346,7 +304,6 @@ The variants are:
 - `Undef`: the imported MFA itself is not exported;
 - `Raised`: the target ran and raised, preserving class, reason, and
   stacktrace;
-- `InlineSuspended`: inline code attempted to suspend;
 - `Timeout`: the host's timeout elapsed;
 - `Unavailable`: the selected process context has no BEAM engine;
 - `Decode`: the success term did not decode as the declared Rust type;

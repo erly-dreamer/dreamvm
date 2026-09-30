@@ -106,17 +106,11 @@ supervision policy, raw ETF callbacks, and detailed error matching use their
 named module. This boundary follows the maintained examples and external SDK
 consumer; it is not a requirement that every public item be glob-importable.
 
-- `codec` converts Rust values to and from BEAM terms. It owns the `Encode`,
-  `Decode`, and `DecodeRef` facade paths and their derive macros. Selected
-  protocol derives implement the same codec traits without requiring a direct
-  `dreamvm-nif` dependency. Derived
-  `Vec<u8>` fields require `#[term(byte_list)]`; binary fields use `Bytes`.
-  Maps and sets keyed by `Bytes`, `ByteList`, or flattened `IoData` accept a
-  borrowed byte slice for lookup without allocating another wrapper.
-  `TermRef<'a>` composes inside borrowed derives for an intentionally open
-  field and compares or hashes without detaching, while `OwnedTerm` is the
-  retention and cross-suspension form. Both use exact BEAM term identity;
-  `cmp_arith` adds coercing numeric comparison.
+- `codec` converts Rust values to and from BEAM terms. It owns the `Encode`
+  and `Decode` facade paths and derive macros, which require no direct
+  `dreamvm-nif` dependency. `Vec<u8>` follows the list contract; binary fields
+  use `Bytes`. `OwnedTerm` retains arbitrary values across threads and
+  suspension, and decoding consumes the exact canonical owned result.
 - `messaging` defines typed requests, deliveries, destinations, and reply
   capabilities. Arbitrary foreign values, exit reasons, pg groups, registry
   names, and unknown node-down reasons use the same `OwnedTerm` exposed by
@@ -134,25 +128,12 @@ consumer; it is not a requirement that every public item be glob-importable.
   bound to one VM and process.
 - `introspection` provides async typed process and memory summaries, with
   explicit `_blocking` twins for synchronous hosts.
-- `bif`, `env`, and `imports` are available with `beam`. `config` is available
-  in the default owning-term `beam` composition. The selected term kernel
-  excludes it until a bounded resident ETS lookup and typed decode
-  continuation can implement the complete live-read contract.
+- `bif` and `imports` are available with `beam`. BIF callbacks project
+  call-scoped lexical arguments through `BifArgs` and publish through
+  `NativeCall`; imports use the actual isolated process entry.
 
-Synchronous `#[bif]` signatures use the same typed codec as the rest of the
-facade. An author can accept or return `Resource<T>`, integers, strings,
-tuples, owned derived protocol types, derived `DecodeRef` views with a visible
-lifetime, and a borrowed `TermRef<'_>` directly. Borrowed views cannot cross
-suspension or dirty-thread handoff; decode owned fields or detach an open term
-into `OwnedTerm` first. `Term` remains the raw escape hatch; `decode_arg` and
-`encode_return` support dynamic conversion when a body intentionally chooses
-that lower-level form.
-
-The selected execution kernel has an internal higher-ranked scoped binary
-projection, including direct leased windows and bounded inline fallback. It is
-not yet wired to this SDK's `DecodeRef` or `TermRef` facade. The current public
-codec behavior remains unchanged until that complete authoring adapter moves
-together with its selected call-lifetime consumer.
+The public callback has no owning `Term`, legacy environment, or borrowed
+codec adapter. A retained result uses the canonical `OwnedTerm` boundary.
 
 Module docs label each group as `candidate` or `experimental`. Both may change
 before 1.0; candidate APIs have a more settled shape.
@@ -199,9 +180,8 @@ changing native source. `CallError` and `SendError` likewise keep one variant
 set in both capability modes; native-only runtimes simply never produce the
 `Resolve` arm.
 
-Default BEAM builds accept any encodable `global` or `via` name. The selected
-term-kernel build narrows those two constructors to a source-free semantic
-document, with direct `Atom` conversion for ordinary names. Open-ended selected
+BEAM builds accept `global` and `via` names as a source-free semantic
+document, with direct `Atom` conversion for ordinary names. Open-ended
 names are prepared through the lower `dreamvm-nif` bounded document session;
 the SDK does not forward a second facade constructor or raw term carrier.
 The blocking form resolves `global` and `via` destinations through the same
