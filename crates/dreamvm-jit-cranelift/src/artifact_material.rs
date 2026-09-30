@@ -10,6 +10,12 @@ const MATERIAL_HEADER_LEN: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ArtifactMaterialEncodingError {
+    #[error("material kind {kind:?} has unavailable historical map canonicality")]
+    HistoricalMapCanonicalityUnavailable { kind: ArtifactMaterialKind },
+    #[error("material kind {kind:?} contains a noncanonical ETF term")]
+    NonCanonicalTermEtf { kind: ArtifactMaterialKind },
+    #[error("material kind {kind:?} canonicality scratch allocation failed")]
+    CanonicalityScratchAllocation { kind: ArtifactMaterialKind },
     #[error("material kind {kind:?} contains too many elements: {count}")]
     TooManyElements {
         kind: ArtifactMaterialKind,
@@ -32,10 +38,16 @@ pub enum DecodedArtifactOperand {
     Literal(u32),
 }
 
-/// Typed value reconstructed from one canonical static artifact material blob.
+/// Inspect one canonical static artifact material without a VM term owner.
+///
+/// Scalar literals and map-free compound ETF retain their encoded identity.
+/// Arbitrary loaded compounds, including maps, retain their exact module-image
+/// coordinates. Historical map-bearing ETF cannot recover VM atom-table order
+/// and returns a typed unavailable-canonicality error.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodedArtifactMaterial {
-    /// One portable ETF literal.
+    /// One portable ETF literal with recoverable canonical bytes. Historical
+    /// map-bearing ETF is unavailable; loaded maps use module-image coordinates.
     Literal(Term),
     /// Dense select values and their exact BEAM labels.
     SelectCases(Vec<(Term, u32)>),
@@ -52,7 +64,8 @@ pub enum DecodedArtifactMaterial {
 /// One portable module value decoded from a static artifact.
 ///
 /// Atom and compound coordinates remain private image ordinals until the
-/// static catalog binds them through the exact activated module generation.
+/// inspection qualifies them against the exact owning module image. They do
+/// not expose a runtime owner or executable binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodedArtifactModuleValue {
     /// A resident small integer.
@@ -136,6 +149,19 @@ pub enum StaticArtifactMaterialDecodeError {
         /// Material family containing the term.
         kind: ArtifactMaterialKind,
     },
+    /// Historical ETF maps need VM atom-table ordering that passive inspection
+    /// cannot recover. Loaded map values retain their module-image coordinates.
+    #[error("static artifact {kind:?} historical map canonicality is unavailable")]
+    HistoricalMapCanonicalityUnavailable {
+        /// Material family containing the map-bearing term.
+        kind: ArtifactMaterialKind,
+    },
+    /// The iterative canonicality walk could not reserve its host scratch.
+    #[error("static artifact {kind:?} canonicality scratch allocation failed")]
+    CanonicalityScratchAllocation {
+        /// Material family containing the term.
+        kind: ArtifactMaterialKind,
+    },
     /// An operand tag is outside the versioned inventory.
     #[error("unknown static artifact operand tag {0}")]
     UnknownOperandTag(u8),
@@ -189,8 +215,10 @@ pub(crate) struct SerializedArtifactMaterial {
 /// value is read; `PayloadLengthMismatch` when the declared payload length
 /// does not consume the whole blob; `TermEtf` when an embedded ETF term
 /// fails to decode; `TrailingTermBytes` when an ETF field has bytes left
-/// over after its one term; `NonCanonicalTermEtf` when a decoded term does
-/// not re-encode to the same bytes; `UnknownOperandTag`,
+/// over after its one term; `NonCanonicalTermEtf` for noncanonical integer,
+/// bitstring or list structure or bytes; `HistoricalMapCanonicalityUnavailable`
+/// for historical map-bearing ETF; `CanonicalityScratchAllocation` for refused
+/// iterative host scratch; `UnknownOperandTag`,
 /// `UnknownBitSyntaxTag`, or `UnknownRegisterTag` when a tag byte falls
 /// outside this build's versioned inventory; `InvalidBitSyntaxFlags` when a
 /// bit-syntax flag byte sets a reserved bit; `UnknownOptionalSizeTag` when
@@ -338,9 +366,17 @@ fn decode_term(
         }
         source => StaticArtifactMaterialDecodeError::TermEtf { kind, source },
     })?;
-    if !material_scalar_encodings_are_canonical(&term) {
-        return Err(StaticArtifactMaterialDecodeError::NonCanonicalTermEtf { kind });
-    }
+    validate_material_term(&term).map_err(|failure| match failure {
+        MaterialTermRejection::NonCanonical => {
+            StaticArtifactMaterialDecodeError::NonCanonicalTermEtf { kind }
+        }
+        MaterialTermRejection::HistoricalMap => {
+            StaticArtifactMaterialDecodeError::HistoricalMapCanonicalityUnavailable { kind }
+        }
+        MaterialTermRejection::ScratchAllocation => {
+            StaticArtifactMaterialDecodeError::CanonicalityScratchAllocation { kind }
+        }
+    })?;
     let canonical = erly_etf::encode_with_prefix(&term);
     if canonical != bytes {
         return Err(StaticArtifactMaterialDecodeError::NonCanonicalTermEtf { kind });
@@ -348,15 +384,40 @@ fn decode_term(
     Ok(term)
 }
 
-// The wire format distinguishes INTEGER_EXT and SMALL_INTEGER_EXT. Artifact
-// identity uses OTP's minimum integer tag and zero bitstring padding,
-// including inside compound values.
-// The shared ETF codec remains the only byte encoder and decoder.
-fn material_scalar_encodings_are_canonical(root: &Term) -> bool {
-    let mut pending = vec![root];
+// This checks structural forms erased by the former VM term projection.
+// The shared codec remains the only parser and byte encoder. Each iteration
+// visits one retained value; scratch holds only borrowed descendants and grows
+// fallibly with the input. There is no graph or nesting-depth ceiling.
+enum MaterialTermRejection {
+    NonCanonical,
+    HistoricalMap,
+    ScratchAllocation,
+}
+
+fn validate_material_term(root: &Term) -> Result<(), MaterialTermRejection> {
+    let mut pending = Vec::new();
+    pending
+        .try_reserve_exact(1)
+        .map_err(|_| MaterialTermRejection::ScratchAllocation)?;
+    pending.push(root);
     while let Some(term) = pending.pop() {
+        let child_count = match term {
+            Term::Tuple(values) => values.len(),
+            Term::List { elements, .. } => elements
+                .len()
+                .checked_add(1)
+                .ok_or(MaterialTermRejection::ScratchAllocation)?,
+            Term::NativeRecord(record) => record.fields.len(),
+            Term::NewFun(fun) => fun.free_vars.len(),
+            _ => 0,
+        };
+        pending
+            .try_reserve(child_count)
+            .map_err(|_| MaterialTermRejection::ScratchAllocation)?;
         match term {
-            Term::Integer(value) if u8::try_from(*value).is_ok() => return false,
+            Term::Integer(value) if u8::try_from(*value).is_ok() => {
+                return Err(MaterialTermRejection::NonCanonical);
+            }
             Term::BigInt(value) => {
                 if value.digits.is_empty()
                     || value.digits.last() == Some(&0)
@@ -364,28 +425,31 @@ fn material_scalar_encodings_are_canonical(root: &Term) -> bool {
                         .and_then(|value| i32::try_from(value).ok())
                         .is_some()
                 {
-                    return false;
+                    return Err(MaterialTermRejection::NonCanonical);
                 }
             }
             Term::BitBinary(value) => {
                 let bits = value.bits_in_last_byte();
                 if !(1..8).contains(&bits)
-                    || value.bytes().last().is_some_and(|last| last & ((1u8 << (8 - bits)) - 1) != 0)
+                    || value
+                        .bytes()
+                        .last()
+                        .is_some_and(|last| last & ((1u8 << (8 - bits)) - 1) != 0)
                 {
-                    return false;
+                    return Err(MaterialTermRejection::NonCanonical);
                 }
             }
             Term::Tuple(values) => pending.extend(values),
             Term::List { elements, tail } => {
+                // A VM cons chain has no ETF segmentation boundaries. Empty
+                // segments and list-valued tails cannot be its canonical image.
+                if elements.is_empty() || matches!(tail.as_ref(), Term::List { .. }) {
+                    return Err(MaterialTermRejection::NonCanonical);
+                }
                 pending.extend(elements);
                 pending.push(tail);
             }
-            Term::Map(pairs) => {
-                for (key, value) in pairs {
-                    pending.push(key);
-                    pending.push(value);
-                }
-            }
+            Term::Map(_) => return Err(MaterialTermRejection::HistoricalMap),
             Term::NativeRecord(record) => {
                 pending.extend(record.fields.iter().map(|(_, value)| value))
             }
@@ -402,7 +466,7 @@ fn material_scalar_encodings_are_canonical(root: &Term) -> bool {
             | Term::Export(_) => {}
         }
     }
-    true
+    Ok(())
 }
 
 fn decode_bs_command(
@@ -834,9 +898,20 @@ fn encode_utf_command(bytes: &mut Vec<u8>, tag: u8, live: u32, flags: BsFieldFla
 }
 
 fn encode_term(
-    _kind: ArtifactMaterialKind,
+    kind: ArtifactMaterialKind,
     value: &Term,
 ) -> Result<Vec<u8>, ArtifactMaterialEncodingError> {
+    validate_material_term(value).map_err(|failure| match failure {
+        MaterialTermRejection::NonCanonical => {
+            ArtifactMaterialEncodingError::NonCanonicalTermEtf { kind }
+        }
+        MaterialTermRejection::HistoricalMap => {
+            ArtifactMaterialEncodingError::HistoricalMapCanonicalityUnavailable { kind }
+        }
+        MaterialTermRejection::ScratchAllocation => {
+            ArtifactMaterialEncodingError::CanonicalityScratchAllocation { kind }
+        }
+    })?;
     Ok(erly_etf::encode_with_prefix(value))
 }
 
@@ -854,9 +929,10 @@ mod tests {
     use crate::context::{MaterialOperand, MaterializationStore};
 
     use super::{
-        DecodedArtifactMaterial, DecodedArtifactModuleValue, DecodedArtifactOperand,
-        MATERIAL_ENCODING_VERSION, MATERIAL_HEADER_LEN, MATERIAL_MAGIC, SerializedArtifactMaterial,
-        StaticArtifactMaterialDecodeError, decode_static_artifact_material,
+        ArtifactMaterialEncodingError, DecodedArtifactMaterial, DecodedArtifactModuleValue,
+        DecodedArtifactOperand, MATERIAL_ENCODING_VERSION, MATERIAL_HEADER_LEN, MATERIAL_MAGIC,
+        SerializedArtifactMaterial, StaticArtifactMaterialDecodeError,
+        decode_static_artifact_material,
     };
 
     fn take<const N: usize>(bytes: &[u8], cursor: &mut usize) -> [u8; N] {
@@ -1346,6 +1422,55 @@ mod tests {
             Err(StaticArtifactMaterialDecodeError::NonCanonicalTermEtf {
                 kind: ArtifactMaterialKind::LiteralEtf
             })
+        ));
+
+        let segmented = Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::List {
+                elements: vec![Term::SmallInteger(2)],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        assert!(matches!(
+            SerializedArtifactMaterial::literal_etf(&segmented),
+            Err(ArtifactMaterialEncodingError::NonCanonicalTermEtf { .. })
+        ));
+        let segmented = SerializedArtifactMaterial::from_payload(
+            ArtifactMaterialKind::LiteralEtf,
+            &erly_etf::encode_with_prefix(&segmented),
+        );
+        assert!(matches!(
+            decode_static_artifact_material(segmented.identity(), segmented.bytes()),
+            Err(StaticArtifactMaterialDecodeError::NonCanonicalTermEtf { .. })
+        ));
+
+        let pair_a = (Term::SmallInteger(1), Term::SmallInteger(11));
+        let pair_b = (Term::SmallInteger(2), Term::SmallInteger(22));
+        let nested_duplicate = Term::Map(vec![
+            (
+                Term::Map(vec![pair_a.clone(), pair_b.clone()]),
+                Term::SmallInteger(3),
+            ),
+            (Term::Map(vec![pair_b, pair_a]), Term::SmallInteger(4)),
+        ]);
+        // The shared structural decoder admits these differently ordered keys.
+        // Passive material inspection must report the unavailable historical
+        // map canonicality rather than assign a new canonical byte identity.
+        assert!(matches!(
+            SerializedArtifactMaterial::literal_etf(&nested_duplicate),
+            Err(ArtifactMaterialEncodingError::HistoricalMapCanonicalityUnavailable { .. })
+        ));
+        assert!(matches!(
+            SerializedArtifactMaterial::select_cases(&[(nested_duplicate.clone(), 1)]),
+            Err(ArtifactMaterialEncodingError::HistoricalMapCanonicalityUnavailable { .. })
+        ));
+        let nested_duplicate = SerializedArtifactMaterial::from_payload(
+            ArtifactMaterialKind::LiteralEtf,
+            &erly_etf::encode_with_prefix(&nested_duplicate),
+        );
+        assert!(matches!(
+            decode_static_artifact_material(nested_duplicate.identity(), nested_duplicate.bytes()),
+            Err(StaticArtifactMaterialDecodeError::HistoricalMapCanonicalityUnavailable { .. })
         ));
     }
 

@@ -40,10 +40,19 @@ activated module binds them for the legacy product.
 
 Pointer-free object lowering describes the historical owning-term ABI through
 private scalar layout records. Literal and select materials are external ETF
-artifacts rather than owning VM terms. Canonical integer tags and one-term
-framing remain part of artifact identity; compound module values retain their
-portable image coordinates. Integer opcode classification reads the canonical
-BIF registration metadata and carries no runtime evaluator. Address-shaped fields are machine-word positions,
+artifacts rather than owning VM terms. Canonical integer tags, bit padding,
+unsegmented list structure and one-term framing remain part of artifact
+identity. The passive ETF material inspector rejects historical map-bearing
+literal and select-case material with a typed unavailable-canonicality error:
+its former VM atom-table-dependent ordering cannot be recovered by a neutral
+codec. It does not invent a new map order. Current scalar material producers
+remain supported, as do canonical map-free compounds. Arbitrary loaded module
+values, including maps, retain their exact portable image coordinates and have
+no graph or depth restriction from this historical material limitation.
+Canonicality inspection walks borrowed external values iteratively with
+fallible scratch reservation; it creates no VM term owner or runtime roots.
+Integer opcode classification reads the canonical BIF registration metadata
+and carries no runtime evaluator. Address-shaped fields are machine-word positions,
 not pointers, process roots, runtime helpers, or callable bindings. Inspection
 retains historical product and helper identities so stale objects remain
 recognizable; it does not grant generated execution on the selected runtime.
