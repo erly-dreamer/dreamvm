@@ -9,7 +9,6 @@ description = "Typed host-operation bridge between erly node services and DREAM'
 [features]
 default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
-    "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
 ]

@@ -229,7 +229,6 @@ cargo test -p dreamvm-bif-erlang --no-default-features \
     --features term-heap-kernel-migration \
     --test selected_binary_part_source_guard
     cargo test -p dreamvm-bif-traits --no-default-features \
-    --features term-heap-kernel-migration \
     --lib
     cargo test -p dreamvm-bif-erlang --no-default-features \
     --features term-heap-kernel-migration \

@@ -9,7 +9,6 @@ description = "Native implementations of Erlang list BIFs for DREAM"
 [features]
 default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
-    "dreamvm-bif-traits/term-heap-kernel-migration",
 ]
 
 [dependencies]

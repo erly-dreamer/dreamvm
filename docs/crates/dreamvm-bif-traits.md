@@ -16,6 +16,8 @@ registries, and native-spawn environment forwarder are retired. Process
 effects and higher-order execution are owned by the process and interpreter
 layers. A BIF that cannot be expressed by the lexical stateless contract uses
 a named process or runtime operation with its own holder and terminal.
+Every Cargo composition exposes this boundary; the crate has no migration
+feature or alternate owning-value callback vocabulary.
 
 ## Public surface
 

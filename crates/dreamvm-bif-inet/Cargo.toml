@@ -12,7 +12,6 @@ test-observability = []
 # Select the execution-word term boundary across the complete native provider
 # stack used by this crate.
 term-heap-kernel-migration = [
-    "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
 ]
 
