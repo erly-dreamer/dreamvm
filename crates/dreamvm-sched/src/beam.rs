@@ -12981,7 +12981,7 @@ mod tests {
             .expect("active scheduler identity domain");
         tx.push(DistEvent::Send {
             to: target,
-            msg: off(dreamvm_term::Term::int(42)),
+            msg: OwnedTerm::portable_small(42).expect("portable wake payload"),
             trace_token: None,
         });
         notify.notify_one();

@@ -720,7 +720,7 @@ mod tests {
         use dreamvm_ir::lower;
         use dreamvm_process::signal_queue::Signal;
         use dreamvm_process::{ExitReason, SpawnOpts};
-        use dreamvm_term::Term;
+        use dreamvm_term::OwnedTerm;
 
         use crate::EntryPoint;
 
@@ -739,7 +739,7 @@ mod tests {
             module,
             EntryPoint {
                 function,
-                args: vec![Term::int(1_000)],
+                args: vec![OwnedTerm::portable_small(1_000).expect("portable spin count")],
             },
             SpawnOpts::default(),
         );
@@ -915,12 +915,7 @@ mod tests {
         let pid = domain.mint_pid(7, 0).expect("valid local pid");
         let port = domain.mint_port(8).expect("valid local port");
         let reference = domain.mint_ref([9, 10, 11]).expect("valid local reference");
-        let expected = dreamvm_term::Term::tuple(vec![
-            dreamvm_term::Term::pid(pid.clone()),
-            dreamvm_term::Term::port(port.clone()),
-            dreamvm_term::Term::reference(reference.clone()),
-        ])
-        .to_string();
+        let expected = format!("{{{pid},{port},{reference}}}");
         let term = erly_etf::Term::Tuple(vec![
             erly_etf::Term::Pid(pid.to_erly()),
             erly_etf::Term::Port(port.to_erly()),
