@@ -209,7 +209,7 @@ impl XofStateInner {
         Ok(output)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn into_reader(self) -> XofReaderInner {
         use sha3::digest::ExtendableOutput;
 
@@ -221,13 +221,13 @@ impl XofStateInner {
 }
 
 /// Host-owned SHAKE reader retained by the selected bounded XOF continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum XofReaderInner {
     Shake128(sha3::Shake128Reader),
     Shake256(sha3::Shake256Reader),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl XofReaderInner {
     pub(crate) fn read(&mut self, destination: &mut [u8]) {
         use sha3::digest::XofReader;

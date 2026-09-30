@@ -29,7 +29,7 @@
 //! The default build is pure safe Rust, backed by `ring` and the RustCrypto
 //! family. The optional `c-openssl` Cargo feature adds an OpenSSL backend for
 //! the algorithms that have no mature pure-Rust implementation: Ed448, the
-//! brainpool and binary elliptic-curve families, DSS/DSA, SRP, and RSA X9.31.
+//! brainpool and binary elliptic-curve families, DSS/DSA, and RSA X9.31.
 //! See [Runtime stance and features](#runtime-stance-and-features).
 //!
 //! ## Main entry points
@@ -81,66 +81,59 @@
 
 mod backend;
 mod certificate_result;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod cipher;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 mod cipher_selected;
 mod der;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod dispatch;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 mod exor;
 mod extensions;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod generate_key;
 mod hash;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod hash_equals;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod info;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod info_fips;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod mac;
 mod mldsa;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod mlkem;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod mod_exp_selected;
 pub mod ocsp;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod pbkdf2;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod pkey_selected;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod pki;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 mod pki_selected;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod pubkey;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 mod rand_selected;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod rsa_crypt_selected;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod srp;
+
 mod streaming;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod streaming_selected;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod supports;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod trap_resume;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
+
 pub use pki_selected::decode_otp_certificate_deep_etf;
 
 /// Retain the selected lexical streaming-hash NIF provider in the final binary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {

@@ -1,6 +1,6 @@
 //! Retry the selected XOF exception terminal after a root failure.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use dreamvm_error::{
     CryptoHashNifErrorKind, YieldingBuildTarget, YieldingEquality, YieldingListCell,

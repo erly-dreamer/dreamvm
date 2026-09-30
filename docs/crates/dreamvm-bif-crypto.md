@@ -109,10 +109,11 @@ binary conversion, `undefined` clause, and `function_clause` frame directly.
 `not_supported`, matching OTP's `fips.c` result without `FIPS_SUPPORT`, since
 DREAM has no FIPS provider.
 
-Most bodies use the workspace `#[bif]` macro, but the crate retains a small
-hand-built aggregate registry because several implementation modules predate
-inventory registration. New behavior belongs in the owning module; do not add
-another dispatch mechanism.
+The ordinary private leaves register through the workspace `#[bif]` lexical
+inventory. Typed resource and host-result helpers serve that same boundary.
+The owning-term callback registry, inverse provider modules and crate ownership
+selector are deleted. New behavior belongs in the owning module, with no
+alternate callback authority.
 
 `crypto:on_load/0` is handled at the code-loading boundary. DREAM must report
 its native crypto library as already loaded so OTP commits `crypto.beam`
@@ -132,8 +133,7 @@ The source is split by cryptographic contract:
   `crypto.beam:mod_pow/3` wrapper converts integers and owns its return shape;
 - `rsa_crypt_selected`, `pkey_selected`, and `generate_key` implement RSA,
   ECDSA/ECDH, Edwards and Montgomery curves, DSA where a backend is
-  available, and modular arithmetic. The old SRP callback remains only in
-  the inverse profile pending its selected producer cut;
+  available, and modular arithmetic. SRP still lacks a selected producer;
 - `mlkem` supplies the private `encapsulate_key_nif/2` and
   `decapsulate_key_nif/3` leaves behind OTP's public `crypto.beam` wrappers;
   `mldsa` implements the FIPS 204 family;
@@ -275,7 +275,7 @@ following OTP's direct versus dirty CPU split.
 The selected AEAD leaves own the AES and SM4 GCM and CCM families and
 ChaCha20-Poly1305 in typed state. They construct ciphertext and tags under the
 destination owner and discard plaintext when authentication fails. The raw
-cipher module is now compiled only in the inverse composition; selected crypto
+cipher module and its owning-term callbacks are deleted; ordinary crypto
 has one cipher engine authority.
 
 Aliases such as `aes_cbc`, `aes_ctr`, and `aes_gcm` resolve from key length.
@@ -399,13 +399,11 @@ branches currently return the error class without OTP's structured EEP-54
 reason details from `evp.c` and `pkey.c`; exact invalid-input error parity
 remains an acceptance gap for the cross-layer exception installer.
 
-SRP is available with `c-openssl` through the public `generate_key` and
-`compute_key` functions. It accepts OTP's `{user, [...]}` and `{host, [...]}`
-parameter shapes for SRP-3, SRP-6, and SRP-6a. OTP marks private and derived
-exponents for constant-time OpenSSL modular exponentiation. DREAM uses the same
-safe OpenSSL BIGNUM interface; the default `num-bigint` operations do not offer
-that security contract. The default build therefore returns `notsup` and does
-not advertise SRP rather than exposing a variable-time implementation.
+SRP lacks a selected private producer. The removed inverse public callbacks
+are not an executable capability even in `c-openssl` builds. Capability discovery
+withholds SRP. A future producer must preserve OTP's SRP-3, SRP-6 and SRP-6a
+parameter contracts and constant-time modular exponentiation requirement;
+retaining backend arithmetic helpers alone does not complete that surface.
 
 SLH-DSA is not implemented yet because neither the safe OpenSSL wrapper nor a
 stable pure-Rust crate exposes the complete pinned surface. That external
@@ -483,9 +481,8 @@ scheduler rejoins the exact destination process. CA loads reserve their cache
 transaction before worker admission and publish only after the result commits.
 The transaction reservation does not outrank another operation's successful
 cache mutation. Low-level failures retain OTP's bare `error` reason, and
-cancellation or worker death retains the existing `rust_panic` exception. The
-synchronous off-scheduler fallback keeps the default return and exception
-behavior.
+cancellation or worker death retains the existing `rust_panic` exception. The native result boundary does not publish process-resident words from a
+worker or retain an alternate owning-term fallback.
 
 The crate forbids unsafe Rust. The optional OpenSSL crate contains its FFI
 behind its safe public API. Secret-bearing resources should avoid accidental
@@ -526,29 +523,19 @@ Run the optional backend separately on a host with OpenSSL 3:
 cargo test -p dreamvm-bif-crypto --features c-openssl
 ```
 
-The most useful focused suites are:
+Current focused evidence includes:
 
-- `oracle` and `error_class_parity` for remaining raw hash and exception
-  shapes; the selected real-BEAM `dreamvm-host-runtime`
-  `crypto_streaming_diff` test covers streaming hash behavior;
-- `cipher_oracle`, `cipher_mode_kat`, `cipher_padding_oracle`,
-  `cipher_lifecycle_oracle`, `crypto_update_buffer`, `sm4_aead_oracle`,
-  `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
-- `oneshot_sweep_oracle` for utility operations; PBKDF2's pinned OTP byte
-  vectors and direct/worker threshold have focused owner tests;
-- selected `pkey_selected_kat` OTP PSS, P-521, Ed25519, X9.31, and optional
-  OpenSSL ECDSA, Ed448, and DSS vectors; the real-BEAM `pubkey_crypto_diff`
-  fixture exercises the RSA/ECDSA public wrappers. Dedicated direct-table
-  sign/verify suites were removed with their retired callback registry. Mixed
-  direct-table suites for key generation, agreement, and capability discovery
-  remain legacy evidence until those producers receive lexical harness ports;
-- selected `mlkem_kat_vectors` and `mldsa_kat_vectors` owner tests, and
-  `c_openssl_backend` for optional and post-quantum families;
-- `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`,
-  `ssh_key_format`, and PEM/PKCS#8 suites for `public_key` integration. The
-  selected certificate materializer test checks OTP record markers, DER bytes,
-  and serial preservation in a real process heap; it no longer compares with
-  the retired owning-term renderer.
+- selected hash, PBKDF2, cipher and key owner tests with pinned byte vectors;
+- `selected_streaming_resume_fault` for retained exception-terminal retry;
+- selected `pkey_selected_kat`, `mlkem_kat_vectors` and `mldsa_kat_vectors`;
+- `ocsp_validate` and the selected certificate materializer tests;
+- existing real-BEAM host-runtime `crypto_streaming_diff`, facade
+  `pubkey_crypto_diff`, and CLI metadata, random and wrapper differentials.
+
+Inverse direct-table integration tests and the old key-integer conversion
+comparison benchmark are retired with their callback authority. Committed
+oracle/vector assets remain historical and regeneration evidence; deleting
+those tests does not establish missing EEP-54 or optional-provider parity.
 
 Any BEAM-visible change needs a value or error differential against the pinned
 OTP release, not only an internal round trip. Finish cross-crate changes with

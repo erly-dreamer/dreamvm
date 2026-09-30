@@ -70,17 +70,17 @@ use num_traits::ToPrimitive;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermNumber,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 use dreamvm_resources::CancelToken;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{
     OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
@@ -89,13 +89,13 @@ use dreamvm_term::{
 const DIRECT_ITERATIONS_MAX: u64 = 100;
 const DIRECT_KEY_LENGTH_MAX: u64 = 64;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn raise<'call>(call: &mut NativeCall<'call>, reason: ExceptionSpec) -> NativeOutcome<'call> {
     call.raise(reason)
         .expect("a rejected PBKDF2 call leaves its exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn nif_badarg(line: i64, argument: i64, message: &'static str) -> ExceptionSpec {
     ExceptionSpec::CryptoNifError {
         file: "pbkdf2_hmac.c",
@@ -106,7 +106,7 @@ fn nif_badarg(line: i64, argument: i64, message: &'static str) -> ExceptionSpec 
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn nif_error(line: i64, message: &'static str) -> ExceptionSpec {
     ExceptionSpec::CryptoNifError {
         file: "pbkdf2_hmac.c",
@@ -117,7 +117,7 @@ fn nif_error(line: i64, message: &'static str) -> ExceptionSpec {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn projection_error(error: BifArgAccessRejection) -> ExceptionSpec {
     match error {
         BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
@@ -127,7 +127,7 @@ fn projection_error(error: BifArgAccessRejection) -> ExceptionSpec {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn read_positive_u64(
     args: BifArgs<'_>,
     index: usize,
@@ -147,7 +147,7 @@ fn read_positive_u64(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
     match args.with_term_ref(index, |value| value.as_binary_bytes()) {
         Ok(Ok(bytes)) => Ok(bytes),
@@ -157,7 +157,7 @@ fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, Excep
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn return_binary<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -176,7 +176,7 @@ fn return_binary<'call>(
 }
 
 /// The private OTP NIF behind `crypto.beam:pbkdf2_hmac/5`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "crypto",
     name = "pbkdf2_hmac_nif",
@@ -321,12 +321,12 @@ enum WorkError {
 
 type WorkResult = Result<Vec<u8>, WorkError>;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct Pbkdf2ResumeRecipe {
     result: WorkResult,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Pbkdf2ResumeRecipe {
     fn worker_dead() -> Self {
         Self {
@@ -335,7 +335,7 @@ impl Pbkdf2ResumeRecipe {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl ResumeRecipe for Pbkdf2ResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -360,7 +360,7 @@ impl ResumeRecipe for Pbkdf2ResumeRecipe {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn raise_nif_error_on_resume(
     context: &mut ResumeContext<'_>,
     line: i64,
@@ -455,7 +455,7 @@ fn derive_key(
 mod tests {
     use super::*;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn selected_recipe_exhausts_success_failure_cancel_and_death() {
         use dreamvm_error::ResumeContextTerminal;

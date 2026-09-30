@@ -1256,7 +1256,6 @@ dependencies = [
  "chacha20",
  "chacha20poly1305",
  "cmac",
- "criterion",
  "ctr",
  "des",
  "digest 0.10.7",

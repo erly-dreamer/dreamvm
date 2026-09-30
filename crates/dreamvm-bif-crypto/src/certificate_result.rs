@@ -1,15 +1,13 @@
 //! Typed host results for OTP-compatible X.509 certificate decoding.
 //!
 //! The DER walker owns every certificate-specific semantic decision. Renderers
-//! only translate this closed schema to the legacy `Term` surface or, under the
-//! selected term-heap boundary, to one destination-scoped build plan.
+//! translate this closed schema to one destination-scoped canonical build plan.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 use erly_symbols::Atom;
 use num_bigint::BigInt;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,89 +218,25 @@ pub(crate) struct AccessDescription {
     pub(crate) location: GeneralName,
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom(name: &'static str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn record(name: &'static str, fields: Vec<Term>) -> Term {
-    let mut values = Vec::with_capacity(fields.len() + 1);
-    values.push(atom(name));
-    values.extend(fields);
-    Term::tuple(values)
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn list(values: impl IntoIterator<Item = Term>) -> Term {
-    let values: Vec<_> = values.into_iter().collect();
-    values
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn charlist(bytes: &[u8]) -> Term {
-    list(bytes.iter().map(|byte| Term::int(i64::from(*byte))))
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn optional_binary(bytes: &Option<Vec<u8>>) -> Term {
-    bytes
-        .as_ref()
-        .map_or_else(|| atom("asn1_NOVALUE"), |bytes| Term::binary(bytes.clone()))
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn optional_integer(value: &Option<BigInt>) -> Term {
-    value
-        .as_ref()
-        .map_or_else(|| atom("asn1_NOVALUE"), integer_term)
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn integer_term(value: &BigInt) -> Term {
-    i64::try_from(value.clone())
-        .map(Term::int)
-        .unwrap_or_else(|_| Term::bigint(value.clone()))
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Oid {
-    pub(crate) fn to_term(&self) -> Term {
-        Term::tuple(self.0.iter().copied().map(Term::int).collect())
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl AlgorithmIdentifierResult {
-    fn to_term(&self, tag: &'static str) -> Term {
-        let parameters = match &self.parameters {
-            AlgorithmParameters::Absent => atom("asn1_NOVALUE"),
-            AlgorithmParameters::OpenType(bytes) => {
-                record("asn1_OPENTYPE", vec![Term::binary(bytes.clone())])
-            }
-        };
-        record(tag, vec![self.oid.to_term(), parameters])
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl AttributeValue {
-    fn to_term(&self) -> Term {
-        match self {
-            Self::BareCharlist(bytes) => charlist(bytes),
-            Self::Utf8Binary(bytes) => {
-                Term::tuple(vec![atom("utf8String"), Term::binary(bytes.clone())])
-            }
-            Self::NamedCharlist(kind, bytes) => {
-                Term::tuple(vec![atom(kind.atom_name()), charlist(bytes)])
-            }
-            Self::RawBinary(bytes) => Term::binary(bytes.clone()),
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
 
 impl Asn1StringKind {
     fn atom_name(self) -> &'static str {
@@ -319,89 +253,15 @@ impl Asn1StringKind {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl DistinguishedName {
-    pub(crate) fn to_term(&self) -> Term {
-        let rdns = self.rdns.iter().map(|rdn| {
-            list(rdn.iter().map(|atav| {
-                record(
-                    "AttributeTypeAndValue",
-                    vec![atav.oid.to_term(), atav.value.to_term()],
-                )
-            }))
-        });
-        Term::tuple(vec![atom("rdnSequence"), list(rdns)])
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl TimeValue {
-    fn to_term(&self) -> Term {
-        let kind = match self.kind {
-            TimeKind::Utc => "utcTime",
-            TimeKind::General => "generalTime",
-        };
-        Term::tuple(vec![atom(kind), charlist(&self.bytes)])
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl CertificateValidity {
-    fn to_term(&self) -> Term {
-        record(
-            "Validity",
-            vec![self.not_before.to_term(), self.not_after.to_term()],
-        )
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl PublicKeyParameters {
-    fn to_term(&self) -> Term {
-        match self {
-            Self::Absent => atom("asn1_NOVALUE"),
-            Self::Null => atom("NULL"),
-            Self::NamedCurve(oid) => Term::tuple(vec![atom("namedCurve"), oid.to_term()]),
-        }
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl SubjectPublicKeyInfoResult {
-    fn to_term(&self) -> Term {
-        match self {
-            Self::Bare {
-                algorithm,
-                key_bits,
-            } => record(
-                "SubjectPublicKeyInfo",
-                vec![
-                    algorithm.to_term("AlgorithmIdentifier"),
-                    Term::binary(key_bits.clone()),
-                ],
-            ),
-            Self::Deep { algorithm, key } => {
-                let algorithm = record(
-                    "PublicKeyAlgorithm",
-                    vec![algorithm.oid.to_term(), algorithm.parameters.to_term()],
-                );
-                let key = match key {
-                    CertificatePublicKey::Rsa {
-                        modulus,
-                        public_exponent,
-                    } => record(
-                        "RSAPublicKey",
-                        vec![integer_term(modulus), integer_term(public_exponent)],
-                    ),
-                    CertificatePublicKey::EcPoint(bytes) => {
-                        record("ECPoint", vec![Term::binary(bytes.clone())])
-                    }
-                };
-                record("OTPSubjectPublicKeyInfo", vec![algorithm, key])
-            }
-        }
-    }
-}
+
+
+
+
+
 
 impl KeyUsageFlag {
     fn atom_name(self) -> &'static str {
@@ -419,90 +279,11 @@ impl KeyUsageFlag {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl GeneralName {
-    fn to_term(&self) -> Term {
-        let (tag, value) = match self {
-            Self::Rfc822(bytes) => ("rfc822Name", charlist(bytes)),
-            Self::Dns(bytes) => ("dNSName", charlist(bytes)),
-            Self::Uri(bytes) => ("uniformResourceIdentifier", charlist(bytes)),
-            Self::Ip(bytes) => ("iPAddress", Term::binary(bytes.clone())),
-            Self::RegisteredId(oid) => ("registeredID", oid.to_term()),
-            Self::DirectoryName(name) => ("directoryName", name.to_term()),
-        };
-        Term::tuple(vec![atom(tag), value])
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl CertificateExtensionValue {
-    pub(crate) fn to_term(&self) -> Term {
-        match self {
-            Self::Raw(bytes) | Self::SubjectKeyIdentifier(bytes) => Term::binary(bytes.clone()),
-            Self::KeyUsage(flags) => list(flags.iter().map(|flag| atom(flag.atom_name()))),
-            Self::BasicConstraints { ca, path_len } => record(
-                "BasicConstraints",
-                vec![
-                    atom(if *ca { "true" } else { "false" }),
-                    optional_integer(path_len),
-                ],
-            ),
-            Self::ExtendedKeyUsage(oids) => list(oids.iter().map(Oid::to_term)),
-            Self::SubjectAltName(names) => list(names.iter().map(GeneralName::to_term)),
-            Self::AuthorityKeyIdentifier {
-                key_identifier,
-                issuer,
-                serial,
-            } => record(
-                "AuthorityKeyIdentifier",
-                vec![
-                    optional_binary(key_identifier),
-                    issuer.as_ref().map_or_else(
-                        || atom("asn1_NOVALUE"),
-                        |names| list(names.iter().map(GeneralName::to_term)),
-                    ),
-                    optional_integer(serial),
-                ],
-            ),
-            Self::CertificatePolicies(policies) => list(policies.iter().map(|policy| {
-                let qualifiers = policy.qualifiers.as_ref().map_or_else(
-                    || atom("asn1_NOVALUE"),
-                    |qualifiers| {
-                        list(qualifiers.iter().map(|qualifier| {
-                            record(
-                                "PolicyQualifierInfo",
-                                vec![qualifier.oid.to_term(), charlist(&qualifier.uri)],
-                            )
-                        }))
-                    },
-                );
-                record("PolicyInformation", vec![policy.oid.to_term(), qualifiers])
-            })),
-            Self::AuthorityInfoAccess(descriptions) => {
-                list(descriptions.iter().map(|description| {
-                    record(
-                        "AccessDescription",
-                        vec![description.method.to_term(), description.location.to_term()],
-                    )
-                }))
-            }
-        }
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl CertificateExtensionResult {
-    fn to_term(&self) -> Term {
-        record(
-            "Extension",
-            vec![
-                self.oid.to_term(),
-                atom(if self.critical { "true" } else { "false" }),
-                self.value.to_term(),
-            ],
-        )
-    }
-}
+
+
+
 
 impl CertificateProfile {
     fn certificate_tag(self) -> &'static str {
@@ -536,56 +317,11 @@ impl CertificateProfile {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl CertificateResult {
-    pub(crate) fn to_term(&self) -> Term {
-        let version = match self.tbs.version {
-            CertificateVersion::V1 => "v1",
-            CertificateVersion::V2 => "v2",
-            CertificateVersion::V3 => "v3",
-        };
-        let extensions = self.tbs.extensions.as_ref().map_or_else(
-            || atom("asn1_NOVALUE"),
-            |extensions| list(extensions.iter().map(CertificateExtensionResult::to_term)),
-        );
-        let tbs = record(
-            self.profile.tbs_tag(),
-            vec![
-                atom(version),
-                integer_term(&self.tbs.serial),
-                self.tbs.signature.to_term(self.profile.tbs_signature_tag()),
-                self.tbs.issuer.to_term(),
-                self.tbs.validity.to_term(),
-                self.tbs.subject.to_term(),
-                self.tbs.subject_public_key_info.to_term(),
-                optional_binary(&self.tbs.issuer_unique_id),
-                optional_binary(&self.tbs.subject_unique_id),
-                extensions,
-            ],
-        );
-        record(
-            self.profile.certificate_tag(),
-            vec![
-                tbs,
-                self.signature_algorithm
-                    .to_term(self.profile.outer_signature_tag()),
-                Term::binary(self.signature.clone()),
-            ],
-        )
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl CombinedCertificateResult {
-    pub(crate) fn to_term(&self) -> Term {
-        record(
-            "cert",
-            vec![Term::binary(self.der.clone()), self.certificate.to_term()],
-        )
-    }
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
+
 fn build_atom<'build>(
     builder: &mut TermBuilder<'build>,
     name: &'static str,
@@ -593,7 +329,7 @@ fn build_atom<'build>(
     builder.atom(Atom::known(name))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_binary<'build>(
     builder: &mut TermBuilder<'build>,
     bytes: Vec<u8>,
@@ -601,7 +337,7 @@ fn build_binary<'build>(
     builder.binary(OwnedBinaryBytes::from_vec(bytes))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_integer<'build>(
     builder: &mut TermBuilder<'build>,
     value: BigInt,
@@ -609,7 +345,7 @@ fn build_integer<'build>(
     builder.bigint(value)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_tuple<'build>(
     builder: &mut TermBuilder<'build>,
     fields: &[BuiltTerm<'build>],
@@ -617,7 +353,7 @@ fn build_tuple<'build>(
     builder.tuple(fields)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_record<'build>(
     builder: &mut TermBuilder<'build>,
     name: &'static str,
@@ -633,7 +369,7 @@ fn build_record<'build>(
     builder.tuple(&values)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_list<'build>(
     builder: &mut TermBuilder<'build>,
     values: &[BuiltTerm<'build>],
@@ -645,7 +381,7 @@ fn build_list<'build>(
     Ok(tail)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_charlist<'build>(
     builder: &mut TermBuilder<'build>,
     bytes: Vec<u8>,
@@ -658,7 +394,7 @@ fn build_charlist<'build>(
     Ok(tail)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Oid {
     fn build<'build>(
         self,
@@ -674,7 +410,7 @@ impl Oid {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl AlgorithmIdentifierResult {
     fn build<'build>(
         self,
@@ -693,7 +429,7 @@ impl AlgorithmIdentifierResult {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl DistinguishedName {
     fn build<'build>(
         self,
@@ -724,7 +460,7 @@ impl DistinguishedName {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl AttributeValue {
     fn build<'build>(
         self,
@@ -747,7 +483,7 @@ impl AttributeValue {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl TimeValue {
     fn build<'build>(
         self,
@@ -765,7 +501,7 @@ impl TimeValue {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl CertificateValidity {
     fn build<'build>(
         self,
@@ -777,7 +513,7 @@ impl CertificateValidity {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl PublicKeyParameters {
     fn build<'build>(
         self,
@@ -795,7 +531,7 @@ impl PublicKeyParameters {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl SubjectPublicKeyInfoResult {
     fn build<'build>(
         self,
@@ -834,7 +570,7 @@ impl SubjectPublicKeyInfoResult {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl GeneralName {
     fn build<'build>(
         self,
@@ -853,7 +589,7 @@ impl GeneralName {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_optional_binary<'build>(
     builder: &mut TermBuilder<'build>,
     value: Option<Vec<u8>>,
@@ -864,7 +600,7 @@ fn build_optional_binary<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_optional_integer<'build>(
     builder: &mut TermBuilder<'build>,
     value: Option<BigInt>,
@@ -875,7 +611,7 @@ fn build_optional_integer<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl CertificateExtensionValue {
     fn build<'build>(
         self,
@@ -980,7 +716,7 @@ impl CertificateExtensionValue {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn build_general_names<'build>(
     builder: &mut TermBuilder<'build>,
     names: Vec<GeneralName>,
@@ -995,7 +731,7 @@ fn build_general_names<'build>(
     build_list(builder, &values)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl CertificateExtensionResult {
     fn build<'build>(
         self,
@@ -1008,7 +744,7 @@ impl CertificateExtensionResult {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl CertificateResult {
     fn build<'build>(
         self,
@@ -1074,7 +810,7 @@ impl CertificateResult {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl CombinedCertificateResult {
     pub(crate) fn build<'build>(
         self,
@@ -1086,7 +822,7 @@ impl CombinedCertificateResult {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use core::convert::Infallible;
 

@@ -4,16 +4,13 @@
 //! selected private hash NIFs use the streaming digest state; the helpers here
 //! serve key, MAC, and certificate code until those producers are cut over.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use std::borrow::Cow;
+
 use std::sync::OnceLock;
 
 use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
+
+
 use erly_symbols::Atom;
 use md4::Md4;
 use md5::Md5;
@@ -41,92 +38,13 @@ pub(crate) fn atom_badarg() -> &'static Atom {
 // Helper: flatten an iodata() term into a flat byte vector or raise badarg
 // ---------------------------------------------------------------------------
 
-/// Flatten an OTP `iodata()` term into a flat byte vector.
-///
-/// `crypto:hash/2`, `crypto:mac/4`, and `crypto:hash_update/2` all accept
-/// `iodata()` (a binary, or an arbitrarily nested `iolist()` of bytes and
-/// binaries). The OTP Erlang wrappers normalise via `iolist_to_binary/1`
-/// before dispatching to the NIF (`lib/crypto/src/crypto.erl:1068` for
-/// `hash/2`, `:1090` for `hash_xof/3`, `:1130` for `hash_update/2`, `:1231`
-/// for `mac/4`'s key). The NIF layer also inspects iolists natively via
-/// `enif_inspect_iolist_as_binary` (`lib/crypto/c_src/hash.c:117,221`).
-///
-/// `iodata()` grammar (per `erlang:iolist_to_binary/1`): a `binary()` is
-/// iodata; an `iolist()` is a (possibly improper) list whose elements are
-/// each a `byte()` (`0..255`), a `binary()`, or a nested `iolist()`, and
-/// whose tail is `[]`, a `binary()`, or a further `iolist()`. Anything
-/// outside this grammar (a non-byte integer, an atom, a float, a tuple,
-/// etc.) raises `error:badarg`, matching `iolist_to_binary/1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn flatten_iodata(term: &Term) -> Result<Cow<'_, [u8]>, Exception> {
-    match term.view() {
-        // Fast path: a single contiguous `binary()` is the overwhelmingly common
-        // crypto-payload shape (e.g. a 1 MiB binary passed in one piece). Borrow
-        // its byte backing instead of copying it into a fresh `Vec` -- the term
-        // outlives the BIF call, so the slice is valid for the whole body. This
-        // mirrors `dreamvm-bif-jiffy`'s `decode_input_bytes` and the zero-copy
-        // `DecodeRef for &[u8]` in `dreamvm-nif`. A non-byte-aligned bitstring is
-        // `ReprView::BitBinary`, not `Binary`, so it correctly falls through to
-        // `badarg` below (`iolist_to_binary/1` rejects it).
-        ReprView::Binary(v) => Ok(Cow::Borrowed(v)),
-        // Genuine multi-segment iodata (an iolist, possibly improper) is
-        // flattened into an owned buffer.
-        ReprView::Nil | ReprView::Cons(_, _) => {
-            let mut out = Vec::new();
-            append_iolist(term, &mut out)?;
-            Ok(Cow::Owned(out))
-        }
-        _ => Err(badarg()),
-    }
-}
 
-/// Walk an `iolist()` (a `Nil`-or-`Cons` spine), appending element bytes.
-/// The list may be improper: a non-`Nil` tail must itself be a `binary()` or
-/// a further `iolist()` (`iolist_to_binary/1` semantics).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    let mut cursor = list;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                append_iolist_elem(head, out)?;
-                cursor = tail;
-            }
-            // Improper tail: a binary or nested iolist is allowed.
-            ReprView::Binary(v) => {
-                out.extend_from_slice(v);
-                return Ok(());
-            }
-            _ => return Err(badarg()),
-        }
-    }
-}
 
-/// Append a single `iolist()` element: a `byte()`, a `binary()`, or a nested
-/// `iolist()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match elem.view() {
-        ReprView::Int(n) if (0..=255).contains(&n) => {
-            out.push(n as u8);
-            Ok(())
-        }
-        ReprView::Binary(v) => {
-            out.extend_from_slice(v);
-            Ok(())
-        }
-        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(elem, out),
-        _ => Err(badarg()),
-    }
-}
 
-/// Build a fresh `error:badarg` exception.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn badarg() -> Exception {
-    Exception::error(Term::atom(atom_badarg().clone()))
-}
+
+
+
+
 
 /// Compute a fixed-length digest by OTP algorithm-atom name for the
 /// ECDSA/RSA plaintext-hash and certificate paths.

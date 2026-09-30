@@ -7,12 +7,7 @@ license.workspace = true
 description = "DREAM's native crypto and public_key BIF implementations"
 
 [features]
-default = ["term-heap-kernel-migration"]
-# Temporary selected non-owning term-kernel completion boundary. Expensive
-# native work carries typed host data and constructs its BEAM result only
-# after rejoining the exact destination process.
-term-heap-kernel-migration = [
-]
+default = []
 # Default-off C crypto backend. Requires libssl/libcrypto (OpenSSL 3.x) + a C
 # toolchain at build time. Purely additive: it only fills sites that return
 # `notsup` in the default build. ADR 0026.
@@ -156,11 +151,6 @@ tempfile = { workspace = true }
 # `hazmat` enables deterministic encapsulation (encapsulate_deterministic) for
 # the byte-exact encapsulation KAT; only ever used in tests.
 ml-kem = { workspace = true, features = ["hazmat"] }
-criterion = { workspace = true }
-
-[[bench]]
-name = "key_integer_conversion"
-harness = false
 
 [lints]
 workspace = true
