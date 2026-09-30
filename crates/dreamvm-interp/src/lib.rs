@@ -31440,9 +31440,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let pair_count = terms
                 .map_update_flat_pair_count(lease, current)
                 .map_err(map_map_update_semantic_plan_failure)?;
-            if pair_count > 32 {
-                return Err(MapUpdateSettlementFailure::InvalidInstruction);
-            }
             let holder = self
                 .resident_map_update
                 .as_mut()
@@ -34481,7 +34478,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
         }
-    }
+}
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn start_or_resume_flat_map_update_query(
