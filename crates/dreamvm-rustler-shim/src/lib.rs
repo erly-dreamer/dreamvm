@@ -3684,31 +3684,30 @@ mod tests {
 
     #[test]
     fn term_internal_hash_preserves_the_rust_hash_contract() {
-        struct CapturesU32(Option<u32>);
-
-        impl Hasher for CapturesU32 {
-            fn finish(&self) -> u64 {
-                u64::from(self.0.unwrap_or_default())
-            }
-
-            fn write(&mut self, _bytes: &[u8]) {
-                panic!("Term::hash must write its internal u32 hash")
-            }
-
-            fn write_u32(&mut self, value: u32) {
-                self.0 = Some(value);
-            }
+        fn hash_in_call(construct: impl for<'call> FnOnce(Env<'call>) -> Term<'call>) -> u64 {
+            let hash = std::cell::Cell::new(0);
+            let _ = with_term_call(&TestTimeslice, |env| {
+                let term = construct(env);
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                term.hash(&mut hasher);
+                hash.set(hasher.finish());
+                assert_eq!(term.hash_internal(7), term.hash_internal(7));
+                term
+            });
+            hash.get()
         }
 
-        let _ = with_term_call(&TestTimeslice, |env| {
-            let term = 42_i64.encode(env);
-            assert_eq!(term.hash_internal(7), term.hash_internal(7));
-
-            let mut captured = CapturesU32(None);
-            term.hash(&mut captured);
-            assert_eq!(captured.0, Some(term.hash_internal(0)));
-            term
+        let encoded = hash_in_call(|env| 42_i64.encode(env));
+        let reconstructed = hash_in_call(|env| {
+            Term::from_selected(env, Arc::new(SelectedCallTerm::Integer(42.into())))
         });
+        assert_eq!(encoded, reconstructed);
+
+        let forward =
+            hash_in_call(|env| Term::map_from_pairs(env, &[(1_i64, 10_i64), (2, 20)]).unwrap());
+        let reverse =
+            hash_in_call(|env| Term::map_from_pairs(env, &[(2_i64, 20_i64), (1, 10)]).unwrap());
+        assert_eq!(forward, reverse);
     }
 
     #[test]

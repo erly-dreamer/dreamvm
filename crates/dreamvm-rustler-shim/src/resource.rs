@@ -829,12 +829,21 @@ mod tests {
                         call_id: std::marker::PhantomData,
                     };
                     let term = body(env);
-                    assert_eq!(
-                        term.try_get_resource::<T>().map(std::ptr::from_ref),
-                        Some(std::ptr::from_ref(&**resource)),
-                    );
-                    let decoded = ResourceArc::<T>::decode(term).expect("same resource type");
-                    assert!(decoded.allocation.same_allocation(&resource.allocation));
+                    if capability
+                        .resources()
+                        .lease_for::<T>()
+                        .is_some_and(|lease| lease.same_type(resource.allocation.lease()))
+                    {
+                        assert_eq!(
+                            term.try_get_resource::<T>().map(std::ptr::from_ref),
+                            Some(std::ptr::from_ref(&**resource)),
+                        );
+                        let decoded = ResourceArc::<T>::decode(term).expect("same resource type");
+                        assert!(decoded.allocation.same_allocation(&resource.allocation));
+                    } else {
+                        assert!(term.try_get_resource::<T>().is_none());
+                        assert!(matches!(ResourceArc::<T>::decode(term), Err(Error::BadArg)));
+                    }
                     completion
                         .promote(term.root)
                         .expect("one selected return root");
