@@ -6316,6 +6316,7 @@ fn cleanup_prepared_selected_owner_exit_metadata(
         owner.with_resident_mut(&suspender, |process| {
             if let Some(rare) = process.rare_opt_mut() {
                 rare.suspending.remove(pid);
+                rare.active_suspends.remove(pid);
             }
         });
     }

@@ -48,7 +48,8 @@ impl SeqTraceResetGeneration {
 
 /// Exact VM provenance and the generation observed by one local token.
 #[derive(Clone, Debug)]
-pub(crate) struct SeqTraceGenerationStamp {
+#[doc(hidden)]
+pub struct SeqTraceGenerationStamp {
     service: SeqTraceResetGeneration,
     observed: u64,
 }

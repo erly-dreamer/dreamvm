@@ -159,7 +159,7 @@ mod pending;
 mod pending_work_limits;
 mod seq_trace_generation;
 #[doc(hidden)]
-pub use seq_trace_generation::SeqTraceResetGeneration;
+pub use seq_trace_generation::{SeqTraceGenerationStamp, SeqTraceResetGeneration};
 mod pid_directory;
 mod pid_gen;
 mod pid_route;

@@ -12239,9 +12239,13 @@ mod suspended_signal_service_tests {
         let suspender = sched.test_admit_resident(SpawnOpts::default());
         let requester = sched.test_admit_resident(SpawnOpts::default());
         assert_eq!(
-            sched.test_with_resident_ops(|residents| {
-                residents.suspend_target(&suspender, &target)
-            }),
+            sched.test_with_resident_mut_rescheduled(&target, |process| {
+                let hold = process.prepare_selected_suspend_hold(suspender.clone())
+                    .expect("the fixture admits its suspension hold");
+                let count = process.commit_selected_suspend_hold(hold);
+                process.status = ProcessStatus::Suspended;
+                count
+            }).expect("the suspension target remains seated"),
             1
         );
         let mut wait = stage_liveness_request(&mut sched, &requester, &target);
@@ -12323,9 +12327,13 @@ mod suspended_signal_service_tests {
         let requester = sched.test_admit_resident(SpawnOpts::default());
 
         assert_eq!(
-            sched.test_with_resident_ops(|residents| {
-                residents.suspend_target(&suspender, &target)
-            }),
+            sched.test_with_resident_mut_rescheduled(&target, |process| {
+                let hold = process.prepare_selected_suspend_hold(suspender.clone())
+                    .expect("the fixture admits its suspension hold");
+                let count = process.commit_selected_suspend_hold(hold);
+                process.status = ProcessStatus::Suspended;
+                count
+            }).expect("the suspension target remains seated"),
             1
         );
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
@@ -12386,9 +12394,13 @@ mod suspended_signal_service_tests {
         let target = park_receiver(&mut sched, "svc_kill_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
         assert_eq!(
-            sched.test_with_resident_ops(|residents| {
-                residents.suspend_target(&suspender, &target)
-            }),
+            sched.test_with_resident_mut_rescheduled(&target, |process| {
+                let hold = process.prepare_selected_suspend_hold(suspender.clone())
+                    .expect("the fixture admits its suspension hold");
+                let count = process.commit_selected_suspend_hold(hold);
+                process.status = ProcessStatus::Suspended;
+                count
+            }).expect("the suspension target remains seated"),
             1
         );
 
@@ -12438,9 +12450,13 @@ mod suspended_signal_service_tests {
             })
             .expect("target is live");
         assert_eq!(
-            sched.test_with_resident_ops(|residents| {
-                residents.suspend_target(&suspender, &target)
-            }),
+            sched.test_with_resident_mut_rescheduled(&target, |process| {
+                let hold = process.prepare_selected_suspend_hold(suspender.clone())
+                    .expect("the fixture admits its suspension hold");
+                let count = process.commit_selected_suspend_hold(hold);
+                process.status = ProcessStatus::Suspended;
+                count
+            }).expect("the suspension target remains seated"),
             1
         );
 
@@ -12490,9 +12506,13 @@ mod suspended_signal_service_tests {
         let target = park_receiver(&mut sched, "svc_resume_target");
         let suspender = sched.test_admit_resident(SpawnOpts::default());
         assert_eq!(
-            sched.test_with_resident_ops(|residents| {
-                residents.suspend_target(&suspender, &target)
-            }),
+            sched.test_with_resident_mut_rescheduled(&target, |process| {
+                let hold = process.prepare_selected_suspend_hold(suspender.clone())
+                    .expect("the fixture admits its suspension hold");
+                let count = process.commit_selected_suspend_hold(hold);
+                process.status = ProcessStatus::Suspended;
+                count
+            }).expect("the suspension target remains seated"),
             1
         );
 
@@ -12506,15 +12526,18 @@ mod suspended_signal_service_tests {
         );
 
         assert_eq!(
-            sched.test_with_resident_ops(|residents| {
-                residents.resume_target(&suspender, &target)
-            }),
+            sched.test_with_resident_mut_rescheduled(&target, |process| {
+                let remaining = process.remove_suspender(&suspender);
+                if remaining == Some(0) {
+                    process.status = ProcessStatus::Runnable;
+                }
+                remaining
+            }).expect("the resumed target remains seated"),
             Some(0)
         );
-        assert_eq!(
-            sched.test_pending_wakeup_nominations(),
-            vec![target.clone()],
-            "the last resume queues exactly one wake"
+        assert!(
+            sched.test_pending_wakeup_nominations().is_empty(),
+            "the rescheduled resident already owns its runnable queue seat"
         );
 
         sched.drain_resident_signal_wakeups();

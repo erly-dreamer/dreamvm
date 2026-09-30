@@ -569,6 +569,7 @@ pub fn prepare_selected_receive_event(
     token: OwnedSeqTraceToken,
 ) -> Option<(Pid, ResidentSeqTraceReceiveRecipe)> {
     if !token.is_current() { return None; }
+    let generation = token.event_generation();
     let (label, flags, serial, sender, last_count) = token.into_receive_event_parts();
     if flags & SELECTED_SEQ_TRACE_RECEIVE == 0 {
         return None;
@@ -589,7 +590,7 @@ pub fn prepare_selected_receive_event(
             sender,
             receiver.clone(),
             timestamp,
-        ),
+        ).with_generation(generation),
     ))
 }
 
@@ -609,6 +610,7 @@ pub fn prepare_selected_send_event(
     token: OwnedSeqTraceToken,
 ) -> Result<Option<(Pid, ResidentSeqTraceSendRecipe)>, (OwnedTerm, OwnedSeqTraceToken)> {
     if !token.is_current() { return Ok(None); }
+    let generation = token.event_generation();
     let (label, flags, serial, sender, last_count) = match token.try_into_send_event_parts() {
         Ok(parts) => parts,
         Err(token) => return Err((message, token)),
@@ -631,7 +633,7 @@ pub fn prepare_selected_send_event(
         tracer,
         ResidentSeqTraceSendRecipe::new(
             message, label, last_count, serial, sender, receiver, timestamp,
-        ),
+        ).with_generation(generation),
     )))
 }
 

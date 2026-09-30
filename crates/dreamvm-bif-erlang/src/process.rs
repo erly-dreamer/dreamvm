@@ -6855,7 +6855,13 @@ fn selected_suspension<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: 
     }
 }
 
-/// Suspend a local peer with a caller-owned nested hold and an ordered completion.
+/// Suspend a local peer and return `true` after its owner applies the hold.
+///
+/// Holds nest per caller. The target resumes after the same caller releases
+/// its final hold, or when that caller exits. Self, foreign, and dead targets
+/// raise `badarg`; exhausted admission or count capacity raises `system_limit`.
+/// Mailbox delivery continues while ordinary receive execution is held.
+/// Receive timer deadlines currently continue while the process is held.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "suspend_process", arity = 1, cost = 2, wants_process = true)]
 fn bif_suspend_process_1_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -6869,7 +6875,12 @@ fn bif_resume_process_1_selected<'call>(caller: &Pid, call: &mut NativeCall<'cal
     selected_suspension(caller, call, args, process, false, true)
 }
 
-/// Back the Erlang wrappers with exact options and unrestricted asynchronous tags.
+/// Back the Erlang wrappers with suspension options and asynchronous tags.
+///
+/// Accept a proper list of `unless_suspending`, `asynchronous`, and
+/// `{asynchronous, Tag}`. The final tagged tuple supplies the message tag,
+/// whose value may be any Erlang term. Synchronous calls wait for owner
+/// completion; asynchronous calls return after admitting the ordered request.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erts_internal", name = "suspend_process", arity = 2, cost = 2, wants_process = true)]
 fn bif_erts_internal_suspend_process_2_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {

@@ -984,6 +984,41 @@ pub struct SelectedTraceeReservation {
     session_handle: Option<Arc<SelectedTraceSessionHandle>>,
 }
 
+/// Session state prepended to one ordered link signal by its sender.
+/// The strong handles keep the exact admitted sessions alive until consumption.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedLinkTraceInheritance {
+    changes: Vec<SelectedLinkTraceChange>,
+}
+
+#[derive(Debug)]
+struct SelectedLinkTraceChange {
+    session_id: u64,
+    flags_on: u32,
+    flags_off: u32,
+    association: SelectedTraceeAssociation,
+    registration_order: u64,
+    session_handle: Option<Arc<SelectedTraceSessionHandle>>,
+}
+
+/// Allocation-complete target inheritance retained under the registry guard.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct PreparedSelectedLinkTraceTarget {
+    changes: Vec<(SelectedTraceeReservation, SelectedTraceePublication)>,
+    routes: Vec<SelectedProcTraceRoute>,
+    retired: Vec<Option<(u32, SelectedTraceeAssociation)>>,
+    aggregate_flags: u32,
+}
+
+impl PreparedSelectedLinkTraceTarget {
+    #[must_use]
+    pub fn routes(&self) -> &[SelectedProcTraceRoute] {
+        &self.routes
+    }
+}
+
 impl SelectedTraceeReservation {
     pub fn session_id(&self) -> u64 {
         self.session_id
@@ -1005,6 +1040,156 @@ fn selected_tracee_reservation_matches(
 }
 
 impl SessionMap {
+    /// Freeze OTP's set-on-link session changes before admitting the link.
+    /// Retain the write guard through link publication and source clearing.
+    pub fn prepare_selected_link_trace_source(
+        &self,
+        source: &ErlPid,
+    ) -> Result<SelectedLinkTraceInheritance, SelectedTraceePublicationRejection> {
+        use crate::flags::{TRACE_SOL, TRACE_SOL1, TRACEE_FLAGS};
+        let mut changes = Vec::new();
+        changes.try_reserve_exact(self.0.len())
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        for (&session_id, row) in &self.0 {
+            let Some((flags, association, registration_order)) = row.selected_tracees.get(source) else {
+                continue;
+            };
+            if flags & (TRACE_SOL | TRACE_SOL1) == 0 {
+                continue;
+            }
+            let session_handle = if session_id == SESSION_DEFAULT {
+                None
+            } else {
+                let Some(handle) = row.selected_session_handle.as_ref().and_then(Weak::upgrade) else {
+                    continue;
+                };
+                Some(handle)
+            };
+            changes.push(SelectedLinkTraceChange {
+                session_id,
+                flags_on: flags & TRACEE_FLAGS,
+                flags_off: if flags & TRACE_SOL1 != 0 { TRACE_SOL | TRACE_SOL1 } else { 0 },
+                association: association.clone(),
+                registration_order: *registration_order,
+                session_handle,
+            });
+        }
+        // OTP prepends each trace-change signal while visiting source newest
+        // first. The target therefore applies oldest first and prepends newer
+        // memberships ahead of it.
+        changes.sort_unstable_by_key(|change| change.registration_order);
+        Ok(SelectedLinkTraceInheritance { changes })
+    }
+
+    /// Clear one-shot source flags only after the ordered link is admitted.
+    /// The same guard that froze the source excludes intervening trace changes.
+    pub fn commit_selected_link_trace_source(
+        &mut self,
+        source: &ErlPid,
+        inheritance: &SelectedLinkTraceInheritance,
+    ) -> u32 {
+        for change in &inheritance.changes {
+            if change.flags_off != 0 {
+                let row = self.0.get_mut(&change.session_id)
+                    .expect("the source trace guard retains its exact session");
+                let (flags, _, _) = row.selected_tracees.get_mut(source)
+                    .expect("the source trace guard retains its exact membership");
+                *flags &= !change.flags_off;
+            }
+        }
+        self.0.values().fold(0, |flags, row| {
+            flags | row.selected_tracees.get(source).map_or(0, |(flags, _, _)| *flags)
+        })
+    }
+
+    /// Reserve target inheritance and snapshot the resulting process-event routes.
+    /// Keep the write guard through target signal removal and publication.
+    pub fn prepare_selected_link_trace_target(
+        &mut self,
+        target: &ErlPid,
+        inheritance: &SelectedLinkTraceInheritance,
+    ) -> Result<PreparedSelectedLinkTraceTarget, SelectedTraceePublicationRejection> {
+        use crate::flags::TRACE_PROCS;
+        let mut changes = Vec::new();
+        let mut retired = Vec::new();
+        let mut routes = Vec::new();
+        changes.try_reserve_exact(inheritance.changes.len())
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        retired.try_reserve_exact(inheritance.changes.len())
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        routes.try_reserve_exact(self.0.len())
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        let mut next_order = self.1;
+        for change in &inheritance.changes {
+            let Some(row) = self.0.get(&change.session_id) else { continue };
+            let exact_session = match (&row.selected_session_handle, &change.session_handle) {
+                (None, None) => change.session_id == SESSION_DEFAULT,
+                (Some(weak), Some(handle)) => std::ptr::eq(weak.as_ptr(), Arc::as_ptr(handle)),
+                _ => false,
+            };
+            if !exact_session { continue; }
+            let previous = row.selected_tracees.get(target);
+            let flags = (previous.map_or(0, |(flags, _, _)| *flags) | change.flags_on)
+                & !change.flags_off;
+            let association = if change.association.destination().is_some() {
+                change.association.clone()
+            } else {
+                previous.map_or_else(|| change.association.clone(), |(_, association, _)| association.clone())
+            };
+            if previous.is_none() {
+                next_order = next_order.checked_add(1)
+                    .ok_or(SelectedTraceePublicationRejection::Allocation)?;
+            }
+            let reservation = self.reserve_selected_tracee(change.session_id, usize::from(previous.is_none()))?;
+            changes.push((reservation, SelectedTraceePublication::Set { flags, association }));
+        }
+        let next_order = self.1;
+        let mut aggregate_flags = 0;
+        for (&session_id, row) in &self.0 {
+            let update = changes.iter().find(|(reservation, _)| reservation.session_id == session_id);
+            let (flags, association, order) = match update {
+                Some((_, SelectedTraceePublication::Set { flags, association })) => {
+                    let order = match row.selected_tracees.get(target) {
+                        Some((_, _, order)) => *order,
+                        None => {
+                            // Publication follows source linked-list order.
+                            let offset = changes.iter().take_while(|(r, _)| r.session_id != session_id)
+                                .filter(|(r, _)| self.0[&r.session_id].selected_tracees.get(target).is_none()).count();
+                            next_order + u64::try_from(offset).expect("reserved registration space")
+                        }
+                    };
+                    (*flags, association, order)
+                }
+                _ => match row.selected_tracees.get(target) {
+                    Some((flags, association, order)) => (*flags, association, *order),
+                    None => continue,
+                },
+            };
+            aggregate_flags |= flags;
+            if flags & TRACE_PROCS == 0 { continue; }
+            let Some(destination) = association.destination() else { continue };
+            if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == target) { continue; }
+            routes.push(SelectedProcTraceRoute { session_id, destination, flags, registration_order: order });
+        }
+        routes.sort_unstable_by_key(|route| std::cmp::Reverse(route.registration_order));
+        Ok(PreparedSelectedLinkTraceTarget { changes, routes, retired, aggregate_flags })
+    }
+
+    /// Apply the admitted target rows after consuming the ordered link front.
+    /// Return displaced associations for retirement after releasing the guard.
+    pub fn commit_selected_link_trace_target(
+        &mut self,
+        target: ErlPid,
+        mut prepared: PreparedSelectedLinkTraceTarget,
+    ) -> (u32, Vec<Option<(u32, SelectedTraceeAssociation)>>) {
+        for (reservation, publication) in prepared.changes {
+            let retired = self.publish_selected_tracee(&reservation, target.clone(), publication)
+                .expect("the target trace guard retains every admitted session and seat");
+            prepared.retired.push(retired);
+        }
+        (prepared.aggregate_flags, prepared.retired)
+    }
+
     /// Prepare one exact selected process trace mutation under the trace
     /// registry guard. The caller has already reserved the row and retains
     /// the guard through destination installation and publication.

@@ -325,6 +325,22 @@ This cut covers process targets; `monitor/3`, port monitors, and time-offset
 monitors retain their own existing boundaries. OTP authority is
 `erts/emulator/beam/bif.c::monitor`.
 
+Selected `suspend_process/1`, `resume_process/1`, and the internal two-argument
+suspend wrapper stage dedicated ordered process controls. The caller owns a
+checked nested count, while the target owns the mirrored hold. Options are a
+proper list containing `unless_suspending`, `asynchronous`, or
+`{asynchronous, Tag}`; the last tagged tuple supplies the unrestricted tag.
+The owner completion barrier precedes synchronous return. Asynchronous dead
+targets retain OTP's Boolean result and tagged failure delivery. Target and
+origin death retire both relationship roles. Allocation and count overflow
+select `system_limit` before publishing a new hold. Replaced callback and
+introspection reply-slot plumbing is deleted. Authority is OTP
+`erl_process.c::erts_internal_suspend_process_2` and the `erlang.erl` wrappers.
+Plain receive coverage does not cover receive-timer suspension: the existing
+absolute timer deadline continues while held. The real `waiting_suspend`
+fixture covers nested holds, retained mailbox order and heap roots, final
+resume, and fatal exit under a hold with one and two production schedulers.
+
 Selected `alias/{0,1}` and `unalias/1` use the existing VM alias registry.
 Creation reserves an invisible seat and all priority/reply metadata before
 building the caller's reference. Cancellation removes those seats. The last

@@ -1717,14 +1717,15 @@ nested resume leaves it parked until the final hold clears, when one wake
 returns it to `Runnable`. `TrapWaiting` and `Hibernated` remain separate
 because their continuation protocols cannot use this ordinary resume edge.
 
-ResidentStore preserves that rule in the callback-backed
-`ResidentCallbackContext` implementation of `ResidentOwner::suspend_target`.
-Its first-hold match includes
-`Waiting` beside `Created`, `Runnable`, and `Running`, changes the status to
-`Suspended`, and returns `PeerDisposition::Parked`. Message admission under
-the hold retains the payload but cannot restore queue membership. The last
-resume publishes exactly one wake through the lease-owned queue authority.
-This requirement adds no movement, home, migration, or steal decision.
+Selected suspend and resume use dedicated ordered owner controls and rootless
+reply fences. The caller owns its nested count and the target mirrors the
+hold under its owning scheduler. Both count admission and reply delivery are
+prepared before publication. A first hold parks an ordinary resident; the
+last matching resume restores its runnable queue seat. Origin exit releases
+all its holds, and target exit retires the caller's count. Async options keep
+the final unrestricted tag in its canonical retained reply until delivery.
+The `suspending` process-info item reports active and pending counts from the
+caller's canonical holds. This adds no movement or placement decision.
 
 Timed receive suspension is not covered yet. OTP pauses the process receive
 timer and restores its remaining duration after the last suspend monitor is

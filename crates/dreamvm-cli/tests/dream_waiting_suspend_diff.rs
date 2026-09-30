@@ -93,14 +93,14 @@ fn otp_command(otp: &OtpInstallation, fixture_dir: &Path) -> Command {
     command
 }
 
-fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
+fn dream_command(otp: &OtpInstallation, fixture: &Path, schedulers: &str) -> Command {
     let mut command = Command::new(support::dream_bin());
     command
         .arg("run")
         .arg(fixture)
         .arg("waiting_suspend:run/0")
         .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
+        .env("DREAM_SCHEDULERS", schedulers)
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
     command
@@ -139,11 +139,14 @@ fn parked_receive_suspend_matches_canonical_otp() {
     let oracle = run_bounded(otp_command(&otp, fixture_dir));
     assert_run(&oracle, "C BEAM");
 
-    let dream = run_bounded(dream_command(&otp, &fixture));
-    assert_run(&dream, "DREAM");
-    assert_eq!(
-        compact_term(&dream.stdout),
-        compact_term(&oracle.stdout),
-        "DREAM parked-receive suspension diverged from canonical C BEAM"
-    );
+    for schedulers in ["1", "2"] {
+        let dream = run_bounded(dream_command(&otp, &fixture, schedulers));
+        let engine = format!("DREAM with {schedulers} schedulers");
+        assert_run(&dream, &engine);
+        assert_eq!(
+            compact_term(&dream.stdout),
+            compact_term(&oracle.stdout),
+            "{engine} parked-receive suspension diverged from canonical C BEAM"
+        );
+    }
 }

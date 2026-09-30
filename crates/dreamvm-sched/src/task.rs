@@ -2107,6 +2107,13 @@ impl PendingSelectedPortTrace {
     pub(crate) fn role(&self, index: usize) -> Option<&dreamvm_term::OwnedTerm> {
         use dreamvm_process::inbox::{ResidentTracePortParts, ResidentTracePortTarget};
         match (&self.parts, index) {
+            (
+                ResidentTracePortParts::Relationship {
+                    target: dreamvm_process::inbox::ResidentRelationshipTraceTarget::Owned(target),
+                    ..
+                },
+                0,
+            ) => Some(target),
             (ResidentTracePortParts::Exit { reason, .. }, 0) => Some(reason),
             (ResidentTracePortParts::Receive { message, .. }, 0) => Some(message),
             (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
@@ -2276,6 +2283,9 @@ impl PendingSelectedPortTrace {
 
         let mut segments = Vec::new();
         let (tracee, timestamp, arity, operation) = match &self.parts {
+            Parts::Relationship { tracee, timestamp, operation, .. } => {
+                (tracee, *timestamp, 4, operation.atom_name())
+            }
             Parts::Name {
                 tracee,
                 timestamp,
@@ -2357,12 +2367,21 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
             }
-            Parts::Name { .. }
+            Parts::Relationship { .. }
+            | Parts::Name { .. }
             | Parts::Exit { .. }
             | Parts::Receive { .. }
             | Parts::Send { .. } => {}
         }
         match &self.parts {
+            Parts::Relationship { target, .. } => match target {
+                dreamvm_process::inbox::ResidentRelationshipTraceTarget::Pid(pid) => {
+                    push_port_trace_scalar(&mut segments, Event::Pid(pid.clone()))?;
+                }
+                dreamvm_process::inbox::ResidentRelationshipTraceTarget::Owned(_) => {
+                    push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                }
+            },
             Parts::Name { name, .. } => {
                 push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?;
             }

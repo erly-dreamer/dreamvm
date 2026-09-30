@@ -387,6 +387,13 @@ impl OwnedSeqTraceToken {
     #[must_use]
     pub fn is_current(&self) -> bool { self.metadata.is_current() }
 
+    /// Retain the exact scalar stamp for a derived sequential event.
+    #[doc(hidden)]
+    pub fn event_generation(&self) -> Option<crate::SeqTraceGenerationStamp> {
+        self.metadata.generation_stamp()
+    }
+
+
     pub(crate) fn new(label: OwnedTerm, metadata: ResidentSeqTraceMetadata) -> Self {
         Self { label, metadata }
     }
@@ -1118,6 +1125,39 @@ pub struct ResidentCallTraceRecipe {
     kind: ResidentCallTraceRecipeKind,
 }
 
+/// One OTP process relationship event observed at its ordered publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum ResidentRelationshipTraceOperation {
+    Link,
+    Unlink,
+    GettingLinked,
+    GettingUnlinked,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentRelationshipTraceOperation {
+    #[must_use]
+    pub fn atom_name(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Unlink => "unlink",
+            Self::GettingLinked => "getting_linked",
+            Self::GettingUnlinked => "getting_unlinked",
+        }
+    }
+}
+
+/// An admitted relationship identity or the exact authored lexical argument.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentRelationshipTraceTarget {
+    Pid(dreamvm_term::Pid),
+    Owned(OwnedTerm),
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
@@ -1136,6 +1176,10 @@ enum ResidentCallTraceRecipeKind {
     Name {
         name: erly_symbols::Atom,
         registered: bool,
+    },
+    Relationship {
+        operation: ResidentRelationshipTraceOperation,
+        target: ResidentRelationshipTraceTarget,
     },
 }
 
@@ -1156,6 +1200,10 @@ enum ResidentCallTraceShape {
     Name {
         name: erly_symbols::Atom,
         registered: bool,
+    },
+    Relationship {
+        operation: ResidentRelationshipTraceOperation,
+        target: Option<dreamvm_term::Pid>,
     },
 }
 
@@ -1250,6 +1298,13 @@ impl ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// `{trace, Tracee, link | unlink | getting_linked | getting_unlinked, Target}`.
+    Relationship {
+        tracee: dreamvm_term::Pid,
+        operation: ResidentRelationshipTraceOperation,
+        target: ResidentRelationshipTraceTarget,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
     /// `{trace, Tracee, register | unregister, Name}` and its timestamped form.
     Name {
         tracee: dreamvm_term::Pid,
@@ -1321,6 +1376,7 @@ enum ResidentSendTraceRecipeTarget {
 #[doc(hidden)]
 #[must_use = "a sequential-trace send recipe must prepare, stage, or retire"]
 pub struct ResidentSeqTraceSendRecipe {
+    generation: Option<crate::SeqTraceGenerationStamp>,
     message: OwnedTerm,
     label: OwnedTerm,
     last_count: i64,
@@ -1356,6 +1412,7 @@ pub struct ResidentExitTraceRecipe {
 #[doc(hidden)]
 #[must_use = "a sequential-trace receive recipe must prepare, stage, or retire"]
 pub struct ResidentSeqTraceReceiveRecipe {
+    generation: Option<crate::SeqTraceGenerationStamp>,
     message: OwnedTerm,
     label: OwnedTerm,
     last_count: i64,
@@ -1688,6 +1745,13 @@ impl ResidentSendTraceRecipe {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceSendRecipe {
+    /// Keep the token's immutable reset stamp through event retries.
+    #[doc(hidden)]
+    pub fn with_generation(mut self, generation: Option<crate::SeqTraceGenerationStamp>) -> Self {
+        self.generation = generation;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn new(
@@ -1700,6 +1764,7 @@ impl ResidentSeqTraceSendRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
+            generation: None,
             message,
             label,
             last_count,
@@ -1825,6 +1890,7 @@ impl ResidentSeqTraceSendRecipe {
             .expect("one seq SEND trace retains its label root");
         debug_assert!(roots.next().is_none());
         Self {
+            generation: None,
             message,
             label,
             last_count,
@@ -1924,6 +1990,13 @@ impl ResidentSeqTraceReceiveRecipeFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceReceiveRecipe {
+    /// Keep the token's immutable reset stamp through event retries.
+    #[doc(hidden)]
+    pub fn with_generation(mut self, generation: Option<crate::SeqTraceGenerationStamp>) -> Self {
+        self.generation = generation;
+        self
+    }
+
     /// Bind two selected roots to one destination-built receive event.
     #[doc(hidden)]
     pub fn new(
@@ -1936,6 +2009,7 @@ impl ResidentSeqTraceReceiveRecipe {
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
+            generation: None,
             message,
             label,
             last_count,
@@ -2059,6 +2133,7 @@ impl ResidentSeqTraceReceiveRecipe {
             .expect("one receive trace retains its label root");
         debug_assert!(roots.next().is_none());
         Self {
+            generation: None,
             message,
             label,
             last_count,
@@ -2150,6 +2225,29 @@ impl ResidentCallTraceRecipe {
                     timestamp: self.timestamp,
                 }
             }
+            ResidentCallTraceRecipeKind::Relationship { operation, target } => {
+                ResidentTracePortParts::Relationship {
+                    tracee: self.tracee,
+                    operation,
+                    target,
+                    timestamp: self.timestamp,
+                }
+            }
+        }
+    }
+
+    /// Freeze the exact peer or authored argument for an OTP process event.
+    #[doc(hidden)]
+    pub fn relationship_event(
+        tracee: dreamvm_term::Pid,
+        operation: ResidentRelationshipTraceOperation,
+        target: ResidentRelationshipTraceTarget,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee,
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::Relationship { operation, target },
         }
     }
 
@@ -2231,12 +2329,22 @@ impl ResidentCallTraceRecipe {
                     registered: *registered,
                 }
             }
+            ResidentCallTraceRecipeKind::Relationship { operation, target } => {
+                ResidentCallTraceShape::Relationship {
+                    operation: *operation,
+                    target: match target {
+                        ResidentRelationshipTraceTarget::Pid(pid) => Some(pid.clone()),
+                        ResidentRelationshipTraceTarget::Owned(_) => None,
+                    },
+                }
+            }
         };
         let plan_tracee = tracee.clone();
         let plan_shape = shape.clone();
         let root_count = usize::from(matches!(
             shape,
             ResidentCallTraceShape::ExceptionFrom { .. }
+                | ResidentCallTraceShape::Relationship { target: None, .. }
         ));
         let plan = match PreparedTermBuildPlan::build(root_count, move |builder, roots| {
             let tag = builder.atom(erly_symbols::Atom::known(
@@ -2256,6 +2364,7 @@ impl ResidentCallTraceRecipe {
                 ResidentCallTraceShape::Name {
                     registered: false, ..
                 } => "unregister",
+                ResidentCallTraceShape::Relationship { operation, .. } => operation.atom_name(),
             }))?;
             let data = match &plan_shape {
                 ResidentCallTraceShape::Call {
@@ -2275,6 +2384,12 @@ impl ResidentCallTraceRecipe {
                     builder.tuple(&[module, function, arity])?
                 }
                 ResidentCallTraceShape::Name { name, .. } => builder.atom(name.clone())?,
+                ResidentCallTraceShape::Relationship { target, .. } => match target {
+                    Some(pid) => builder.pid(pid.clone())?,
+                    None => builder.existing(
+                        roots.first().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?,
+                },
             };
             let payload = if let ResidentCallTraceShape::ExceptionFrom { class, .. } = plan_shape {
                 let class = builder.atom(erly_symbols::Atom::known(class.as_str()))?;
@@ -2285,7 +2400,10 @@ impl ResidentCallTraceRecipe {
                 )?;
                 Some(builder.tuple(&[class, value])?)
             } else {
-                if !roots.is_empty() {
+                if roots.len() != usize::from(matches!(
+                    &plan_shape,
+                    ResidentCallTraceShape::Relationship { target: None, .. }
+                )) {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
                 None
@@ -2342,8 +2460,12 @@ impl ResidentCallTraceRecipe {
         if root_count != 0 && roots.try_reserve_exact(root_count).is_err() {
             return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
         }
-        if let ResidentCallTraceRecipeKind::ExceptionFrom { value, .. } = self.kind {
-            roots.push(value);
+        match self.kind {
+            ResidentCallTraceRecipeKind::ExceptionFrom { value, .. } => roots.push(value),
+            ResidentCallTraceRecipeKind::Relationship {
+                target: ResidentRelationshipTraceTarget::Owned(value), ..
+            } => roots.push(value),
+            _ => {}
         }
         Ok((roots, plan, tracee, timestamp, shape))
     }
@@ -2389,6 +2511,21 @@ impl ResidentCallTraceRecipe {
             ResidentCallTraceShape::Name { name, registered } => {
                 debug_assert!(roots.is_empty());
                 ResidentCallTraceRecipeKind::Name { name, registered }
+            }
+            ResidentCallTraceShape::Relationship { operation, target } => {
+                let target = match target {
+                    Some(pid) => {
+                        debug_assert!(roots.is_empty());
+                        ResidentRelationshipTraceTarget::Pid(pid)
+                    }
+                    None => {
+                        let mut roots = roots.into_iter();
+                        let target = roots.next().expect("one authored relationship trace role");
+                        debug_assert!(roots.next().is_none());
+                        ResidentRelationshipTraceTarget::Owned(target)
+                    }
+                };
+                ResidentCallTraceRecipeKind::Relationship { operation, target }
             }
         };
         Self {
@@ -4471,6 +4608,7 @@ pub struct PrevalidatedResidentSendTracePublication {
 #[doc(hidden)]
 #[must_use = "a prevalidated sequential SEND event must install or retire"]
 pub struct PrevalidatedResidentSeqTraceSendPublication {
+    generation: Option<crate::SeqTraceGenerationStamp>,
     reservation: InboxMessageInsertionReservation,
     roots: Option<Vec<OwnedTerm>>,
     plan: Option<PreparedTermBuildPlan>,
@@ -4529,6 +4667,7 @@ pub struct PrevalidatedResidentExitTracePublication {
 #[doc(hidden)]
 #[must_use = "a prevalidated receive trace must install or retire"]
 pub struct PrevalidatedResidentSeqTraceReceivePublication {
+    generation: Option<crate::SeqTraceGenerationStamp>,
     reservation: InboxMessageInsertionReservation,
     roots: Option<Vec<OwnedTerm>>,
     plan: Option<PreparedTermBuildPlan>,
@@ -4745,6 +4884,7 @@ enum SchedulerResidentInboxPostcommitKind {
         entry: InboxEntry,
         priority: bool,
         from: Option<dreamvm_resources::SelectedMessageFrom>,
+        event_generation: Option<crate::SeqTraceGenerationStamp>,
     },
     Signal {
         credit: ResidentSignalPublicationCredit,
@@ -5131,6 +5271,7 @@ fn restore_prevalidated_seq_trace_send(
     publication: PrevalidatedResidentSeqTraceSendPublication,
 ) -> ResidentSeqTraceSendRecipe {
     let PrevalidatedResidentSeqTraceSendPublication {
+        generation,
         reservation,
         roots,
         plan,
@@ -5151,7 +5292,7 @@ fn restore_prevalidated_seq_trace_send(
         sender,
         receiver,
         timestamp,
-    )
+    ).with_generation(generation)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5181,6 +5322,7 @@ fn restore_prevalidated_seq_trace_receive(
     publication: PrevalidatedResidentSeqTraceReceivePublication,
 ) -> ResidentSeqTraceReceiveRecipe {
     let PrevalidatedResidentSeqTraceReceivePublication {
+        generation,
         reservation,
         roots,
         plan,
@@ -5201,7 +5343,7 @@ fn restore_prevalidated_seq_trace_receive(
         sender,
         receiver,
         timestamp,
-    )
+    ).with_generation(generation)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5442,6 +5584,7 @@ impl PrevalidatedResidentInboxPublication {
                 },
                 priority,
                 from: Some(from),
+                event_generation: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5546,6 +5689,7 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
                 },
                 priority,
                 from: None,
+                event_generation: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5653,6 +5797,7 @@ impl PrevalidatedResidentCallTracePublication {
                 },
                 priority,
                 from: None,
+                event_generation: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5753,6 +5898,7 @@ impl PrevalidatedResidentExitTracePublication {
                 },
                 priority,
                 from: None,
+                event_generation: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5854,6 +6000,7 @@ impl PrevalidatedResidentSendTracePublication {
                 },
                 priority,
                 from: None,
+                event_generation: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5877,6 +6024,7 @@ impl PrevalidatedResidentSeqTraceSendPublication {
         ResidentInboxPublicationInstallFailure<InventoryError>,
     > {
         let Self {
+            generation,
             reservation,
             mut roots,
             mut plan,
@@ -5896,7 +6044,7 @@ impl PrevalidatedResidentSeqTraceSendPublication {
                 sender.clone(),
                 receiver.clone(),
                 timestamp,
-            )
+            ).with_generation(generation.clone())
         };
         let installer = match heap.prepare_guarded_owned_term_term_build(
             lease,
@@ -5957,6 +6105,7 @@ impl PrevalidatedResidentSeqTraceSendPublication {
                 },
                 priority,
                 from: None,
+                event_generation: generation,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5980,6 +6129,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
         ResidentInboxPublicationInstallFailure<InventoryError>,
     > {
         let Self {
+            generation,
             reservation,
             mut roots,
             mut plan,
@@ -5999,7 +6149,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
                 sender.clone(),
                 receiver.clone(),
                 timestamp,
-            )
+            ).with_generation(generation.clone())
         };
         let installer = match heap.prepare_guarded_owned_term_term_build(
             lease,
@@ -6070,6 +6220,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
                 },
                 priority,
                 from: None,
+                event_generation: generation,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -10808,6 +10959,7 @@ impl Inbox {
                     ));
                 }
             };
+        let generation = recipe.generation.clone();
         let (roots, plan, last_count, serial, sender, receiver, timestamp) =
             match recipe.into_prepared_parts() {
                 Ok(parts) => parts,
@@ -10826,6 +10978,7 @@ impl Inbox {
             };
         Ok(PrevalidatedResidentSeqTraceReceivePublication {
             reservation,
+            generation,
             roots: Some(roots),
             plan: Some(plan),
             last_count,
@@ -10935,6 +11088,7 @@ impl Inbox {
                     ));
                 }
             };
+        let generation = recipe.generation.clone();
         let (roots, plan, last_count, serial, sender, receiver, timestamp) =
             match recipe.into_prepared_parts() {
                 Ok(parts) => parts,
@@ -10953,6 +11107,7 @@ impl Inbox {
             };
         Ok(PrevalidatedResidentSeqTraceSendPublication {
             reservation,
+            generation,
             roots: Some(roots),
             plan: Some(plan),
             last_count,
@@ -11438,7 +11593,15 @@ impl Inbox {
                 mut entry,
                 priority,
                 from: _,
+                event_generation,
             } => {
+                if event_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                    // This event never enters the queue. Release its sole
+                    // publication seat without applying the insertion counts.
+                    credit.reservation.finish();
+                    drop(entry);
+                    return retirement_incident;
+                }
                 if let (Some(service), InboxEntry::Message { token, .. }) = (&self.seq_trace_generation, &mut entry) {
                     token.admit_seq_trace_destination(service);
                 }
@@ -14000,6 +14163,7 @@ mod migration_tests {
             )
             .unwrap_or_else(|_| panic!("the first destination snapshot prevalidates"));
         let PrevalidatedResidentSeqTraceReceivePublication {
+            generation,
             reservation,
             roots,
             plan,
@@ -14026,7 +14190,7 @@ mod migration_tests {
             observed_sender,
             observed_receiver,
             timestamp,
-        );
+        ).with_generation(generation);
 
         let retried = inbox
             .prepare_resident_seq_trace_receive_publication(nil_word(), recipe)
@@ -14331,6 +14495,7 @@ mod migration_tests {
                 },
                 priority,
                 from: None,
+                event_generation: None,
             },
             retirement_incident: false,
             _thread_bound: std::marker::PhantomData,
@@ -14599,6 +14764,27 @@ mod migration_tests {
             payloads,
             [10, 30].map(|value| proof.small(value).expect("fixture small"))
         );
+    }
+
+    #[test]
+    fn stale_seq_event_publication_releases_seat_without_queue_or_count_changes() {
+        let service = crate::SeqTraceResetGeneration::new();
+        let mut inbox = Inbox::new();
+        let mut publication = message_postcommit(&mut inbox, 17, false);
+        let before = inbox.publication_snapshot();
+        let SchedulerResidentInboxPostcommitKind::Message { event_generation, .. } =
+            &mut publication.kind
+        else {
+            unreachable!("the fixture prepares a message publication")
+        };
+        *event_generation = Some(service.stamp());
+        service.advance().expect("one checked reset advances");
+        inbox.prepare_scheduler_resident_inbox_postcommit(publication).publish();
+        assert_eq!(inbox.publication_snapshot(), before);
+        assert_eq!(inbox.resident_root_counts(), (0, 0));
+        let fresh = message_postcommit(&mut inbox, 23, false);
+        inbox.prepare_scheduler_resident_inbox_postcommit(fresh).publish();
+        assert_eq!(inbox.resident_root_counts(), (1, 0));
     }
 
     #[test]
