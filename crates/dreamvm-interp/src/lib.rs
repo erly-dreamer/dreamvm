@@ -4465,39 +4465,6 @@ pub struct ReturnTraceMark {
     pub return_to: bool,
 }
 
-/// A pending `{trace, Pid, exception_from, {M,F,Arity}, {Class,Value}}` event,
-/// staged by `raise_exception` as it unwinds past an `{exception_trace}`-armed
-/// frame and drained by the dispatcher once ResidentOps (the trace router) is
-/// back in reach.
-///
-/// `raise_exception` has only `&mut ProcessImpl` (no `ProcessBifCtx`), so
-/// it cannot emit directly; it records the marks it abandons here and the two
-/// `raise_exception` call sites flush them through `emit_exception_from_event`.
-/// OTP fires these from `handle_error` while it still holds `c_p`; DREAM defers
-/// by one step to keep the resident borrow off the unwind path.
-#[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
-pub struct PendingExceptionFrom {
-    /// Callee module the exception is propagating out of.
-    pub module: String,
-    /// Callee function.
-    pub function: String,
-    /// Callee arity.
-    pub arity: u32,
-    /// Tracer pid to deliver `exception_from` to.
-    pub tracer: Pid,
-    /// Exception class atom (`error` / `exit` / `throw`) at unwind time.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub class: ProcessWord,
-    #[cfg(feature = "term-heap-kernel-migration")]
-    class: dreamvm_error::Class,
-    /// Exception reason term.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub value: ProcessWord,
-    #[cfg(feature = "term-heap-kernel-migration")]
-    value: ProcessWord,
-}
-
 /// Lifecycle admitted by the interpreter's complete execution-root visitor.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4538,10 +4505,6 @@ pub enum InterpreterExecutionRootRole {
     CaughtCatchValue,
     /// One live value in the resident exception holder.
     Exception,
-    /// Legacy packed exception-class atom retained by a staged trace event.
-    PendingExceptionClass,
-    /// Exception value retained by a staged trace event.
-    PendingExceptionValue,
     /// Value retained by a yielding native continuation.
     YieldingBif,
     /// Value retained by a higher-order apply continuation.
@@ -11839,7 +11802,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 26] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -11847,8 +11810,6 @@ impl InterpreterExecutionRootRole {
         Self::CaughtStacktrace,
         Self::CaughtCatchValue,
         Self::Exception,
-        Self::PendingExceptionClass,
-        Self::PendingExceptionValue,
         Self::YieldingBif,
         Self::PendingApply,
         Self::ModuleActivationRetry,
@@ -13489,33 +13450,12 @@ impl ParkedParentContinuationRootAuthority {
     pub fn retain(&self) {}
 }
 
-/// Owner-minted proof that pending exception classes are scalar metadata.
-///
-/// Under the execution-word migration [`PendingExceptionFrom`] stores its
-/// class as [`dreamvm_error::Class`], not as a process word. The exhaustive
-/// [`ProcessImpl::gc_root_authorities`] field proof mints this value and the
-/// scheduler retains it for the whole selected root transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub struct PendingExceptionClassZeroRootAuthority {
-    _private: (),
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl PendingExceptionClassZeroRootAuthority {
-    /// Retain the scalar-class proof through the root transaction.
-    #[doc(hidden)]
-    pub fn retain(&self) {}
-}
-
 /// Zero-root authorities owned by one interpreter process.
 #[doc(hidden)]
 pub struct InterpreterRootAuthorities {
     public_call: PublicCallRootAuthority,
     native_statepoint: NativeStatepointRootAuthority,
     parked_parent: ParkedParentContinuationRootAuthority,
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pending_exception_class: PendingExceptionClassZeroRootAuthority,
 }
 
 impl InterpreterRootAuthorities {
@@ -13541,13 +13481,11 @@ impl InterpreterRootAuthorities {
         PublicCallRootAuthority,
         NativeStatepointRootAuthority,
         ParkedParentContinuationRootAuthority,
-        PendingExceptionClassZeroRootAuthority,
     ) {
         (
             self.public_call,
             self.native_statepoint,
             self.parked_parent,
-            self.pending_exception_class,
         )
     }
 }
@@ -14463,11 +14401,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// process control block (`Process.flags`).
     pub trace_flags: u32,
 
-    /// `exception_from` events staged by `raise_exception` as it unwinds past
-    /// `{exception_trace}`-armed frames, drained + emitted by the dispatcher at
-    /// the two `raise_exception` call sites. Empty on the common (untraced)
-    /// path -- a single `Vec::is_empty` check costs nothing.
-    pub pending_exception_from: Vec<PendingExceptionFrom>,
 
     /// Fast-path cache of `Process.flags.save_calls_depth`, synced at slot entry.
     ///
@@ -22950,7 +22883,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 caught_catch_value: _caught_catch_value,
             caught_class: _caught_class,
             trace_flags: _trace_flags,
-            pending_exception_from: _pending_exception_from,
             save_calls_depth: _save_calls_depth,
             gc_live_hint: _gc_live_hint,
             alloc_words: _alloc_words,
@@ -22998,8 +22930,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             public_call: PublicCallRootAuthority { _private: () },
             native_statepoint: NativeStatepointRootAuthority { _private: () },
             parked_parent: ParkedParentContinuationRootAuthority { _private: () },
-            #[cfg(feature = "term-heap-kernel-migration")]
-            pending_exception_class: PendingExceptionClassZeroRootAuthority { _private: () },
         }
     }
 
@@ -23369,7 +23299,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             caught_catch_value: None,
             caught_class: dreamvm_error::Class::Error,
             trace_flags: 0,
-            pending_exception_from: Vec::new(),
             save_calls_depth: None,
             gc_live_hint: None,
             alloc_words: 0,
@@ -23397,10 +23326,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         assert!(
             self.yielding_bif.is_none(),
             "hibernate cannot hand off while native CPU work is still yielding"
-        );
-        assert!(
-            self.pending_exception_from.is_empty(),
-            "hibernate cannot hand off with undrained exception trace events"
         );
         assert!(
             !self.terminate_on_resume && !self.resume_via_sentinel_return && {
@@ -46597,17 +46522,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 }
 
-                for event in &mut self.pending_exception_from {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    visit(
-                        InterpreterExecutionRootRole::PendingExceptionClass,
-                        &mut event.class,
-                    );
-                    visit(
-                        InterpreterExecutionRootRole::PendingExceptionValue,
-                        &mut event.value,
-                    );
-                }
                 if let Some(continuation) = self.yielding_bif.as_mut() {
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     for slot in continuation.term_roots_mut() {
@@ -46837,10 +46751,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     "hibernate root scope excludes an in-flight exception"
                 );
                 assert!(
-                    self.pending_exception_from.is_empty(),
-                    "hibernate root scope excludes pending exception trace events"
-                );
-                assert!(
                     self.yielding_bif.is_none(),
                     "hibernate root scope excludes yielding native work"
                 );
@@ -47031,13 +46941,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     self.resident_exception_root_count();
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 {
-                    counts[InterpreterExecutionRootRole::PendingExceptionClass as usize] =
-                        self.pending_exception_from.len();
-                }
-                counts[InterpreterExecutionRootRole::PendingExceptionValue as usize] =
-                    self.pending_exception_from.len();
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
                     counts[InterpreterExecutionRootRole::YieldingBif as usize] = self
                         .yielding_bif
                         .as_ref()
@@ -47177,10 +47080,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.exception.is_none(),
                     "hibernate root scope excludes an in-flight exception"
-                );
-                assert!(
-                    self.pending_exception_from.is_empty(),
-                    "hibernate root scope excludes pending exception trace events"
                 );
                 assert!(
                     self.yielding_bif.is_none(),
@@ -47340,13 +47239,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[must_use]
     pub fn initialized_y_root_extent(&self) -> usize {
         self.y_top
-    }
-
-    /// Number of value roots retained by staged exception trace events.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn pending_exception_trace_root_count(&self) -> usize {
-        self.pending_exception_from.len()
     }
 
     /// Publish one atomically installed exception into the empty resident slot.
@@ -55754,44 +55646,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         false
     }
 
-    /// Drain the `exception_from` events the inverse exception unwind staged on
-    /// `process.pending_exception_from` while unwinding past `{exception_trace}`
-    /// -armed frames, emitting each through the trace router (the process
-    /// table). Called at the two `raise_exception` sites once the table borrow
-    /// is back in reach. Honors `TRACE_SILENT` (the `{silent,true}` match-spec
-    /// action mutes call/return/exception events alike), mirroring the
-    /// `return_from` path. A no-op (and zero allocation) on the common untraced
-    /// path -- the staging vec is empty.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn flush_pending_exception_from(&mut self) {
-        if self.process.pending_exception_from.is_empty() {
-            return;
-        }
-        let events = std::mem::take(&mut self.process.pending_exception_from);
-        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
-            return;
-        };
-        use dreamvm_bif_erlang::trace::emit_exception_from_event;
-        use dreamvm_trace::flags::TRACE_SILENT;
-        let cur_pid = self.process.pid.clone();
-        let silent = ctx.resident_ops.trace_flag_is_set(&cur_pid, TRACE_SILENT);
-        if silent {
-            return;
-        }
-        for ev in events {
-            emit_exception_from_event(
-                &mut ctx.resident_ops,
-                &cur_pid,
-                &ev.tracer,
-                &ev.module,
-                &ev.function,
-                ev.arity,
-                ev.class,
-                ev.value,
-            );
-        }
-    }
-
     /// return
     /// Opcode helper for [`Instruction::Return`].
     fn op_return(&mut self) -> Result<DispatchStep, InterpError> {
@@ -62298,7 +62152,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Some(Err(self
                         .process
                         .request_bif_badopt_materialization("erlang", "halt", 2)
-                        .unwrap_or(InterpError::ResidentExceptionMaterializationFailed)));
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
                 }
                 Ok(Err(_)) | Err(()) => {
                     return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
@@ -62316,7 +62170,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Some(Err(self
                         .process
                         .request_bif_badarg_materialization("erlang", "halt", 2)
-                        .unwrap_or(InterpError::ResidentExceptionMaterializationFailed)));
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
                 }
                 Ok(Err(_)) | Err(()) => {
                     return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
@@ -65833,11 +65687,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        let (operation, static_function) = if module_name == "erts_internal" {
-            (
-                dispatch::runtime_erts_internal::selected_ets_operation(func_name, arity)?,
-                func_name,
-            )
+        let static_module = match module_name {
+            "erts_internal" => "erts_internal",
+            "ets" => "ets",
+            _ => return None,
+        };
+        let (operation, static_function) = if static_module == "erts_internal" {
+            dispatch::runtime_erts_internal::selected_ets_operation(func_name, arity)?
         } else {
             match (func_name, arity) {
                 ("new", 2) => (ResidentEtsOperation::New, "new"),
@@ -65882,7 +65738,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Some(Err(self
                     .process
                     .request_bif_badarg_materialization(
-                        module_name,
+                        static_module,
                         static_function,
                         arity as usize,
                     )
@@ -66380,7 +66236,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ResidentEtsFailure::StaleRequest,
                         )));
                     };
-                    let end = match terms.atom_word(&erly_symbols::Atom::known("$end_of_table")) {
+                    let end_marker = AtomIndex::pack(
+                        erly_symbols::Atom::known("$end_of_table"), 0, 0,
+                    );
+                    let end = match terms.atom_word(&end_marker) {
                         Ok(end) => end,
                         Err(_) => {
                             return Some(Err(InterpError::EtsSettlementFailed(

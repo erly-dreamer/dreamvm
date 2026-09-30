@@ -23,7 +23,6 @@ use dreamvm_interp::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_interp::{
     LexicalSemanticRootAdmission, MapUpdateSemanticRootAdmission,
-    PendingExceptionClassZeroRootAuthority,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
@@ -127,8 +126,6 @@ define_root_categories! {
     CaughtStacktrace => (MutableSlots, "caught_stacktrace"),
     CaughtCatchValue => (MutableSlots, "caught_catch_value"),
     Exception => (MutableSlots, "exception"),
-    PendingExceptionClass => (MutableSlots, "pending_exception_class"),
-    PendingExceptionValue => (MutableSlots, "pending_exception_value"),
     PendingApply => (MutableSlots, "pending_apply"),
     ModuleActivationRetry => (MutableSlots, "module_activation_retry"),
     YieldingBif => (MutableSlots, "yielding_bif"),
@@ -181,10 +178,6 @@ define_root_categories! {
 }
 
 const fn selected_root_category_disposition(category: RootCategory) -> RootCategoryDisposition {
-    #[cfg(feature = "term-heap-kernel-migration")]
-    if matches!(category, RootCategory::PendingExceptionClass) {
-        return RootCategoryDisposition::TypedZero;
-    }
     category.disposition()
 }
 
@@ -489,8 +482,6 @@ impl StoreZeroRoots<'_> {
 struct InterpreterZeroRoots<'roots> {
     public_call: PublicCallRootAuthority,
     native_statepoint: NativeStatepointZeroReservation,
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pending_exception_class: PendingExceptionClassZeroRootAuthority,
     task: &'roots TaskDetachedRootAuthority,
     native_owner: TaskNativeOwnerAuthority<'roots>,
 }
@@ -675,7 +666,7 @@ impl<'roots> InterpreterZeroRoots<'roots> {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let (public_call, native_statepoint, parked_parent) = authorities.into_parts();
         #[cfg(feature = "term-heap-kernel-migration")]
-        let (public_call, native_statepoint, parked_parent, pending_exception_class) =
+        let (public_call, native_statepoint, parked_parent) =
             authorities.into_parts();
         Self {
             public_call,
@@ -683,8 +674,6 @@ impl<'roots> InterpreterZeroRoots<'roots> {
                 current: native_statepoint,
                 parked_parent,
             },
-            #[cfg(feature = "term-heap-kernel-migration")]
-            pending_exception_class,
             task,
             native_owner,
         }
@@ -805,8 +794,6 @@ impl RetainedZeroRoots<'_> {
                 let InterpreterZeroRoots {
                     public_call,
                     native_statepoint,
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    pending_exception_class,
                     task,
                     native_owner,
                 } = zero;
@@ -816,8 +803,6 @@ impl RetainedZeroRoots<'_> {
                 let _: &TaskNativeOwnerAuthority<'_> = native_owner;
                 public_call.retain();
                 native_statepoint.retain();
-                #[cfg(feature = "term-heap-kernel-migration")]
-                pending_exception_class.retain();
                 task.retain();
                 native_owner.retain();
                 categories.insert(RootCategory::PublicCall);
@@ -825,8 +810,7 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
-                #[cfg(feature = "term-heap-kernel-migration")]
-                categories.insert(RootCategory::PendingExceptionClass);
+
             }
             ExecutionZeroRoots::Taskless(native_owner) => {
                 let _: &TasklessNativeOwnerAuthority<'_> = native_owner;
@@ -838,8 +822,7 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
-                #[cfg(feature = "term-heap-kernel-migration")]
-                categories.insert(RootCategory::PendingExceptionClass);
+
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             ExecutionZeroRoots::RustHost(native_owner) => {
@@ -850,7 +833,7 @@ impl RetainedZeroRoots<'_> {
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
-                categories.insert(RootCategory::PendingExceptionClass);
+
             }
         }
 
@@ -2042,10 +2025,6 @@ impl RootCountPlan {
                 RootCategory::Exception,
             ),
             (
-                InterpreterExecutionRootRole::PendingExceptionValue,
-                RootCategory::PendingExceptionValue,
-            ),
-            (
                 InterpreterExecutionRootRole::PendingApply,
                 RootCategory::PendingApply,
             ),
@@ -2124,11 +2103,6 @@ impl RootCountPlan {
         ] {
             self.counts.record_n(category, counts.get(role));
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.counts.record_n(
-            RootCategory::PendingExceptionClass,
-            counts.get(InterpreterExecutionRootRole::PendingExceptionClass),
-        );
     }
 
     fn count_process(&mut self, process: &Process) {
@@ -5511,12 +5485,6 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 InterpreterExecutionRootRole::CaughtStacktrace => RootCategory::CaughtStacktrace,
                 InterpreterExecutionRootRole::CaughtCatchValue => RootCategory::CaughtCatchValue,
                 InterpreterExecutionRootRole::Exception => RootCategory::Exception,
-                InterpreterExecutionRootRole::PendingExceptionClass => {
-                    RootCategory::PendingExceptionClass
-                }
-                InterpreterExecutionRootRole::PendingExceptionValue => {
-                    RootCategory::PendingExceptionValue
-                }
                 InterpreterExecutionRootRole::PendingApply => RootCategory::PendingApply,
                 InterpreterExecutionRootRole::ModuleActivationRetry => {
                     RootCategory::ModuleActivationRetry
@@ -5772,7 +5740,7 @@ mod tests {
         ApplyFunContinuation, ApplyFunExecution, DeferredMessageBuildStep, DeferredMessageBuilder,
         Exception, YieldingBifContinuation, YieldingBifStep,
     };
-    use dreamvm_interp::{LatencyPolicy, PendingExceptionFrom, Process as InterpreterProcess};
+    use dreamvm_interp::{LatencyPolicy, Process as InterpreterProcess};
     use dreamvm_process::{MsgToken, PendingApplyFun, SeqTraceToken, SpawnIntent, SpawnOpts};
     use dreamvm_term::{OffHeapTerm, Pid, Term};
     use proptest::prelude::*;
@@ -6584,7 +6552,6 @@ mod tests {
     #[test]
     fn running_scope_reports_the_exact_category_matrix_once() {
         let mut harness = Harness::new();
-        let tracer = harness.pid.clone();
         let io_key = harness
             .kernel
             .atom_table()
@@ -6596,16 +6563,6 @@ mod tests {
             task.interp.y_stack = vec![heap_term(3), Term::int(4)];
             task.interp.pdict.push((Term::int(5), heap_term(6)));
             task.interp.exception = Some(Exception::error(heap_term(7)));
-            task.interp
-                .pending_exception_from
-                .push(PendingExceptionFrom {
-                    module: "m".to_owned(),
-                    function: "f".to_owned(),
-                    arity: 0,
-                    tracer,
-                    class: Term::int(8),
-                    value: heap_term(9),
-                });
             task.interp.yielding_bif = Some(Box::new(OneRootYield(heap_term(10))));
         });
         {
@@ -6627,8 +6584,8 @@ mod tests {
 
         let safe_report = harness.running_report_with_admission::<false>(2, 2);
         let arena_report = harness.running_report_with_admission::<true>(2, 2);
-        assert_eq!(safe_report.counts().total(), 16);
-        assert_eq!(arena_report.counts().total(), 14);
+        assert_eq!(safe_report.counts().total(), 14);
+        assert_eq!(arena_report.counts().total(), 13);
         let report = harness.running_report(2, 2);
         let counts = report.counts();
         assert_eq!(report.lifecycle(), RootLifecycle::Running);
@@ -6647,8 +6604,6 @@ mod tests {
             RootCategory::ProcessDictionaryValue,
             RootCategory::CaughtStacktrace,
             RootCategory::Exception,
-            RootCategory::PendingExceptionClass,
-            RootCategory::PendingExceptionValue,
             RootCategory::YieldingBif,
             RootCategory::ActiveSeqTraceLabel,
             RootCategory::InboxMessage,
@@ -6708,16 +6663,6 @@ mod tests {
             task.interp.pdict.push((heap_term(63), heap_term(64)));
             task.interp.caught_stacktrace = heap_term(65);
             task.interp.exception = Some(Exception::error(heap_term(66)));
-            task.interp
-                .pending_exception_from
-                .push(PendingExceptionFrom {
-                    module: "m".to_owned(),
-                    function: "f".to_owned(),
-                    arity: 0,
-                    tracer: pid.clone(),
-                    class: heap_term(67),
-                    value: heap_term(68),
-                });
             task.interp.pending_apply_fun.push(PendingApplyFun {
                 continuation: ApplyFunContinuation::MapsUpdateWith3 {
                     pairs: vec![(heap_term(69), heap_term(70))],
@@ -6771,8 +6716,6 @@ mod tests {
                 &task.interp.exception.as_ref().expect("exception").value,
                 66,
             );
-            assert_singleton(&task.interp.pending_exception_from[0].class, 67);
-            assert_singleton(&task.interp.pending_exception_from[0].value, 68);
             let mut apply_index = 0usize;
             task.interp.pending_apply_fun[0].visit_term_roots_mut(|slot| {
                 let expected = [69, 70, 71][apply_index];
@@ -6998,7 +6941,6 @@ mod tests {
                     .expect("test atom")
             })
             .collect();
-        let tracer = harness.pid.clone();
         harness.with_task_mut(|task| {
             assert_eq!(task.interp.x_regs.len(), X_ROOTS);
             for (index, slot) in task.interp.x_regs[..X_ROOTS].iter_mut().enumerate() {
@@ -7013,16 +6955,6 @@ mod tests {
                         heap_term((2_000 + index) as i64),
                         heap_term((3_000 + index) as i64),
                     )
-                })
-                .collect();
-            task.interp.pending_exception_from = (0..ROOTS)
-                .map(|index| PendingExceptionFrom {
-                    module: "m".to_owned(),
-                    function: "f".to_owned(),
-                    arity: 0,
-                    tracer: tracer.clone(),
-                    class: heap_term((4_000 + index) as i64),
-                    value: heap_term((5_000 + index) as i64),
                 })
                 .collect();
             task.interp.pending_apply_fun.push(PendingApplyFun {
@@ -7188,8 +7120,6 @@ mod tests {
         for category in [
             RootCategory::CaughtCatchValue,
             RootCategory::Exception,
-            RootCategory::PendingExceptionClass,
-            RootCategory::PendingExceptionValue,
             RootCategory::YieldingBif,
         ] {
             assert_eq!(counts.get(category), 0, "{category:?}");
@@ -7587,7 +7517,7 @@ mod selected_tests {
             .set_slot_count(RootCategory::CaughtStacktrace, 1);
         plan.counts.set_slot_count(RootCategory::Exception, 3);
         plan.counts
-            .set_slot_count(RootCategory::PendingExceptionValue, 2);
+            .set_slot_count(RootCategory::PendingApply, 2);
 
         assert_eq!(
             plan.exception_term_build_root_ordinals().unwrap().as_ref(),
