@@ -9,8 +9,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "update_record_test";
@@ -47,16 +48,16 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected update_record result has one portable shape");
+        .unwrap_or_else(|_| panic!("selected update_record result has one portable shape"));
     visitor.0
 }
 
-fn point(x: i64, y: i64, z: i64) -> Term {
-    Term::tuple(vec![
-        Term::atom(Atom::known("point")),
-        Term::int(x),
-        Term::int(y),
-        Term::int(z),
+fn point(x: i32, y: i32, z: i32) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::known("point")),
+        EtfTerm::Integer(x),
+        EtfTerm::Integer(y),
+        EtfTerm::Integer(z),
     ])
 }
 
@@ -77,15 +78,19 @@ impl Scenario {
         Self { scheduler, owner }
     }
 
-    fn run(&mut self, function: &str, args: Vec<Term>) -> Vec<Token> {
+    fn run(&mut self, function: &str, args: Vec<EtfTerm>) -> Vec<Token> {
         let function = self
             .scheduler
             .atom_table()
             .intern(function)
             .expect("intern record fixture function");
+        let entry = self
+            .scheduler
+            .prepare_selected_direct_entry(function, &args)
+            .expect("prepare canonical record arguments");
         let entry = self.scheduler.spawn_activated_module(
             Arc::clone(&self.owner),
-            EntryPoint { function, args },
+            entry,
             SpawnOpts::default(),
         );
 
@@ -147,18 +152,18 @@ fn selected_update_record_matches_pinned_otp() {
     let mut scenario = Scenario::new();
     let input = point(1, 2, 3);
     assert_eq!(
-        scenario.run("shift_x_sum", vec![input.clone(), Term::int(4)]),
+        scenario.run("shift_x_sum", vec![input.clone(), EtfTerm::Integer(4)]),
         vec![Token::Small(523)]
     );
     assert_eq!(
         scenario.run(
             "shift_xy_sum",
-            vec![input.clone(), Term::int(4), Term::int(5)],
+            vec![input.clone(), EtfTerm::Integer(4), EtfTerm::Integer(5)],
         ),
         vec![Token::Small(573)]
     );
     assert_eq!(
-        scenario.run("self_late", vec![input.clone(), Term::int(9)]),
+        scenario.run("self_late", vec![input.clone(), EtfTerm::Integer(9)]),
         vec![Token::Small(1)]
     );
     assert_eq!(
