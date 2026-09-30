@@ -277,17 +277,17 @@ pub mod bif {
     //! checked as an exact function set when the VM starts, so a mistyped
     //! module or omitted native function fails before the wrapper is loaded.
     //!
-    //! `name`, `arity`, and `cost` are derived when omitted, so the common case
-    //! is a bare `#[bif(module = "...")]`. [`macro@bif_module`] hoists the
-    //! `module` string too, so a group of functions carries a bare `#[bif]`
-    //! and names the module once, giving authoring that reads like a Rustler
-    //! NIF.
+    //! Declare the BEAM `arity` explicitly: the lexical Rust callback takes
+    //! the call context and argument cohort rather than one parameter per
+    //! BEAM argument. `name` defaults to the Rust function name, and `cost`
+    //! defaults to one reduction. [`macro@bif_module`] supplies the module
+    //! name for a group of declarations.
     //!
     //! The default callback receives `BifArgs` and `NativeCall` to project
     //! arguments and install a result inside the executing process's term
     //! scope. It returns `NativeOutcome` and declares its BEAM arity
-    //! explicitly. A conversion failure raises BEAM's ordinary `badarg`
-    //! before the body runs.
+    //! explicitly. The body checks projected arguments and uses
+    //! `NativeCall` to return a value or raise a BEAM exception.
     //!
     //! The scoped `NativeCall` is the only callback environment. Dirty BIF
     //! registration is unavailable.
@@ -295,8 +295,9 @@ pub mod bif {
     //! ```
     //! # #[cfg(feature = "term-heap-kernel-migration")]
     //! # mod selected {
-    //! use dreamvm_native::bif::{BifArgs, NativeCall, NativeOutcome};
+    //! use dreamvm_native::bif::{BifArgs, NativeCall, NativeOutcome, bif};
     //!
+    //! #[bif(module = "native_example", arity = 0)]
     //! fn always_true<'call>(
     //!     call: &mut NativeCall<'call>,
     //!     args: BifArgs<'call>,
