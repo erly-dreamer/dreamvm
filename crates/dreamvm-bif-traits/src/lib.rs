@@ -48,35 +48,6 @@ pub use selected::{
     TermScopeBackend, bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
 };
 
-/// Emit one ordinary lexical stateless BIF item.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dreamvm_selected_stateless_bif {
-    ($($item:tt)*) => { $($item)* };
-}
-
-/// Drop the retired owning-term stateless item emitted by an old macro path.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dreamvm_legacy_stateless_bif {
-    ($($item:tt)*) => {};
-}
-
-#[cfg(test)]
-mod stateless_selector_tests {
-    crate::__dreamvm_selected_stateless_bif! {
-        const SELECTED_ACTIVE: bool = true;
-    }
-    crate::__dreamvm_legacy_stateless_bif! {
-        const LEGACY_ACTIVE: bool = true;
-    }
-
-    #[test]
-    fn ordinary_default_emits_only_the_lexical_item() {
-        assert!(core::hint::black_box(SELECTED_ACTIVE));
-    }
-}
-
 /// Opaque VM-membership proof retained by Rustler `LocalPid`.
 ///
 /// This deliberately does not expose [`dreamvm_term::VmIdentityDomain`]:

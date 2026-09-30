@@ -1448,20 +1448,14 @@ dependencies = [
 name = "dreamvm-bif-macro"
 version = "0.8.0-dev"
 dependencies = [
- "dreamvm-atom-table",
  "dreamvm-bif-traits",
- "dreamvm-error",
- "dreamvm-nif",
  "dreamvm-process",
- "dreamvm-resources",
  "dreamvm-term",
- "erly-symbols",
  "inventory",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn",
- "tokio",
  "trybuild",
 ]
 
