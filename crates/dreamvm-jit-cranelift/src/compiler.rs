@@ -755,119 +755,6 @@ pub(crate) struct ExtRawFixnumOp {
     reduction_cost: i32,
 }
 
-/// Count of functions that took the cross-module `CallExt` native-lowering path
-/// (P1/P2), across every thread's compiler. Observability for tests + the perf
-/// lab: a nonzero count proves the ext-caller path activated (vs. a silent
-/// deopt-to-interpreter fallback). Monotonic, process-global, `Relaxed` (a
-/// diagnostic counter with no ordering obligations).
-static EXT_CALLER_LOWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Return how many functions have native-lowered a cross-module
-/// `CallExt`/`CallExtOnly` in this process.
-pub fn ext_caller_lowerings() -> u64 {
-    EXT_CALLER_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Count of static BIF `CallExt` sites lowered directly in native code.
-///
-/// Admitted cases include `erlang:++/2` and the exact checked
-/// `counters:add/3` tail window. Diagnostic only, `Relaxed`.
-static STATIC_BIF_CALLEXT_LOWERINGS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Return the number of static BIF `CallExt` sites lowered in this process.
-pub fn static_bif_callext_lowerings() -> u64 {
-    STATIC_BIF_CALLEXT_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Count of retained static entries that completed natively without deopting.
-///
-/// This diagnostic is monotonic and process-global. A completion rules out a
-/// bytecode replay after a native guard miss, which lets generated-executable
-/// tests prove that a linked entry actually ran.
-static STATIC_ENTRY_NATIVE_COMPLETIONS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Count of dynamically compiled entries that completed without deopting.
-///
-/// This diagnostic complements the retained-entry counter so generated
-/// executable tests can prove that an exact-source variant used the ordinary
-/// hot dynamic tier rather than retained text or bytecode replay.
-#[cfg(feature = "test-observability")]
-static DYNAMIC_ENTRY_NATIVE_COMPLETIONS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Count of retained static recursion continuations re-entered natively.
-///
-/// A nonzero delta proves a parked retained SCC resumed through its linked
-/// wrapper instead of materializing its continuation into interpreter frames.
-static STATIC_ENTRY_NATIVE_RESUMES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Return how many retained static entries have been invoked in this process.
-#[doc(hidden)]
-pub fn static_entry_native_attempts() -> u64 {
-    STATIC_ENTRY_NATIVE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Return how many retained static entries completed natively in this process.
-#[doc(hidden)]
-pub fn static_entry_native_completions() -> u64 {
-    STATIC_ENTRY_NATIVE_COMPLETIONS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Return how many dynamically compiled entries completed natively.
-#[doc(hidden)]
-#[cfg(feature = "test-observability")]
-pub fn dynamic_entry_native_completions() -> u64 {
-    DYNAMIC_ENTRY_NATIVE_COMPLETIONS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Return how many retained static recursion continuations resumed natively.
-#[doc(hidden)]
-pub fn static_entry_native_resumes() -> u64 {
-    STATIC_ENTRY_NATIVE_RESUMES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static STATIC_ENTRY_NATIVE_ATTEMPTS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Monotonic counter of recursion-SCC batch compiles (self-recursion, mutual
-/// non-tail recursion, and tail-call cycles). Incremented once per
-/// [`compile_scc`] call; read by activation tests to prove a bench workload
-/// really did take the native recursion path (not a silent deopt). Diagnostic
-/// only, `Relaxed`.
-static RECURSIVE_SCC_LOWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Return the number of recursion-SCC batch compiles this process has
-/// performed, including self, mutual, and tail-call cycles.
-pub fn recursive_scc_lowerings() -> u64 {
-    RECURSIVE_SCC_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Monotonic count of exact-generation entries inserted into a JIT cache.
-/// Diagnostic only; activation tests use it to rule out interpreter-only
-/// success when exercising cache identity.
-static JIT_CACHE_INSERTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Return the number of exact-generation JIT cache insertions in this process.
-pub fn jit_cache_insertions() -> u64 {
-    JIT_CACHE_INSERTIONS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Monotonic counter of Tier-2 unboxed-lattice activations. Incremented once
-/// per self-tail loop whose loop-header PHI is established, and once per
-/// straight-line leaf region that keeps raw fixnum values between BIF ops.
-/// Read by activation tests to prove a workload really did take the lattice
-/// path. Diagnostic only, `Relaxed`.
-static LATTICE_ACTIVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Return the number of regions that activated the unboxed lattice in this
-/// process.
-pub fn lattice_activations() -> u64 {
-    LATTICE_ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// The resolved non-member native call-out targets of a recursion SCC
 /// (`entry-label -> FuncId + exact context ordinal`) plus the owned compiled
 /// callees whose bindings and code must outlive the calling body.
@@ -8374,7 +8261,7 @@ fn emit_instrs(
             .as_ref()
             .map(|r| r.cache_guarded_x_operands)
             .unwrap_or(false);
-        LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     }
     let inline_immediate_y_frame = loop_lattice_on
         || rec
@@ -8466,7 +8353,7 @@ fn emit_instrs(
                     charge_reductions(builder, frame_ptr, cost);
                 }
             }
-            STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
             let src_v = builder.ins().iconst(I64, src_x as i64);
             let ret = call_helper!(
                 builder,
@@ -8508,7 +8395,7 @@ fn emit_instrs(
                     charge_reductions(builder, frame_ptr, cost);
                 }
             }
-            STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
             let src_v = builder.ins().iconst(I64, src_x as i64);
             let append_shim = if window.cacheable {
                 NativeHelper::AppendNilRhsCachedX
@@ -8769,7 +8656,7 @@ fn emit_instrs(
                 // ops read these directly, eliding load + guard + extract.
                 if let Some(y_len) = typed_label_y_len {
                     lattice.active = true;
-                    LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
                     clear_lattice_values(&mut lattice);
                     let params = builder.block_params(new_block);
                     set_lattice_x(&mut lattice, 0, params[0]);
@@ -8778,7 +8665,7 @@ fn emit_instrs(
                     }
                 } else if let Some(arity) = raw_label_arity {
                     lattice.active = true;
-                    LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
                     clear_lattice_values(&mut lattice);
                     let params = builder.block_params(new_block);
                     for (i, &param) in params.iter().take(arity).enumerate() {
@@ -11893,7 +11780,7 @@ fn emit_instrs(
                 }
                 if is_static_append_call_ext(module, instr) {
                     flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
-                    STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
                     let ret = call_helper!(
                         builder,
                         helper_abi,

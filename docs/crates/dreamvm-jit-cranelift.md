@@ -1171,39 +1171,12 @@ The selected counters BIFs execute through lexical interpreter dispatch. The
 older checked `counters:add/3` helper and its generated call-site lowering were
 retired with the raw counters callbacks.
 
-### Running-register storage tournament
+### Historical register-storage comparison
 
-The `register-storage-tournament` feature adds a safe-Rust, shadow-only RA-6
-comparison. It binds the VM-neutral execution overlay to the exact selected
-module and current-native packet, then replays every reachable instruction,
-statepoint, and native exit once in canonical source order. This denominator
-is static coverage, not a feasible dynamic control-flow path or a runtime
-frequency estimate.
-
-The comparison retains three candidates without changing the production
-emitter or interpreter: a scheduler-local 1,024-word bank with compact process
-spill, eight process-inline X words with pooled overflow, and a 16-word valid
-and dirty scheduler cache over compact spill. Exact roots become dense masks.
-Backend-dataflow roots remain explicitly unavailable and take the full logical
-X and Y extent in the conservative shadow. Modeled rewriting boundaries mutate
-canonical roots, forcing the scheduler bank to reload and the dirty cache to
-invalidate. A shared checksum and independent interpreter calls reject stale
-state or changed BEAM results.
-
-Density has two explicit relationships to the current vector. An
-interpreter-only shadow adds candidate metadata to the existing 24-byte owner
-and 128-byte payload. A selected-function suspended projection replaces the
-current vector with the candidate seam and exact stopped spill; it is not
-current state and requires coordinated interpreter and native migration. The
-small-inline candidate also requires pooled overflow for interpreted functions
-above X7.
-
-The scheduler-local full bank is only the provisional capability leader. A
-production selection still requires a scheduler-local versus synchronized
-pool comparison, remote-release and run-lease protocols, exact backend and
-exit roots, dynamic fixed-work counters, forced-GC validation, and a direct
-`gen_server` vertical. The retained evidence and full adjudication live in the
-[running-register storage tournament](../perf/experiments/register-storage-tournament.md).
+The old register-storage tournament source and feature are retired. Its
+owning-term frame geometry and executable runtime controls cannot serve as
+evidence for the selected runtime. Git preserves the comparison. No replacement
+storage policy or tournament is selected here.
 
 These compiler APIs return validated owned records. They do not choose output
 paths or write sidecars. A maintainer capture command remains responsible for
@@ -1519,9 +1492,6 @@ The crate exposes these groups of maintainer-facing API:
 - `JitCurrentNativeObservationPacket` and its source-attributed definition,
   publication, return, layout, and explicit-unavailability vocabulary under
   `test-observability` for the current native control;
-- `run_register_storage_tournament` and its value-only work, density,
-  boundary, and explicit-unavailability packets under
-  `register-storage-tournament` for the safe RA-6 shadow comparison; and
 - `CraneliftLeafJit`, `leaf_jit_factory`, and `execute_jit` under `unsafe-jit`
   for runtime wiring and explicit native execution. Raw `execute_jit` entry
   requires the exact activated owner used for compilation and fails closed on
@@ -1619,9 +1589,6 @@ ran. The principal tests are:
 - `tests/recursion_fairness.rs` and `tests/recursion_live.rs` for bounded
   recursive yield and resume;
 - `tests/callext_epoch_guard.rs` for the isolated external-call epoch guard;
-- `tests/register_storage_tournament.rs` for source-ordered candidate
-  conservation, rewritten roots, X9 and X17 pressure, density accounting, and
-  the independent interpreter oracle;
 - shared statepoint verifier tests for complete semantic rebinding,
   sparse non-prefix roots from committed BEAM fixtures, explicit
   `BackendDataflow`, compiler-created term roots, compact action and effect
@@ -1679,6 +1646,7 @@ cargo clippy -p dreamvm-jit-cranelift --all-targets -- -D warnings
 The historical executable JIT integration packets, dispatch-slot tests, native
 recursion probes, and runtime entry observation helpers are absent. Their shared
 BEAM fixture bytes remain available to ordinary interpreter and offline object
-inspection tests. The register-storage control packet uses object emission with
-diagnostics instead of compiling or invoking an executable entry. Scalar ABI
+inspection tests. The obsolete register-storage tournament is absent because its owning-term
+layout controls do not describe the selected runtime. Offline object emission
+and diagnostic inspection retain real fixture coverage. Scalar ABI
 layouts preserve historical artifact geometry without callable addresses.

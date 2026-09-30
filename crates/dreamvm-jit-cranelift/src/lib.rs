@@ -28,8 +28,6 @@ mod context;
 mod legacy_layout;
 #[allow(dead_code)]
 mod native_code_service;
-#[cfg(feature = "register-storage-tournament")]
-mod register_storage_tournament;
 // ADR 0044 P1 and its first owner-local accounting precursor remain an
 // inactive ownership seam. No runtime route can reach it until the later
 // artifact seal, VM-local store, and binding packets exist.
@@ -107,9 +105,7 @@ pub mod native_text_corpus_diagnostic {
                             ),
                             native_text_corpus: cfg!(feature = "native-text-corpus"),
                             test_observability: cfg!(feature = "test-observability"),
-                            register_storage_tournament: cfg!(
-                                feature = "register-storage-tournament"
-                            ),
+                            register_storage_tournament: false,
                             code_lifetime_tournament: cfg!(feature = "code-lifetime-tournament"),
                             code_lifetime_tournament_loom: cfg!(
                                 feature = "code-lifetime-tournament-loom"
@@ -240,23 +236,9 @@ pub use compiler::{
     NativeDiagnosticBatch, StaticArtifactEmissionError, StaticDefinitionProjection,
     StaticEntryRejection, StaticModuleAotProjection, StaticModuleArtifact,
     StaticSourceEntryAdmission, StaticSourceEntryProjection, emit_static_module_artifact,
-    emit_static_module_artifact_with_diagnostics, ext_caller_lowerings, jit_cache_insertions,
-    lattice_activations, project_static_module_aot, recursive_scc_lowerings, static_artifact_key,
-    static_bif_callext_lowerings, static_entry_native_attempts, static_entry_native_completions,
-    static_entry_native_resumes,
+    emit_static_module_artifact_with_diagnostics, project_static_module_aot, static_artifact_key,
 };
-#[cfg(feature = "register-storage-tournament")]
-pub use register_storage_tournament::{
-    CurrentRegisterStorageControl, DENSITY_PROCESS_COUNTS, DIRTY_CACHE_X_WORDS,
-    FULL_SCHEDULER_X_WORDS, PROCESS_INLINE_X_WORDS, REGISTER_WORD_BYTES, RegisterBoundaryKind,
-    RegisterBoundaryReplayPhase, RegisterBoundaryReplaySite, RegisterBoundaryWork,
-    RegisterDensityPopulation, RegisterDensityRelationship, RegisterRootRewriteCapability,
-    RegisterSemanticEffectSite, RegisterStatepointMask, RegisterStorageCandidate,
-    RegisterStorageCandidatePacket, RegisterStorageDensity, RegisterStorageMemory,
-    RegisterStorageTournamentError, RegisterStorageTournamentPacket, RegisterStorageUnavailable,
-    RegisterStorageVerdict, RegisterStorageWork, TOURNAMENT_SCHEDULERS_PER_VM,
-    run_register_storage_tournament,
-};
+
 pub use static_catalog::{
     StaticBifInventoryError, static_bif_abi_fingerprint,
 };
