@@ -12,7 +12,7 @@
 //! ```text
 //! {ok, {file_descriptor, prim_file, <Resource>}}
 //! ```
-//! where `<Resource>` is a `Repr::Resource(PrimFileHandle)`. The 3-element
+//! where `<Resource>` is the canonical resource handle. The 3-element
 //! `{file_descriptor, prim_file, Data}` tuple is what OTP's `is_record(X,
 //! file_descriptor)` guard checks (tuple of size 3, element 1 =
 //! `file_descriptor`).
@@ -27,7 +27,6 @@
 //! A subset of OTP's `prim_file:open/2` mode atoms are accepted:
 //! - `write`: create/overwrite; start at offset 0.
 //! - `append`: create/append; writes go to the end.
-//! - `read_write`: create/read-write.
 //! - `read`: read-only (equivalent to the existing `read_file` BIFs but via
 //!   a handle; required when `file_server_2` routes `{open, ..., [read]}`).
 //! - `exclusive`: `O_EXCL`; opening an existing file fails with
@@ -40,6 +39,8 @@
 //!   directory can be opened for reading.
 //! - `binary`: accepted but inert (DREAM always returns binaries on read).
 //! - `raw`: accepted but inert (DREAM's BIF layer is always raw).
+//! - `read_ahead` and `{read_ahead, Size}`: retain sequential bytes in the
+//!   descriptor's existing read state.
 //! - Every other proper-list element, including non-atoms: ignored by the raw
 //!   NIF translator; an improper tail still fails in `build_fd_data/5`.
 //!
