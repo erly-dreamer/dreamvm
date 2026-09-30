@@ -18,8 +18,12 @@
 //!   list_dict/0        -> true
 //!   list_dict_sorted/0 -> [{a, 1}, {b, 2}]
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "process_info_self_list_dict";
 
@@ -29,13 +33,14 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("process_info_self_list_dict fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 /// The list-form dictionary equals the single-key dictionary AND equals the
@@ -53,7 +58,7 @@ fn list_form_dictionary_reads_live_pdict() {
 /// The exact sorted contents of the list-form dictionary.
 #[test]
 fn list_form_dictionary_exact_contents() {
-    let pair = |k: &str, v: i64| Term::tuple(vec![atom(k), Term::from(v)]);
-    let expected = Term::cons(pair("a", 1), Term::cons(pair("b", 2), Term::nil()));
+    let pair = |k: &str, v: i64| Term::Tuple(vec![atom(k), integer(v)]);
+    let expected = cons(pair("a", 1), cons(pair("b", 2), Term::Nil));
     assert_eq!(run("list_dict_sorted"), expected);
 }

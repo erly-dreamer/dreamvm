@@ -43,12 +43,16 @@
 //!   via_wrapper(5) -> [{1,10},{2,20},{3,30},{4,40},{5,50}]
 //!   inline(5)      -> [{1,10},{2,20},{3,30},{4,40},{5,50}]
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::{Harness, parse_term_notation};
+use erly_etf::Term;
 
 const FIXTURE: &str = "ets_foldl_tail_call_resume_test";
 
-fn run(function: &str, n: i64) -> dreamvm_term::Term {
+fn run(function: &str, n: i64) -> erly_etf::Term {
     let mut harness = Harness::new();
     harness
         .load_fixture("otp/dict")
@@ -57,8 +61,9 @@ fn run(function: &str, n: i64) -> dreamvm_term::Term {
         .load_fixture(FIXTURE)
         .expect("ets_foldl_tail_call_resume_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[Term::from(n)])
+        .run_scheduled_etf(FIXTURE, function, &[integer(n)])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}({n}) raised: {e}"))
 }
 

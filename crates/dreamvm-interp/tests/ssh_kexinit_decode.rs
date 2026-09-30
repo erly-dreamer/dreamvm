@@ -29,12 +29,16 @@
 //! `sources/ssh_kexinit_decode.erl` against the mise-pinned OTP 29.0.5) is a
 //! real `.beam` per ADR 0008.
 
-use dreamvm_term::{ReprView, Term};
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 /// Build an atom `Term` from a name (test-local helper).
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
 }
 
 fn harness() -> Harness {
@@ -49,16 +53,16 @@ fn harness() -> Harness {
 #[test]
 fn otp_kexinit_decodes_to_otp_shaped_14_tuple() {
     let h = harness();
-    let result = h.run_scheduled("ssh_kexinit_decode", "decode_otp_kexinit", &[]);
-    let term = match result.result {
+    let result = h.run_scheduled_etf("ssh_kexinit_decode", "decode_otp_kexinit", &[]);
+    let term = match result.result.map(portable) {
         Ok(t) => t,
         Err(e) => panic!(
             "decode_otp_kexinit raised {e:?}; OTP 29.0.5 decodes these exact \
              KEXINIT bytes to a 14-tuple without error"
         ),
     };
-    let ReprView::Tuple(elems) = term.view() else {
-        panic!("expected a 14-tuple, got {:?}", term.view());
+    let Term::Tuple(elems) = &term else {
+        panic!("expected a 14-tuple, got {:?}", &term);
     };
     // tag + cookie + 10 name-lists + bool + uint32.
     assert_eq!(elems.len(), 14, "kexinit tuple arity: DREAM vs OTP 14");
@@ -75,24 +79,21 @@ fn otp_kexinit_decodes_to_otp_shaped_14_tuple() {
         "first_kex_packet_follows: DREAM vs OTP false"
     );
     // element 14 (index 13): reserved uint32 -> OTP `0`.
-    assert_eq!(
-        elems[13],
-        Term::from(0_i64),
-        "reserved uint32: DREAM vs OTP 0"
-    );
+    assert_eq!(elems[13], integer(0_i64), "reserved uint32: DREAM vs OTP 0");
 }
 
 /// The kex_algorithms name-list (element 3) must parse to OTP's 14 names.
 #[test]
 fn otp_kexinit_kex_name_list_has_14_entries() {
     let h = harness();
-    let result = h.run_scheduled("ssh_kexinit_decode", "name_list_count", &[]);
+    let result = h.run_scheduled_etf("ssh_kexinit_decode", "name_list_count", &[]);
     let got = result
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("name_list_count raised {e:?}"));
     assert_eq!(
         got,
-        Term::from(14_i64),
+        integer(14_i64),
         "kex_algorithms count: DREAM {got:?} vs OTP 14"
     );
 }

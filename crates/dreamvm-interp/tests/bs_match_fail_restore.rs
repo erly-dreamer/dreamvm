@@ -23,24 +23,28 @@
 //! function-clause binary pattern is lowered with a per-attempt
 //! save-on-entry / restore-on-fail of the match-context position.
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 /// Build a byte-aligned binary `Term` from a single byte.
 fn byte(b: u8) -> Term {
-    Term::binary(vec![b])
+    Term::Binary(vec![b])
 }
 
 /// Build a byte-aligned binary `Term` from a slice of bytes.
 fn bytes(bs: &[u8]) -> Term {
-    Term::binary(bs.to_vec())
+    Term::Binary(bs.to_vec())
 }
 
 /// Parse the expected OTP value via the shared term-notation parser and assert
 /// the call returns it exactly.
 fn assert_returns(harness: &Harness, func: &str, arg: Term, expected: &str) {
     let result = harness.call("bs_match_fail_restore", func, &[arg]);
-    let got = match result.result {
+    let got = match result.result.map(portable) {
         Ok(t) => t,
         Err(e) => panic!("{func} returned an error, expected {expected:?}: {e}"),
     };

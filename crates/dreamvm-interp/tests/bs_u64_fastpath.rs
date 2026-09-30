@@ -25,6 +25,10 @@
 //! committed `.beam`:
 //!   `bs_u64_fastpath:extract()` and `bs_u64_fastpath:construct()`.
 
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::portable;
+
 use dreamvm_test_harness::Harness;
 
 fn harness() -> Harness {
@@ -37,7 +41,7 @@ fn harness() -> Harness {
 /// Call a 0-arity fixture function and assert its returned term equals the
 /// OTP-verified expected term parsed from `expected`.
 fn assert_returns(h: &Harness, func: &str, expected: &str) {
-    let got = match h.call("bs_u64_fastpath", func, &[]).result {
+    let got = match h.call("bs_u64_fastpath", func, &[]).result.map(portable) {
         Ok(t) => t,
         Err(e) => panic!("{func} raised, expected a value: {e}"),
     };

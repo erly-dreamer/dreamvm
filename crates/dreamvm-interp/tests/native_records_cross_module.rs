@@ -21,8 +21,12 @@
 //! `mise.toml`-pinned OTP 29 erlc, `+deterministic`). The fixtures are real
 //! `.beam` per ADR 0008.
 
-use dreamvm_term::{ReprView, Term};
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 fn harness() -> Harness {
     let mut h = Harness::new();
@@ -42,6 +46,7 @@ fn parse(notation: &str) -> Term {
 fn call_ok(h: &Harness, module: &str, func: &str, args: &[Term]) -> Term {
     h.call(module, func, args)
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{module}:{func} errored: {e}"))
 }
 
@@ -50,8 +55,9 @@ fn call_ok(h: &Harness, module: &str, func: &str, args: &[Term]) -> Term {
 /// resident callback context the scheduler path wires. The single-process
 /// `Vm::call` path does not provide it.
 fn run_ok(h: &Harness, module: &str, func: &str, args: &[Term]) -> Term {
-    h.run_scheduled(module, func, args)
+    h.run_scheduled_etf(module, func, args)
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{module}:{func} (scheduled) errored: {e}"))
 }
 
@@ -74,7 +80,7 @@ fn cross_module_external_create_fills_foreign_default() {
     // #xrec_defs:vec{x=5, y=6} -- z is unset, filled from xrec_defs's z=100
     // default (the FOREIGN definition), proving cross-module def resolution.
     // OTP: xrec_user:make_ext(5, 6) => {5, 6, 100}.
-    assert_returns(&h, "make_ext", &[Term::int(5), Term::int(6)], "{5, 6, 100}");
+    assert_returns(&h, "make_ext", &[integer(5), integer(6)], "{5, 6, 100}");
 }
 
 #[test]
@@ -82,12 +88,7 @@ fn cross_module_instance_flows_to_defining_module() {
     let h = harness();
     // B creates #xrec_defs:vec{x=7, y=8}; A (xrec_defs) reads each field.
     // OTP: xrec_user:roundtrip(7, 8) => {7, 8, 100}.
-    assert_returns(
-        &h,
-        "roundtrip",
-        &[Term::int(7), Term::int(8)],
-        "{7, 8, 100}",
-    );
+    assert_returns(&h, "roundtrip", &[integer(7), integer(8)], "{7, 8, 100}");
 }
 
 // ---------------------------------------------------------------------------
@@ -129,7 +130,7 @@ fn local_unexported_record_access_still_works() {
     // Same-module (local) access to the unexported #secret{} is unaffected.
     // OTP: xrec_defs:local_secret() => 5.
     let got = call_ok(&h, "xrec_defs", "local_secret", &[]);
-    assert_eq!(got, Term::int(5));
+    assert_eq!(got, integer(5));
 }
 
 // ---------------------------------------------------------------------------
@@ -157,8 +158,8 @@ const VEC_11_22_WIRE: &[u8] = &[
 #[test]
 fn term_to_binary_native_record_matches_otp_wire() {
     let h = harness();
-    let got = call_ok(&h, "xrec_user", "to_bin", &[Term::int(11), Term::int(22)]);
-    let ReprView::Binary(bytes) = got.view() else {
+    let got = call_ok(&h, "xrec_user", "to_bin", &[integer(11), integer(22)]);
+    let Term::Binary(bytes) = &got else {
         panic!("to_bin did not return a binary: {got:?}");
     };
     assert_eq!(
@@ -174,7 +175,7 @@ fn binary_to_term_reconstructs_native_record() {
     // into a record and reads its fields. The decoded record is self-describing,
     // so reading it needs no reference to xrec_defs's loaded definition.
     // OTP: from_bin_fields(to_bin(11, 22)) => {11, 22, 100}.
-    let bin = run_ok(&h, "xrec_user", "to_bin", &[Term::int(11), Term::int(22)]);
+    let bin = run_ok(&h, "xrec_user", "to_bin", &[integer(11), integer(22)]);
     let got = run_ok(&h, "xrec_user", "from_bin_fields", &[bin]);
     assert_eq!(got, parse("{11, 22, 100}"));
 }
@@ -185,17 +186,17 @@ fn binary_to_term_yields_a_native_record_term() {
     // Decode straight to the record term and inspect it structurally: it is a
     // native record whose module/name/export flag and field values survived the
     // RECORD_EXT round-trip.
-    let bin = run_ok(&h, "xrec_user", "to_bin", &[Term::int(11), Term::int(22)]);
+    let bin = run_ok(&h, "xrec_user", "to_bin", &[integer(11), integer(22)]);
     let rec_term = run_ok(&h, "xrec_user", "from_bin", &[bin]);
-    let rec = rec_term
-        .as_native_record()
-        .expect("binary_to_term of RECORD_EXT yields a native record");
-    assert_eq!(rec.module.atom().as_str(), "xrec_defs");
-    assert_eq!(rec.name.atom().as_str(), "vec");
+    let Term::NativeRecord(rec) = &rec_term else {
+        panic!("binary_to_term of RECORD_EXT yields a native record");
+    };
+    assert_eq!(rec.module.as_str(), "xrec_defs");
+    assert_eq!(rec.name.as_str(), "vec");
     assert!(rec.is_exported, "vec is exported");
     // Fields preserved in definition order x, y, z with the round-tripped values.
-    let names: Vec<&str> = rec.fields.iter().map(|(k, _)| k.atom().as_str()).collect();
+    let names: Vec<&str> = rec.fields.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(names, ["x", "y", "z"]);
     let values: Vec<&Term> = rec.fields.iter().map(|(_, v)| v).collect();
-    assert_eq!(values, [&Term::int(11), &Term::int(22), &Term::int(100)]);
+    assert_eq!(values, [&integer(11), &integer(22), &integer(100)]);
 }

@@ -14,8 +14,12 @@
 //!   apply2/0 -> {ok,"/tmp/cmp-dream2"}
 //!   direct/0 -> {ok,"/tmp/cmp-dream2"}
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "parallel_pool_apply_test";
 
@@ -25,30 +29,31 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("parallel_pool_apply_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 /// Build the Erlang string (charlist) "/tmp/cmp-dream2".
 fn appdir_charlist() -> Term {
-    let mut list = Term::nil();
+    let mut list = Term::Nil;
     for &b in b"/tmp/cmp-dream2".iter().rev() {
-        list = Term::cons(Term::from(b as i64), list);
+        list = cons(integer(b as i64), list);
     }
     list
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 #[test]
 fn pool_worker_applies_string_capturing_closure() {
     // {new, {deps, "/tmp/cmp-dream2", [a, b]}}
-    let ab = Term::cons(atom("a"), Term::cons(atom("b"), Term::nil()));
-    let deps = Term::tuple(vec![atom("deps"), appdir_charlist(), ab]);
-    let expected = Term::tuple(vec![atom("new"), deps]);
+    let ab = cons(atom("a"), cons(atom("b"), Term::Nil));
+    let deps = Term::Tuple(vec![atom("deps"), appdir_charlist(), ab]);
+    let expected = Term::Tuple(vec![atom("new"), deps]);
     assert_eq!(
         run("run"),
         expected,
@@ -65,10 +70,10 @@ fn pool_worker_applies_string_capturing_closure() {
 #[test]
 fn pool_worker_apply_does_not_raise_badfun() {
     // {ok, {new, {deps, "/tmp/cmp-dream2", [a, b]}}}
-    let ab = Term::cons(atom("a"), Term::cons(atom("b"), Term::nil()));
-    let deps = Term::tuple(vec![atom("deps"), appdir_charlist(), ab]);
-    let new = Term::tuple(vec![atom("new"), deps]);
-    let expected = Term::tuple(vec![atom("ok"), new]);
+    let ab = cons(atom("a"), cons(atom("b"), Term::Nil));
+    let deps = Term::Tuple(vec![atom("deps"), appdir_charlist(), ab]);
+    let new = Term::Tuple(vec![atom("new"), deps]);
+    let expected = Term::Tuple(vec![atom("ok"), new]);
     assert_eq!(
         run("run_catch"),
         expected,
@@ -79,12 +84,12 @@ fn pool_worker_apply_does_not_raise_badfun() {
 
 #[test]
 fn cross_process_erlang_apply2_of_closure() {
-    let expected = Term::tuple(vec![atom("ok"), appdir_charlist()]);
+    let expected = Term::Tuple(vec![atom("ok"), appdir_charlist()]);
     assert_eq!(run("apply2"), expected);
 }
 
 #[test]
 fn cross_process_direct_closure_apply() {
-    let expected = Term::tuple(vec![atom("ok"), appdir_charlist()]);
+    let expected = Term::Tuple(vec![atom("ok"), appdir_charlist()]);
     assert_eq!(run("direct"), expected);
 }

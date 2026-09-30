@@ -12,8 +12,12 @@
 //!   top_two/0       -> [{raise_reraise_test, c, 0},
 //!                       {raise_reraise_test, capture, 0}]
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "raise_reraise_test";
 
@@ -23,13 +27,14 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("raise_reraise_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 /// `erlang:raise(error, undef, Stack)` re-raises the captured (auto-generated)
@@ -51,7 +56,7 @@ fn raise3_reraises_captured_stack_verbatim() {
 #[test]
 fn captured_stack_head_matches_otp() {
     let m = "raise_reraise_test";
-    let frame = |f: &str| Term::tuple(vec![atom(m), atom(f), Term::from(0i64)]);
-    let expected = Term::cons(frame("c"), Term::cons(frame("capture"), Term::nil()));
+    let frame = |f: &str| Term::Tuple(vec![atom(m), atom(f), integer(0i64)]);
+    let expected = cons(frame("c"), cons(frame("capture"), Term::Nil));
     assert_eq!(run("top_two"), expected);
 }

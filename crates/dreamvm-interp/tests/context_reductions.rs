@@ -5,12 +5,16 @@
 //! `erl_bif_info.c::system_info_1`; DREAM reports the slot budget of its sole
 //! production BEAM scheduling policy.
 
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use std::process::Command;
 
 use dreamvm::Vm;
 use dreamvm_interp::{LatencyPolicy, SchedulingPolicy};
-use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term;
 
 const FIXTURE: &str = "context_reductions";
 
@@ -72,13 +76,14 @@ fn context_reductions_matches_pinned_otp_and_the_slot_budget() {
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("context_reductions fixture must load");
     let dream_value = vm
-        .run_scheduled(FIXTURE, "run", &[])
+        .run_scheduled_etf(FIXTURE, "run", &[])
+        .map(portable)
         .expect("context_reductions fixture must run");
 
-    assert_eq!(dream_value, Term::from(otp_value));
+    assert_eq!(dream_value, integer(otp_value));
     assert_eq!(
         dream_value,
-        Term::from(i64::from(LatencyPolicy::SLOT_BUDGET)),
+        integer(i64::from(LatencyPolicy::SLOT_BUDGET)),
         "the public key must read the production BEAM slot authority"
     );
 }

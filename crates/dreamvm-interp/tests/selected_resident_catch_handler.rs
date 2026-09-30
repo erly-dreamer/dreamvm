@@ -1,6 +1,6 @@
 //! Selected resident catch-handler classification boundaries.
 
-#![cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#![cfg(feature = "test-observability")]
 
 use dreamvm_interp::test_resident_catch_handler_builds_value;
 use dreamvm_ir::Instruction;

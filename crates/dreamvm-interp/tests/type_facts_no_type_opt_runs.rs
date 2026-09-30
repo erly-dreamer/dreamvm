@@ -17,7 +17,12 @@
 //!   factorial_no_type_opt:fact(5)  -> 120
 //!   factorial_no_type_opt:fact(10) -> 3628800
 
-use dreamvm::{Term, Vm};
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
+use dreamvm::Vm;
+use erly_etf::Term;
 
 fn fact(n: i64) -> Term {
     let mut vm = Vm::new();
@@ -25,13 +30,14 @@ fn fact(n: i64) -> Term {
         "factorial_no_type_opt",
     ))
     .expect("factorial_no_type_opt.beam must load");
-    vm.run_scheduled("factorial_no_type_opt", "fact", &[Term::from(n)])
+    vm.run_scheduled_etf("factorial_no_type_opt", "fact", &[integer(n)])
+        .map(portable)
         .unwrap_or_else(|e| panic!("fact({n}) raised: {e:?}"))
 }
 
 #[test]
 fn no_type_opt_factorial_runs_correctly() {
-    assert_eq!(fact(0), Term::from(1i64));
-    assert_eq!(fact(5), Term::from(120i64));
-    assert_eq!(fact(10), Term::from(3_628_800i64));
+    assert_eq!(fact(0), integer(1i64));
+    assert_eq!(fact(5), integer(120i64));
+    assert_eq!(fact(10), integer(3_628_800i64));
 }

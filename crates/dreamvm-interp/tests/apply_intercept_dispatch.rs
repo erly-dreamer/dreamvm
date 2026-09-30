@@ -17,8 +17,12 @@
 //! the values are pinned to the OTP 29.0.5 oracle captured live (`erlc` +
 //! `erl -noshell`, recorded in the fixture source header).
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "apply_intercept_dispatch_test";
 
@@ -29,26 +33,24 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("apply_intercept_dispatch_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 /// Build the Erlang list `[3, 2, 1]` (the descending-comparator visit order).
 fn list_3_2_1() -> Term {
-    Term::cons(
-        Term::int(3),
-        Term::cons(Term::int(2), Term::cons(Term::int(1), Term::nil())),
-    )
+    cons(integer(3), cons(integer(2), cons(integer(1), Term::Nil)))
 }
 
 fn charlist(value: &str) -> Term {
-    value.chars().rev().fold(Term::nil(), |tail, character| {
-        Term::cons(Term::int(i64::from(u32::from(character))), tail)
+    value.chars().rev().fold(Term::Nil, |tail, character| {
+        cons(integer(i64::from(u32::from(character))), tail)
     })
 }
 
@@ -141,9 +143,9 @@ fn load_nif_direct_and_dynamic_routes_preserve_their_distinct_contracts() {
     assert_eq!(direct_badarg, atom("badarg"));
 
     let dynamic = run("dynamic_load_nif_bad_lib");
-    let bad_lib = Term::tuple(vec![
+    let bad_lib = Term::Tuple(vec![
         atom("error"),
-        Term::tuple(vec![
+        Term::Tuple(vec![
             atom("bad_lib"),
             charlist(
                 "load_nif/2 must be explicitly called from the NIF module. \
@@ -155,7 +157,7 @@ fn load_nif_direct_and_dynamic_routes_preserve_their_distinct_contracts() {
 
     assert_eq!(
         run("direct_load_nif_missing_class"),
-        Term::tuple(vec![atom("load_failed"), atom("string")]),
+        Term::Tuple(vec![atom("load_failed"), atom("string")]),
         "a missing direct NIF library must retain OTP's load_failed class",
     );
 }

@@ -49,8 +49,12 @@
 //! c_setelement_badarg     => {error,badarg,{erlang,setelement,[5,{a,b},x]}}
 //! ```
 
-use dreamvm_term::{ReprView, Term};
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "exc_sweep";
 
@@ -60,38 +64,39 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("exc_sweep fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised instead of catching: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 fn int(n: i64) -> Term {
-    Term::int(n)
+    integer(n)
 }
 
 fn list(items: Vec<Term>) -> Term {
     items
         .into_iter()
         .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+        .fold(Term::Nil, |tail, head| cons(head, tail))
 }
 
 fn repeated_charlist(count: usize, tail: Term) -> Term {
-    (0..count).fold(tail, |tail, _| Term::cons(int('a' as i64), tail))
+    (0..count).fold(tail, |tail, _| cons(int('a' as i64), tail))
 }
 
 /// `{M, F, ArgsOrArity}` top-frame tuple (Loc dropped by the fixture).
 fn frame(m: &str, f: &str, args_or_arity: Term) -> Term {
-    Term::tuple(vec![atom(m), atom(f), args_or_arity])
+    Term::Tuple(vec![atom(m), atom(f), args_or_arity])
 }
 
 /// `{Class, Reason, Frame}` triple.
 fn triple(class: &str, reason: Term, frame: Term) -> Term {
-    Term::tuple(vec![atom(class), reason, frame])
+    Term::Tuple(vec![atom(class), reason, frame])
 }
 
 /// Assert the full `{Class, Reason, {M,F,A}}` triple matches OTP exactly.
@@ -177,7 +182,7 @@ fn element_badarg() {
             frame(
                 "erlang",
                 "element",
-                list(vec![int(5), Term::tuple(vec![atom("a"), atom("b")])]),
+                list(vec![int(5), Term::Tuple(vec![atom("a"), atom("b")])]),
             ),
         ),
     );
@@ -195,7 +200,7 @@ fn setelement_badarg() {
                 "setelement",
                 list(vec![
                     int(5),
-                    Term::tuple(vec![atom("a"), atom("b")]),
+                    Term::Tuple(vec![atom("a"), atom("b")]),
                     atom("x"),
                 ]),
             ),
@@ -238,7 +243,7 @@ fn badmatch() {
         "c_badmatch",
         triple(
             "error",
-            Term::tuple(vec![atom("badmatch"), atom("error_v")]),
+            Term::Tuple(vec![atom("badmatch"), atom("error_v")]),
             frame("exc_sweep", "badmatch_boom", int(1)),
         ),
     );
@@ -250,7 +255,7 @@ fn case_clause() {
         "c_case_clause",
         triple(
             "error",
-            Term::tuple(vec![atom("case_clause"), atom("foo")]),
+            Term::Tuple(vec![atom("case_clause"), atom("foo")]),
             frame("exc_sweep", "case_boom", int(1)),
         ),
     );
@@ -274,7 +279,7 @@ fn try_clause() {
         "c_try_clause",
         triple(
             "error",
-            Term::tuple(vec![atom("try_clause"), atom("nomatch")]),
+            Term::Tuple(vec![atom("try_clause"), atom("nomatch")]),
             frame("exc_sweep", "try_boom", int(1)),
         ),
     );
@@ -286,7 +291,7 @@ fn badmap_update() {
         "c_badmap_update",
         triple(
             "error",
-            Term::tuple(vec![atom("badmap"), atom("not_a_map")]),
+            Term::Tuple(vec![atom("badmap"), atom("not_a_map")]),
             frame("exc_sweep", "badmap_update_boom", int(1)),
         ),
     );
@@ -301,7 +306,7 @@ fn badmap_update_runtime_nonmap() {
         "c_badmap_update_rt",
         triple(
             "error",
-            Term::tuple(vec![atom("badmap"), atom("not_a_map_rt")]),
+            Term::Tuple(vec![atom("badmap"), atom("not_a_map_rt")]),
             frame("exc_sweep", "assoc_rt", int(1)),
         ),
     );
@@ -314,7 +319,7 @@ fn badmap_exact_runtime_nonmap() {
         "c_badmap_exact_rt",
         triple(
             "error",
-            Term::tuple(vec![atom("badmap"), atom("not_a_map_rt")]),
+            Term::Tuple(vec![atom("badmap"), atom("not_a_map_rt")]),
             frame("exc_sweep", "exact_rt", int(1)),
         ),
     );
@@ -326,7 +331,7 @@ fn badkey_update() {
         "c_badkey_update",
         triple(
             "error",
-            Term::tuple(vec![atom("badkey"), atom("missing")]),
+            Term::Tuple(vec![atom("badkey"), atom("missing")]),
             frame("exc_sweep", "badkey_update_boom", int(1)),
         ),
     );
@@ -338,7 +343,7 @@ fn badfun_call() {
         "c_badfun_call",
         triple(
             "error",
-            Term::tuple(vec![atom("badfun"), atom("not_a_fun")]),
+            Term::Tuple(vec![atom("badfun"), atom("not_a_fun")]),
             frame("exc_sweep", "badfun_boom", int(1)),
         ),
     );
@@ -414,7 +419,7 @@ fn badmap_maps_get() {
         "c_badmap_maps_get",
         triple(
             "error",
-            Term::tuple(vec![atom("badmap"), atom("not_a_map")]),
+            Term::Tuple(vec![atom("badmap"), atom("not_a_map")]),
             frame(
                 "erlang",
                 "map_get",
@@ -430,11 +435,11 @@ fn badkey_maps_get() {
         "c_badkey_maps_get",
         triple(
             "error",
-            Term::tuple(vec![atom("badkey"), atom("k")]),
+            Term::Tuple(vec![atom("badkey"), atom("k")]),
             frame(
                 "erlang",
                 "map_get",
-                list(vec![atom("k"), Term::map_from_pairs(vec![])]),
+                list(vec![atom("k"), Term::Map(vec![])]),
             ),
         ),
     );
@@ -521,12 +526,12 @@ fn error_2_substitutes_args_for_arity() {
 #[test]
 fn system_limit_atom_reason_and_frame_head() {
     let got = run("c_system_limit_atom");
-    let ReprView::Tuple(elems) = got.view() else {
+    let Term::Tuple(elems) = &got else {
         panic!("expected 3-tuple, got {got:?}");
     };
     assert_eq!(elems[0], atom("error"));
     assert_eq!(elems[1], atom("system_limit"));
-    let ReprView::Tuple(fr) = elems[2].view() else {
+    let Term::Tuple(fr) = &elems[2] else {
         panic!("expected frame tuple, got {:?}", elems[2]);
     };
     assert_eq!(fr[0], atom("erlang"));
@@ -580,17 +585,17 @@ fn list_to_existing_atom_collapses_the_same_overlimit_input_to_badarg() {
 #[test]
 fn badarity_reason_tag_and_args() {
     let got = run("c_badarity_fun");
-    let ReprView::Tuple(elems) = got.view() else {
+    let Term::Tuple(elems) = &got else {
         panic!("expected 3-tuple, got {got:?}");
     };
     assert_eq!(elems[0], atom("error"), "class must be error");
     // Reason: {badarity, {Fun, [1, 2]}}
-    let ReprView::Tuple(reason) = elems[1].view() else {
+    let Term::Tuple(reason) = &elems[1] else {
         panic!("expected {{badarity, _}}, got {:?}", elems[1]);
     };
     assert_eq!(reason.len(), 2);
     assert_eq!(reason[0], atom("badarity"));
-    let ReprView::Tuple(inner) = reason[1].view() else {
+    let Term::Tuple(inner) = &reason[1] else {
         panic!("expected {{Fun, Args}}, got {:?}", reason[1]);
     };
     assert_eq!(inner.len(), 2, "badarity inner is {{Fun, Args}}");
@@ -609,12 +614,12 @@ fn badarity_reason_tag_and_args() {
 #[test]
 fn binary_to_atom_badarg_reason_and_frame_head() {
     let got = run("c_b2a_badarg");
-    let ReprView::Tuple(elems) = got.view() else {
+    let Term::Tuple(elems) = &got else {
         panic!("expected 3-tuple, got {got:?}");
     };
     assert_eq!(elems[0], atom("error"));
     assert_eq!(elems[1], atom("badarg"));
-    let ReprView::Tuple(fr) = elems[2].view() else {
+    let Term::Tuple(fr) = &elems[2] else {
         panic!("expected frame tuple, got {:?}", elems[2]);
     };
     assert_eq!(fr[0], atom("erlang"));

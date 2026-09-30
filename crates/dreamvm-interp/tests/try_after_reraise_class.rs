@@ -20,8 +20,12 @@
 //!   throw_reason/0 -> {throw, my_thrown}
 //!   error_reason/0 -> {error, my_error}
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "try_after_reraise_class";
 
@@ -31,17 +35,18 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("try_after_reraise_class fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 fn class_reason(class: &str, reason: Term) -> Term {
-    Term::tuple(vec![atom(class), reason])
+    Term::Tuple(vec![atom(class), reason])
 }
 
 /// `exit:normal` re-raised through a `try ... after Side end` keeps class

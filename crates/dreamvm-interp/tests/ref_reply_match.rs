@@ -39,8 +39,12 @@
 //! `receive` scanning past the reply: the fixture's `after 2000 -> orphaned`
 //! clause fires and the probe returns `orphaned`.
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "ref_reply_match";
 
@@ -50,13 +54,14 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("ref_reply_match fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
 
 /// A bare-reference reply tag that made the full request/reply cross-process

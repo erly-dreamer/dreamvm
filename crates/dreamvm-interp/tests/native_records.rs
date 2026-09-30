@@ -18,8 +18,12 @@
 //! case constructs 1000 records and forces a collection to prove the moving
 //! collector traces record field values (arc-A discipline).
 
-use dreamvm_term::{ReprView, Term};
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 fn harness() -> Harness {
     let mut h = Harness::new();
@@ -35,7 +39,7 @@ fn atom(name: &str) -> Term {
 /// Call and assert the returned term equals the OTP notation `expected`.
 fn assert_returns(h: &Harness, func: &str, args: &[Term], expected: &str) {
     let result = h.call("native_records", func, args);
-    let got = match result.result {
+    let got = match result.result.map(portable) {
         Ok(t) => t,
         Err(e) => panic!("{func} returned an error, expected {expected:?}: {e}"),
     };
@@ -50,6 +54,7 @@ fn assert_returns(h: &Harness, func: &str, args: &[Term], expected: &str) {
 fn call_ok(h: &Harness, func: &str, args: &[Term]) -> Term {
     h.call("native_records", func, args)
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{func} errored: {e}"))
 }
 
@@ -61,7 +66,7 @@ fn call_ok(h: &Harness, func: &str, args: &[Term]) -> Term {
 fn create_local_and_read_fields() {
     let h = harness();
     // OTP: native_records:mk_get(3, 4) => {3, 4}
-    assert_returns(&h, "mk_get", &[Term::int(3), Term::int(4)], "{3, 4}");
+    assert_returns(&h, "mk_get", &[integer(3), integer(4)], "{3, 4}");
 }
 
 #[test]
@@ -69,11 +74,11 @@ fn create_with_defaults() {
     let h = harness();
     // OTP: native_records:defaults() => {1, [x,y,z], {tag,1}, #{k => v}}
     let got = call_ok(&h, "defaults", &[]);
-    let ReprView::Tuple(elems) = got.view() else {
+    let Term::Tuple(elems) = &got else {
         panic!("defaults did not return a tuple: {got:?}");
     };
     assert_eq!(elems.len(), 4);
-    assert_eq!(elems[0], Term::int(1));
+    assert_eq!(elems[0], integer(1));
     assert_eq!(
         elems[1],
         dreamvm_test_harness::parse_term_notation("[x, y, z]").unwrap()
@@ -83,7 +88,7 @@ fn create_with_defaults() {
         dreamvm_test_harness::parse_term_notation("{tag, 1}").unwrap()
     );
     // 4th field default is a map #{k => v}.
-    let want_map = Term::map_from_pairs(vec![(atom("k"), atom("v"))]);
+    let want_map = Term::Map(vec![(atom("k"), atom("v"))]);
     assert_eq!(elems[3], want_map, "map default field must survive create");
 }
 
@@ -96,7 +101,7 @@ fn update_preserves_unchanged_fields() {
     let h = harness();
     // OTP: native_records:update(1, 7) => {7, 99}
     // (P0 = #point{x=1, y=99}; P1 = P0#point{x=7}; {P1.x, P1.y})
-    assert_returns(&h, "update", &[Term::int(1), Term::int(7)], "{7, 99}");
+    assert_returns(&h, "update", &[integer(1), integer(7)], "{7, 99}");
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +152,7 @@ fn is_record_bifs() {
 fn external_record_create_and_read() {
     let h = harness();
     // OTP: native_records:ext_mk_get(5, 6) => {5, 6, 0}
-    assert_returns(&h, "ext_mk_get", &[Term::int(5), Term::int(6)], "{5, 6, 0}");
+    assert_returns(&h, "ext_mk_get", &[integer(5), integer(6)], "{5, 6, 0}");
 }
 
 #[test]
@@ -163,20 +168,20 @@ fn accessible_wrong_record_is_badrecord() {
     // OTP: accessible(wrong) => {error, {badrecord, #native_records:point{...}}}
     // The badrecord payload is the offending record itself; verify structurally.
     let got = call_ok(&h, "accessible", &[atom("wrong")]);
-    let ReprView::Tuple(outer) = got.view() else {
+    let Term::Tuple(outer) = &got else {
         panic!("expected {{error, _}} tuple: {got:?}");
     };
     assert_eq!(outer.len(), 2);
     assert_eq!(outer[0], atom("error"));
-    let ReprView::Tuple(inner) = outer[1].view() else {
+    let Term::Tuple(inner) = &outer[1] else {
         panic!("expected {{badrecord, _}} tuple: {got:?}");
     };
     assert_eq!(inner[0], atom("badrecord"));
-    let rec = inner[1]
-        .as_native_record()
-        .expect("badrecord payload must be the offending native record");
-    assert_eq!(rec.name.atom().as_str(), "point");
-    assert_eq!(rec.module.atom().as_str(), "native_records");
+    let Term::NativeRecord(rec) = &inner[1] else {
+        panic!("badrecord payload must be the offending native record");
+    };
+    assert_eq!(rec.name.as_str(), "point");
+    assert_eq!(rec.module.as_str(), "native_records");
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +219,7 @@ fn error_badfield_on_unknown_field_update() {
     assert_returns(
         &h,
         "err_badfield_update",
-        &[Term::int(1)],
+        &[integer(1)],
         "{badfield, {{native_records, pt3}, bad}}",
     );
 }
@@ -244,14 +249,14 @@ fn error_badrecord_on_wrong_type_read() {
     // OTP: err_badrecord_read(pt3) => {badrecord, #native_records:pt3{...}}
     // (reading #point.x from a #pt3 record). Verify structurally.
     let got = call_ok(&h, "err_badrecord_read", &[atom("pt3")]);
-    let ReprView::Tuple(t) = got.view() else {
+    let Term::Tuple(t) = &got else {
         panic!("expected {{badrecord, _}}: {got:?}");
     };
     assert_eq!(t[0], atom("badrecord"));
-    let rec = t[1]
-        .as_native_record()
-        .expect("badrecord payload is a record");
-    assert_eq!(rec.name.atom().as_str(), "pt3");
+    let Term::NativeRecord(rec) = &t[1] else {
+        panic!("badrecord payload is a record");
+    };
+    assert_eq!(rec.name.as_str(), "pt3");
 }
 
 #[test]
@@ -277,5 +282,5 @@ fn records_survive_garbage_collection() {
     // garbage_collect/0, then re-reads every field. It returns the count of
     // records whose fields did NOT survive intact -- 0 means the moving
     // collector traced every record field value correctly. OTP: 0.
-    assert_returns(&h, "gc_stress", &[Term::int(1000)], "0");
+    assert_returns(&h, "gc_stress", &[integer(1000)], "0");
 }

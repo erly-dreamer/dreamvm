@@ -31,8 +31,12 @@
 //! Every expected value below is what OTP 29.0.5 returns for the same call
 //! (captured from `escript`; oracle block at the bottom of this file).
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 fn cover_harness() -> Harness {
     let mut h = Harness::new();
@@ -50,7 +54,7 @@ fn debug_line_harness() -> Harness {
 
 fn assert_returns(h: &Harness, module: &str, func: &str, args: &[Term], expected: &str) {
     let result = h.call(module, func, args);
-    let got = match result.result {
+    let got = match result.result.map(portable) {
         Ok(t) => t,
         Err(e) => panic!("{module}:{func}{args:?} errored, expected {expected:?}: {e}"),
     };
@@ -83,10 +87,10 @@ fn cover_compiled_module_loads_and_runs() {
 fn cover_compiled_guard_clauses_select_correctly() {
     let h = cover_harness();
     // Every classify/1 clause is guarded by an executable_line marker.
-    assert_returns(&h, "cover_target", "classify", &[Term::int(-5)], "negative");
-    assert_returns(&h, "cover_target", "classify", &[Term::int(0)], "zero");
-    assert_returns(&h, "cover_target", "classify", &[Term::int(4)], "{even, 4}");
-    assert_returns(&h, "cover_target", "classify", &[Term::int(7)], "{odd, 7}");
+    assert_returns(&h, "cover_target", "classify", &[integer(-5)], "negative");
+    assert_returns(&h, "cover_target", "classify", &[integer(0)], "zero");
+    assert_returns(&h, "cover_target", "classify", &[integer(4)], "{even, 4}");
+    assert_returns(&h, "cover_target", "classify", &[integer(7)], "{odd, 7}");
 }
 
 #[test]
@@ -100,7 +104,7 @@ fn cover_compiled_recursion_runs() {
         &[dreamvm_test_harness::parse_term_notation("[1, 2, 3, 4, 5]").unwrap()],
         "15",
     );
-    assert_returns(&h, "cover_target", "fib", &[Term::int(10)], "55");
+    assert_returns(&h, "cover_target", "fib", &[integer(10)], "55");
 }
 
 // ---------------------------------------------------------------------------
@@ -123,11 +127,11 @@ fn debug_line_compiled_module_loads_and_runs() {
 fn debug_line_compiled_all_paths_run() {
     let h = debug_line_harness();
     let m = "debug_line_target";
-    assert_returns(&h, m, "classify", &[Term::int(-5)], "negative");
-    assert_returns(&h, m, "classify", &[Term::int(0)], "zero");
-    assert_returns(&h, m, "classify", &[Term::int(4)], "{even, 4}");
-    assert_returns(&h, m, "classify", &[Term::int(7)], "{odd, 7}");
-    assert_returns(&h, m, "fib", &[Term::int(10)], "55");
+    assert_returns(&h, m, "classify", &[integer(-5)], "negative");
+    assert_returns(&h, m, "classify", &[integer(0)], "zero");
+    assert_returns(&h, m, "classify", &[integer(4)], "{even, 4}");
+    assert_returns(&h, m, "classify", &[integer(7)], "{odd, 7}");
+    assert_returns(&h, m, "fib", &[integer(10)], "55");
 }
 
 // ---------------------------------------------------------------------------

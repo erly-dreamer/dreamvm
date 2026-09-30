@@ -21,13 +21,17 @@
 //! the OTP line debugger installs on; DREAM installs on its ordinary line-marker
 //! for the same line.
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "erl_debugger_autohit_test";
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 #[test]
@@ -38,18 +42,19 @@ fn debugger_autohit_line_breakpoint_suspends_and_resumes() {
         .expect("erl_debugger_autohit_test fixture must load");
 
     let result = harness
-        .run_scheduled(FIXTURE, "run", &[])
+        .run_scheduled_etf(FIXTURE, "run", &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("run/0 raised: {e}"));
 
     // {true, {erl_debugger_autohit_test, target, 1}, 26, suspended, 43}
-    let mfa = Term::tuple(vec![atom(FIXTURE), atom("target"), Term::int(1)]);
-    let expected = Term::tuple(vec![
+    let mfa = Term::Tuple(vec![atom(FIXTURE), atom("target"), integer(1)]);
+    let expected = Term::Tuple(vec![
         atom("true"),
         mfa,
-        Term::int(26),
+        integer(26),
         atom("suspended"),
-        Term::int(43),
+        integer(43),
     ]);
 
     assert_eq!(
@@ -77,14 +82,15 @@ fn debugger_breakpoint_badkey_on_unloaded_module() {
         .expect("erl_debugger_autohit_test fixture must load");
 
     let result = harness
-        .run_scheduled(FIXTURE, "badkey", &[])
+        .run_scheduled_etf(FIXTURE, "badkey", &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("badkey/0 raised: {e}"));
 
     // {error, {badkey, no_such_module_xyzzy}}
-    let expected = Term::tuple(vec![
+    let expected = Term::Tuple(vec![
         atom("error"),
-        Term::tuple(vec![atom("badkey"), atom("no_such_module_xyzzy")]),
+        Term::Tuple(vec![atom("badkey"), atom("no_such_module_xyzzy")]),
     ]);
 
     assert_eq!(

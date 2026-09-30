@@ -5,8 +5,12 @@
 //! of the helper alone could miss a dispatch path that drops the wrapper cost.
 //! This fixture brackets repeated calls with the BEAM-visible reduction count.
 
-use dreamvm::{Term, Vm};
-use dreamvm_term::ReprView;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
+use dreamvm::Vm;
+use erly_etf::Term;
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/runtime_intercept_reductions.beam");
 
@@ -16,21 +20,21 @@ fn binary_to_atom_one_arity_retains_otp_wrapper_cost_from_real_beam() {
     vm.load_bytes(FIXTURE).expect("fixture loads");
     let iterations = 100_i64;
     let result = vm
-        .run_scheduled(
+        .run_scheduled_etf(
             "runtime_intercept_reductions",
             "compare_binary_to_atom",
             &[
-                Term::binary(b"runtime_intercept_reduction_atom".to_vec()),
-                Term::int(iterations),
+                Term::Binary(b"runtime_intercept_reduction_atom".to_vec()),
+                integer(iterations),
             ],
         )
+        .map(portable)
         .expect("fixture runs");
-    let ReprView::Tuple(parts) = result.view() else {
+    let Term::Tuple(parts) = &result else {
         panic!("expected {{One, Two}}, got {result:?}");
     };
-    let (ReprView::Int(one), ReprView::Int(two)) = (parts[0].view(), parts[1].view()) else {
-        panic!("reduction deltas must be integers: {result:?}");
-    };
+    let one = small_integer(&parts[0]).expect("first reduction delta is an integer");
+    let two = small_integer(&parts[1]).expect("second reduction delta is an integer");
 
     // There are N recursive iterations plus the base-case conversion. The
     // `/1` wrapper adds two reductions per conversion, while this fixture's
@@ -60,25 +64,23 @@ fn code_all_loaded_charges_the_registry_entries_scanned_from_real_beam() {
     let measure = |extra_fixtures: &[&str]| -> i64 {
         let mut vm = Vm::new();
         vm.load_bytes(FIXTURE).expect("fixture loads");
-        let mut modules = Term::nil();
+        let mut modules = Term::Nil;
         for name in extra_fixtures.iter().rev() {
-            let module = Term::atom(
+            let module = Term::Atom(
                 erly_symbols::Atom::from_utf8(name.as_bytes()).expect("fixture module atom"),
             );
-            let beam = Term::binary(dreamvm_test_fixtures::fixture_bytes(name).to_vec());
-            modules = Term::cons(Term::tuple(vec![module, beam]), modules);
+            let beam = Term::Binary(dreamvm_test_fixtures::fixture_bytes(name).to_vec());
+            modules = cons(Term::Tuple(vec![module, beam]), modules);
         }
         let result = vm
-            .run_scheduled(
+            .run_scheduled_etf(
                 "runtime_intercept_reductions",
                 "code_all_loaded_after_loading",
-                &[modules, Term::int(ITERATIONS)],
+                &[modules, integer(ITERATIONS)],
             )
+            .map(portable)
             .expect("fixture runs");
-        match result.view() {
-            ReprView::Int(reductions) => reductions,
-            other => panic!("reduction delta must be an integer: {other:?}"),
-        }
+        small_integer(&result).expect("reduction delta must be an integer")
     };
 
     let baseline = measure(&[]);

@@ -43,7 +43,12 @@
 //!   whole_body(5) -> 150   (10 + 20 + 30 + 40 + 50)
 //!   via_caller(5) -> 150
 
-use dreamvm::{Term, Vm};
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
+use dreamvm::Vm;
+use erly_etf::Term;
 
 const FIXTURE_BYTES: &[u8] = include_bytes!("fixtures/top_level_tail_ho_bif.beam");
 
@@ -51,7 +56,8 @@ fn run(function: &str, n: i64) -> Term {
     let mut vm = Vm::new();
     vm.load_bytes(FIXTURE_BYTES)
         .expect("top_level_tail_ho_bif.beam must load");
-    vm.run_scheduled("top_level_tail_ho_bif", function, &[Term::from(n)])
+    vm.run_scheduled_etf("top_level_tail_ho_bif", function, &[integer(n)])
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}({n}) raised: {e:?}"))
 }
 
@@ -63,7 +69,7 @@ fn run(function: &str, n: i64) -> Term {
 fn ho_bif_as_whole_process_body_resumes_to_exit() {
     assert_eq!(
         run("whole_body", 5),
-        Term::from(150i64),
+        integer(150i64),
         "ets:foldl/3 tail-called as the entire process body must run to \
          completion and return its accumulator (OTP 29.0.5 oracle = 150)"
     );
@@ -76,7 +82,7 @@ fn ho_bif_as_whole_process_body_resumes_to_exit() {
 fn ho_bif_with_real_caller_frame_unaffected() {
     assert_eq!(
         run("via_caller", 5),
-        Term::from(150i64),
+        integer(150i64),
         "the same fold from a non-tail caller frame must still equal the \
          OTP 29.0.5 oracle (150)"
     );

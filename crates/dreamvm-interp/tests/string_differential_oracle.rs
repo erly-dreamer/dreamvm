@@ -17,6 +17,10 @@
 //!
 //! OTP source: `lib/stdlib/src/string.erl`, `lib/stdlib/src/unicode_util.erl`.
 
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::{Harness, Term};
 
 /// The OTP stdlib modules `string` depends on, plus the fixture itself. Order
@@ -44,7 +48,7 @@ fn harness() -> Harness {
 // ---------------------------------------------------------------------------
 
 fn atom(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
 }
 
 /// A proper list from a vec of terms.
@@ -52,30 +56,34 @@ fn list(elems: Vec<Term>) -> Term {
     elems
         .into_iter()
         .rev()
-        .fold(Term::nil(), |tail, t| Term::cons(t, tail))
+        .fold(Term::Nil, |tail, t| cons(t, tail))
 }
 
 /// An improper list `[elems... | tail]` -- the `[CP | Binary]` shape the
 /// grapheme API returns.
 fn improper(elems: Vec<Term>, tail: Term) -> Term {
-    elems.into_iter().rev().fold(tail, |t, e| Term::cons(e, t))
+    elems.into_iter().rev().fold(tail, |t, e| cons(e, t))
 }
 
 fn ints(cps: &[i64]) -> Term {
-    list(cps.iter().map(|&c| Term::int(c)).collect())
+    list(cps.iter().map(|&c| integer(c)).collect())
 }
 
 fn bin(s: &str) -> Term {
-    Term::binary(s.as_bytes().to_vec())
+    Term::Binary(s.as_bytes().to_vec())
 }
 
 fn bin_bytes(bytes: &[u8]) -> Term {
-    Term::binary(bytes.to_vec())
+    Term::Binary(bytes.to_vec())
 }
 
 /// Run `string_differential:F/0` and assert the result equals `expected`.
 fn check(h: &Harness, f: &str, expected: Term) {
-    let got = h.run_scheduled("string_differential", f, &[]).expect_ok();
+    let got = h
+        .run_scheduled_etf("string_differential", f, &[])
+        .result
+        .map(portable)
+        .expect("selected fixture call must succeed");
     assert_eq!(
         got, expected,
         "string_differential:{f}/0 diverged from OTP 29.0.5\n  got:      {got:?}\n  expected: {expected:?}"
@@ -90,16 +98,16 @@ fn check(h: &Harness, f: &str, expected: Term) {
 fn length_counts_grapheme_clusters() {
     let h = harness();
     // 'a' + U+0301 combining acute = one grapheme.
-    check(&h, "len_combining", Term::int(1));
+    check(&h, "len_combining", integer(1));
     // man-woman-girl family joined by ZWJ = one grapheme.
-    check(&h, "len_zwj_emoji", Term::int(1));
+    check(&h, "len_zwj_emoji", integer(1));
     // Regional indicators S + E = one flag grapheme.
-    check(&h, "len_regional", Term::int(1));
+    check(&h, "len_regional", integer(1));
     // CR and LF do NOT cluster in OTP's unicode_util: "a\r\nb" = 3 graphemes.
-    check(&h, "len_crlf", Term::int(3));
-    check(&h, "len_plain", Term::int(5));
+    check(&h, "len_crlf", integer(3));
+    check(&h, "len_plain", integer(5));
     // 'e' with acute is one codepoint here, so one grapheme.
-    check(&h, "len_binary_multibyte", Term::int(5));
+    check(&h, "len_binary_multibyte", integer(5));
 }
 
 // ---------------------------------------------------------------------------
@@ -113,25 +121,25 @@ fn to_graphemes_and_iterators() {
     check(
         &h,
         "graphemes_combining",
-        list(vec![ints(&[97, 769]), Term::int(98)]),
+        list(vec![ints(&[97, 769]), integer(98)]),
     );
     // [97,"\r\n",98] = [97,[13,10],98]
     check(
         &h,
         "graphemes_crlf",
-        list(vec![Term::int(97), ints(&[13, 10]), Term::int(98)]),
+        list(vec![integer(97), ints(&[13, 10]), integer(98)]),
     );
     // next_grapheme on a list returns [Grapheme | Rest] -> [[97,769],98]
     check(
         &h,
         "next_grapheme_combining",
-        list(vec![ints(&[97, 769]), Term::int(98)]),
+        list(vec![ints(&[97, 769]), integer(98)]),
     );
     // next_codepoint on a binary returns an improper [CP | Binary]: [104|<<"i">>]
     check(
         &h,
         "next_codepoint_bin",
-        improper(vec![Term::int(104)], bin("i")),
+        improper(vec![integer(104)], bin("i")),
     );
 }
 
@@ -181,7 +189,7 @@ fn dynamic_apply_into_loaded_module() {
     check(
         &h,
         "dynamic_apply_loaded_module",
-        improper(vec![Term::int(103)], bin_bytes(&[114, 111, 195, 159])),
+        improper(vec![integer(103)], bin_bytes(&[114, 111, 195, 159])),
     );
 }
 
@@ -196,47 +204,47 @@ fn to_integer_and_to_float() {
     check(
         &h,
         "to_integer_rest",
-        Term::tuple(vec![Term::int(123), ints(&[97, 98, 99])]),
+        Term::Tuple(vec![integer(123), ints(&[97, 98, 99])]),
     );
     // Leading whitespace is not consumed -> {error, no_integer}.
     check(
         &h,
         "to_integer_sign",
-        Term::tuple(vec![atom("error"), atom("no_integer")]),
+        Term::Tuple(vec![atom("error"), atom("no_integer")]),
     );
     // {7,[]}
     check(
         &h,
         "to_integer_plus",
-        Term::tuple(vec![Term::int(7), Term::nil()]),
+        Term::Tuple(vec![integer(7), Term::Nil]),
     );
     check(
         &h,
         "to_integer_garbage",
-        Term::tuple(vec![atom("error"), atom("no_integer")]),
+        Term::Tuple(vec![atom("error"), atom("no_integer")]),
     );
     check(
         &h,
         "to_integer_leadingws",
-        Term::tuple(vec![atom("error"), atom("no_integer")]),
+        Term::Tuple(vec![atom("error"), atom("no_integer")]),
     );
     // {3.5,"xyz"}
     check(
         &h,
         "to_float_rest",
-        Term::tuple(vec![Term::float(3.5), ints(&[120, 121, 122])]),
+        Term::Tuple(vec![Term::Float((3.5_f64).into()), ints(&[120, 121, 122])]),
     );
     // A bare integer is not a float -> {error, no_float}.
     check(
         &h,
         "to_float_noint",
-        Term::tuple(vec![atom("error"), atom("no_float")]),
+        Term::Tuple(vec![atom("error"), atom("no_float")]),
     );
     // {-2.5,[]}
     check(
         &h,
         "to_float_neg",
-        Term::tuple(vec![Term::float(-2.5), Term::nil()]),
+        Term::Tuple(vec![Term::Float((-2.5_f64).into()), Term::Nil]),
     );
 }
 
@@ -247,9 +255,13 @@ fn to_integer_and_to_float() {
 #[test]
 fn jaro_similarity_exact_float() {
     let h = harness();
-    check(&h, "jaro_martha", Term::float(0.944_444_444_444_444_5));
-    check(&h, "jaro_zero", Term::float(0.0));
-    check(&h, "jaro_identical", Term::float(1.0));
+    check(
+        &h,
+        "jaro_martha",
+        Term::Float((0.944_444_444_444_444_5_f64).into()),
+    );
+    check(&h, "jaro_zero", Term::Float((0.0_f64).into()));
+    check(&h, "jaro_identical", Term::Float((1.0_f64).into()));
 }
 
 // ---------------------------------------------------------------------------
@@ -270,15 +282,15 @@ fn slice_trim_pad_take() {
     check(
         &h,
         "pad_trailing",
-        list(vec![bin("x"), Term::int(32), Term::int(32)]),
+        list(vec![bin("x"), integer(32), integer(32)]),
     );
     // take alpha prefix -> {<<"abc">>, <<"123">>}
-    check(&h, "take_alpha", Term::tuple(vec![bin("abc"), bin("123")]));
+    check(&h, "take_alpha", Term::Tuple(vec![bin("abc"), bin("123")]));
     // take complement (non-alpha prefix) -> {<<"123">>, <<"abc">>}
     check(
         &h,
         "take_complement",
-        Term::tuple(vec![bin("123"), bin("abc")]),
+        Term::Tuple(vec![bin("123"), bin("abc")]),
     );
 }
 

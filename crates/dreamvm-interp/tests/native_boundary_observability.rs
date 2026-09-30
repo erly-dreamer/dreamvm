@@ -2,18 +2,20 @@
 
 #![cfg(feature = "test-observability")]
 
-use std::sync::Arc;
-
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_loader::parse_beam;
 use dreamvm_native_code::{
     NativeBoundaryProbe, NativeBoundarySelector, NativeBoundarySnapshot, NativeFunctionIdentity,
     NativeFunctionRole, NativeSourceLocation, SharedNativeDefinitionIdentity,
 };
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_test_harness::Harness;
+use erly_etf::Term;
+
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::{integer, portable};
 
 const ITERATIONS: i64 = 7;
 
@@ -23,21 +25,14 @@ fn load_fixture(_atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     lower(&repr, bifs).expect("lower subsys_counters.beam")
 }
 
-fn dispatch_return(bifs: &BifTable, module: &str, function: &str, args: &[Term]) -> Term {
-    let bif = bifs
-        .lookup(module, function, args.len() as u32)
-        .unwrap_or_else(|| panic!("missing {module}:{function}/{}", args.len()));
-    match bifs.dispatch(bif, args) {
-        NativeOutcome::Return(result) => result,
-        other => panic!("{module}:{function}/{} returned {other:?}", args.len()),
-    }
-}
-
-fn selected_site(module: &DreamModule) -> (AtomIndex, SharedNativeDefinitionIdentity, u64) {
+fn selected_site(module: &DreamModule) -> (SharedNativeDefinitionIdentity, u64) {
     let function = module
         .functions
         .iter()
-        .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
+        .find(|function| {
+            module.atom(function.name).expect("function atom").as_str() == "add_loop"
+                && function.arity == 2
+        })
         .expect("fixture contains add_loop/2");
     let mut sites = module
         .instructions
@@ -48,8 +43,8 @@ fn selected_site(module: &DreamModule) -> (AtomIndex, SharedNativeDefinitionIden
                 && matches!(
                     instruction,
                     Instruction::CallExt { dest, .. }
-                        if dest.module.atom().as_str() == "counters"
-                            && dest.function.atom().as_str() == "add"
+                        if module.atom(dest.module).expect("external module atom").as_str() == "counters"
+                            && module.atom(dest.function).expect("external function atom").as_str() == "add"
                             && dest.arity == 3
                 )
         })
@@ -63,51 +58,25 @@ fn selected_site(module: &DreamModule) -> (AtomIndex, SharedNativeDefinitionIden
         module.metadata.source_identity,
         NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
     );
-    (function.name.clone(), definition, callsite)
+    (definition, callsite)
 }
 
-fn run_add_loop(module: &Arc<DreamModule>, function: &AtomIndex, bifs: &BifTable) -> Term {
-    let counter = dispatch_return(bifs, "counters", "new", &[Term::int(1), Term::nil()]);
-    let result = dreamvm_interp::call_function_shared(
-        Arc::clone(module),
-        function.clone(),
-        &[counter.clone(), Term::int(ITERATIONS)],
-        bifs,
-    )
-    .expect("subsys_counters:add_loop/2 completes");
-    assert!(
-        matches!(result.view(), dreamvm_term::ReprView::Atom(atom) if atom.atom().as_str() == "ok")
+fn run_add_loop(harness: &Harness) {
+    let result = harness
+        .call("subsys_counters", "run", &[integer(1), integer(ITERATIONS)])
+        .result
+        .map(portable)
+        .expect("subsys_counters:run/2 completes");
+    assert_eq!(
+        result,
+        Term::Tuple(vec![integer(1), integer(ITERATIONS), integer(ITERATIONS)])
     );
-    let total = dispatch_return(bifs, "counters", "get", &[counter, Term::int(1)]);
-    assert_eq!(total.as_int(), Some(ITERATIONS));
-    result
 }
 
 fn expected_interpreter_snapshot() -> NativeBoundarySnapshot {
-    let count = ITERATIONS as u64;
     NativeBoundarySnapshot {
-        static_entry_attempts: 0,
-        dynamic_entry_attempts: 0,
-        native_completions: 0,
-        native_deoptimizations: 0,
-        native_resumes: 0,
-        native_callsite_hits: 0,
-        interpreter_callsite_hits: count,
-        bif_dispatches: count,
-        argument_materializations: count,
-        reduction_cost_evaluations: count,
-        reduction_precharges: count,
-        extra_reduction_drains: count,
-        tuple_validations: count,
-        backend_validations: count,
-        reference_term_validations: count,
-        counters_payload_downcasts: count,
-        magic_ref_identity_validations: count,
-        index_validations: count,
-        increment_validations: count,
-        atomic_updates: count,
-        bif_ok_results: count,
-        interpreter_result_installs: count,
+        interpreter_callsite_hits: ITERATIONS as u64,
+        ..NativeBoundarySnapshot::default()
     }
 }
 
@@ -115,8 +84,12 @@ fn expected_interpreter_snapshot() -> NativeBoundarySnapshot {
 fn exact_counters_callsite_retains_the_interpreter_control_and_masks_mismatches() {
     let atoms = AtomTable::default();
     let bifs = BifTable::new();
-    let module = Arc::new(load_fixture(&atoms, &bifs));
-    let (function, definition, callsite) = selected_site(&module);
+    let module = load_fixture(&atoms, &bifs);
+    let (definition, callsite) = selected_site(&module);
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("subsys_counters")
+        .expect("counter fixture loads");
 
     {
         let probe = NativeBoundaryProbe::install(NativeBoundarySelector::new(
@@ -127,7 +100,7 @@ fn exact_counters_callsite_retains_the_interpreter_control_and_masks_mismatches(
             3,
         ))
         .expect("exact-site probe installs");
-        run_add_loop(&module, &function, &bifs);
+        run_add_loop(&harness);
         assert_eq!(probe.snapshot(), expected_interpreter_snapshot());
     }
 
@@ -140,7 +113,7 @@ fn exact_counters_callsite_retains_the_interpreter_control_and_masks_mismatches(
             3,
         ))
         .expect("mismatched probe installs after the first owner drops");
-        run_add_loop(&module, &function, &bifs);
+        run_add_loop(&harness);
         assert_eq!(probe.snapshot(), NativeBoundarySnapshot::default());
     }
 }

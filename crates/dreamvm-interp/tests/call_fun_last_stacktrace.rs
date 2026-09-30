@@ -35,12 +35,13 @@
 //!
 //! OTP 29.0.5 oracle (verified live): `result()` -> `clean`.
 
-use dreamvm::{Term, Vm};
+use dreamvm::Vm;
+use erly_etf::Term;
 
 const FIXTURE_BYTES: &[u8] = include_bytes!("fixtures/call_fun_last_stacktrace.beam");
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
 }
 
 /// A polymorphic fun call in tail position leaves no caller frame in the live
@@ -51,7 +52,8 @@ fn tail_fun_call_leaves_no_caller_frame() {
     vm.load_bytes(FIXTURE_BYTES)
         .expect("call_fun_last_stacktrace.beam must load");
     let got = vm
-        .run_scheduled("call_fun_last_stacktrace", "result", &[])
+        .run_scheduled_etf("call_fun_last_stacktrace", "result", &[])
+        .map(portable)
         .expect("result/0 must run to completion");
     assert_eq!(
         got,

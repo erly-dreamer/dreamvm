@@ -15,8 +15,12 @@
 //!   no_option/0   -> [n1,p1,n2,p2]         (priority alias, `!` send: no reorder)
 //!   across/0      -> [p1,p2,p3,n1,n2,n3]   (cross-process, receiver owns alias)
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "eep76_priority_msg_test";
 
@@ -26,20 +30,21 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("eep76_priority_msg_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 /// Build an Erlang proper list of atoms from a slice of names.
 fn atom_list(names: &[&str]) -> Term {
-    let mut list = Term::nil();
+    let mut list = Term::Nil;
     for name in names.iter().rev() {
-        list = Term::cons(atom(name), list);
+        list = cons(atom(name), list);
     }
     list
 }

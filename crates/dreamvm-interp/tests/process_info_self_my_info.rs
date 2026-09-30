@@ -19,13 +19,17 @@
 //! OTP 29.0.5 oracle (verified live, `erlc` + `escript`):
 //!   probe/0 -> {[{dk, dv}], [m1, m2]}
 
-use dreamvm_term::{ReprView, Term};
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "proc_info_self_my_info";
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 /// `proc_info_self_my_info:probe/0` returns `{Dict, Msgs}` observed from inside
@@ -38,14 +42,15 @@ fn self_info_during_own_termination_reads_live_state() {
         .load_fixture(FIXTURE)
         .expect("proc_info_self_my_info fixture must load");
     let result = harness
-        .run_scheduled(FIXTURE, "probe", &[])
+        .run_scheduled_etf(FIXTURE, "probe", &[])
         .result
+        .map(portable)
         .expect("probe/0 must complete without error");
 
     // Expected: {[{dk, dv}], [m1, m2]}.
-    let dict = Term::cons(Term::tuple(vec![atom("dk"), atom("dv")]), Term::nil());
-    let msgs = Term::cons(atom("m1"), Term::cons(atom("m2"), Term::nil()));
-    let expected = Term::tuple(vec![dict, msgs]);
+    let dict = cons(Term::Tuple(vec![atom("dk"), atom("dv")]), Term::Nil);
+    let msgs = cons(atom("m1"), cons(atom("m2"), Term::Nil));
+    let expected = Term::Tuple(vec![dict, msgs]);
 
     assert_eq!(
         result, expected,
@@ -59,8 +64,8 @@ fn self_info_during_own_termination_reads_live_state() {
     // Belt-and-braces: assert the result is the 2-tuple shape, so a future
     // regression that returns the atom `timeout` (worker crashed building the
     // report) is caught loudly rather than slipping past the structural eq.
-    match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {}
+    match &result {
+        Term::Tuple(elems) if elems.len() == 2 => {}
         other => panic!("probe/0 must return a 2-tuple, got {other:?}"),
     }
 }

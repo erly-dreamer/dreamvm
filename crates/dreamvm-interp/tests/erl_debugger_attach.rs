@@ -15,13 +15,17 @@
 //! The `+D` flag (debugger support) is required on OTP for
 //! `erl_debugger:register/1`; DREAM models the debugger as always available.
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "erl_debugger_attach_test";
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 #[test]
@@ -32,16 +36,17 @@ fn debugger_attach_hit_suspend_resume() {
         .expect("erl_debugger_attach_test fixture must load");
 
     let result = harness
-        .run_scheduled(FIXTURE, "run", &[])
+        .run_scheduled_etf(FIXTURE, "run", &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("run/0 raised: {e}"));
 
     // {true, {erl_debugger_attach_test, target, 1}, 42, suspended, completed}
-    let mfa = Term::tuple(vec![atom(FIXTURE), atom("target"), Term::int(1)]);
-    let expected = Term::tuple(vec![
+    let mfa = Term::Tuple(vec![atom(FIXTURE), atom("target"), integer(1)]);
+    let expected = Term::Tuple(vec![
         atom("true"),
         mfa,
-        Term::int(42),
+        integer(42),
         atom("suspended"),
         atom("completed"),
     ]);

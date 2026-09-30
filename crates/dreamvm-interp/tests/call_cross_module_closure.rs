@@ -20,11 +20,15 @@
 //! dispatch tests and stays green; this file pins the cross-module path that the
 //! bare `Vm::call` entry regressed.
 
-use dreamvm_term::{ReprView, Term};
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
 }
 
 fn harness() -> Harness {
@@ -45,9 +49,9 @@ fn call_applies_cross_module_closure_with_env() {
     let result = h.call(
         "foldl_closure_env_test",
         "foldl_captures_one",
-        &[Term::from(2_i64), list_1_2_3()],
+        &[integer(2_i64), list_1_2_3()],
     );
-    let term = result.result.unwrap_or_else(|e| {
+    let term = result.result.map(portable).unwrap_or_else(|e| {
         panic!(
             "Vm::call of foldl_captures_one raised {e:?}; OTP folds the \
              caller-module closure through lists:foldl/3 and returns 12"
@@ -55,7 +59,7 @@ fn call_applies_cross_module_closure_with_env() {
     });
     assert_eq!(
         term,
-        Term::from(12_i64),
+        integer(12_i64),
         "foldl_captures_one(2, [1,2,3]): DREAM {term:?} vs OTP 12"
     );
 }
@@ -66,18 +70,18 @@ fn call_applies_cross_module_closure_with_env() {
 fn call_applies_cross_module_closure_capturing_a_map() {
     let h = harness();
     let result = h.call("foldl_closure_env_test", "foldl_captures_map", &[]);
-    let term = result.result.unwrap_or_else(|e| {
+    let term = result.result.map(portable).unwrap_or_else(|e| {
         panic!("Vm::call of foldl_captures_map raised {e:?}; OTP returns {{6, [c, b, a]}}")
     });
-    let ReprView::Tuple(elems) = term.view() else {
-        panic!("expected a 2-tuple, got {:?}", term.view());
+    let Term::Tuple(elems) = &term else {
+        panic!("expected a 2-tuple, got {:?}", &term);
     };
     assert_eq!(elems.len(), 2, "foldl_captures_map result is a 2-tuple");
-    assert_eq!(elems[0], Term::from(6_i64), "sum element: DREAM vs OTP 6");
+    assert_eq!(elems[0], integer(6_i64), "sum element: DREAM vs OTP 6");
     let found = [atom("c"), atom("b"), atom("a")]
         .into_iter()
         .rev()
-        .fold(Term::nil(), |acc, t| Term::cons(t, acc));
+        .fold(Term::Nil, |acc, t| cons(t, acc));
     assert_eq!(
         elems[1], found,
         "found-list element: DREAM vs OTP [c, b, a]"
@@ -89,5 +93,5 @@ fn list_1_2_3() -> Term {
     [1_i64, 2, 3]
         .into_iter()
         .rev()
-        .fold(Term::nil(), |acc, n| Term::cons(Term::from(n), acc))
+        .fold(Term::Nil, |acc, n| cons(integer(n), acc))
 }

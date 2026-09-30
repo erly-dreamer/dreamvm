@@ -29,8 +29,12 @@
 //!   meck_style_dynamic/0    -> 42
 //!   multi_resume/0          -> 15
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "meck_apply_fun_trap_test";
 
@@ -40,8 +44,9 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("meck_apply_fun_trap_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
@@ -53,7 +58,7 @@ fn apply2_of_trapping_fun_suspends_and_resumes() {
     // re-enters the applied fun AND the captured env (Base) survived the trap.
     assert_eq!(
         run("apply2_receive"),
-        Term::from(108i64),
+        integer(108i64),
         "apply/2 of a trapping fun must suspend on the empty mailbox and resume \
          with its captured env intact (OTP 29.0.5: 108)"
     );
@@ -65,7 +70,7 @@ fn direct_fun_apply_trap_is_the_oracle() {
     // must match this exactly.
     assert_eq!(
         run("direct_receive"),
-        Term::from(108i64),
+        integer(108i64),
         "direct Fun() of a trapping fun must suspend + resume (OTP 29.0.5: 108)"
     );
 }
@@ -77,7 +82,7 @@ fn apply3_reaching_a_fun_apply_traps_and_resumes() {
     // chain must suspend + resume like a direct call.
     assert_eq!(
         run("apply3_to_fun_receive"),
-        Term::from(108i64),
+        integer(108i64),
         "apply/3 reaching a fun-apply that traps must suspend + resume \
          (OTP 29.0.5: 108)"
     );
@@ -90,7 +95,7 @@ fn nested_fun_apply_frames_survive_the_trap() {
     // unwind correctly on resume.
     assert_eq!(
         run("nested_apply_receive"),
-        Term::from(108i64),
+        integer(108i64),
         "nested fun-apply frames must survive the trap and unwind on resume \
          (OTP 29.0.5: 108)"
     );
@@ -103,7 +108,7 @@ fn meck_style_dynamic_dispatch_traps_and_resumes() {
     // and computes from the delivered arg (6 * 7 = 42).
     assert_eq!(
         run("meck_style_dynamic"),
-        Term::from(42i64),
+        integer(42i64),
         "a dynamically-dispatched meck-style mock fun must trap + resume \
          (OTP 29.0.5: 42)"
     );
@@ -116,7 +121,7 @@ fn applied_fun_resumes_across_two_sequential_traps() {
     // (10 + 5 = 15). Proves repeated resume, not just a single wake.
     assert_eq!(
         run("multi_resume"),
-        Term::from(15i64),
+        integer(15i64),
         "an applied fun that traps twice must resume across both cycles \
          (OTP 29.0.5: 15)"
     );

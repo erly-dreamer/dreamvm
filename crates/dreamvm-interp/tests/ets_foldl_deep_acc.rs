@@ -25,22 +25,27 @@
 //! body via `lists:foldl` and a direct call -- they always passed and guard
 //! the fix against over-reach.
 
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::{Harness, parse_term_notation};
 
 const FIXTURE: &str = "ets_foldl_deep_acc_test";
 
-fn run(function: &str) -> dreamvm_term::Term {
+fn run(function: &str) -> erly_etf::Term {
     let mut harness = Harness::new();
     harness
         .load_fixture(FIXTURE)
         .expect("ets_foldl_deep_acc_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function} raised: {e}"))
 }
 
-fn run_with_dict(function: &str) -> dreamvm_term::Term {
+fn run_with_dict(function: &str) -> erly_etf::Term {
     let mut harness = Harness::new();
     harness
         .load_fixture("otp/dict")
@@ -49,8 +54,9 @@ fn run_with_dict(function: &str) -> dreamvm_term::Term {
         .load_fixture(FIXTURE)
         .expect("ets_foldl_deep_acc_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function} raised: {e}"))
 }
 

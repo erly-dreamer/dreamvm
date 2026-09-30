@@ -24,8 +24,12 @@
 //! OTP 29.0.5 oracle, captured live from the SAME `.beam` fixtures under
 //! `erl +D` (see [`OTP_29_0_5_ORACLE`]).
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::{Harness, parse_term_notation};
+use erly_etf::Term;
 
 const FIXTURE: &str = "erl_debugger_breakpoints_test";
 
@@ -63,14 +67,14 @@ const OTP_29_0_5_ORACLE: &str = concat!(
 );
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 fn list(items: Vec<Term>) -> Term {
     items
         .into_iter()
         .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+        .fold(Term::Nil, |tail, head| cons(head, tail))
 }
 
 #[test]
@@ -84,8 +88,9 @@ fn breakpoint_enumeration_and_line_verdicts_match_otp() {
 
     let others = list(vec![atom("cover_target"), atom("factorial")]);
     let result = harness
-        .run_scheduled(FIXTURE, "probe", &[others])
+        .run_scheduled_etf(FIXTURE, "probe", &[others])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("probe/1 raised: {e}"));
 
     let expected = parse_term_notation(OTP_29_0_5_ORACLE).expect("the oracle term parses");

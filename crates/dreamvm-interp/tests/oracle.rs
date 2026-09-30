@@ -31,10 +31,14 @@
 //!   functions that use `self() ! Msg` / `receive` (e.g. `wait_timeout`,
 //!   `recv_marker:recv_and_match`). Omitting the field defaults to `false`.
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::{
     CallResult, OracleEntry, assert_matches_oracle, gen_oracle_input, load_oracle,
 };
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Extended oracle entry -- reads fixture and function extra fields.
@@ -90,7 +94,7 @@ struct InterpOracleFile {
 fn parse_arg(s: &str) -> Term {
     let s = s.trim();
     if let Ok(i) = s.parse::<i64>() {
-        return Term::from(i);
+        return integer(i);
     }
     dreamvm_test_harness::parse_term_notation(s)
         .unwrap_or_else(|e| panic!("oracle arg {s:?} failed to parse as a term: {e}"))
@@ -124,7 +128,7 @@ fn assert_known_divergence(entry: &InterpOracleEntry, call_result: &CallResult, 
     let expected = dreamvm_test_harness::parse_term_notation(expected_str)
         .unwrap_or_else(|e| panic!("oracle expected_value {expected_str:?} failed to parse: {e}"));
     let got = match &call_result.result {
-        Ok(t) => t,
+        Ok(t) => portable(t.clone()),
         Err(e) => panic!(
             "known-divergence entry {:?}: expected DREAM to return a value (it diverges in the \
              VALUE, not by raising), but it errored: {e}",
@@ -132,7 +136,7 @@ fn assert_known_divergence(entry: &InterpOracleEntry, call_result: &CallResult, 
         ),
     };
     assert_ne!(
-        got, &expected,
+        got, expected,
         "known-divergence entry {:?} now MATCHES OTP ({expected:?}). The divergence was fixed \
          ({reason}); drop `known_divergence` from this oracle entry so it asserts a normal match.",
         entry.name
@@ -231,16 +235,13 @@ fn interp_oracle_passes() {
             // scheduler so the mailbox is live. Plain call_function drops sends
             // because there is no process table; the receive always times out.
             let call_result: CallResult = if entry.scheduled {
-                harness.run_scheduled(fixture_name, &entry.function, &args)
+                harness.run_scheduled_etf(fixture_name, &entry.function, &args)
             } else {
                 harness.call(fixture_name, &entry.function, &args)
             };
             let oracle_entry = to_oracle_entry(entry);
             match &entry.known_divergence {
                 None => {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    assert_matches_oracle(&call_result, &oracle_entry);
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     assert_matches_oracle(call_result, &oracle_entry);
                 }
                 Some(reason) => assert_known_divergence(entry, &call_result, reason),

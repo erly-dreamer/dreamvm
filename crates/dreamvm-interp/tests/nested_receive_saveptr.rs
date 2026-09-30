@@ -41,8 +41,12 @@
 //! resume scanning past the skipped message: the fixture's `after 2000 ->
 //! orphaned` clause fires and the probe returns `orphaned` (the RED symptom).
 
-use dreamvm_term::Term;
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 
 const FIXTURE: &str = "nested_receive_saveptr";
 
@@ -52,13 +56,14 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("nested_receive_saveptr fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
 
 /// A message matching the OUTER pattern, skipped while the process is parked in
@@ -82,7 +87,7 @@ fn outer_message_skipped_during_inner_receive_is_matched_on_resume() {
 /// ordering guarantee across the save-pointer reset.
 #[test]
 fn multiple_outer_messages_skipped_during_inner_receive_survive_in_order() {
-    let expected = Term::cons(atom("a"), Term::cons(atom("b"), Term::nil()));
+    let expected = cons(atom("a"), cons(atom("b"), Term::Nil));
     assert_eq!(
         run("probe_multi"),
         expected,

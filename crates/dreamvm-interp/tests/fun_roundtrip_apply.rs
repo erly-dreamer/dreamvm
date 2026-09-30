@@ -19,14 +19,18 @@
 //!   roundtrip_call_arg/0   -> 49            (1-arg closure applied to 7)
 //!   roundtrip_external/0   -> 30            (external `fun M:F/A`, add/2)
 
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::*;
+
 use std::process::Command;
 
 use dreamvm::Vm;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::lower;
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::Harness;
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term;
 
 const FIXTURE: &str = "fun_roundtrip_apply_test";
 
@@ -36,13 +40,14 @@ fn run(function: &str) -> Term {
         .load_fixture(FIXTURE)
         .expect("fun_roundtrip_apply_test fixture must load");
     harness
-        .run_scheduled(FIXTURE, function, &[])
+        .run_scheduled_etf(FIXTURE, function, &[])
         .result
+        .map(portable)
         .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
 }
 
 fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
 fn with_duplicate_and_unused_funt_rows(base: &[u8]) -> Vec<u8> {
@@ -110,21 +115,17 @@ fn with_duplicate_and_unused_funt_rows(base: &[u8]) -> Vec<u8> {
 }
 
 fn charlist(term: &Term) -> String {
-    let mut bytes = Vec::new();
-    let mut cursor = term.clone();
-    loop {
-        match cursor.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(head, tail) => {
-                let ReprView::Int(byte) = head.view() else {
-                    panic!("fun_to_list must return a byte list: {term:?}");
-                };
-                bytes.push(u8::try_from(byte).expect("fun display byte"));
-                cursor = tail.clone();
-            }
-            _ => panic!("fun_to_list must return a proper list: {term:?}"),
-        }
-    }
+    let Term::List { elements, tail } = term else {
+        panic!("fun_to_list must return a proper list: {term:?}");
+    };
+    assert_eq!(tail.as_ref(), &Term::Nil);
+    let bytes: Vec<u8> = elements
+        .iter()
+        .map(|element| {
+            u8::try_from(small_integer(element).expect("fun display integer"))
+                .expect("fun display byte")
+        })
+        .collect();
     String::from_utf8(bytes).expect("fun display is ASCII")
 }
 
@@ -209,42 +210,43 @@ fn duplicate_funt_rows_match_otp_across_local_and_wire_execution() {
     let mut vm = Vm::new();
     vm.load_bytes(&patched).expect("patched fixture must load");
     let observation = vm
-        .run_scheduled(FIXTURE, "observe_first_closure", &[])
+        .run_scheduled_etf(FIXTURE, "observe_first_closure", &[])
+        .map(portable)
         .expect("patched first closure must execute and expose metadata");
-    let ReprView::Tuple(fields) = observation.view() else {
+    let Term::Tuple(fields) = &observation else {
         panic!("observation must be a tuple: {observation:?}");
     };
     assert_eq!(fields.len(), 5);
     assert_eq!(
         fields[0],
-        Term::int(43),
+        integer(43),
         "the last duplicate row supplies the target"
     );
     let second = vm
-        .run_scheduled(FIXTURE, "roundtrip_closure", &[])
+        .run_scheduled_etf(FIXTURE, "roundtrip_closure", &[])
+        .map(portable)
         .expect("the second source ordinal must execute its canonical target");
-    assert_eq!(second, Term::int(43));
-    assert_eq!(fields[1], Term::int(0), "fun_info(index) uses OldIndex");
-    assert_eq!(fields[2], Term::int(37), "fun_info(new_index) uses Index");
+    assert_eq!(second, integer(43));
+    assert_eq!(fields[1], integer(0), "fun_info(index) uses OldIndex");
+    assert_eq!(fields[2], integer(37), "fun_info(new_index) uses Index");
     let display = charlist(&fields[3]);
     assert!(
         display.starts_with("#Fun<fun_roundtrip_apply_test.0."),
         "fun_to_list must use OldIndex: {display}"
     );
-    let wire = fields[4]
-        .as_binary()
-        .expect("term_to_binary returns a binary");
-    let decoded_term = dreamvm_etf::binary_to_term(wire).expect("NEW_FUN_EXT must decode");
-    let ReprView::Fun(decoded) = decoded_term.view() else {
+    let Term::Binary(wire) = &fields[4] else {
+        panic!("term_to_binary returns a binary");
+    };
+    let decoded_term = erly_etf::decode_with_prefix(wire).expect("NEW_FUN_EXT must decode");
+    let Term::NewFun(decoded) = &decoded_term else {
         panic!("wire payload must decode to a fun");
     };
     assert_eq!(decoded.old_index, 0);
     assert_eq!(decoded.index, 37);
-    let reencoded =
-        dreamvm_etf::term_to_binary(&decoded_term).expect("decoded patched fun must re-encode");
+    let reencoded = erly_etf::encode_with_prefix(&decoded_term);
     let decoded_again =
-        dreamvm_etf::binary_to_term(&reencoded).expect("re-encoded patched fun must decode");
-    let ReprView::Fun(decoded_again) = decoded_again.view() else {
+        erly_etf::decode_with_prefix(&reencoded).expect("re-encoded patched fun must decode");
+    let Term::NewFun(decoded_again) = &decoded_again else {
         panic!("re-encoded payload must remain a fun");
     };
     assert_eq!(decoded_again.old_index, 0);
@@ -264,7 +266,7 @@ fn wire_decoded_closure_with_captured_var_applies() {
     // neither an external MFA nor a real closure label).
     assert_eq!(
         run("roundtrip_closure"),
-        Term::from(43i64),
+        integer(43i64),
         "a wire-decoded closure capturing a free var must resolve to its loaded \
          lambda and run (OTP 29.0.5: 43), not raise badarg"
     );
@@ -287,7 +289,7 @@ fn wire_decoded_closure_applied_to_argument() {
     // layout, not just the 0-arity path.
     assert_eq!(
         run("roundtrip_call_arg"),
-        Term::from(49i64),
+        integer(49i64),
         "a wire-decoded 1-arity closure must apply to its argument (OTP 29.0.5: 49)"
     );
 }
@@ -299,7 +301,7 @@ fn wire_decoded_external_fun_applies() {
     // regress external-fun resolution.
     assert_eq!(
         run("roundtrip_external"),
-        Term::from(30i64),
+        integer(30i64),
         "a wire-decoded external `fun M:F/A` must still dispatch by MFA \
          (OTP 29.0.5: 30)"
     );
