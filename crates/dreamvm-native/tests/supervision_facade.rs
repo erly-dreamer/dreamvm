@@ -8,9 +8,6 @@ use std::sync::{
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_native::process::ExitReason as ProcessExitReason;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_native::process::SelectedNativeExitSource as ProcessExitReason;
 use dreamvm_native::process::{
     Child, RestartType, SpawnError, SpecError, SupervisorChildStartError, SupervisorHandle,
@@ -76,15 +73,9 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
                 },
         } => {
             assert_eq!(id, atom("cannot_start"));
-            #[cfg(feature = "term-heap-kernel-migration")]
             assert_eq!(
                 reason.as_portable_atom().map(Atom::as_str),
                 Some("configuration_rejected")
-            );
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            assert_eq!(
-                reason.decode::<Atom>().expect("atom exit reason").as_str(),
-                "configuration_rejected"
             );
         }
         other => panic!("expected the typed initial-child failure, got {other:?}"),

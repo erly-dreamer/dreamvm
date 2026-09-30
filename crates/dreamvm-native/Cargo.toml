@@ -7,10 +7,9 @@ license.workspace = true
 description = "DREAM's Rust SDK for terms, messaging, native processes, supervision, and embedding"
 
 [features]
-default = ["beam", "term-heap-kernel-migration"]
+default = ["beam"]
 native-processes = [
     "dreamvm-host-runtime/native-processes",
-    "term-heap-kernel-migration",
 ]
 beam = [
     "native-processes",
@@ -19,9 +18,6 @@ beam = [
     "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
     "dreamvm-node/term-heap-kernel-migration",
-]
-term-heap-kernel-migration = [
-    "dreamvm-host-runtime/term-heap-kernel-migration",
 ]
 
 [dependencies]
@@ -43,7 +39,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-process = { path = "../dreamvm-process" }
 # The process homes and application-facing Node spawn APIs (L8, downward).
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["term-heap-kernel-migration"] }
 # Named-node embedding composition. Kept behind `beam` so the native-processes
 # graph remains free of distribution and bytecode runtime dependencies.
 dreamvm-node = { path = "../dreamvm-node", optional = true }

@@ -37,7 +37,7 @@ The crate exposes two additive capability levels:
 
 | Feature selection | Available API |
 | --- | --- |
-| Default `beam` and `term-heap-kernel-migration` features | Complete native process API plus BEAM execution on the selected C1 heap and term authority, checked scheduler topology, code loading, BIF authoring, typed imports, application configuration, named-node and local-cluster distribution, NIF interception, and runtime bundles |
+| Default `beam` feature | Complete native process API plus BEAM execution on the canonical heap and term authority, checked scheduler topology, code loading, BIF authoring, typed imports, application configuration, named-node and local-cluster distribution, NIF interception, and runtime bundles |
 | `default-features = false, features = ["native-processes"]` | Local pids, mailboxes, links, monitors, supervision, embedding, introspection, and async, thread, and fiber process homes |
 
 `beam` implies `native-processes`, so Cargo feature unification can add the
@@ -199,14 +199,13 @@ distribution for remote pids in a named BEAM runtime. Native-only builds return
 `ProcessEffectError::RemoteUnsupported` for a remote target. Fatal self-exit is
 terminal for the process body and preserves the BEAM reason; a trapping
 self-exit other than `kill` returns and arrives as `Delivery::Exit`.
-With `term-heap-kernel-migration`, async, thread, and fiber process bodies
-return `SelectedNativeExitSource` on failure. Typed payloads retained by that
+Async, thread, and fiber process bodies return `SelectedNativeExitSource`
+on failure. Typed payloads retained by that
 source require `Encode + Send + 'static`; the scheduler constructs the reason
-only under the exact process destination. The default runtime continues to
-accept any `Encode` payload and encodes it before enqueue. Selected send and
-reply methods acknowledge enqueue only. Their scheduler owns the accepted
+only under the exact process destination. Send and reply methods acknowledge
+enqueue only. Their scheduler owns the accepted
 source and FIFO cutoff, and a later fatal construction or publication failure
-terminates the source process. Selected exit remains acknowledged through
+terminates the source process. Exit remains acknowledged through
 destination publication and can return
 `ProcessEffectError::EncodingUnavailable` at that later boundary.
 

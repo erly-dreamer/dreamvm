@@ -8,9 +8,6 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use dreamvm_native::prelude::*;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_native::process::ExitReason as ProcessExitReason;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_native::process::SelectedNativeExitSource as ProcessExitReason;
 use dreamvm_native::process::{
     Child, RestartType, Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorSpec,

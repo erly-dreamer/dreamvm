@@ -141,8 +141,8 @@
 //!
 //! ## Features
 //!
-//! The default `beam` and `term-heap-kernel-migration` features include BEAM
-//! execution on the selected heap and imply `native-processes`. To compile
+//! The default `beam` feature includes BEAM execution and implies
+//! `native-processes`. Both use the canonical heap and owned codec. To compile
 //! only DREAM's Rust process model:
 //!
 //! ```toml
@@ -196,7 +196,6 @@ pub mod __private {
     pub use dreamvm_messaging as messaging;
     pub use dreamvm_nif as nif;
     pub use dreamvm_process as process;
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_resources as resources;
     pub use dreamvm_term as term;
     pub use erly_symbols as symbols;
@@ -269,8 +268,9 @@ pub mod messaging {
 pub mod bif {
     //! Define native functions served through an existing BEAM module.
     //!
-    //! **Stability: experimental.** [`macro@bif`] generates registration,
-    //! reduction accounting, panic isolation, and the runtime dispatch shim.
+    //! **Stability: experimental.** [`macro@bif`] generates registration and
+    //! the lexical dispatch shim. The runtime owns reduction accounting and
+    //! panic isolation.
     //!
     //! When keeping an unchanged NIF wrapper module, pass the generated
     //! `*_BIF` constants to [`register_nif_interception`]. The declaration is
@@ -293,8 +293,6 @@ pub mod bif {
     //! registration is unavailable.
     //!
     //! ```
-    //! # #[cfg(feature = "term-heap-kernel-migration")]
-    //! # mod selected {
     //! use dreamvm_native::bif::{BifArgs, NativeCall, NativeOutcome, bif};
     //!
     //! #[bif(module = "native_example", arity = 0)]
@@ -305,17 +303,15 @@ pub mod bif {
     //!     call.return_bool(args, true)
     //!         .expect("the result fits in the current process")
     //! }
-    //! # }
     //! ```
     //!
     //! ## What the macro generates
     //!
     //! `#[bif]` adds a dispatch shim, reduction-cost function, metadata,
-    //! panic isolation, and link-time registration. A selected declaration
-    //! uses the lexical callback shape above with an explicit BEAM arity.
+    //! and link-time registration. Each declaration uses the lexical callback
+    //! shape above with an explicit BEAM arity.
     //!
     pub use dreamvm_bif_macro::{bif, bif_module};
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
     pub use dreamvm_code_server::register_nif_interception;
     pub use dreamvm_resources::cancel::CancelToken;
@@ -537,9 +533,8 @@ pub mod process {
     //! produce them; [`messaging`](crate::messaging) owns mailbox protocol
     //! shapes.
     //!
-    //! Process bodies return a typed exit result. Default builds use
-    //! `ExitReason` and its `ExitReasonExt` constructors. Selected builds use
-    //! `SelectedNativeExitSource`, whose `shutdown` and `stop` constructors
+    //! Process bodies return a typed exit result through
+    //! `SelectedNativeExitSource`. Its `shutdown` and `stop` constructors
     //! retain a rootless semantic source for scheduler-local construction.
     //! Every service and process home returns [`SpawnError`], so initialization,
     //! registration, admission, and allocation failures use one structurally
@@ -621,7 +616,6 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::HibernateAfter;
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_host_runtime::SelectedNativeExitSource;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AtomInternError, AutoShutdown, CallError, Child, ChildType, DetachedReplyError,
@@ -811,7 +805,6 @@ pub mod prelude {
     pub use crate::embed::VmConfigNodeExt;
     pub use crate::embed::{AtomLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, DownObject, Request};
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub use crate::process::SelectedNativeExitSource;
     pub use crate::process::{
         Atom, HandleCall, NoMessage, Node, NodeName, PendingWorkLimits, Pid, ProcessHandle,

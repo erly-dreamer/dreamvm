@@ -198,7 +198,6 @@ term-heap-kernel-migration = [
     "dreamvm-bif-pg/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-jit-cranelift/term-heap-kernel-migration",
-    "dreamvm-native/term-heap-kernel-migration",
     "dreamvm-node/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
 ]

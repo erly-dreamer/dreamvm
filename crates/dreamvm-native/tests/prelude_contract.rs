@@ -6,9 +6,6 @@
 
 #![allow(dead_code)]
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_native::process::ExitReason as ProcessExitReason;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_native::process::SelectedNativeExitSource as ProcessExitReason;
 use dreamvm_native::process::ServiceContext as SvcCtx;
 
@@ -18,12 +15,6 @@ use dreamvm_native::prelude::*;
 struct Payload {
     bytes: Bytes,
     dynamic: OwnedTerm,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug, DecodeRef)]
-struct BorrowedPayload<'a> {
-    label: &'a str,
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
