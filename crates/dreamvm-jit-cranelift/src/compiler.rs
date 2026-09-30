@@ -744,12 +744,7 @@ fn dispatch_key_for_ext(
     Ok(dispatch_key(target_module, target_function, dest.arity))
 }
 
-#[cfg(feature = "unsafe-jit")]
-fn static_module_matches_current(module: &DreamModule, current: Option<&DreamModule>) -> bool {
-    current.is_some_and(|current| {
-        RuntimeModuleIdentity::of(current) == RuntimeModuleIdentity::of(module)
-    })
-}
+
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExtRawFixnumOp {
@@ -16223,8 +16218,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
-    #[cfg(feature = "unsafe-jit")]
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
     use dreamvm_atom_table::AtomTable;
@@ -16242,14 +16235,8 @@ mod tests {
     #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     use dreamvm_term::VmIdentityRuntimeOwner;
 
-    #[cfg(feature = "unsafe-jit")]
-    static OBSERVED_EXT_CODE_CTX: AtomicUsize = AtomicUsize::new(0);
 
-    #[cfg(feature = "unsafe-jit")]
-    extern "C" fn observe_ext_code_ctx(_frame: *mut NativeFrame, code_ctx: *const CodeCtx) -> u64 {
-        OBSERVED_EXT_CODE_CTX.store(code_ctx as usize, Ordering::SeqCst);
-        u64::from(JITFRAME_DEOPT)
-    }
+
 
     fn test_bif(bif_table: &BifTable, name: &str) -> dreamvm_term::BifRef {
         bif_table
@@ -16257,21 +16244,7 @@ mod tests {
             .unwrap_or_else(|| panic!("erlang:{name}/2 must be registered"))
     }
 
-    #[cfg(feature = "unsafe-jit")]
-    fn dispatch_test_bif(
-        bif_table: &BifTable,
-        module: &str,
-        function: &str,
-        args: &[Term],
-    ) -> Term {
-        let bif = bif_table
-            .lookup(module, function, args.len() as u32)
-            .unwrap_or_else(|| panic!("missing {module}:{function}/{}", args.len()));
-        match bif_table.dispatch(bif, args) {
-            dreamvm_error::NativeOutcome::Return(result) => result,
-            other => panic!("{module}:{function}/{} returned {other:?}", args.len()),
-        }
-    }
+
 
     fn lit(value: i64) -> Box<ModuleValue> {
         Box::new(ModuleValue::Small(value))
@@ -19863,61 +19836,8 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "unsafe-jit")]
-    static ABI_ENTRY_OBSERVATIONS: AtomicU32 = AtomicU32::new(0);
 
-    #[cfg(feature = "unsafe-jit")]
-    #[allow(unsafe_code)]
-    unsafe extern "C" fn observe_native_entry_abi(
-        frame: *mut NativeFrame,
-        code: *const CodeCtx,
-    ) -> u64 {
-        // SAFETY: this probe is invoked only by `execute_jit_in_epoch`, which
-        // constructed the frame and supplied a binding-validated code context
-        // with both allocations live for the native call.
-        let frame = unsafe { &*frame.cast::<JitFrame>() };
-        // SAFETY: same live entry contract as above.
-        let code = unsafe { &*code.cast::<JitCodeCtx>() };
-        let mut observations = 0;
-        if frame
-            .header
-            .check(AbiRequirement {
-                kind: AbiKind::NATIVE_FRAME,
-                minimum_version: NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
-                minimum_layout: AbiLayout::of::<JitFrame>(),
-            })
-            .is_ok()
-            && code
-                .header
-                .check(AbiRequirement {
-                    kind: AbiKind::CODE_CTX,
-                    minimum_version: NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
-                    minimum_layout: AbiLayout::of::<JitCodeCtx>(),
-                })
-                .is_ok()
-        {
-            observations |= 1;
-        }
-        if !frame.bif_table.is_null()
-            && !frame.module.is_null()
-            && !frame.call_stack.is_null()
-            && !frame.unwind.is_null()
-        {
-            observations |= 2;
-        }
-        if frame.entry_label == 77 && frame.cont_len == 4 {
-            // SAFETY: `cont_stack[..cont_len]` is initialized by the resume seam.
-            let stack = unsafe { std::slice::from_raw_parts(frame.cont_stack, frame.cont_len) };
-            if stack == [11, 22, 33, 44] {
-                observations |= 4;
-            }
-        }
-        if frame.legacy_abi12_reserved_0 == 0 && frame.legacy_abi12_reserved_1 == 0 {
-            observations |= 8;
-        }
-        ABI_ENTRY_OBSERVATIONS.store(observations, Ordering::Relaxed);
-        u64::from(JITFRAME_OK)
-    }
+
 
     #[test]
     fn jit_scc_and_fused_roles_are_distinct_inside_one_batch_namespace() {
@@ -20447,75 +20367,16 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn static_publication_accepts_only_the_exact_current_raw_generation() {
-        let bif = BifTable::new();
-        let lower_fixture = |name| {
-            let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
-                .unwrap_or_else(|error| panic!("parse {name}: {error}"));
-            lower(&repr, &bif).unwrap_or_else(|error| panic!("lower {name}: {error}"))
-        };
-        let retained = lower_fixture("delete_reload_target");
-        let same_generation = lower_fixture("delete_reload_target");
-        let replacement = lower_fixture("delete_reload_target_v2");
 
-        assert!(
-            static_module_matches_current(&retained, Some(&same_generation)),
-            "independent lowering of the exact committed bytes remains admissible"
-        );
-        assert!(
-            !static_module_matches_current(&retained, Some(&replacement)),
-            "an old artifact must not publish after a replacement commits"
-        );
-        assert!(
-            !static_module_matches_current(&retained, None),
-            "a staged first-load candidate has no committed current generation"
-        );
-        assert!(
-            !static_module_is_current(&retained, None),
-            "standalone calls cannot substitute for code-server commitment"
-        );
-    }
 
-    #[cfg(feature = "unsafe-jit")]
-    static RETAINED_TEST_UNWINDS: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
 
-    #[cfg(feature = "unsafe-jit")]
-    static RETAINED_OLD_GENERATION_ATTEMPTS: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
 
-    #[cfg(feature = "unsafe-jit")]
-    static RETAINED_CONCURRENT_ATTEMPTS: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
 
-    #[cfg(feature = "unsafe-jit")]
-    unsafe extern "C" fn retained_unwind_entry(
-        _frame: *mut NativeFrame,
-        _ctx: *const dreamvm_native_code::CodeCtx,
-    ) -> u64 {
-        RETAINED_TEST_UNWINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        JITFRAME_UNWIND as u64
-    }
 
-    #[cfg(feature = "unsafe-jit")]
-    unsafe extern "C" fn retained_old_generation_entry(
-        _frame: *mut NativeFrame,
-        _ctx: *const dreamvm_native_code::CodeCtx,
-    ) -> u64 {
-        RETAINED_OLD_GENERATION_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        JITFRAME_OK as u64
-    }
 
-    #[cfg(feature = "unsafe-jit")]
-    unsafe extern "C" fn retained_concurrent_entry(
-        _frame: *mut NativeFrame,
-        _ctx: *const dreamvm_native_code::CodeCtx,
-    ) -> u64 {
-        RETAINED_CONCURRENT_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        JITFRAME_OK as u64
-    }
+
+
+
 
     /// S3d TRANSITIVE PURITY GATE (the ratified soundness invariant): a region
     /// only forms if EVERY function in the native-call/inline tree is pure

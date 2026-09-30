@@ -1673,3 +1673,12 @@ validation. The selected C1 profile checks safe lowering and object behavior:
 cargo test -p dreamvm-jit-cranelift
 cargo clippy -p dreamvm-jit-cranelift --all-targets -- -D warnings
 ```
+
+## Executable consumer retirement
+
+The historical executable JIT integration packets, dispatch-slot tests, native
+recursion probes, and runtime entry observation helpers are absent. Their shared
+BEAM fixture bytes remain available to ordinary interpreter and offline object
+inspection tests. The register-storage control packet uses object emission with
+diagnostics instead of compiling or invoking an executable entry. Scalar ABI
+layouts preserve historical artifact geometry without callable addresses.

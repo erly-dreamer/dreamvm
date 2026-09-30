@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::{lower, DreamModule};
 use dreamvm_jit_cranelift::{
-    JitCompiler, NativeDiagnosticBatch, RegisterStorageCandidate, run_register_storage_tournament,
-    static_artifact_key,
+    emit_static_module_artifact_with_diagnostics, run_register_storage_tournament,
+    static_artifact_key, NativeDiagnosticBatch, RegisterStorageCandidate,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_native_code::{
-    Fingerprint, NativeFunctionIdentity, NativeFunctionRole, RuntimeIdentity,
+    NativeFunctionIdentity, NativeFunctionRole, RuntimeIdentity,
 };
 
 fn fixture_module(name: &str, _atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
@@ -31,8 +31,9 @@ fn observation_key(module: &DreamModule) -> dreamvm_native_code::PersistentArtif
             runtime_archives: BTreeMap::new(),
             features: BTreeSet::new(),
             capabilities: BTreeSet::new(),
-            helper_abi: Fingerprint::new([0xa1; 32]),
-            bif_abi: Fingerprint::new([0xa2; 32]),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: dreamvm_jit_cranelift::static_bif_abi_fingerprint(&BifTable::new())
+                .expect("canonical BIF fingerprint"),
         },
     )
     .expect("real fixture admits a persistent comparison key")
@@ -69,16 +70,14 @@ fn main() {
         let selected = NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry);
         let mut diagnostics = NativeDiagnosticBatch::new(selected, &observation_key(&module));
         let module = support::activate(module);
-        let function_name_atom = support::activated_atom(&module, function.name);
-        let mut compiler = JitCompiler::new(Arc::clone(&bifs)).expect("JIT compiler");
-        let _compiled = compiler
-            .compile_function_with_diagnostics(
-                &module,
-                function_name_atom,
-                function.arity,
-                &mut diagnostics,
-            )
-            .expect("diagnostic compile");
+        let _artifact = emit_static_module_artifact_with_diagnostics(
+            module.module(),
+            &observation_key(module.module()),
+            bifs.as_ref(),
+            &mut diagnostics,
+        )
+        .expect("offline object diagnostics")
+        .expect("fixture has an object definition");
         let current = diagnostics
             .current_native_observation_packet(&module, &execution)
             .expect("current-native packet");

@@ -34,13 +34,10 @@
 //!
 //! # Background
 //!
-//! When DREAM compiles a BEAM function to native code, the result re-enters the
-//! runtime through a fixed two-argument entry and a table of typed helpers
-//! rather than calling runtime internals directly. Native code also cannot
-//! persist raw pointers across a process restart, so DREAM separates three
-//! historical frame, runtime, and code context layouts. [`AbiHeader`] describes the
-//! version and layout of each at the boundary. This crate owns that contract;
-//! the lowering, object emission, and execution live in the consumer crates.
+//! Object artifacts retain the historical frame, runtime, and code context
+//! layout requirements. [`AbiHeader`] describes their version and geometry
+//! without providing a callable entry or runtime binding. The Cranelift backend
+//! lowers and inspects objects; historical executable products are rejected.
 //!
 //! # Main entry points
 //!

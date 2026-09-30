@@ -8,16 +8,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{CompilerExecutionIr, DreamModule, Register, StatepointRoots, lower};
+use dreamvm_ir::{lower, CompilerExecutionIr, DreamModule, Register, StatepointRoots};
 use dreamvm_jit_cranelift::{
-    JitCompiler, JitCurrentNativeObservationPacket, NativeDiagnosticBatch, RegisterBoundaryKind,
-    RegisterBoundaryReplayPhase, RegisterDensityPopulation, RegisterDensityRelationship,
-    RegisterRootRewriteCapability, RegisterStorageCandidate, RegisterStorageTournamentPacket,
-    RegisterStorageUnavailable, run_register_storage_tournament, static_artifact_key,
+    emit_static_module_artifact_with_diagnostics, run_register_storage_tournament,
+    static_artifact_key, JitCurrentNativeObservationPacket, NativeDiagnosticBatch,
+    RegisterBoundaryKind, RegisterBoundaryReplayPhase, RegisterDensityPopulation,
+    RegisterDensityRelationship, RegisterRootRewriteCapability, RegisterStorageCandidate,
+    RegisterStorageTournamentPacket, RegisterStorageUnavailable,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_native_code::{
-    Fingerprint, NativeFunctionIdentity, NativeFunctionRole, RuntimeIdentity,
+    NativeFunctionIdentity, NativeFunctionRole, RuntimeIdentity,
 };
 use dreamvm_term::{AtomIndex, Term};
 
@@ -90,8 +91,9 @@ fn observation_key(module: &DreamModule) -> dreamvm_native_code::PersistentArtif
             runtime_archives: BTreeMap::new(),
             features: BTreeSet::new(),
             capabilities: BTreeSet::new(),
-            helper_abi: Fingerprint::new([0xb1; 32]),
-            bif_abi: Fingerprint::new([0xb2; 32]),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: dreamvm_jit_cranelift::static_bif_abi_fingerprint(&BifTable::new())
+                .expect("canonical BIF fingerprint"),
         },
     )
     .expect("real fixture admits a persistent comparison key")
@@ -120,10 +122,14 @@ fn fixture(name: &str, function_name: &str, arity: u32, vm_domain: u64) -> Tourn
     let mut diagnostics = NativeDiagnosticBatch::new(selected, &observation_key(&module));
     let module = support::activate(module);
     let function_atom = support::activated_atom(&module, function.name);
-    let mut compiler = JitCompiler::new(Arc::clone(&bifs)).expect("JIT compiler");
-    let _compiled = compiler
-        .compile_function_with_diagnostics(&module, function_atom.clone(), arity, &mut diagnostics)
-        .expect("diagnostic compile");
+    let _artifact = emit_static_module_artifact_with_diagnostics(
+        module.module(),
+        &observation_key(module.module()),
+        bifs.as_ref(),
+        &mut diagnostics,
+    )
+    .expect("offline object diagnostics")
+    .expect("fixture has an object definition");
     let current = diagnostics
         .current_native_observation_packet(&module, &execution)
         .expect("current-native packet");
@@ -516,24 +522,18 @@ fn density_charges_process_seams_pool_slots_and_scheduler_ownership() {
     );
     assert_eq!(bank.memory.scheduler_ownership, "per_vm_scheduler");
     assert_eq!(bank.memory.pool_synchronization, "unmodeled");
-    assert!(
-        observed
-            .packet
-            .unavailable
-            .contains(&RegisterStorageUnavailable::PoolSynchronization)
-    );
-    assert!(
-        observed
-            .packet
-            .unavailable
-            .contains(&RegisterStorageUnavailable::RemotePoolReleaseRouting)
-    );
-    assert!(
-        observed
-            .packet
-            .unavailable
-            .contains(&RegisterStorageUnavailable::InterpreterProcessXExtentDistribution)
-    );
+    assert!(observed
+        .packet
+        .unavailable
+        .contains(&RegisterStorageUnavailable::PoolSynchronization));
+    assert!(observed
+        .packet
+        .unavailable
+        .contains(&RegisterStorageUnavailable::RemotePoolReleaseRouting));
+    assert!(observed
+        .packet
+        .unavailable
+        .contains(&RegisterStorageUnavailable::InterpreterProcessXExtentDistribution));
 
     for candidate in [bank, inline, cache] {
         for processes in [10_000_u64, 100_000] {
@@ -656,15 +656,13 @@ fn density_charges_process_seams_pool_slots_and_scheduler_ownership() {
 #[test]
 fn vm_domain_zero_is_rejected_before_shadow_storage_runs() {
     let observed = fixture("register_storage_pressure", "over8", 9, 1);
-    assert!(
-        run_register_storage_tournament(
-            observed.module.module(),
-            &observed.execution,
-            &observed.current,
-            0,
-        )
-        .is_err()
-    );
+    assert!(run_register_storage_tournament(
+        observed.module.module(),
+        &observed.execution,
+        &observed.current,
+        0,
+    )
+    .is_err());
 }
 
 #[test]
