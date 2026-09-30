@@ -38,32 +38,17 @@ A synchronous BIF runs on the calling process's scheduler thread. Keep it
 bounded. It must not wait on a condition variable, perform a blocking system
 call, call `Handle::block_on`, or run an unbounded loop.
 
-Borrowed codec values are useful here. `DecodeRef` can expose a byte-aligned
-binary as `&[u8]` or valid UTF-8 as `&str` without allocating or copying the
-payload. The borrow ends with the activation and cannot move into a trap,
-offloaded closure, or another process.
+Use owned codec values at the native boundary:
 
-Use an owned type when work crosses that boundary:
+- `Bytes` represents a binary, while `ByteList` explicitly represents byte
+  integers in a list. Generic `Vec<u8>` also uses the list wire shape.
+- `String` owns a UTF-8 binary.
+- `OwnedTerm` retains a value whose application shape is not known.
 
-- `Bytes` represents an owned BEAM binary. `ByteList` is the explicit boundary
-  type for a list of byte integers; `Vec<u8>` has the same list wire shape in
-  generic codec use.
-- `String` owns a UTF-8 binary; `&str` borrows one.
-- `OwnedTerm` detaches a term whose application shape is not known.
-- Owned encoding paths can move buffers instead of cloning them. Derived
-  protocol types use `Encode::encode_owned` where the surrounding API accepts
-  ownership.
-
-The conversion benchmark checks the allocation contract as well as timing it:
-
-```console
-cargo bench -p dreamvm-nif --bench b2b3_conversion
-```
-
-It currently asserts that borrowed byte and string decodes, scalar decodes, and
-small-integer encoding allocate nothing. Owned `Bytes` and `String` decodes each
-perform one owning allocation. Treat the Criterion timings as a local baseline,
-not as a latency promise for a different machine or payload.
+The destination scheduler installs encoding recipes and decodes replies under
+bounded work. Moving an owned source avoids an application-side clone, but
+encoding and destination installation may still allocate or copy. Measure the
+complete call or message path with the actual payload and concurrency.
 
 See [Terms and the codec](terms-and-codec.md) for the complete ownership and
 wire-shape contract.

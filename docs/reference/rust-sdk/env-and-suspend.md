@@ -196,64 +196,29 @@ protocol.
 Treat the methods as cooperative scheduling points rather than relying on
 their current poll count.
 
-## Borrowed values and suspension
+## Values and suspension
 
-The safe rule is simple:
-
-> A borrowed term may cross a suspension only when an owned Rust value keeps
-> its detached, stable backing alive.
+Use Rust-owned decoded values or `OwnedTerm` whenever work crosses a
+suspension or thread boundary. The native codec's `Decode` surface produces
+owned application values. Lexical runtime projections do not grant a retained
+process heap borrow.
 
 ### BIF arguments stay within the call
 
-`DecodeRef` can borrow strings, byte slices, and term views directly from a BIF
-argument. That borrow is valid only for the synchronous call. It cannot move
-into a dirty closure or trap future. Decode to an owned Rust type or detach an
-unknown term as `OwnedTerm` before crossing that boundary.
-
-A derived borrowed view is a direct synchronous BIF argument too:
-
-```rust
-#[derive(DecodeRef)]
-struct Header<'a> {
-    content_type: &'a str,
-    payload: &'a [u8],
-}
-
-#[bif(module = "packet", name = "payload_size", arity = 1, cost = 1)]
-fn payload_size(header: Header<'_>) -> u64 {
-    header.payload.len() as u64
-}
-```
-
-Keep the lifetime visible in the BIF signature so the macro can select the
-borrowed codec before type resolution. Dirty BIFs require the owned counterpart.
-
-`TermRef<'_>` is deliberately not `Send`. Dirty-BIF macro checks provide a
-clearer error earlier, but the type itself is a second line of defense against
-moving a process-heap view to another thread.
+A synchronous native function decodes its declared protocol through the
+runtime's bounded codec. For work handed to a trap or worker, retain the owned
+Rust input or its detached `OwnedTerm` source. Do not capture a borrowed
+resident projection in asynchronous work.
 
 ### Fiber deliveries own their backing
 
-Fiber receives return `Delivery<T>` values that own detached storage. Decoded
-protocol values use the owned `Decode` trait. `Down` and `Exit` reasons carry
-`OwnedTerm` values, and `Delivery::Foreign` retains the original owned term.
+Fiber receives return `Delivery<T>` values backed by detached storage.
+Decoded protocol values use `Decode`. `Down` and `Exit` reasons carry
+`OwnedTerm`, and `Delivery::Foreign` retains the original owned message.
 
-`Delivery::as_foreign_term()` returns `Some(TermRef<'_>)` only for the `Foreign` arm.
-That view borrows the `Delivery`, not the fiber or a process heap, so it remains
-valid while the delivery remains alive, including across another fiber wait:
-
-```rust
-let delivery = fiber.recv::<Command>();
-
-if let Some(term) = delivery.as_foreign_term() {
-    fiber.sleep(Duration::from_millis(10));
-    inspect(term);
-}
-```
-
-Do not generalize this into permission to retain arbitrary `Term` or `TermRef`
-values. The ownership of this particular `Delivery` is what makes the example
-safe.
+`Delivery::as_foreign_term()` returns `Option<&OwnedTerm>`. Its reference
+borrows the delivery, so keep that delivery alive while using it. Clone the
+owner when the value must outlive the delivery or move to another task.
 
 ## Keep the scheduler safe
 

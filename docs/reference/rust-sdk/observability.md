@@ -160,53 +160,29 @@ applications](assembly.md) for the manifest and bundle formats.
 
 ## Expose typed service state
 
-Derive `Inspect` for state that should be available through `sys:get_state/1`.
-Mark secrets with `#[inspect(redact)]`:
+Return an immutable `OwnedTerm` from `TypedGenServer::inspect_state`:
 
 ```rust
 use dreamvm_native::prelude::*;
-use dreamvm_native::codec::Inspect;
-
-#[derive(Inspect)]
-struct CounterState {
-    count: u64,
-    #[inspect(redact)]
-    access_token: String,
-}
 
 struct Counter {
-    state: CounterState,
+    diagnostic_state: OwnedTerm,
 }
-
-#[derive(Clone, Decode, Encode, Request)]
-#[term(tuple)]
-#[reply(u64)]
-struct GetCount;
 
 impl TypedGenServer for Counter {
-    type Calls = GetCount;
-    type Cast = NoMessage;
-    type Info = NoMessage;
+    // ... protocol associated types ...
 
-    fn inspect_state(&self) -> Option<&dyn Inspect> {
-        Some(&self.state)
-    }
-}
-
-impl HandleCall<GetCount> for Counter {
-    fn handle_call(
-        &mut self,
-        _request: GetCount,
-        _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<u64> {
-        TypedCallReply::Reply(self.state.count)
+    fn inspect_state(&self) -> Option<OwnedTerm> {
+        Some(self.diagnostic_state.clone())
     }
 }
 ```
 
-The derived value is a map whose atom keys are the Rust field names.
-Non-redacted fields use `Encode`; the marked field becomes `'$redacted'`.
-Rendering happens in the service task, where the state lives.
+The snapshot must belong to the service's VM. Retain an owned evaluation or
+message result, and refresh it alongside state changes. Choose diagnostic
+fields explicitly: omit secrets or substitute `'$redacted'` when constructing
+the snapshot. The runtime does not automatically render or redact Rust fields.
+For a snapshot containing `count` and a redacted `access_token`:
 
 From BEAM code:
 

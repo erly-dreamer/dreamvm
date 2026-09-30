@@ -208,140 +208,49 @@ let labels = HashMap::from([(Bytes::from(b"ready".to_vec()), "ready")]);
 assert_eq!(labels.get(b"ready".as_slice()), Some(&"ready"));
 ```
 
-Use `String` for an owned UTF-8 binary. Decoding either `Bytes` or `String`
-copies the binary into Rust-owned storage. Use `DecodeRef` with `&[u8]` or
-`&str` for a borrowed view of a byte-aligned binary. `&str` also validates
-UTF-8.
+Use `String` for an owned UTF-8 binary. Decoding `Bytes` or `String` produces
+Rust-owned storage. `Decode` returns owned values; borrowed string, slice, and
+term-view derives are not part of the native codec surface.
 
-That borrow is an authoring contract, not permission to expose VM storage.
-Directly borrowable binary backing is lent only for the lexical call scope.
-Packed inline binaries use bounded storage owned by that same scope. An
-internal projection that returns an owned temporary buffer does not satisfy
-`DecodeRef<'a>` and cannot be used to activate the selected codec adapter.
-
-Encoding a `Bytes` or `String` by reference copies its buffer. The by-value
-`Encode::encode_owned` path avoids that preliminary clone, and derived types
-and containers preserve the by-value handoff for their fields. DREAM's term
-binary uses shared backing storage, so constructing that backing may still
-allocate or copy. `encode_owned` is a useful copy reduction, not a promise of
-end-to-end zero-copy transport.
-
-The borrowed scalar types `[u8]` and `str` deliberately have no direct `Encode`
-implementation. A term must own its data, so make that handoff explicit with
-`Bytes`, `String`, `.to_vec()`, or `.to_owned()`. A reference to an already
-owned encodable value, such as `&Bytes`, remains encodable through the blanket
-`Encode for &T` implementation.
-
-## Decode owned values or borrowed views
-
-`Decode` produces a Rust value that owns what it needs. `DecodeRef<'a>` may
-borrow binary data from the input term:
-
-```rust
-use dreamvm_native::prelude::*;
-
-#[derive(DecodeRef)]
-struct Header<'a> {
-    name: &'a str,
-    payload: &'a [u8],
-    version: u32,
-}
-```
-
-`TermRef<'a>` itself implements `DecodeRef<'a>`, so a borrowed protocol can
-keep one field open without exposing DREAM's internal term representation:
-
-```rust
-#[derive(DecodeRef)]
-struct Routed<'a> {
-    route: &'a str,
-    payload: TermRef<'a>,
-}
-```
-
-The open field is still a borrow of the input term. It cannot outlive that
-backing or cross a suspension or thread boundary; call `to_owned()` when either
-is required.
-
-Small scalars, tuples, and `Option<T>` implement `DecodeRef` when their contents
-do. Owned collections (`Vec`, `HashMap`, and `BTreeMap`), `String`, `Bytes`,
-`BigInt`, resources, and iodata use `Decode` instead. In particular, there is
-currently no borrowed collection decode such as `Vec<&str>`.
-
-The lifetime comes from the term backing. A slot-backed borrow cannot cross a
-suspend point; decode or detach it first. A received message remains valid
-while its delivery owns that backing. See
-[Environment and suspension](env-and-suspend.md) for the complete rule.
+Encoding stages a destination-neutral recipe. The destination scheduler
+installs it under its own heap and root authority. Moving a Rust value into a
+call or send retains it until that admission; this does not promise that its
+payload avoids copying during encoding or installation.
 
 ## Keep an arbitrary term
 
-The codec exposes three term-facing types:
+`OwnedTerm` retains an immutable value whose shape you do not need to decode.
+It can outlive a call or cross a thread boundary. Clone it explicitly when you
+need to retain a value while handing another owner to a runtime operation.
+Same-VM binary and resource backing can remain shared.
 
-- `TermRef<'a>` is a read-only borrowed view. It is `Copy`, but is neither
-  `Send` nor `Sync`. It can be compared, sorted, or used as a local map key
-  without detaching the value.
-- `OwnedTerm` is a detached term that is `Send` and may outlive a call or cross
-  a thread boundary.
-- `TermBuilder` is the sink used by `Encode`. Derives and native API verbs
-  normally create it for you.
+Typed replies and messages normally use `Decode` to produce application
+values. An owned BEAM result can instead be obtained with
+`Node::eval_terms_blocking`, or its asynchronous `Node::eval_terms`
+counterpart. These APIs retain the result's exact VM provenance. A bare
+`OwnedTerm` is not a general-purpose Rust decoder or a process heap view.
 
-Detach a term when you do not know its Rust shape or need to keep it:
+Consume a retained value through `ProcessHandle::send_owned` or
+`Node::send_owned`. Cancellation before ingress or a rejected send retires the
+submitted owner; a successful send transfers it into queued work. Keep a clone
+only when the application needs another owner.
 
-```rust
-fn keep_for_later(term: TermRef<'_>) -> OwnedTerm {
-    term.to_owned()
-}
+For a manual codec, `Encode::encode_selected` stages values through
+`SelectedEncodeContext` and returns `BuiltTerm`. `Decode` advances through a
+`SelectedTermDocument` under the runtime's work budget. Derives and native API
+verbs normally handle these mechanisms for application code.
 
-fn round_trip() -> Result<User, ConvError> {
-    let stored = OwnedTerm::encode_owned(User {
-        id: 1,
-        display_name: "Ada".to_owned(),
-        avatar: None,
-    });
-    stored.decode()
-}
-```
-
-Detaching copies the term structure into independent storage. Shared binary and
-resource backing can remain reference-counted rather than copying the payload
-bytes or Rust state. `OwnedTerm::borrow()` returns a `TermRef` for inspection or
-borrowed decoding.
-
-`TermRef` and `OwnedTerm` equality, ordering, and hashing follow BEAM's exact
-term semantics, so either can be a `HashMap`, `HashSet`, or `BTreeMap` key for
-as long as its backing remains alive. Integer `1` sorts before float `1.0` and
-hashes differently; use `cmp_arith` when those values should compare as
-numerically equal. Choose `OwnedTerm` only when the value must survive its
-borrow or cross a thread or suspension boundary.
-
-When that retained value is ready for a mailbox, consume it through
-`ProcessHandle::send_owned` or `Node::send_owned`. These methods pass its
-detached storage directly to the VM instead of encoding and detaching it
-again:
-
-```rust,ignore
-let retained = OwnedTerm::encode_owned(work_result);
-worker.send_owned(retained).await?;
-```
-
-The send consumes the owner. Cancelling before ingress or receiving an error
-drops the value; success moves it into the queued message. Cloning first is the
-explicit way to keep another owner. Binaries and resources keep their
-reference-counted backing on a same-VM send.
-
-Some values need a VM to construct them. Fixed atoms and portable terms do not;
-dynamic atoms use `Node::intern_atom`, and a fresh reference uses
-`Node::make_ref`. The returned `dreamvm_native::process::Ref` retains that VM's
-identity provenance, is cloneable across tasks, and implements `Encode`, so it
-can be used directly as a correlation tag:
+Dynamic atoms use `Node::intern_atom`, and fresh references use
+`Node::make_ref`. A returned reference retains its VM identity and implements
+`Encode`, so it can be a correlation tag:
 
 ```rust,ignore
 let tag = node.make_ref()?;
 worker.send(tag).await?;
 ```
 
-The `Node` supplies the VM ownership explicitly. DREAM does not expose an
-ambient term environment or require an intermediate `OwnedTerm`.
+The `Node` supplies VM ownership explicitly. There is no ambient term
+construction environment.
 
 ## Accept iodata
 

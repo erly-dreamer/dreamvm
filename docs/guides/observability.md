@@ -87,40 +87,38 @@ up.
 ## Exposing service state
 
 `sys:get_state/1` is how BEAM operators inspect a `gen_server`. A native
-service opts into the same treatment by implementing `Inspect`, with the option
-to redact fields that should not appear in an operator's terminal:
+service exposes an immutable diagnostic value through `inspect_state`:
 
 ```rust
 use dreamvm_native::prelude::*;
-use dreamvm_native::codec::Inspect;
 
-#[derive(Inspect)]
-struct CounterState {
-    count: u64,
-    #[inspect(redact)]
-    api_key: String,
+struct Counter {
+    diagnostic_state: OwnedTerm,
 }
 
 impl TypedGenServer for Counter {
-    // ... type Calls, Cast, Info ...
+    // ... protocol associated types ...
 
-    fn inspect_state(&self) -> Option<&dyn Inspect> {
-        Some(&self.state)
+    fn inspect_state(&self) -> Option<OwnedTerm> {
+        Some(self.diagnostic_state.clone())
     }
 }
 ```
 
-Queried from Erlang, the state comes back as a map:
+Retain a value admitted by the same VM, such as an owned BEAM evaluation result.
+Refresh the diagnostic snapshot alongside state changes. Construct its public
+fields explicitly, omitting secrets or replacing their values with
+`'$redacted'`. The runtime does not derive or redact Rust fields automatically.
+
+For a snapshot shaped as `#{count => Count, api_key => '$redacted'}`, query it
+from Erlang:
 
 ```erlang
 #{count := Count, api_key := '$redacted'} = dreamvm_native:get_state(CounterPid).
 ```
 
 `dreamvm_native:get_state/1` uses the same `{system, From, get_state}` protocol
-`sys:get_state/1` does.
-
-Exposure is opt-in per service, and `#[inspect(redact)]` keeps individual
-fields out of an operator's terminal.
+as `sys:get_state/1`. A service returning `None` exposes `'$opaque'`.
 
 ## Crashdumps
 
