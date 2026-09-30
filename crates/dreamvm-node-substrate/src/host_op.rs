@@ -3665,10 +3665,10 @@ mod tests {
     fn process_effect_ack_delivers_the_scheduler_outcome() {
         let (ack, rx) = ProcessEffectAck::channel();
         ack.complete(Ok(ProcessEffectOutcome::Demonitored(true)));
-        assert_eq!(
+        assert!(matches!(
             rx.blocking_recv(),
             Ok(Ok(ProcessEffectOutcome::Demonitored(true)))
-        );
+        ));
     }
 
     #[test]

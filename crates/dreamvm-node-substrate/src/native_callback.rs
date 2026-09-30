@@ -1225,7 +1225,7 @@ mod tests {
                 SelectedNativeApplyOutcome::Return,
                 encoded,
             ))
-            .expect("open receiver accepts selected reply");
+            .unwrap_or_else(|_| panic!("open receiver accepts selected reply"));
         assert_eq!(saves.calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             receiver.try_recv().expect("projection succeeds"),
@@ -1253,7 +1253,7 @@ mod tests {
         let (sender, mut receiver) = callback_channel();
         sender
             .send_selected(malformed)
-            .expect("open receiver accepts malformed test reply");
+            .unwrap_or_else(|_| panic!("open receiver accepts malformed test reply"));
         assert!(matches!(
             receiver.try_recv(),
             Err(NativeCallbackTryRecvError::Projection(
@@ -1269,7 +1269,7 @@ mod tests {
                 SelectedNativeApplyOutcome::Return,
                 encoded,
             ))
-            .expect("open receiver buffers selected reply");
+            .unwrap_or_else(|_| panic!("open receiver buffers selected reply"));
         drop(receiver);
         assert_eq!(saves.calls.load(Ordering::SeqCst), 0);
     }
@@ -1285,7 +1285,7 @@ mod tests {
                 SelectedNativeApplyOutcome::Return,
                 encoded,
             ))
-            .expect("open receiver accepts selected reply");
+            .unwrap_or_else(|_| panic!("open receiver accepts selected reply"));
         assert!(matches!(
             receiver.try_recv(),
             Err(NativeCallbackTryRecvError::Projection(
@@ -1327,7 +1327,7 @@ mod tests {
                 SelectedNativeApplyOutcome::CaughtExit,
                 selected_encoded(OwnedTerm::portable_nil()),
             ))
-            .expect("open receiver accepts selected reply");
+            .unwrap_or_else(|_| panic!("open receiver accepts selected reply"));
         assert_eq!(
             receiver
                 .blocking_recv()
@@ -1347,7 +1347,7 @@ mod tests {
                 SelectedNativeApplyOutcome::Return,
                 selected_encoded(OwnedTerm::portable_small(17).expect("portable small")),
             ))
-            .expect("open receiver accepts selected reply");
+            .unwrap_or_else(|_| panic!("open receiver accepts selected reply"));
         assert!(!receiver.is_empty());
         assert_eq!(
             receiver.await.expect("selected await succeeds"),

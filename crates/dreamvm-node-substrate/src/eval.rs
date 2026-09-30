@@ -782,7 +782,7 @@ mod cancellation_guard_tests {
         {
             let mut dispatch = std::pin::pin!(handle.request(
                 alias.clone(),
-                CompletionSender::new(|_| {}),
+                CompletionSender::new_eval(|_| {}),
                 Atom::known("m"),
                 Atom::known("f"),
                 Vec::new(),
@@ -809,7 +809,7 @@ mod cancellation_guard_tests {
         handle
             .request(
                 alias.clone(),
-                CompletionSender::new(|_| {}),
+                CompletionSender::new_eval(|_| {}),
                 Atom::known("m"),
                 Atom::known("f"),
                 Vec::new(),
@@ -835,11 +835,10 @@ mod cancellation_guard_tests {
         guard.cancel();
         drop(guard);
 
-        assert_eq!(
+        assert!(matches!(
             cleanup_rx.try_recv(),
-            Ok(HostOp::CancelChannelAlias { alias }),
-            "explicit cancellation queues the cleanup op"
-        );
+            Ok(HostOp::CancelChannelAlias { alias: observed }) if observed == alias
+        ), "explicit cancellation queues the exact cleanup op");
         assert!(
             cleanup_rx.try_recv().is_err(),
             "dropping a cancelled guard must not queue a second op"
