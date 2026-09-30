@@ -500,6 +500,8 @@ fn start_boot_driver(
     // reach code_server:init/3. Repeating this is harmless.
     ensure_prim_loader_config(scheduler)?;
     apply_path_directives(scheduler, script, root_dir, boot_vars);
+    scheduler.code_server().prepare_boot_load_plan(script)
+        .map_err(|error| BootExecError::ArgConversion(format!("boot-load plan: {error:?}")))?;
 
     let starts_application_controller = script.instructions.iter().any(|instruction| {
         matches!(

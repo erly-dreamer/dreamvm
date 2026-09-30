@@ -585,6 +585,7 @@ struct ActiveOperation {
     load_binary_purge: Option<dreamvm_interp::LoadBinaryPurgeService>,
     origin_notify: Arc<tokio::sync::Notify>,
     boot_origin: Option<dreamvm_interp::BootLoadOrigin>,
+    boot_position: Option<dreamvm_code_server::BootLoadPosition>,
     phase: ActivePhase,
     #[cfg(feature = "test-observability")]
     observation: CodeServiceObservationTicket,
@@ -2621,7 +2622,8 @@ impl Scheduler {
         );
         let boot_notice = if self.code_operations.active.as_ref().is_some_and(|active| active.boot_origin.is_some()) {
             if activated.len() != 1 { return Err("boot prim-load published a non-single cohort".into()); }
-            match server.prepare_boot_loaded_notification(&tokens[0]) {
+            match server.prepare_boot_loaded_notification(&tokens[0], self.code_operations.active.as_ref()
+                .and_then(|active| active.boot_position.as_ref()).expect("boot origin retains its script position")) {
                 Ok(notice) => notice,
                 Err(error) => {
                     for token in tokens { let _ = server.abort_staged_module(token); }
@@ -2737,6 +2739,20 @@ impl Scheduler {
             }
             Some(origin.retain())
         } else { None };
+        let boot_position = if let CodeServiceOperation::BootEnsureLoaded { module, .. } = &queued.operation {
+            let position = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit_boot_load_position(module);
+            match position {
+                Ok(position) => Some(position),
+                Err(error) => {
+                    let _ = queued.reply.send(code_reply(Err(code_service_exception(
+                        &format!("invalid boot-load script position: {error:?}"))), 0));
+                    self.env.code_operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .complete(self.id, queued.id);
+                    return;
+                }
+            }
+        } else { None };
         let id = queued.id;
         #[cfg(feature = "term-heap-kernel-migration")]
         let phase = if matches!(&queued.operation, CodeServiceOperation::FinishLoading { .. }) {
@@ -2752,6 +2768,7 @@ impl Scheduler {
             load_binary_purge: queued.load_binary_purge,
             origin_notify: queued.origin_notify,
             boot_origin,
+            boot_position,
             phase,
             #[cfg(feature = "test-observability")]
             observation: queued.observation,
@@ -4969,6 +4986,7 @@ mod tests {
                 load_binary_purge: queued.load_binary_purge,
                 origin_notify: queued.origin_notify,
                 boot_origin: None,
+                boot_position: None,
                 phase: ActivePhase::PreparingFinishLoading,
                 #[cfg(feature = "test-observability")]
                 observation: queued.observation,

@@ -39,6 +39,28 @@ The registry lock is held only for a code-management operation, not for an
 entire scheduler slot. Ordinary dispatch uses immutable module-table snapshots;
 it does not look up every call through the code-server mutex.
 
+## Boot-loaded metadata
+
+The registry retains successful filesystem loads issued by the activated boot
+driver for `init:fetch_loaded/0`. The actual immutable boot script qualifies
+requests by prim-load group and member position, including requests that find
+an already-loaded module. Arbitrary later `code:ensure_loaded/1` requests do
+not enter this cohort. Notices use the pending candidate's exact source path
+and commit with that candidate's current generation under the publication lock.
+
+A fetch claims a nondestructive prefix. Its result uses newest group first and
+preserves member source order within each initial group. Successful on-load
+members also retain the later singleton notices emitted by OTP's `load_rest`.
+DREAM's boot driver completes loads serially; OTP's parallel filesystem loader
+can produce a different member completion order. No generic current-module
+inventory is substituted for these boot notifications.
+
+The claim remains retained through canonical result construction and allocation
+retry. Cancellation preserves all notices. Successful process-result publication
+consumes only the claimed arrival prefix, leaving notices appended during the
+claim for the next fetch. Filesystem paths retain their native representation;
+BEAM charlist projection uses the same filename conversion as code queries.
+
 ## Module generations
 
 `CodeServer` maintains a current generation, an old generation awaiting purge,

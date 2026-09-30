@@ -1016,29 +1016,86 @@ async fn resolution_between_classification_and_carriage_wakes_every_mutation_ret
 fn boot_loaded_claim_cancels_and_commits_only_its_retained_prefix() {
     fn publish(harness: &mut ActivationHarness, name: &str) {
         let (module, info) = portable_module(name, "entry");
-        let mut claim = harness.server.reserve_module_activation(
-            module, info, Some(LoadedFilename::Path(format!("/boot/{name}.beam").into())),
-        ).unwrap();
+        let mut claim = harness
+            .server
+            .reserve_module_activation(
+                module,
+                info,
+                Some(LoadedFilename::Path(format!("/boot/{name}.beam").into())),
+            )
+            .unwrap();
         claim.prepare_activation(&harness.lease).unwrap();
-        let token = harness.server.stage_activated(claim.into_prepared().unwrap()).unwrap();
-        let notice = harness.server.prepare_boot_loaded_notification(&token).unwrap().unwrap();
+        let token = harness
+            .server
+            .stage_activated(claim.into_prepared().unwrap())
+            .unwrap();
+        let position = harness
+            .server
+            .admit_boot_load_position(token.module())
+            .unwrap();
+        let notice = harness
+            .server
+            .prepare_boot_loaded_notification(&token, &position)
+            .unwrap()
+            .unwrap();
         harness.server.commit_staged_module(token).unwrap();
-        harness.server.commit_boot_loaded_notification(notice).unwrap();
+        harness
+            .server
+            .commit_boot_loaded_notification(notice)
+            .unwrap();
     }
     let mut harness = ActivationHarness::new();
+    harness
+        .server
+        .prepare_boot_load_plan(&crate::BootScript {
+            name: "claim-test".into(),
+            version: "1".into(),
+            instructions: vec![
+                crate::BootInstruction::PrimLoad(vec![
+                    atom("boot_first"),
+                    atom("boot_first"),
+                    atom("boot_second"),
+                ]),
+                crate::BootInstruction::PrimLoad(vec![atom("boot_newer")]),
+                crate::BootInstruction::PrimLoad(vec![atom("boot_after_claim")]),
+            ],
+        })
+        .unwrap();
     publish(&mut harness, "boot_first");
+    // The real driver issues ensure_loaded even for already-loaded members.
+    harness
+        .server
+        .admit_boot_load_position(&atom("boot_first"))
+        .unwrap();
     publish(&mut harness, "boot_second");
+    publish(&mut harness, "boot_newer");
     let retained = harness.server.claim_boot_loaded().unwrap();
-    assert!(matches!(harness.server.claim_boot_loaded(), Err(BootLoadedRejection::Busy)));
-    assert_eq!(retained.entries().map(|entry| entry.module.as_str()).collect::<Vec<_>>(),
-        ["boot_second", "boot_first"]);
+    assert!(matches!(
+        harness.server.claim_boot_loaded(),
+        Err(BootLoadedRejection::Busy)
+    ));
+    assert_eq!(
+        retained
+            .entries()
+            .map(|entry| entry.module.as_str())
+            .collect::<Vec<_>>(),
+        ["boot_newer", "boot_first", "boot_second"]
+    );
     harness.server.cancel_boot_loaded_claim(retained).unwrap();
     let retained = harness.server.claim_boot_loaded().unwrap();
     publish(&mut harness, "boot_after_claim");
     harness.server.commit_boot_loaded_claim(retained).unwrap();
     let suffix = harness.server.claim_boot_loaded().unwrap();
-    assert_eq!(suffix.entries().map(|entry| (entry.module.as_str(), entry.filename.as_path())).collect::<Vec<_>>(),
-        [("boot_after_claim", std::path::Path::new("/boot/boot_after_claim.beam"))]);
+    assert_eq!(
+        suffix
+            .entries()
+            .map(|entry| (entry.module.as_str(), entry.filename.as_path()))
+            .collect::<Vec<_>>(),
+        [(
+            "boot_after_claim",
+            std::path::Path::new("/boot/boot_after_claim.beam")
+        )]
+    );
     harness.server.commit_boot_loaded_claim(suffix).unwrap();
     let empty = harness.server.claim_boot_loaded().unwrap();
     assert_eq!(empty.entries().count(), 0);
