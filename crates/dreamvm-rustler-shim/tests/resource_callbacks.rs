@@ -59,12 +59,19 @@ impl rustler::Resource for SemanticDestructor {
         .expect("the callback admits atoms during trusted ETF decode");
         assert_eq!(trusted_consumed, 19);
         assert!(trusted.is_atom());
-        let unsupported =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoded.to_binary()));
-        assert!(
-            unsupported.is_err(),
-            "a selected callback must reject unsupported raw-term operations instead of mixing arenas"
+        let external = decoded.to_binary();
+        assert_eq!(
+            external.as_slice(),
+            &[131, 104, 2, 97, 7, 109, 0, 0, 0, 3, b'e', b't', b'f']
         );
+        let (roundtrip, used) = env.binary_to_term(external.as_slice()).unwrap();
+        assert_eq!(used, external.as_slice().len());
+        assert_eq!(roundtrip, decoded);
+        // Pinned OTP 29.0.5 erlang:phash2({7, <<"etf">>}).
+        assert_eq!(decoded.hash_phash2(), 31_421_698);
+        let (_, binary): (u8, rustler::Binary<'_>) = decoded.decode().unwrap();
+        let subbinary = binary.make_subbinary(1, 1).unwrap();
+        assert_eq!(subbinary.as_slice(), b"t");
         env.send(
             &target,
             (
