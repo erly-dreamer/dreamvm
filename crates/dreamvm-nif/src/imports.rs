@@ -647,6 +647,10 @@ impl NativeImportState {
     /// # Errors
     /// Returns an allocation refusal before copying any registration when the
     /// complete snapshot cannot be admitted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this VM's native import publication lock is poisoned.
     pub fn try_dangling_imports(
         &self,
     ) -> Result<Vec<&'static BeamImportRegistration>, std::collections::TryReserveError> {

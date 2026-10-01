@@ -99,6 +99,11 @@ pub struct SelectedEncodeContext<'build, 'roles> {
 
 impl<'build> SelectedEncodeContext<'build, '_> {
     /// Retain one canonical owned graph as the next imported role.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidBuiltTerm` if its declared role root is absent, or the
+    /// builder rejection if that root cannot enter this plan.
     pub fn owned_role(
         &mut self,
         role: OwnedTerm,
@@ -113,21 +118,37 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     }
 
     /// Stage one canonical atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if atom storage cannot be admitted.
     pub fn atom(&mut self, value: Atom) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.builder.atom(value)
     }
 
     /// Stage canonical nil.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if plan storage cannot be admitted.
     pub fn nil(&mut self) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.builder.nil()
     }
 
     /// Stage one signed machine integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if integer storage cannot be admitted.
     pub fn signed(&mut self, value: i64) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.builder.signed_integer(value)
     }
 
     /// Stage one unsigned machine integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if integer storage cannot be admitted.
     pub fn unsigned(
         &mut self,
         value: u64,
@@ -136,6 +157,10 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     }
 
     /// Stage one arbitrary-precision integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if integer storage cannot be admitted.
     pub fn bigint(
         &mut self,
         value: BigInt,
@@ -144,16 +169,29 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     }
 
     /// Stage one finite BEAM float.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection for a non-finite value or unavailable
+    /// plan storage.
     pub fn float(&mut self, value: f64) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.builder.float(value)
     }
 
     /// Stage one process identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if identity storage cannot be admitted.
     pub fn pid(&mut self, value: Pid) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.builder.pid(value)
     }
 
     /// Stage one reference identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if identity storage cannot be admitted.
     pub fn reference(
         &mut self,
         value: Ref,
@@ -177,11 +215,19 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     }
 
     /// Stage one port identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if identity storage cannot be admitted.
     pub fn port(&mut self, value: Port) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.builder.port(value)
     }
 
     /// Stage one whole-byte binary.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if binary storage cannot be admitted.
     pub fn binary(
         &mut self,
         bytes: Vec<u8>,
@@ -201,6 +247,11 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     }
 
     /// Stage one cons cell.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if either child belongs to another plan
+    /// or cons storage cannot be admitted.
     pub fn cons(
         &mut self,
         head: BuiltTerm<'build>,
@@ -210,6 +261,11 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     }
 
     /// Stage one tuple.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if a field belongs to another plan or
+    /// tuple storage cannot be admitted.
     pub fn tuple(
         &mut self,
         fields: &[BuiltTerm<'build>],
@@ -218,6 +274,11 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     }
 
     /// Stage one canonical atom-keyed map.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder rejection if a value belongs to another plan or
+    /// map preparation cannot be admitted.
     pub fn ordered_atom_map(
         &mut self,
         pairs: &[(Atom, BuiltTerm<'build>)],
@@ -292,6 +353,11 @@ pub trait Encode {
     }
 
     /// Stage this value in one destination-neutral semantic plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection if the value cannot be represented or its
+    /// destination-neutral plan storage cannot be admitted.
     fn encode_selected<'build>(
         &self,
         context: &mut SelectedEncodeContext<'build, '_>,
@@ -417,11 +483,8 @@ impl<'a> NifCallBuildSource<'a> {
                     return Some(fields.len());
                 }
                 dreamvm_bif_traits::NifCallTermDocument::Cons(_, _) => return Some(2),
-                dreamvm_bif_traits::NifCallTermDocument::FlatList(list) => {
-                    if !list.remaining_heads().is_empty() {
-                        return Some(2);
-                    }
-                }
+                dreamvm_bif_traits::NifCallTermDocument::FlatList(list)
+                    if !list.remaining_heads().is_empty() => return Some(2),
                 dreamvm_bif_traits::NifCallTermDocument::Map(pairs) => {
                     return pairs.len().checked_mul(2);
                 }
@@ -1313,6 +1376,11 @@ impl SelectedEncodeRecipe {
     }
 
     /// Encode an owned Rust value while retaining it exactly on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original value and formed roles if storage admission,
+    /// declared role arity, or semantic plan construction fails.
     pub fn try_from_owned<T: Encode>(value: T) -> Result<Self, SelectedEncodeFailure<T>> {
         let role_count = value.selected_owned_role_count();
         let mut owned_roles = Vec::new();
@@ -1355,7 +1423,6 @@ impl SelectedEncodeRecipe {
     }
 
     /// Consume into exact owned roles and the enclosing semantic plan.
-    #[must_use]
     pub fn into_parts(self) -> (Vec<OwnedTerm>, PreparedTermBuildPlan) {
         (self.owned_roles, self.plan)
     }
@@ -1826,6 +1893,10 @@ pub trait Decode: Sized {
     }
 
     /// Start decoding one semantic node without source access.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape mismatch if the node cannot initialize this decoder.
     fn begin_decode(
         document: &SelectedTermDocument,
         node: SelectedNodeId,
@@ -2067,7 +2138,7 @@ impl Decode for Bytes {
             return Err(ConvError::wrong_type("whole-byte binary", "bitstring"));
         }
         Ok(Self::State {
-            range: bytes.clone(),
+            range: *bytes,
             offset: 0,
             bytes: Vec::new(),
         })
@@ -3153,7 +3224,6 @@ pub struct OwnedDecodeSession<T: Decode> {
 
 impl<T: Decode> OwnedDecodeSession<T> {
     /// Retain `source` without reading it or allocating traversal storage.
-    #[must_use]
     pub fn new(source: OwnedTerm) -> Self {
         Self {
             phase: OwnedDecodePhase::Visiting {
@@ -3164,7 +3234,6 @@ impl<T: Decode> OwnedDecodeSession<T> {
     }
 
     /// Recover the exact source retained by this session.
-    #[must_use]
     pub fn into_source(self) -> OwnedTerm {
         match self.phase {
             OwnedDecodePhase::Visiting { cursor, .. } => cursor.into_source(),
@@ -3173,6 +3242,12 @@ impl<T: Decode> OwnedDecodeSession<T> {
     }
 
     /// Grow the opaque source cursor between source-read continuations.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged session if cursor storage cannot be reserved or
+    /// source visitation has already finished.
+    #[allow(clippy::result_large_err, reason = "capacity refusal returns the exact move-only decode session without allocating")]
     pub fn reserve_cursor_capacity(
         self,
         required: usize,
