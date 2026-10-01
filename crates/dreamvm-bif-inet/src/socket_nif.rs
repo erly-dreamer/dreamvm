@@ -11584,6 +11584,9 @@ mod tests {
 
     #[test]
     fn modern_socket_options_stay_in_their_vm_registry() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .expect("runtime");
+        let _enter = runtime.enter();
         let first = Arc::new(PrimSocketRegistry::new(
             dreamvm_term::VmIdentityDomain::new(),
         ));
@@ -11591,37 +11594,41 @@ mod tests {
             dreamvm_term::VmIdentityDomain::new(),
         ));
         set_current_prim_socket_registry(Arc::clone(&first));
-        let socket = opened_ref(
-            &open_for_test(
-                atom("inet6"),
-                atom("dgram"),
-                atom("udp"),
-                Term::map_from_pairs(Vec::new()),
-            )
-            .expect("open IPv6 UDP socket"),
-        );
-        let option = socket_option("ipv6", "v6only");
+        let integer = |number| PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.small(number)?;
+            builder.select_result(value)
+        }).expect("integer option plan");
+        let options = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.ordered_atom_map(&[])?;
+            builder.select_result(value)
+        }).expect("open options plan");
+        let socket = selected_accepted(selected_socket_test_call(&first,
+            vec![socket_test_atom("inet6"), socket_test_atom("dgram"),
+                integer(i64::from(libc::IPPROTO_UDP)), options],
+            bif_ps_nif_open_4_selected_shim));
+        let level = || integer(i64::from(libc::IPPROTO_IPV6));
+        let option = || integer(i64::from(libc::IPV6_V6ONLY));
         assert_eq!(
-            returned_term(bif_ps_setopt_3_inner(
-                socket.clone(),
-                option.clone(),
-                atom("true"),
-            )),
-            ok()
+            selected_socket_test_call(&first, vec![socket_test_plan(socket.clone()),
+                level(), option(), socket_test_atom("true"), integer(0)],
+                bif_ps_nif_setopt_5_selected_shim),
+            SocketTestReply::Atom("ok".into())
         );
 
         set_current_prim_socket_registry(second);
         assert_eq!(
-            bif_ps_getopt_2_inner(socket.clone(), option.clone()).expect("foreign VM get"),
-            err_atom("closed")
+            selected_socket_test_call(&first, vec![socket_test_plan(socket.clone()),
+                level(), option()], bif_ps_nif_getopt_3_selected_shim),
+            SocketTestReply::Exception(ExceptionSpec::Badarg)
         );
-        set_current_prim_socket_registry(first);
+        set_current_prim_socket_registry(Arc::clone(&first));
         assert_eq!(
-            bif_ps_getopt_2_inner(socket.clone(), option).expect("origin VM get"),
-            ok_tuple(atom("true"))
+            selected_socket_test_call(&first, vec![socket_test_plan(socket.clone()),
+                level(), option()], bif_ps_nif_getopt_3_selected_shim),
+            SocketTestReply::Boolean(true)
         );
 
-        let _ = bif_ps_close_1_inner(socket);
+        assert_eq!(selected_test_close(&first, socket), SocketTestReply::Atom("ok".into()));
         clear_current_prim_socket_registry();
     }
 
