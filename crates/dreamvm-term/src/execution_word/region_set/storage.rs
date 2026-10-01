@@ -71834,6 +71834,7 @@ mod tests {
         };
         descriptor.validate().unwrap();
         assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+        let backing_id = descriptor.owner.storage().refc_info().id;
         assert!(original.replacement_young_binary_words > bytes.len() / BEAM_WORD_BYTES);
         let plan = PreparedTermBuildPlan::build(1, |builder, _roots| {
             let slice = builder.binary_match_value(
@@ -71863,9 +71864,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            built_binary_snapshot(&owner, slice.exported_root),
-            (bytes[16..96].to_vec(), true)
+            owner
+                .with_owner_term_ref(slice.exported_root, |term| {
+                    term.copy_aligned_bitstring_bytes().unwrap().unwrap()
+                })
+                .unwrap(),
+            bytes[16..96],
         );
+        let sliced_source = owner
+            .with_owner_term_ref(slice.exported_root, |term| {
+                term.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        let PreparedResidentBinaryMatchBacking::Leased { descriptor, bit_start } =
+            &sliced_source.backing
+        else {
+            panic!("the slice retains the original backing");
+        };
+        descriptor.validate().unwrap();
+        assert!(!descriptor.writable_active);
+        assert_eq!(*bit_start, 128);
+        assert_eq!(descriptor.owner.storage().refc_info().id, backing_id);
+        assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
         assert_eq!(
             slice.replacement_young_binary_words,
             original.replacement_young_binary_words + bytes.len() / BEAM_WORD_BYTES,
