@@ -980,15 +980,6 @@ impl Slot {
         self.owner.lock().expect("socket owner poisoned").clone()
     }
 
-    /// Whether `pid` is the current controlling process.
-    ///
-    /// OTP compares the caller against `descP->ctrlPid` before honouring
-    /// `{otp, controlling_process}` or `{otp, meta}`, and answers
-    /// `{error, {invalid, not_owner}}` otherwise.
-    fn is_owner(&self, pid: Option<&Pid>) -> bool {
-        self.owner.lock().expect("socket owner poisoned").as_ref() == pid
-    }
-
     /// Buffer plan for a `Length = 0` receive: how many reads, and how large.
     ///
     /// One read of `rBufSz` for a datagram; up to `rNum` of them for a stream,
@@ -998,18 +989,6 @@ impl Slot {
         (otp.rnum.max(1), otp.rbufsz)
     }
 
-    /// `descP->rBufSz`: the buffer a `Length = 0` receive fills.
-    fn recv_buffer_size(&self) -> usize {
-        self.otp.lock().expect("socket otp options poisoned").rbufsz
-    }
-
-    /// `descP->rCtrlSz`: the control buffer `recvmsg` offers the kernel.
-    fn recv_ctrl_buffer_size(&self) -> usize {
-        self.otp
-            .lock()
-            .expect("socket otp options poisoned")
-            .rctrlsz
-    }
 }
 
 /// Counters exposed by OTP's `socket:info/1`. DREAM updates these at the
@@ -1091,6 +1070,8 @@ struct ClosedInfo {
     origin: SocketOrigin,
 }
 
+type ProcessLiveness = Arc<dyn Fn(&Pid) -> bool + Send + Sync>;
+
 /// Live modern `socket` resources owned by one VM.
 pub struct PrimSocketRegistry {
     identity_domain: dreamvm_term::VmIdentityDomain,
@@ -1098,7 +1079,7 @@ pub struct PrimSocketRegistry {
     /// VM-local PID liveness, bound before selected socket dispatch. A
     /// controller transfer checks this under `slots`, the same lock used by
     /// owner-exit reclamation after the live set begins closing a PID.
-    process_liveness: OnceLock<Arc<dyn Fn(&Pid) -> bool + Send + Sync>>,
+    process_liveness: OnceLock<ProcessLiveness>,
     /// Closed-socket snapshots retained for `socket:info/1` after `close`, keyed
     /// by the same ref. Held out of `slots` so no other operation or count sees
     /// them; reclaimed when the owning process exits (`close_owned_by`).
@@ -1770,8 +1751,9 @@ fn arm_ordinal_ready(
                 Err(error) => break select_abort_reason(&error),
             }
         };
-        if matches!(&notification, SelectNotification::Abort(_)) {
-            if let Some(slot) = &connect_slot { reset_cancelled_connect(slot); }
+        if matches!(&notification, SelectNotification::Abort(_))
+            && let Some(slot) = &connect_slot {
+            reset_cancelled_connect(slot);
         }
         queue_select_notification(&registration_task, socket_ref, notification);
     });
@@ -2264,11 +2246,6 @@ fn host_supports_sctp() -> bool {
         )
         .is_ok()
     })
-}
-
-/// Read one `int`-valued `SOL_SOCKET` option off an adopted descriptor.
-fn adopted_socket_int(fd: &OwnedFd, optname: i32) -> Option<i32> {
-    read_int_sockopt(fd, libc::SOL_SOCKET, optname).ok()
 }
 
 /// Classify an adopted descriptor's live state so the ordinary operations work
@@ -3376,11 +3353,10 @@ pub fn bif_ps_nif_open_2_selected<'call>(
         if let Err(error) = socket.set_nonblocking(true) {
             return selected_open_result(call, args, "error", io_reason(&error));
         }
-        let state = match adopted_socket_state(socket, domain, typ, listening) {
+        match adopted_socket_state(socket, domain, typ, listening) {
             Ok(state) => state,
             Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
-        };
-        state
+        }
     } else {
         let descriptor = socket_descriptor::Nonowning(fd);
         if let Err(error) = descriptor.nonblocking() {
