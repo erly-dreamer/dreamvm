@@ -1707,6 +1707,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-process",
+ "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-etf",
  "erly-symbols",
