@@ -72,8 +72,8 @@ use crate::codec::{ClusterReloadMsg, PrepareResult};
 /// `prepared`/`commit`/`abort` by id and ignores replies whose id does not match
 /// the in-flight update. If an id were reused, a stale `prepared` reply from an
 /// earlier update could count toward a new update's tally. A monotonic counter
-/// satisfies this and stays well under `i64::MAX` (the wire encoding goes through
-/// `Repr::Int`, an i64; see `codec::update_id_term`).
+/// satisfies this. The ETF codec preserves the complete `u64` domain, using
+/// bignums when an id exceeds the scalar ETF integer tags.
 pub type UpdateId = u64;
 
 /// Which role this node plays for the current update.

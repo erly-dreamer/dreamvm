@@ -83,7 +83,7 @@
 //! - [`ClusterReloadAction`]: the vocabulary of effects the driver executes.
 //!   [`ClusterReloadConfig`] tunes the prepare deadline.
 //! - [`ClusterReloadMsg`] with [`encode_message`] and [`decode_message`]: the
-//!   wire codec to and from DREAM terms.
+//!   wire codec to and from source-erased ETF values.
 //!
 //! A single instance plays exactly one role per update. There is no
 //! in-instance loopback: `submit` only broadcasts the prepare, so the

@@ -7,9 +7,8 @@ license.workspace = true
 description = "State machine for coordinating atomic cross-node code reloads"
 
 [dependencies]
-# The 2PC control messages ride as DREAM terms (REG_SEND broadcast payloads);
-# the state machine builds/parses those terms directly.
-dreamvm-term = { path = "../dreamvm-term" }
+# The sans-I/O codec carries source-erased ETF values for REG_SEND payloads.
+erly-etf = { workspace = true }
 # Intern the well-known registered name + message-tag atoms.
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 # Prepare-side validation decodes the candidate bytecode (D1's loader); commit

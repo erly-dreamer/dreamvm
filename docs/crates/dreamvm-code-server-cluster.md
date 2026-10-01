@@ -122,8 +122,8 @@ instance itself never self-stages: it only tallies replies. Therefore:
 - `UpdateId` uniqueness is the coordinator/driver's obligation. The machine
   correlates replies by id; reusing an id could let a stale `prepared` count
   toward a new update's tally. A monotonic counter satisfies this. The wire
-  codec preserves the complete `u64` domain, using DREAM's ordinary integer
-  representation for small values and a BEAM bignum when necessary.
+  codec preserves the complete `u64` domain, using the ordinary
+  ETF scalar integer tags for small values and a BEAM bignum when necessary.
 
 ### Layer decision (9) and reasoning
 
@@ -157,13 +157,16 @@ touch downward.
 - The bounded-prepare self-abort (`tick`) + the abort-on-nodedown fast path
   (`on_nodedown`).
 - The wire codec (`codec.rs`): encode/decode the 2PC control messages to/from
-  DREAM `Term`s (tagged tuples), the REG_SEND broadcast payloads. The well-known
+  source-erased `erly_etf::Term` values (tagged tuples), the REG_SEND payloads. The well-known
   registered name `dreamvm_code_server_cluster` the gossip targets.
   `encode_message` is fallible: every name on the wire becomes an atom and the
   module and node names in an inbound `Prepare` or `Prepared` come from a peer,
   so a name past the 255-character cap or a full atom table returns
   `MsgEncodeError { name, source: AtomTableError }` rather than taking the
-  encoding thread down.
+  encoding thread down. The codec needs no process heap, owner, or scheduler
+  lease. A driver decodes selected resident payloads through their ordinary
+  immutable ownership boundary before passing the source-erased ETF value;
+  this crate does not install a transport driver.
 - The `ClusterReloadAction` vocabulary the L9 driver executes against
   `DreamNode` + `CodeServer`.
 

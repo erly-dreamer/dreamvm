@@ -34,14 +34,15 @@
 //! - `FromNode` is the participant's node name as an atom, so the coordinator
 //!   can tally one `prepared` per expected node.
 //!
-//! The codec is pure: encoding needs the [`AtomTable`] to intern tag/name atoms;
+//! The codec uses source-erased ETF values without a process heap or VM lease.
+//! Encoding needs the [`AtomTable`] to intern tag/name atoms;
 //! decoding reads atoms back by string. No I/O.
 
 use std::sync::Arc;
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
-use dreamvm_term::{ReprView, Term};
-use num_bigint::BigInt;
+use erly_etf::{BigInt as EtfBigInt, Sign as EtfSign, Term};
+use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
 
 use crate::machine::UpdateId;
@@ -155,7 +156,7 @@ pub enum ClusterReloadMsg {
 /// traffic, so the driver treats [`MsgDecodeError`] as "not for me, ignore".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MsgDecodeError {
-    /// The term is not a tuple, or its first element is not a known tag atom.
+    /// The ETF value is not a tuple, or its first element is not a known tag atom.
     NotAClusterReloadMessage,
     /// The tag matched but the tuple arity / element shapes were wrong.
     Malformed {
@@ -196,12 +197,14 @@ impl std::error::Error for MsgEncodeError {
     }
 }
 
-/// Encode a [`ClusterReloadMsg`] into the broadcast term.
+/// Encode a [`ClusterReloadMsg`] into its source-erased ETF payload.
 ///
 /// Interns the tag and any name atoms via `atom_table`. Returns the term to
-/// hand to `DreamNode::broadcast` (coordinator legs) or `DreamNode::send_reg`
-/// (the participant's directed `prepared` reply, a REG_SEND to the
-/// coordinator's registered cluster-server name).
+/// encode for transport (coordinator legs or the participant reply)
+/// as REG_SEND to the coordinator's registered cluster-server name.
+/// The returned [`erly_etf::Term`] can be encoded directly as ETF. An inbound
+/// immutable VM owner can be projected with `dreamvm_etf::owned_to_etf` before
+/// calling [`decode_message`]; this codec never retains a resident word.
 ///
 /// # Errors
 ///
@@ -215,7 +218,7 @@ pub fn encode_message(
     let atom = |s: &str| -> Result<Term, MsgEncodeError> {
         atom_table
             .intern(s)
-            .map(Term::atom_indexed)
+            .map(|index| Term::Atom(index.atom().clone()))
             .map_err(|source| MsgEncodeError {
                 name: s.to_string(),
                 source,
@@ -232,11 +235,11 @@ pub fn encode_message(
                 Some(name) => atom(name)?,
                 None => atom(ATOM_UNDEFINED)?,
             };
-            Term::tuple(vec![
+            Term::Tuple(vec![
                 atom(TAG_PREPARE)?,
                 update_id_term(*update_id),
                 atom(module)?,
-                Term::binary(bytecode.clone()),
+                Term::Binary(bytecode.clone()),
                 migration,
             ])
         }
@@ -250,10 +253,10 @@ pub fn encode_message(
                 PrepareResult::Error(reason) => {
                     // `{error, Reason}` -- Reason as an atom for wire simplicity
                     // (the validation diagnostics are short, atom-friendly tags).
-                    Term::tuple(vec![atom(ATOM_ERROR)?, atom(reason)?])
+                    Term::Tuple(vec![atom(ATOM_ERROR)?, atom(reason)?])
                 }
             };
-            Term::tuple(vec![
+            Term::Tuple(vec![
                 atom(TAG_PREPARED)?,
                 update_id_term(*update_id),
                 atom(from_node)?,
@@ -261,10 +264,10 @@ pub fn encode_message(
             ])
         }
         ClusterReloadMsg::Commit { update_id } => {
-            Term::tuple(vec![atom(TAG_COMMIT)?, update_id_term(*update_id)])
+            Term::Tuple(vec![atom(TAG_COMMIT)?, update_id_term(*update_id)])
         }
         ClusterReloadMsg::Abort { update_id } => {
-            Term::tuple(vec![atom(TAG_ABORT)?, update_id_term(*update_id)])
+            Term::Tuple(vec![atom(TAG_ABORT)?, update_id_term(*update_id)])
         }
         ClusterReloadMsg::RollbackPrepare {
             update_id,
@@ -275,7 +278,7 @@ pub fn encode_message(
                 Some(name) => atom(name)?,
                 None => atom(ATOM_UNDEFINED)?,
             };
-            Term::tuple(vec![
+            Term::Tuple(vec![
                 atom(TAG_ROLLBACK_PREPARE)?,
                 update_id_term(*update_id),
                 atom(module)?,
@@ -283,13 +286,13 @@ pub fn encode_message(
             ])
         }
         ClusterReloadMsg::RollbackCommit { update_id } => {
-            Term::tuple(vec![atom(TAG_ROLLBACK_COMMIT)?, update_id_term(*update_id)])
+            Term::Tuple(vec![atom(TAG_ROLLBACK_COMMIT)?, update_id_term(*update_id)])
         }
     };
     Ok(term)
 }
 
-/// Decode an inbound term into a [`ClusterReloadMsg`].
+/// Decode an inbound ETF value into a [`ClusterReloadMsg`].
 ///
 /// # Errors
 ///
@@ -298,14 +301,14 @@ pub fn encode_message(
 /// with a wrong shape returns [`MsgDecodeError::Malformed`] (a protocol bug or
 /// version skew, surfaced for diagnostics).
 pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
-    let elems = match term.view() {
-        ReprView::Tuple(elems) => elems,
+    let elems = match term {
+        Term::Tuple(elems) => elems,
         _ => return Err(MsgDecodeError::NotAClusterReloadMessage),
     };
-    let Some(ReprView::Atom(idx)) = elems.first().map(|t| t.view()) else {
+    let Some(Term::Atom(idx)) = elems.first() else {
         return Err(MsgDecodeError::NotAClusterReloadMessage);
     };
-    let tag = idx.atom();
+    let tag = idx;
 
     match tag.as_str() {
         TAG_PREPARE => {
@@ -317,8 +320,8 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
             }
             let update_id = decode_update_id(&elems[1], TAG_PREPARE)?;
             let module = decode_atom_str(&elems[2], TAG_PREPARE, "module")?;
-            let bytecode = match elems[3].view() {
-                ReprView::Binary(bytes) => bytes.to_vec(),
+            let bytecode = match &elems[3] {
+                Term::Binary(bytes) => bytes.to_vec(),
                 _ => {
                     return Err(MsgDecodeError::Malformed {
                         tag: TAG_PREPARE,
@@ -326,9 +329,9 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
                     });
                 }
             };
-            let migration_fn = match elems[4].view() {
-                ReprView::Atom(idx) if idx.atom().as_str() == ATOM_UNDEFINED => None,
-                ReprView::Atom(idx) => Some(idx.atom().as_str().to_string()),
+            let migration_fn = match &elems[4] {
+                Term::Atom(idx) if idx.as_str() == ATOM_UNDEFINED => None,
+                Term::Atom(idx) => Some(idx.as_str().to_string()),
                 _ => {
                     return Err(MsgDecodeError::Malformed {
                         tag: TAG_PREPARE,
@@ -352,11 +355,11 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
             }
             let update_id = decode_update_id(&elems[1], TAG_PREPARED)?;
             let from_node = decode_atom_str(&elems[2], TAG_PREPARED, "from_node")?;
-            let result = match elems[3].view() {
-                ReprView::Atom(idx) if idx.atom().as_str() == ATOM_OK => PrepareResult::Prepared,
-                ReprView::Tuple(t) if t.len() == 2 => {
+            let result = match &elems[3] {
+                Term::Atom(idx) if idx.as_str() == ATOM_OK => PrepareResult::Prepared,
+                Term::Tuple(t) if t.len() == 2 => {
                     let is_error =
-                        matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == ATOM_ERROR);
+                        matches!(&t[0], Term::Atom(a) if a.as_str() == ATOM_ERROR);
                     if !is_error {
                         return Err(MsgDecodeError::Malformed {
                             tag: TAG_PREPARED,
@@ -369,8 +372,8 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
                     // vote. Normalizing its diagnostic keeps the wire model
                     // compact without dropping the vote and wedging the
                     // coordinator in `Coordinating`.
-                    let reason = match t[1].view() {
-                        ReprView::Atom(a) => a.atom().as_str().to_string(),
+                    let reason = match &t[1] {
+                        Term::Atom(a) => a.as_str().to_string(),
                         _ => "remote_error".to_string(),
                     };
                     PrepareResult::Error(reason)
@@ -405,9 +408,9 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
             }
             let update_id = decode_update_id(&elems[1], TAG_ROLLBACK_PREPARE)?;
             let module = decode_atom_str(&elems[2], TAG_ROLLBACK_PREPARE, "module")?;
-            let migration_fn = match elems[3].view() {
-                ReprView::Atom(idx) if idx.atom().as_str() == ATOM_UNDEFINED => None,
-                ReprView::Atom(idx) => Some(idx.atom().as_str().to_string()),
+            let migration_fn = match &elems[3] {
+                Term::Atom(idx) if idx.as_str() == ATOM_UNDEFINED => None,
+                Term::Atom(idx) => Some(idx.as_str().to_string()),
                 _ => {
                     return Err(MsgDecodeError::Malformed {
                         tag: TAG_ROLLBACK_PREPARE,
@@ -433,19 +436,47 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Encode an [`UpdateId`] (u64) as a DREAM integer term.
+/// Encode an [`UpdateId`] (u64) as an ETF integer.
 ///
-/// DREAM canonicalizes values that fit its immediate-integer representation
-/// and retains larger values as bignums. This preserves the full public `u64`
+/// Values fitting the ETF scalar integer tags use them; larger values
+/// retain their full magnitude as ETF bignums. This preserves the full public `u64`
 /// domain without imposing a hidden signed wire limit.
 fn update_id_term(id: UpdateId) -> Term {
-    Term::bigint(BigInt::from(id))
+    if let Ok(value) = u8::try_from(id) {
+        Term::SmallInteger(value)
+    } else if let Ok(value) = i32::try_from(id) {
+        Term::Integer(value)
+    } else {
+        integer_term(BigInt::from(id))
+    }
+}
+
+fn integer_term(value: BigInt) -> Term {
+    let (sign, digits) = value.to_bytes_le();
+    Term::BigInt(EtfBigInt {
+        sign: if sign == Sign::Minus {
+            EtfSign::Negative
+        } else {
+            EtfSign::Positive
+        },
+        digits,
+    })
 }
 
 fn decode_update_id(term: &Term, tag: &'static str) -> Result<UpdateId, MsgDecodeError> {
-    match term.view() {
-        ReprView::Int(n) if n >= 0 => Ok(n as UpdateId),
-        ReprView::BigInt(n) => n.to_u64().ok_or(MsgDecodeError::Malformed {
+    match term {
+        Term::SmallInteger(n) => Ok(u64::from(*n)),
+        Term::Integer(n) if *n >= 0 => Ok(*n as UpdateId),
+        Term::BigInt(n) => BigInt::from_bytes_le(
+            if n.sign == EtfSign::Negative {
+                Sign::Minus
+            } else {
+                Sign::Plus
+            },
+            &n.digits,
+        )
+        .to_u64()
+        .ok_or(MsgDecodeError::Malformed {
             tag,
             detail: "update id must be a non-negative integer no larger than u64::MAX",
         }),
@@ -461,8 +492,8 @@ fn decode_atom_str(
     tag: &'static str,
     detail: &'static str,
 ) -> Result<String, MsgDecodeError> {
-    match term.view() {
-        ReprView::Atom(idx) => Ok(idx.atom().as_str().to_string()),
+    match term {
+        Term::Atom(idx) => Ok(idx.as_str().to_string()),
         _ => Err(MsgDecodeError::Malformed { tag, detail }),
     }
 }
@@ -612,11 +643,11 @@ mod tests {
     fn update_ids_reject_negative_and_out_of_range_bignums() {
         let table = at();
         for update_id in [
-            Term::bigint(BigInt::from(-1)),
-            Term::bigint(BigInt::from(u64::MAX) + BigInt::from(1_u8)),
+            integer_term(BigInt::from(-1)),
+            integer_term(BigInt::from(u64::MAX) + BigInt::from(1_u8)),
         ] {
-            let term = Term::tuple(vec![
-                Term::atom_indexed(table.intern(TAG_COMMIT).unwrap()),
+            let term = Term::Tuple(vec![
+                Term::Atom(table.intern(TAG_COMMIT).unwrap().atom().clone()),
                 update_id,
             ]);
             assert!(matches!(
@@ -632,9 +663,9 @@ mod tests {
     #[test]
     fn unrelated_tuple_is_not_a_cluster_message() {
         let table = at();
-        let term = Term::tuple(vec![
-            Term::atom_indexed(table.intern("some_other_msg").unwrap()),
-            Term::int(1),
+        let term = Term::Tuple(vec![
+            Term::Atom(table.intern("some_other_msg").unwrap().atom().clone()),
+            Term::Integer(1),
         ]);
         assert_eq!(
             decode_message(&term),
@@ -645,7 +676,7 @@ mod tests {
     #[test]
     fn non_tuple_is_not_a_cluster_message() {
         assert_eq!(
-            decode_message(&Term::int(5)),
+            decode_message(&Term::Integer(5)),
             Err(MsgDecodeError::NotAClusterReloadMessage)
         );
     }
@@ -653,9 +684,9 @@ mod tests {
     #[test]
     fn prepare_wrong_arity_is_malformed() {
         let table = at();
-        let term = Term::tuple(vec![
-            Term::atom_indexed(table.intern(TAG_PREPARE).unwrap()),
-            Term::int(1),
+        let term = Term::Tuple(vec![
+            Term::Atom(table.intern(TAG_PREPARE).unwrap().atom().clone()),
+            Term::Integer(1),
         ]);
         assert!(matches!(
             decode_message(&term),
@@ -669,14 +700,14 @@ mod tests {
         // not an atom is valid Erlang error vocabulary. DREAM does not need to
         // retain the arbitrary payload, but it must retain the negative vote.
         let table = at();
-        let term = Term::tuple(vec![
-            Term::atom_indexed(table.intern(TAG_PREPARED).unwrap()),
-            Term::int(1),
-            Term::atom_indexed(table.intern("dream@host").unwrap()),
-            Term::tuple(vec![
-                Term::atom_indexed(table.intern(ATOM_ERROR).unwrap()),
+        let term = Term::Tuple(vec![
+            Term::Atom(table.intern(TAG_PREPARED).unwrap().atom().clone()),
+            Term::Integer(1),
+            Term::Atom(table.intern("dream@host").unwrap().atom().clone()),
+            Term::Tuple(vec![
+                Term::Atom(table.intern(ATOM_ERROR).unwrap().atom().clone()),
                 // A non-atom Reason (an integer): the wrong shape.
-                Term::int(42),
+                Term::Integer(42),
             ]),
         ]);
         assert_eq!(
