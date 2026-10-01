@@ -12627,41 +12627,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pending_dynamic_apply_ready_result: Option<ProcessWord>,
     /// Exact direct runtime operation parked behind a module activation.
     pending_module_activation_retry: Option<PendingModuleActivationRetry>,
-    /// Nested-`apply_fun` recursion depth.
-    ///
-    /// Legacy `BifProcess::apply_fun` and selected `Env::apply` inline imports
-    /// can re-enter `dispatch_loop` on the Rust/C stack.
-    /// This path is still active for:
-    ///
-    /// - **Unresolved external fun fallbacks** whose established `badfun` /
-    ///   `undef` semantics are still supplied by `apply_fun_inner`.
-    /// - Selected inline imports, whose API deliberately rejects rather than
-    ///   retaining a suspended Rust stack.
-    /// - Legacy direct `BifProcess::apply_fun` consumers and test doubles that
-    ///   cannot stage a closure entry.
-    ///
-    /// Higher-order interpreter BIFs use `setup_closure_entry` +
-    /// `ApplyFunCall` and do NOT increment this counter for resolved bytecode
-    /// or static native callbacks. Their closure bodies run through the normal
-    /// preemptible dispatch loop without Rust-stack recursion.
-    ///
-    /// Without a bound on the synchronous path, a chain of external-fun calls
-    /// that re-enter `apply_fun` (~10k deep) blows the OS stack and segfaults
-    /// the VM -- strictly worse than a typed, catchable error.
-    ///
-    /// This counter increments on `apply_fun` entry and decrements once the
-    /// nested call returns, covering both the normal-return AND the
-    /// exception-unwind (`Err`) paths so a caught `system_limit` never leaves
-    /// the counter stuck high. It is the backstop half of
-    /// `apply_fun_stack_exhausted`, used where the machine stack's remaining
-    /// bytes cannot be measured; either signal makes `apply_fun` raise a
-    /// catchable `error:system_limit` instead of recursing, matching OTP's
-    /// "fail rather than die" stance on resource exhaustion
-    /// (`erts/emulator/beam/beam_common.c` sets `freason = SYSTEM_LIMIT`,
-    /// reason atom `am_system_limit`).
-    ///
-    /// Initialized to zero when the resident process is constructed.
-    pub apply_fun_depth: u32,
     /// Floating-point register bank (`FR0..FRn`).
     ///
     /// BEAM evaluates float expressions in a register bank held separate from
@@ -13000,65 +12965,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
-}
-
-/// Native-stack red zone for the synchronous `apply_fun` re-entry guard.
-///
-/// `apply_fun_inner` calls `dispatch_loop` recursively for external funs
-/// (`fun M:F/A`), which have no label to set up asynchronously, so each nested
-/// level costs one `apply_fun` frame plus the `dispatch_loop` and HO-BIF
-/// frames it drives. `dispatch_loop` is a very large function and its frame
-/// dominates: around 8.5 KiB per level in release and around 88 KiB in debug.
-///
-/// The bound that matters is bytes of machine stack, not a level count, so
-/// this is the primary signal: `stacker::remaining_stack()` reports what is
-/// actually left on THIS thread, whatever its size (the 8 MiB `dream run` main
-/// thread, the 16 MiB scheduler worker, a `ulimit`-clamped container stack),
-/// and whatever the build profile's per-level cost. 512 KiB covers one more
-/// nested level plus the BIF / GC frames it may push before the next check,
-/// with margin, and matches `dreamvm-jit-cranelift`'s `JIT_STACK_RED_ZONE`.
-///
-/// Unlike the JIT guard, an unknown limit (`None`) is NOT treated as low here:
-/// the JIT can always defer to the interpreter, but this guard's only action
-/// is to raise, and raising `system_limit` on every apply because the platform
-/// does not report a stack limit would reject programs OTP runs.
-/// [`APPLY_FUN_MAX_DEPTH`] carries those platforms.
-const APPLY_FUN_STACK_RED_ZONE: usize = 512 * 1024;
-
-/// Backstop nesting depth for `BifProcess::apply_fun` re-entry, applied when
-/// [`APPLY_FUN_STACK_RED_ZONE`] cannot answer.
-///
-/// `stacker::remaining_stack()` returns `None` where the platform does not
-/// expose a stack limit, and misreports on the process main thread (it keeps
-/// returning a large "plenty left" value as the stack fills) -- the same
-/// caveat `dreamvm-jit-cranelift`'s `native_stack_headroom_low` documents. A
-/// stack-size-agnostic level count still holds there, so it stays as the
-/// floor: at the release cost of ~8.5 KiB per level, 256 levels is ~2.2 MiB,
-/// about 27% of the smallest (8 MiB) stack DREAM runs on.
-///
-/// This is a native-stack bound, not a limit on how deep Erlang may recurse.
-/// OTP imposes no depth limit, and neither does DREAM on the paths a program
-/// actually takes: local closures dispatch in-loop through `call_fun`, and
-/// higher-order BIFs and external `fun M:F/A` run their callbacks through the
-/// resumable `setup_closure_entry` + `NativeOutcome::ApplyFunCall` trampoline,
-/// which unwinds the machine stack between levels and is bounded by memory
-/// exactly as C BEAM is. `dream_deep_fun_recursion_diff` locks that
-/// differentially at depth 2000. What remains behind this guard is direct
-/// `BifProcess::apply_fun` callers that cannot trampoline because a foreign
-/// frame is on the stack below them (the TLS `verify_fun` / `sni_fun` seam,
-/// the `Env` NIF seam).
-///
-/// Both signals convert a segfault into a catchable `error:system_limit`.
-const APPLY_FUN_MAX_DEPTH: u32 = 256;
-
-/// True when the synchronous `apply_fun` path must not recurse further.
-///
-/// See [`APPLY_FUN_STACK_RED_ZONE`] for why the byte probe leads and
-/// [`APPLY_FUN_MAX_DEPTH`] for why the level count stays underneath it.
-#[inline]
-fn apply_fun_stack_exhausted(depth: u32) -> bool {
-    depth >= APPLY_FUN_MAX_DEPTH
-        || stacker::remaining_stack().is_some_and(|remaining| remaining < APPLY_FUN_STACK_RED_ZONE)
 }
 
 /// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
@@ -16859,7 +16765,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_callable_admission: _pending_callable_admission,
             pending_callable_admission_root: _pending_callable_admission_root,
             pending_module_activation_retry: _pending_module_activation_retry,
-            apply_fun_depth: _apply_fun_depth,
             fr_regs: _fr_regs,
             failed_autoload: _failed_autoload,
             pending_release_install_check: _pending_release_install_check,
@@ -17205,7 +17110,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             parked_resident_ets_folds: Vec::new(),
 
             next_resident_ets_generation: core::num::NonZeroU64::MIN,
-            apply_fun_depth: 0,
             fr_regs: Vec::new(),
             failed_autoload: None,
             pending_release_install_check: false,
@@ -17333,10 +17237,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         assert!(
             self.parked_direct_process_bif_trap.is_none(),
             "hibernate cannot hand off while a direct process BIF trap is parked"
-        );
-        assert_eq!(
-            self.apply_fun_depth, 0,
-            "hibernate must occur outside recursive native apply_fun execution"
         );
     }
 
@@ -69204,31 +69104,6 @@ mod tests {
     ///
     /// The stub that raised `apply_fun_not_yet_implemented` was replaced at A1c;
     /// this test pins the new contract.
-
-    // -----------------------------------------------------------------------
-    // apply_fun native-stack guard.
-    //
-    // apply_fun re-enters dispatch_loop on the native stack per nested fun
-    // call. A pathological HO-BIF chain (a fun that itself drives a HO BIF,
-    // unbounded) would overflow the OS stack and segfault -- strictly worse
-    // than a typed error. `apply_fun_stack_exhausted` refuses to recurse and
-    // raises a catchable error:system_limit (OTP's resource-exhaustion
-    // reason) instead. These tests pin the APPLY_FUN_MAX_DEPTH backstop half,
-    // which is what a test can drive deterministically without depending on
-    // the running thread's stack size: it fires gracefully (no crash), the
-    // depth counter is restored after the unwind, and under-backstop nesting
-    // is unaffected.
-    // -----------------------------------------------------------------------
-
-    /// Under-cap nesting succeeds, and the depth counter returns to zero after
-    /// the call -- proving the decrement fires on the normal-return path. A
-    /// closure body that is the identity `Return` runs at depth 1 and leaves
-    /// no residue.
-
-    /// When the depth is already at the cap, the next `apply_fun` raises
-    /// `error:system_limit` WITHOUT recursing, and the counter is left exactly
-    /// at the cap (not stuck at cap+1) so a caught system_limit does not poison
-    /// later calls. This pins the exception-unwind decrement path directly.
 
     // -----------------------------------------------------------------------
     // v0.4 A1c follow-up: `apply` opcode raises catchable error:undef rather
