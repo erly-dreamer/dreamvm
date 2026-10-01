@@ -7741,7 +7741,7 @@ pub fn bif_ps_nif_cancel_3_selected<'call>(
             &handle_key,
             owner.as_ref(),
         ),
-        "send" | "sendv" | "sendfile" => take_owned_queued_select(
+        "send" | "sendto" | "sendmsg" | "sendv" | "sendfile" => take_owned_queued_select(
             &slot.write_queue,
             &slot.pending_send,
             &handle_key,
@@ -9866,8 +9866,9 @@ mod tests {
     fn selected_test_accept(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
         handle: Option<dreamvm_term::Ref>) -> SocketTestReply
     {
+        let handle = handle.unwrap_or_else(|| selected_test_ref(registry).0);
         selected_socket_test_call(registry, vec![socket_test_plan(socket),
-            handle.map_or_else(|| socket_test_atom("zero"), socket_test_plan)],
+            socket_test_plan(handle)],
             bif_ps_nif_accept_2_selected_shim)
     }
 
@@ -11481,7 +11482,8 @@ mod tests {
                 (Atom::known("tos"), tos)])?;
             builder.select_result(value)
         }).expect("structured TOS plan");
-        for (plan, expected) in [(numeric, Some(184)), (structured, Some(8)),
+        // OTP combines priority precedence (32) with throughput TOS (8).
+        for (plan, expected) in [(numeric, Some(184)), (structured, Some(40)),
             (socket_test_atom("ef"), if cfg!(windows) { None } else { Some(184) })] {
             assert_eq!(selected_socket_test_call(&registry, vec![plan], |call, args| {
                 assert_eq!(args.with_term_ref(0, |value|
