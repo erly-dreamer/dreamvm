@@ -2290,9 +2290,6 @@ impl LocalPidMap {
         self.inner.is_empty()
     }
 
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut Process> {
-        self.inner.values_mut().map(stored_process_mut)
-    }
 
     /// Retain the provenance-bearing PID stored by every process.
     fn pids(&self) -> impl Iterator<Item = Pid> + '_ {
@@ -10349,15 +10346,6 @@ impl ProcessState {
         self.message_observation.record_receive_timer_cancellation();
     }
 
-    /// The VM's scheduler count, as `{scheduler, N}` is range-checked against.
-    ///
-    /// OTP compares against the global `erts_no_schedulers`. DREAM's equivalent
-    /// is the number of sibling scheduler inboxes wired into this table; a
-    /// one-scheduler runtime installs no cross-scheduler outbox at all, which
-    /// is exactly `erts_no_schedulers == 1`.
-    fn scheduler_count(&self) -> usize {
-        self.cross_sched.as_ref().map_or(1, |o| o.senders.len())
-    }
 
     /// Atomically claim retained cleanup for a late reply.
     pub fn take_dist_spawn_cleanup(

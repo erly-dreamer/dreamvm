@@ -605,7 +605,7 @@ impl ResidentOwnedSendPayload {
     ) -> ResidentStagedMessage {
         let Self { message, token } = self;
         assert!(roles.is_empty());
-        assert!(roles.capacity() >= 1 + usize::from(token.is_some()));
+        assert!(roles.capacity() > usize::from(token.is_some()));
         roles.push(message);
         let token = match token {
             None => ResidentStagedSeqTrace::Reset,
@@ -710,7 +710,7 @@ impl ResidentOwnedSendPayload {
         mut roots: Vec<OwnedTerm>,
     ) -> ResidentSignalPublicationRecipe {
         assert!(roots.is_empty());
-        assert!(roots.capacity() >= 1 + usize::from(self.token.is_some()));
+        assert!(roots.capacity() > usize::from(self.token.is_some()));
         let Self { message, token } = self;
         roots.push(message);
         let token = match token {
@@ -4036,12 +4036,6 @@ impl ResidentSignalPublicationRecipe {
         Self::port_exit(from, None, ResidentSignalExitKind::Normal)
     }
 
-    /// Prepare one scalar kill port exit.
-    pub(crate) fn kill_port_exit(
-        from: dreamvm_term::Port,
-    ) -> Result<Self, ResidentSignalRecipeRejection> {
-        Self::port_exit(from, None, ResidentSignalExitKind::Kill)
-    }
 
     /// Prepare one abnormal port-exit reason.
     pub(crate) fn abnormal_port_exit(
@@ -4136,6 +4130,7 @@ impl ResidentSignalPublicationRecipe {
 
     /// Prepare an alias-message payload. Roots are ordered as message, then
     /// optional live sequential-trace label.
+    #[cfg(test)]
     pub(crate) fn alias_message(
         alias: Ref,
         roots: OwnedTermCohort,
@@ -4154,13 +4149,6 @@ impl ResidentSignalPublicationRecipe {
         )
     }
 
-    fn root_count(&self) -> usize {
-        self.roots.as_ref().map_or(0, |roots| match roots {
-            ResidentSignalOwnedRoots::Cohort(cohort) => cohort.len(),
-            ResidentSignalOwnedRoots::Batch(roots) => roots.len(),
-            ResidentSignalOwnedRoots::ExitReasonAndTrace { .. } => 2,
-        })
-    }
 
     /// Validate that this recipe owns one destination reason selected by the
     /// enclosing owner-exit transaction.
@@ -6809,19 +6797,6 @@ impl PrevalidatedResidentSignalPublication {
     }
 }
 
-impl PrevalidatedResidentStagedPublication {
-    pub(crate) fn into_rootless_scheduler_postcommit(
-        self,
-    ) -> Result<SchedulerResidentInboxPostcommitPublication, Self> {
-        let Self::Identity(publication) = self else {
-            return Err(self);
-        };
-        publication
-            .into_rootless_scheduler_postcommit()
-            .map_err(Self::Identity)
-    }
-}
-
 /// Failure to make one resident mailbox publication allocation-complete.
 
 #[derive(Debug)]
@@ -6887,11 +6862,6 @@ impl InboxMessageCounts {
         usize::try_from(self.0 >> Self::ROOT_SHIFT).expect("the packed inbox root count fits usize")
     }
 
-    fn add(&mut self, messages: usize, gc_roots: usize) {
-        *self = self
-            .checked_add(messages, gc_roots)
-            .expect("inbox message or GC root count overflowed");
-    }
 
     fn checked_add(&self, messages: usize, gc_roots: usize) -> Option<Self> {
         let messages = self.message_len().checked_add(messages)?;
@@ -9031,16 +9001,6 @@ pub(crate) struct PreparedResidentSignalCommit<'producer> {
 }
 
 impl PreparedResidentSignalCommit<'_> {
-    /// Abort a prepared signal before it becomes visible to the receiver.
-    ///
-    /// The producer lock is released before ownership of the intact entries is
-    /// returned, so request retirement and user payload destruction happen
-    /// outside the admission critical section.
-    pub(crate) fn abort(mut self) -> Vec<StagedEntry> {
-        let batch = self.batch.take();
-        drop(self.staged.take());
-        batch.map_or_else(Vec::new, PreparedOwnedBatch::into_entries)
-    }
 
     /// Publish the signal before consuming its wake claim into the notice.
     pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
@@ -9553,10 +9513,7 @@ impl GuardedResidentRootlessStagedPublication<'_> {
         front.seal_admission_and_retire()
     }
 
-    #[cfg(test)]
-    fn force_postcommit_rejection_for_test(&mut self) {
-        self.reject_postcommit = true;
-    }
+
 }
 
 impl GuardedResidentStagedPublication<'_> {
@@ -12192,10 +12149,6 @@ impl Inbox {
         (start..self.entries.len()).find(|&i| matches!(self.entries[i], InboxEntry::Message { .. }))
     }
 
-    #[inline]
-    fn add_message_counts(&mut self, count: usize, gc_roots: usize) {
-        self.message_counts.add(count, gc_roots);
-    }
 
     #[inline]
     fn remove_message_counts(&mut self, count: usize, gc_roots: usize) {
@@ -13612,23 +13565,9 @@ impl Inbox {
     /// callers which need accepted but not yet folded arrivals must combine
     /// this value with the process's arrival-owner claim under its exact lease.
     pub fn pending_signal_len(&self) -> usize {
-        { self.signal_count }
+        self.signal_count
     }
 
-    /// Test-only: the arrival-ordered kinds of the inner deque entries (`'m'`
-    /// message, `'s'` signal), so a MIXED message/signal fold order is directly
-    /// assertable in the co-residency-flip regressions. Excludes the
-    /// high-priority (kill) lane, which legitimately preempts.
-    #[cfg(test)]
-    pub(crate) fn entry_kinds(&self) -> Vec<char> {
-        self.entries
-            .iter()
-            .map(|e| match e {
-                InboxEntry::Message { .. } => 'm',
-                InboxEntry::Signal(_) => 's',
-            })
-            .collect()
-    }
 
     /// O(n) ground-truth signal count over both queues -- the definition
     /// `signal_count` mirrors. Retained as the debug-build reconciliation oracle
