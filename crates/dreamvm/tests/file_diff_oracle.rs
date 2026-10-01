@@ -330,6 +330,12 @@ fn charlist(s: &str) -> EtfTerm {
 /// write-side iodata grammar) fails loud.
 #[test]
 fn dream_file_surface_matches_otp_29() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("file oracle runtime");
+    let _runtime = runtime.enter();
     let Some(otp_root) = otp_root() else {
         return;
     };
