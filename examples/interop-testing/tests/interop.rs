@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use dreamvm_interop_testing_example::RiskEngine;
 use dreamvm_native::prelude::*;
-use dreamvm_test::{LiveVm, Term, TestVmError, Vm as TestVm, replay};
+use dreamvm_test::{LiveVm, TestVmError, Vm as TestVm, replay};
 
 const CHECKOUT_GUARD: &str = include_str!("../beam/checkout_guard.erl");
 const FACTORIAL_BEAM: &[u8] =
@@ -84,8 +84,8 @@ fn erlang_module_calls_the_real_rust_service() -> Result<(), Box<dyn std::error:
     let approved = vm.eval_erl("checkout_guard:decision(100, 0).", scaled(CALL_TIMEOUT))?;
     let reviewed = vm.eval_erl("checkout_guard:decision(600, 1).", scaled(CALL_TIMEOUT))?;
 
-    assert_eq!(approved, Term::atom(atom("approve")));
-    assert_eq!(reviewed, Term::atom(atom("review")));
+    assert_eq!(approved.as_portable_atom(), Some(&atom("approve")));
+    assert_eq!(reviewed.as_portable_atom(), Some(&atom("review")));
     Ok(())
 }
 

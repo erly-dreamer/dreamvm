@@ -9,6 +9,11 @@ It walks through four things in order:
 3. making that same call from each of the three Rust process homes;
 4. seeing what each kind of failure looks like as a typed Rust value.
 
+The `Enum.join/2` call combines a Rust list and a string separator using
+`SelectedEncodeSource` arguments. DREAM builds each argument in the receiving
+VM and returns an `OwnedTerm`; an `OwnedDecodeSession<String>` reads that reply
+in bounded slices without borrowing a process heap.
+
 The other direction (BEAM code calling Rust) is the
 [native extension example](../native-extension/). Most real applications do
 both; [embedded rules](../embedded-rules/) and

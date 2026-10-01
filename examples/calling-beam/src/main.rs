@@ -15,6 +15,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use dreamvm_native::codec::{
+    OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, SelectedEncodeSource,
+};
 use dreamvm_native::imports::{ImportError, beam_module};
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::{EvalError, Mfa, ProcessSpec};
@@ -152,18 +155,39 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
         node.eval_blocking("Elixir.String", "upcase", &["dream"], scaled(CALL_TIMEOUT))?;
     println!("   Elixir.String.upcase(\"dream\") = {shouted:?}");
 
-    // Heterogeneous arguments do not share one Rust type, so they travel as
-    // already-encoded terms. The reply stays open as an `OwnedTerm`.
-    let joined = node.eval_terms_blocking(
+    // Arguments with different Rust types retain their values until the
+    // destination builds them. The reply stays open as an `OwnedTerm`.
+    let joined = node.eval_selected_sources_blocking(
         "Elixir.Enum",
         "join",
         vec![
-            OwnedTerm::encode([1_i64, 2, 3].as_slice()),
-            OwnedTerm::encode("-"),
+            SelectedEncodeSource::from_owned(vec![1_i64, 2, 3]),
+            SelectedEncodeSource::from_owned(String::from("-")),
         ],
         scaled(CALL_TIMEOUT),
     )?;
-    let joined: String = joined.decode()?;
+    let mut decode = OwnedDecodeSession::<String>::new(joined);
+    let joined = loop {
+        decode = match decode.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .map_err(|failure| {
+                    io::Error::other(format!("join reply cursor: {:?}", failure.rejection))
+                })?,
+            OwnedDecodeProgress::Ready { value, .. } => break value,
+            OwnedDecodeProgress::NeedCapacity { .. } => {
+                return Err(io::Error::other("join reply decode storage unavailable").into());
+            }
+            OwnedDecodeProgress::Failed { rejection, .. } => {
+                return Err(io::Error::other(format!("join reply decode: {rejection:?}")).into());
+            }
+        };
+    };
     println!("   Elixir.Enum.join([1,2,3], \"-\") = {joined:?}");
 
     // A BEAM function's side effects are real. `IO.inspect/1` writes through
@@ -181,10 +205,10 @@ fn call_library_functions(node: &Node) -> Result<(), Error> {
 fn call_your_own_module(node: &Node) -> Result<Total, Error> {
     println!("2. call a module you compiled into this VM");
 
-    let _: OwnedTerm = node.eval_blocking(
+    let _compiled = node.eval_selected_sources_blocking(
         "Elixir.Code",
         "compile_string",
-        &[ORDERS_MODULE],
+        vec![SelectedEncodeSource::from_owned(ORDERS_MODULE)],
         scaled(COMPILE_TIMEOUT),
     )?;
 
@@ -269,7 +293,7 @@ fn see_what_failure_looks_like(node: &Node) -> Result<(), Error> {
     // assertion rather than headroom. It has to elapse for the example to
     // demonstrate anything, and it is set against a sleep 240x longer than
     // itself, so no plausible scale would change the outcome.
-    let sleeping: Result<OwnedTerm, EvalError> = node.eval_blocking(
+    let sleeping: Result<(), EvalError> = node.eval_blocking(
         "Elixir.Process",
         "sleep",
         &[60_000_i64],
@@ -282,7 +306,7 @@ fn see_what_failure_looks_like(node: &Node) -> Result<(), Error> {
 
     // A dynamic name that cannot be a BEAM atom is rejected before dispatch.
     let overlong = "m".repeat(300);
-    let bad_name: Result<OwnedTerm, EvalError> =
+    let bad_name: Result<(), EvalError> =
         node.eval_blocking(&overlong, "run", &[] as &[i64], scaled(CALL_TIMEOUT));
     match bad_name {
         Err(EvalError::InvalidModuleName { .. }) => {
