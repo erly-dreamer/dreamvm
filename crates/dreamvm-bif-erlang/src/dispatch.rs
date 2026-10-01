@@ -1517,21 +1517,6 @@ mod selected_tests {
 
     inventory::submit! {
         BifRegistration {
-            module: "dreamvm_internal",
-            function: "connect_node",
-            arity: 1,
-            cost_model: BifCostModel::Constant(1),
-            func: raises_badarg,
-            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
-            capability: None,
-            visibility: BifVisibility::Public,
-            native_impl: "dreamvm-bif-erlang",
-            origin: "dispatch::selected_tests::connect_node",
-        }
-    }
-
-    inventory::submit! {
-        BifRegistration {
             module: "selected_capability_probe",
             function: "run",
             arity: 0,
