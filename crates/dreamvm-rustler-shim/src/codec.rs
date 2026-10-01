@@ -165,7 +165,6 @@ where
     V: Decoder<'a>,
 {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        let env = term.get_env();
         let size = term.map_size()?;
         let mut decoded = HashMap::with_capacity(size);
         for (key, value) in crate::types::MapIterator::new(term).ok_or(Error::BadArg)? {
@@ -529,7 +528,6 @@ where
             let iter: crate::ListIterator<'a> = term.decode()?;
             return iter.map(T::decode).collect();
         }
-        let env = term.get_env();
         term.into_list_iterator()?.map(T::decode).collect()
     }
 }

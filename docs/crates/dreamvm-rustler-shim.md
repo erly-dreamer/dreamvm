@@ -297,10 +297,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   capability for atom-bearing shapes. Direct initialization conversion uses
   the load caller's bounded exact-VM atom capability, so atom-bearing shapes
   work there too.
-  The additional `term-heap-kernel-migration` feature is internal runtime
-  composition. The owning scheduler selects it to align the shim's generated
-  ABI with the selected process and term stack; external Rustler crates do not
-  select it as a source-compatibility feature.
+  The generated ABI uses the ordinary process-owned call arena and canonical
+  term stack. External Rustler crates select only their source-compatibility
+  features.
   The version spellings are compatibility/minimum markers, not selectors for
   an ERTS C ABI. `Term::get_erl_type` remains
   deliberately absent because it returns `sys::ErlNifTermType` from the
@@ -384,8 +383,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Normal, admitted dirty, initialization, and resource-callback
   `Env::send(&LocalPid, message)` encode in their respective call arenas and
   return the opaque `env::SendError` on a dead target, exiting sender, or
-  foreign-VM retained pid. A callback has no current sender. Under
-  `term-heap-kernel-migration`, its immutable semantic document remains intact
+  foreign-VM retained pid. A callback has no current sender. Its immutable
+  semantic document remains intact
   until the destination scheduler admits, constructs, and publishes it;
   sealing, construction, admission, or publication refusal also returns the
   opaque error. Callback delivery carries the undefined message token and has
@@ -546,7 +545,7 @@ The exact handleless `OwnedEnv::new()` model, process-independent environments,
 arbitrary-thread `enif_send`, and Rustler worker APIs coupled to those semantics
 are also declined: DREAM supports multiple explicit `Vm`s in one process. Port
 that work to `Node` / `ProcessHandle`; detach retained values with
-`OffHeapTerm`. Exact `SavedTerm` APIs coupled to `OwnedEnv` are therefore
+`OwnedTerm`. Exact `SavedTerm` APIs coupled to `OwnedEnv` are therefore
 declined, not detached terms as a concept. Rustler's copy between distinct
 owned environments is declined with that family; the call-scoped `in_env`
 methods retain their generic signatures and checked same-arena behavior.

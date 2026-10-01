@@ -1973,17 +1973,6 @@ pub enum Error {
     Term(Box<dyn Encoder>),
 }
 
-fn rustler_error_atom(name: &str) -> Result<erly_symbols::Atom, Error> {
-    let mut latin1 = Vec::with_capacity(name.len());
-    for character in name.chars() {
-        if u32::from(character) >= 256 {
-            return Err(Error::BadArg);
-        }
-        latin1.push(character as u8);
-    }
-    erly_symbols::Atom::from_latin1(&latin1).map_err(|_| Error::BadArg)
-}
-
 impl std::fmt::Debug for Error {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
