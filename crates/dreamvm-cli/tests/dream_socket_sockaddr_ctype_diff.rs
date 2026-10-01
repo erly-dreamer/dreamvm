@@ -42,6 +42,9 @@
 //! duplicates unless told otherwise), and a bare `fromfd` for one that did
 //! not. DREAM answered `normal` for all three. `close` clears neither field,
 //! so a closed adopted socket still reports its origin.
+//! Nodup also preserves descriptor lifetime: closing the adopted handle leaves
+//! the original usable, while closing the original makes endpoint and receive
+//! syscalls on the adopted handle report `ebadf`.
 //!
 //! Maps are canonicalised before printing: DREAM orders map keys by term and
 //! OTP by atom-table index, which is an ordering difference in the *printer*,
@@ -180,8 +183,15 @@ ctype_fromfd_nodup() ->
     {ok, FD} = socket:getopt(S, {otp, fd}),
     {ok, S2} = socket:open(FD, #{dup => false}),
     #{ctype := C} = socket:info(S2),
-    socket:close(S),
-    C.
+    {ok, FD} = socket:getopt(S2, {otp, fd}),
+    {ok, S3} = socket:open(FD, #{dup => false}),
+    ok = socket:close(S3),
+    {ok, _} = socket:sockname(S),
+    ok = socket:close(S),
+    Endpoint = socket:sockname(S2),
+    Receive = socket:recv(S2, 1, 0),
+    ok = socket:close(S2),
+    {C, original_survives_close, Endpoint, Receive}.
 
 ctype_after_close() ->
     S = udp(),
@@ -274,6 +284,11 @@ fn dream_socket_sockaddr_validation_and_ctype_match_otp() {
     let otp_lines = result_lines(&otp);
     let dream_lines = result_lines(&dream);
     assert_eq!(otp_lines.len(), 37, "OTP probe did not complete:\n{otp}");
+    assert!(
+        otp_lines.iter().any(|line| line ==
+            "ctype_fromfd_nodup|{fromfd,original_survives_close,{error,ebadf},{error,ebadf}}"),
+        "OTP nodup descriptor lifetime probe changed:\n{otp}"
+    );
     assert_result_lines_match(
         &dream_lines,
         &otp_lines,
