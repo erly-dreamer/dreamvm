@@ -7094,18 +7094,18 @@ impl ListToBinaryContinuation {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut work = 0usize;
         if self.top_cursor.is_none() {
-            if self.top_form == IolistTopForm::Iodata {
-                if context.binary_len(self.source)?.is_some() {
-                    if self.result_form == IolistResultForm::Binary {
-                        // OTP returns an already whole-byte bitstring directly.
-                        // Publication refusal leaves the retained source for retry.
-                        context.return_root(self.source)?;
-                        return Ok(YieldingBifStep::Complete {
-                            reductions: Self::reductions(1),
-                        });
-                    }
-                    self.top_is_binary = true;
+            if self.top_form == IolistTopForm::Iodata
+                && context.binary_len(self.source)?.is_some()
+            {
+                if self.result_form == IolistResultForm::Binary {
+                    // OTP returns an already whole-byte bitstring directly.
+                    // Publication refusal leaves the retained source for retry.
+                    context.return_root(self.source)?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions(1),
+                    });
                 }
+                self.top_is_binary = true;
             }
             self.start_cursor(context)?;
         }
@@ -7123,21 +7123,20 @@ impl ListToBinaryContinuation {
                 ) && self.phase == ListToBinaryPhase::Size
                     && self.top_cells == 1
                     && !self.top_binary_tail
+                    && let Some(binary) = self.singleton_binary
                 {
-                    if let Some(binary) = self.singleton_binary {
-                        // OTP returns the exact head for [Binary], preserving
-                        // the subbinary's backing and sharing identity.
-                        context.return_root(binary)?;
-                        return Ok(YieldingBifStep::Complete {
-                            reductions: Self::reductions(work),
-                        });
-                    }
+                    // OTP returns the exact head for [Binary], preserving
+                    // the subbinary's backing and sharing identity.
+                    context.return_root(binary)?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions(work),
+                    });
                 }
-                if self.phase == ListToBinaryPhase::Size {
-                    if let Some(binary) = self.singleton_binary {
-                        context.release_root(binary)?;
-                        self.singleton_binary = None;
-                    }
+                if self.phase == ListToBinaryPhase::Size
+                    && let Some(binary) = self.singleton_binary
+                {
+                    context.release_root(binary)?;
+                    self.singleton_binary = None;
                 }
                 if self.phase == ListToBinaryPhase::Copy
                     || (self.result_form == IolistResultForm::Bitstring && self.bit_size == 0)
@@ -7278,53 +7277,53 @@ impl ListToBinaryContinuation {
                     work += 4;
                     continue;
                 }
-                if frame.position == IolistPosition::Head {
-                    if let Some(byte) = context.small_integer(frame.root)? {
-                        if !(0..=255).contains(&byte) {
-                            return Self::badarg(context, work);
-                        }
-                        if self.phase == ListToBinaryPhase::Size {
-                            if self.result_form == IolistResultForm::Bitstring {
-                                let Some(size) = self.bit_size.checked_add(8) else {
-                                    return Self::system_limit(context, work);
-                                };
-                                if !dreamvm_term::resident_binary_bit_extent_supported(size) {
-                                    return Self::system_limit(context, work);
-                                }
-                                self.bit_size = size;
-                            } else {
-                                let Some(size) = self.size.checked_add(1) else {
-                                    return Self::system_limit(context, work);
-                                };
-                                if self.result_form != IolistResultForm::Size {
-                                    let Some(bits) = size.checked_mul(8) else {
-                                        return Self::system_limit(context, work);
-                                    };
-                                    let Ok(bits) = u64::try_from(bits) else {
-                                        return Self::system_limit(context, work);
-                                    };
-                                    if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
-                                        return Self::system_limit(context, work);
-                                    }
-                                }
-                                self.size = size;
-                            }
-                        } else if self.result_form == IolistResultForm::Bitstring {
-                            self.append_bit_chunk(byte as u8, 8)?;
-                        } else {
-                            self.output
-                                .try_reserve(1)
-                                .map_err(|_| YieldingResumeFailure::Allocation)?;
-                            self.output.push(byte as u8);
-                        }
-                        if self.first_head == Some(frame.root) {
-                            self.first_head = None;
-                        }
-                        context.release_root(frame.root)?;
-                        self.stack.pop();
-                        work += 4;
-                        continue;
+                if frame.position == IolistPosition::Head
+                    && let Some(byte) = context.small_integer(frame.root)?
+                {
+                    if !(0..=255).contains(&byte) {
+                        return Self::badarg(context, work);
                     }
+                    if self.phase == ListToBinaryPhase::Size {
+                        if self.result_form == IolistResultForm::Bitstring {
+                            let Some(size) = self.bit_size.checked_add(8) else {
+                                return Self::system_limit(context, work);
+                            };
+                            if !dreamvm_term::resident_binary_bit_extent_supported(size) {
+                                return Self::system_limit(context, work);
+                            }
+                            self.bit_size = size;
+                        } else {
+                            let Some(size) = self.size.checked_add(1) else {
+                                return Self::system_limit(context, work);
+                            };
+                            if self.result_form != IolistResultForm::Size {
+                                let Some(bits) = size.checked_mul(8) else {
+                                    return Self::system_limit(context, work);
+                                };
+                                let Ok(bits) = u64::try_from(bits) else {
+                                    return Self::system_limit(context, work);
+                                };
+                                if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                                    return Self::system_limit(context, work);
+                                }
+                            }
+                            self.size = size;
+                        }
+                    } else if self.result_form == IolistResultForm::Bitstring {
+                        self.append_bit_chunk(byte as u8, 8)?;
+                    } else {
+                        self.output
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        self.output.push(byte as u8);
+                    }
+                    if self.first_head == Some(frame.root) {
+                        self.first_head = None;
+                    }
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                    work += 4;
+                    continue;
                 }
             }
 

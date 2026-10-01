@@ -306,27 +306,25 @@ pub(crate) fn capability_names() -> Result<CapabilityNames, TermcapFailure> {
     let _guard = TERM_GATE
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    // SAFETY: address_of takes the first pointer in each exported C array;
-    // copy_table only reads while the library is live and TERM_GATE is held.
-    unsafe {
-        Ok(CapabilityNames {
-            bools: copy_table(
-                &raw const BOOLNAMES,
-                &raw const BOOLCODES,
-                &raw const BOOLFNAMES,
-            )?,
-            nums: copy_table(
-                &raw const NUMNAMES,
-                &raw const NUMCODES,
-                &raw const NUMFNAMES,
-            )?,
-            strs: copy_table(
-                &raw const STRNAMES,
-                &raw const STRCODES,
-                &raw const STRFNAMES,
-            )?,
-        })
-    }
+    // Each raw address names the first pointer in an exported C array.
+    // copy_table reads while the library is live and TERM_GATE is held.
+    Ok(CapabilityNames {
+        bools: copy_table(
+            &raw const BOOLNAMES,
+            &raw const BOOLCODES,
+            &raw const BOOLFNAMES,
+        )?,
+        nums: copy_table(
+            &raw const NUMNAMES,
+            &raw const NUMCODES,
+            &raw const NUMFNAMES,
+        )?,
+        strs: copy_table(
+            &raw const STRNAMES,
+            &raw const STRCODES,
+            &raw const STRFNAMES,
+        )?,
+    })
 }
 
 struct TputsOutput {

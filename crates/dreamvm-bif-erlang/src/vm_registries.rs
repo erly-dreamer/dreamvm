@@ -805,11 +805,10 @@ pub struct VmRegistries {
     /// VM-bound liveness query used only while settling a selected legacy
     /// system-monitor receiver under the trace owner lock. The scheduler binds
     /// the same LiveSet that invokes receiver-close cleanup.
-    system_monitor_receiver_liveness:
-        OnceLock<Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>>,
+    system_monitor_receiver_liveness: OnceLock<SystemMonitorReceiverLiveness>,
 
     /// The sole PortTable owner's read-only live-port observation.
-    system_profile_port_liveness: OnceLock<Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>>,
+    system_profile_port_liveness: OnceLock<SystemProfilePortLiveness>,
 
     /// The selected profile settings contain canonical identities and flags
     /// only. No process-owned term or heap coordinate crosses scheduler slots.
@@ -914,6 +913,9 @@ pub struct VmRegistries {
 /// read-only run-queue observers plus `AsyncBifVmState` cells; see
 /// [`VmRegistries::run_queue_observer`].
 pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
+
+type SystemMonitorReceiverLiveness = Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>;
+type SystemProfilePortLiveness = Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>;
 
 impl VmRegistries {
     /// Assign one global order after a selected profile event is captured.

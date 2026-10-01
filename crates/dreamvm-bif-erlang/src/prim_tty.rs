@@ -1245,10 +1245,10 @@ impl dreamvm_error::ResumeRecipe for TtySelectResumeRecipe {
             let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
             builder.select_result(ok)
         })?;
-        if result.returned() {
-            if let Some(arm) = arm {
-                arm.arm();
-            }
+        if result.returned()
+            && let Some(arm) = arm
+        {
+            arm.arm();
         }
         Ok(result)
     }
@@ -1834,10 +1834,10 @@ impl dreamvm_error::ResumeRecipe for TtyReadResumeRecipe {
                 })
             }
         }?;
-        if result.returned() && rearm {
-            if let Some(arm) = arm {
-                arm.arm();
-            }
+        if result.returned() && rearm
+            && let Some(arm) = arm
+        {
+            arm.arm();
         }
         Ok(result)
     }
@@ -2208,20 +2208,20 @@ impl WcsWidthContinuation {
                 work += 1;
                 continue;
             }
-            if frame.role == WcsFrameRole::Head {
-                if let Some(byte) = context.small_integer(frame.root)? {
-                    if !(0..=255).contains(&byte) {
-                        context.raise_badarg()?;
-                        return Ok(YieldingBifStep::Complete {
-                            reductions: Self::reductions(work),
-                        });
-                    }
-                    self.feed_byte(byte as u8);
-                    context.release_root(frame.root)?;
-                    self.stack.pop();
-                    work += 1;
-                    continue;
+            if frame.role == WcsFrameRole::Head
+                && let Some(byte) = context.small_integer(frame.root)?
+            {
+                if !(0..=255).contains(&byte) {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions(work),
+                    });
                 }
+                self.feed_byte(byte as u8);
+                context.release_root(frame.root)?;
+                self.stack.pop();
+                work += 1;
+                continue;
             }
             self.stack
                 .try_reserve(1)
@@ -2507,25 +2507,25 @@ impl TermcapLookupContinuation {
                 work += 1;
                 continue;
             }
-            if frame.role == WcsFrameRole::Head {
-                if let Some(byte) = context.small_integer(frame.root)? {
-                    if !(0..=255).contains(&byte) {
-                        context.raise_badarg()?;
-                        return Ok(YieldingBifStep::Complete { reductions: 1 });
-                    }
-                    if self.bytes.len() == TERMCAP_INPUT_LIMIT {
-                        context.raise_system_limit()?;
-                        return Ok(YieldingBifStep::Complete { reductions: 1 });
-                    }
-                    self.bytes
-                        .try_reserve(1)
-                        .map_err(|_| YieldingResumeFailure::Allocation)?;
-                    self.bytes.push(byte as u8);
-                    context.release_root(frame.root)?;
-                    self.stack.pop();
-                    work += 1;
-                    continue;
+            if frame.role == WcsFrameRole::Head
+                && let Some(byte) = context.small_integer(frame.root)?
+            {
+                if !(0..=255).contains(&byte) {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
                 }
+                if self.bytes.len() == TERMCAP_INPUT_LIMIT {
+                    context.raise_system_limit()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                }
+                self.bytes
+                    .try_reserve(1)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                self.bytes.push(byte as u8);
+                context.release_root(frame.root)?;
+                self.stack.pop();
+                work += 1;
+                continue;
             }
             self.stack
                 .try_reserve(1)

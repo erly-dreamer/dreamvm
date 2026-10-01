@@ -2242,10 +2242,10 @@ fn selected_trace_info_pattern<'a>(
         (&registry.local_patterns, true),
         (&registry.patterns, false),
     ] {
-        if let Some((_, value)) = selected_trace_info_surface(surface, key) {
-            if !matches!(value, MatchSpecValue::Disable) {
-                return Some((value, local));
-            }
+        if let Some((_, value)) = selected_trace_info_surface(surface, key)
+            && !matches!(value, MatchSpecValue::Disable)
+        {
+            return Some((value, local));
         }
     }
     None
@@ -3991,17 +3991,17 @@ impl SelectedLegacySystemMonitorContinuation {
                 return self.resume(context);
             }
         }
-        if let SelectedMonitorMode::Replace { .. } = &self.mode {
-            if let Some(receiver) = self.next.pid.as_ref() {
-                match self.vm.system_monitor_receiver_is_alive(receiver) {
-                    Some(true) => {}
-                    Some(false) => {
-                        drop(sessions);
-                        self.phase = SelectedMonitorPhase::Badarg;
-                        return self.resume(context);
-                    }
-                    None => return Err(YieldingResumeFailure::BackendInvariant),
+        if let SelectedMonitorMode::Replace { .. } = &self.mode
+            && let Some(receiver) = self.next.pid.as_ref()
+        {
+            match self.vm.system_monitor_receiver_is_alive(receiver) {
+                Some(true) => {}
+                Some(false) => {
+                    drop(sessions);
+                    self.phase = SelectedMonitorPhase::Badarg;
+                    return self.resume(context);
                 }
+                None => return Err(YieldingResumeFailure::BackendInvariant),
             }
         }
         let previous = sessions

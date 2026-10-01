@@ -490,7 +490,7 @@ fn local_to_utc_seconds(
             DstHint::Off => 0,
             DstHint::Unknown => -1,
         };
-        return crate::time_calendar_ffi::local_to_utc_seconds((y, mo, d, h, mi, s), isdst);
+        crate::time_calendar_ffi::local_to_utc_seconds((y, mo, d, h, mi, s), isdst)
     }
 
     #[cfg(not(unix))]
@@ -639,9 +639,11 @@ fn selected_calendar_exception<'call>(
         .expect("rejected calendar result leaves the exception terminal available")
 }
 
+type SelectedDateTimeFields = (i64, u32, u32, u32, u32, u32);
+
 pub(crate) fn selected_datetime_fields(
     datetime: TermRef<'_>,
-) -> Result<Option<(i64, u32, u32, u32, u32, u32)>, RegionSetTermProjectionRejection> {
+) -> Result<Option<SelectedDateTimeFields>, RegionSetTermProjectionRejection> {
     if datetime.tuple_arity()? != Some(2) {
         return Ok(None);
     }

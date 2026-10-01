@@ -1177,13 +1177,13 @@ fn annotate_list_conversion(result: &mut RunResult, subject: &[u8], unicode: boo
         if !matches!(capture.ty, CaptureType::List) {
             continue;
         }
-        if let Some((start, end)) = capture.span {
-            if let Err(error) = std::str::from_utf8(&subject[start..end]) {
-                capture.list_failure = Some(ListFailure {
-                    valid_end: start + error.valid_up_to(),
-                    incomplete: error.error_len().is_none(),
-                });
-            }
+        if let Some((start, end)) = capture.span
+            && let Err(error) = std::str::from_utf8(&subject[start..end])
+        {
+            capture.list_failure = Some(ListFailure {
+                valid_end: start + error.valid_up_to(),
+                incomplete: error.error_len().is_none(),
+            });
         }
     }
 }

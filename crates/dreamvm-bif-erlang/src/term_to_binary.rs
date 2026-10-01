@@ -625,14 +625,14 @@ impl SelectedEtfContinuation {
                         retained_for_iovec: matches!(result, SelectedEtfEncodeAdvance::Advanced(_))
                             && iovec_scatter,
                     });
-                    if matches!(result, SelectedEtfEncodeAdvance::Advanced(_)) {
-                        if let Some(source) = source {
-                            iovec_sources.push(SelectedEtfIovecSource {
-                                source,
-                                root,
-                                whole_binary: bit_len.is_multiple_of(8),
-                            });
-                        }
+                    if matches!(result, SelectedEtfEncodeAdvance::Advanced(_))
+                        && let Some(source) = source
+                    {
+                        iovec_sources.push(SelectedEtfIovecSource {
+                            source,
+                            root,
+                            whole_binary: bit_len.is_multiple_of(8),
+                        });
                     }
                     return Ok(result);
                 }

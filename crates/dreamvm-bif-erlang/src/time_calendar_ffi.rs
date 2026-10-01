@@ -17,6 +17,10 @@ unsafe extern "C" {
 /// Convert a validated local calendar to POSIX UTC seconds.
 ///
 /// `isdst` is 1, 0, or -1 for OTP's `true`, `false`, or `undefined` hint.
+#[allow(
+    clippy::useless_conversion,
+    reason = "libc time_t width and signedness depend on the Unix target"
+)]
 pub(crate) fn local_to_utc_seconds(
     (year, month, day, hour, minute, second): (i64, u32, u32, u32, u32, u32),
     isdst: i32,
