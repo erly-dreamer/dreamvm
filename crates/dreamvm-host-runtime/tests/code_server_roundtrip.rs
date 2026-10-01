@@ -228,7 +228,8 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
     let caller_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // {'$gen_call', {CallerPid, Mref}, all_loaded} -- the bare-atom request.
-    let mref = ErlRef::new(atom(GEN_CALL_NODE), 0, &[9, 0, 0]).expect("3-word ref");
+    let mref = ErlRef::new(caller_pid.node_atom(), caller_pid.creation(), &[9, 0, 0])
+        .expect("3-word ref in the active caller incarnation");
     let envelope = EtfTerm::Tuple(vec![
         atom_term("$gen_call"),
         EtfTerm::Tuple(vec![
@@ -268,7 +269,10 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
         "all_loaded must list the snapshot module, got {:?}",
         entry[0]
     );
-    assert!(tail.is_none(), "one snapshot module -> a single-element proper list");
+    assert!(
+        matches!(tail.as_ref(), EtfTerm::Nil),
+        "one snapshot module -> a single-element proper list"
+    );
 }
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning it.
