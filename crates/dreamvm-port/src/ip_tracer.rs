@@ -145,21 +145,6 @@ struct TraceIpMessage {
 }
 
 impl TraceIpMessage {
-    fn binary(mut payload: Vec<u8>) -> Self {
-        let payload_len = payload.len();
-        payload.reserve(5);
-        payload.resize(payload_len + 5, 0);
-        payload.copy_within(..payload_len, 5);
-        payload[0] = OP_BINARY;
-        payload[1..5].copy_from_slice(&put_be32(payload_len as u32));
-
-        Self {
-            frame: QueuedFrame::Binary,
-            wire: payload,
-            written: 0,
-        }
-    }
-
     fn try_binary(mut payload: Vec<u8>) -> Result<Self, Vec<u8>> {
         let payload_len = payload.len();
         if payload_len > u32::MAX as usize || payload.try_reserve_exact(5).is_err() {
@@ -194,14 +179,6 @@ impl TraceIpMessage {
             wire,
             written: 0,
         })
-    }
-
-    fn drop(count: u32) -> Self {
-        Self {
-            frame: QueuedFrame::Drop(count),
-            wire: frame_drop(count).to_vec(),
-            written: 0,
-        }
     }
 
     fn remaining(&self) -> &[u8] {
