@@ -143,3 +143,88 @@ impl YieldingBifContinuation for MetaContinuation {
         Ok(YieldingBifStep::Complete { reductions: 1 })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use dreamvm_term::{ErasedResource, PreparedTermBuildPlan, ResourceRef, VmIdentityRuntimeOwner};
+
+    struct PanicPayload(Arc<AtomicUsize>);
+    impl Drop for PanicPayload {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("metadata resource panic payload");
+        }
+    }
+    struct Resource { drops: Arc<AtomicUsize>, payload_drops: Arc<AtomicUsize> }
+    impl ErasedResource for Resource {
+        fn is_closed(&self) -> bool { false }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+    impl Drop for Resource {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            std::panic::panic_any(PanicPayload(Arc::clone(&self.payload_drops)));
+        }
+    }
+
+    #[test]
+    fn metadata_graph_survives_open_conversion_and_retires_once_on_socket_terminals() {
+        let registry = super::super::PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let runtime = VmIdentityRuntimeOwner::new(registry.identity_domain.clone());
+        let (_domain_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let caller = registry.identity_domain.mint_pid(81, 0).unwrap();
+        for terminal in 0..3 {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let payload_drops = Arc::new(AtomicUsize::new(0));
+            let resource = ResourceRef::from_erased(Arc::new(Resource {
+                drops: Arc::clone(&drops), payload_drops: Arc::clone(&payload_drops),
+            }), "socket-meta-test-resource");
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let resource = builder.resource(resource)?;
+                let graph = builder.tuple(&[resource, resource])?;
+                builder.select_result(graph)
+            }).unwrap();
+            let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                &lease, plan, |atom| Ok::<_, std::convert::Infallible>(
+                    dreamvm_term::atom_registry::intern_atom(&atom)),
+            ).unwrap();
+            assert!(!incident);
+            let key = [91 + terminal, 0, 0];
+            let slot = Arc::new(Slot::new(super::super::SocketRegistryEntry {
+                socket_ref: registry.identity_domain.mint_ref(key).unwrap(),
+                registry_inbox: Arc::new(super::super::NativeMessageInbox::new()),
+                use_registry: std::sync::atomic::AtomicBool::new(false),
+            }, super::super::SockDomain::Inet, super::super::SockType::Dgram,
+                libc::IPPROTO_UDP, Some(caller.clone()), SockState::Raw(
+                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM,
+                        Some(socket2::Protocol::UDP)).unwrap())));
+            slot.otp.lock().unwrap().meta = Some(value);
+            {
+                let _retirement = ClosedMetadataRetirement(&slot);
+                let mut state = slot.state.lock().unwrap();
+                let open = std::mem::replace(&mut *state, SockState::Closed);
+                *state = open;
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert!(slot.otp.lock().unwrap().meta.is_some());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match terminal {
+                    0 => super::super::close_slot_state(&slot),
+                    1 => {
+                        registry.insert(key, Arc::clone(&slot));
+                        assert_eq!(registry.close_owned_by(&caller), 1);
+                    }
+                    _ => {}
+                }
+                if terminal != 2 { assert!(slot.otp.lock().unwrap().meta.is_none()); }
+                drop(slot);
+            }));
+            assert!(result.is_ok(), "socket metadata retirement escaped containment");
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(payload_drops.load(Ordering::SeqCst), 0);
+        }
+    }
+}
