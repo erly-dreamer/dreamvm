@@ -6751,6 +6751,10 @@ impl PrevalidatedResidentSignalPublication {
         StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal)))
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rooted rejection returns the original prepared publication without another allocation"
+    )]
     pub(crate) fn into_rootless_scheduler_postcommit(
         self,
     ) -> Result<SchedulerResidentInboxPostcommitPublication, Self> {
@@ -7454,6 +7458,10 @@ impl StagedEntry {
 
     /// Retire an admitted request and recover its false-reply authority.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched request returns its exact original entry or armed front for restoration"
+    )]
     pub fn retire_selected_system_task_request(
         self,
     ) -> Result<RetiredSelectedSystemTaskRequest, Self> {
@@ -7474,6 +7482,10 @@ impl StagedEntry {
 
     /// Recover both preadmitted replies when a suspension target route closes.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched request returns its exact original entry or armed front for restoration"
+    )]
     pub fn retire_selected_process_suspension_request(
         self,
     ) -> Result<
@@ -7502,6 +7514,10 @@ impl StagedEntry {
 
     /// Retire an admitted liveness request and recover its false reply.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched request returns its exact original entry or armed front for restoration"
+    )]
     pub fn retire_selected_process_liveness_request(
         self,
     ) -> Result<RetiredSelectedProcessLivenessRequest, Self> {
@@ -7535,6 +7551,10 @@ impl StagedEntry {
 
     /// Retire an admitted introspection request and recover its default reply.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched request returns its exact original entry or armed front for restoration"
+    )]
     pub fn retire_selected_introspect_request(
         self,
     ) -> Result<RetiredSelectedIntrospectRequest, Self> {
@@ -8558,6 +8578,10 @@ impl ArrivalWakeNotice {
     /// Restamp a posted notice onto a freshly classified route for the same
     /// immutable ingress cell.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "route rejection returns the exact posted notice and retained wake claim"
+    )]
     pub fn restamp(mut self, route: crate::ResolvedPidRoute) -> Result<Self, Self> {
         let Some(claim) = self.claim.as_ref() else {
             return Err(self);
@@ -8755,6 +8779,10 @@ impl PreparedOwnerLocalArrivalBatch {
 impl PreparedResidentMessageBatch {
     /// Prepare one source-conserving resident user message.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub fn try_new(message: ResidentStagedMessage) -> Result<Self, ResidentStagedMessage> {
         let batch = match PreparedOwnedBatch::try_with_capacity(1) {
             Ok(batch) => batch,
@@ -8766,6 +8794,10 @@ impl PreparedResidentMessageBatch {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -8781,6 +8813,10 @@ impl PreparedResidentMessageBatch {
 impl PreparedResidentCallTraceBatch {
     /// Prepare one destination-built call trace without touching its tracer.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub fn try_new(
         recipe: ResidentCallTraceRecipe,
     ) -> Result<Self, ResidentCallTraceRecipeFailure> {
@@ -8794,6 +8830,10 @@ impl PreparedResidentCallTraceBatch {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -8809,6 +8849,10 @@ impl PreparedResidentCallTraceBatch {
 impl PreparedResidentSendTraceBatch {
     /// Prepare one destination-built ordinary send trace without touching its tracer.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub fn try_new(
         recipe: ResidentSendTraceRecipe,
     ) -> Result<Self, ResidentSendTraceRecipeFailure> {
@@ -8822,6 +8866,10 @@ impl PreparedResidentSendTraceBatch {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -8837,6 +8885,10 @@ impl PreparedResidentSendTraceBatch {
 impl PreparedResidentSeqTraceSendBatch {
     /// Prepare one destination-built sequential SEND without touching its tracer.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub fn try_new(
         recipe: ResidentSeqTraceSendRecipe,
     ) -> Result<Self, ResidentSeqTraceSendRecipeFailure> {
@@ -8850,6 +8902,10 @@ impl PreparedResidentSeqTraceSendBatch {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -8865,6 +8921,10 @@ impl PreparedResidentSeqTraceSendBatch {
 impl PreparedResidentSeqTraceReceiveBatch {
     /// Prepare one destination-built receive trace without touching its tracer.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub fn try_new(
         recipe: ResidentSeqTraceReceiveRecipe,
     ) -> Result<Self, ResidentSeqTraceReceiveRecipeFailure> {
@@ -8880,6 +8940,10 @@ impl PreparedResidentSeqTraceReceiveBatch {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -8925,6 +8989,10 @@ impl PreparedResidentExitTraceBatch {
         drop(core::mem::replace(&mut recipe.reason, reason));
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -8994,6 +9062,10 @@ impl PreparedResidentSystemTaskReplyBatch {
         recipe.result = ResidentSystemTaskReplyResult::SuspensionTag(status);
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -9042,6 +9114,10 @@ impl PreparedResidentSignalBatch {
 
     /// Prepare one resident signal while recovering its exact owned roots on
     /// capacity refusal.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_recipe_recover(
         recipe: ResidentSignalPublicationRecipe,
     ) -> Result<Self, ResidentSignalPublicationRecipe> {
@@ -9120,6 +9196,10 @@ impl PreparedResidentSignalBatch {
 
     /// Prepare one identity signal while returning its exact source on a
     /// carrier-allocation refusal.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_identity_recover(
         signal: Signal,
     ) -> Result<Self, (std::collections::TryReserveError, Signal)> {
@@ -9221,6 +9301,10 @@ impl PreparedResidentSignalBatch {
         recipe.replace_selected_owner_exit_reason(roots);
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unpublished recipe or batch with its source owner and reserved storage intact"
+    )]
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -9524,6 +9608,10 @@ impl GuardedResidentStagedFront<'_> {
     /// The request never entered the resident inbox, so its paired false reply
     /// remains the sole completion authority.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched request returns its exact original entry or armed front for restoration"
+    )]
     pub fn retire_selected_system_task_request(
         mut self,
     ) -> Result<RetiredSelectedSystemTaskRequest, Self> {
@@ -9556,6 +9644,10 @@ impl GuardedResidentStagedFront<'_> {
     /// user resource destructors. The caller must restore the producer lock by
     /// dropping the enclosing drain before publishing or retiring either half.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched request returns its exact original entry or armed front for restoration"
+    )]
     pub fn retire_selected_introspect_request(
         mut self,
     ) -> Result<RetiredSelectedIntrospectRequest, Self> {
@@ -9586,6 +9678,10 @@ impl GuardedResidentStagedFront<'_> {
     ///
     /// Returns the unchanged guarded front if its entry is not the requested
     /// request kind. Dropping that front restores the entry for retry.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched request returns its exact original entry or armed front for restoration"
+    )]
     pub fn retire_selected_introspect_request_and_take_owner(
         mut self,
     ) -> Result<(RetiredSelectedIntrospectRequest, ArrivalOwnerClaim), Self> {
@@ -9616,6 +9712,10 @@ impl GuardedResidentStagedFront<'_> {
     ///
     /// Returns the unchanged guarded front if its entry is not the requested
     /// request kind. Dropping that front restores the entry for retry.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched request returns its exact original entry or armed front for restoration"
+    )]
     pub fn retire_selected_system_task_request_and_take_owner(
         mut self,
     ) -> Result<(RetiredSelectedSystemTaskRequest, ArrivalOwnerClaim), Self> {
@@ -9769,6 +9869,10 @@ impl GuardedResidentRootlessStagedPublication<'_> {
     ///
     /// Panics if the armed transaction loses its publication or source claim,
     /// or the prevalidated destination and arrival accounting disagree.
+    #[allow(
+        clippy::result_large_err,
+        reason = "failed conversion returns the armed publication for exact producer-front restoration"
+    )]
     pub fn publish_into(mut self, inbox: &mut Inbox) -> Result<bool, Self> {
         #[cfg(test)]
         if self.reject_postcommit {
@@ -10240,6 +10344,10 @@ impl ArrivalIngress {
     /// Rejection returns ownership out of the staging lock before destruction.
     /// The caller may therefore pair this with a prepared wake without a lock
     /// re-entry or payload destructor running in the producer critical section.
+    #[allow(
+        clippy::result_large_err,
+        reason = "closed admission returns the unchanged allocation-complete signal batch"
+    )]
     pub(crate) fn begin_prepared_resident_signal_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentSignalBatch,
@@ -10622,6 +10730,10 @@ impl Inbox {
 
     /// Reserve one cold-state builder placeholder before its source is moved.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque capacity refusal to its selected deferred-message terminal"
+    )]
     pub fn try_reserve_deferred_message_signal(&mut self) -> Result<(), ()> {
         self.signal_count.checked_add(1).ok_or(())?;
         self.entries.try_reserve(1).map_err(|_| ())
@@ -10648,6 +10760,10 @@ impl Inbox {
     /// Reserve the final one- or two-message replacement while the exact
     /// placeholder remains installed.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque capacity refusal to its selected deferred-message terminal"
+    )]
     pub fn reserve_deferred_message_publication(
         &mut self,
         index: usize,
@@ -11218,6 +11334,10 @@ impl Inbox {
     }
 
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "preparation rejection retains the exact source recipe for retry or retirement"
+    )]
     pub(crate) fn prepare_resident_message_publication(
         &mut self,
         placeholder: ExecutionWord,
@@ -11400,6 +11520,10 @@ impl Inbox {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "preparation rejection retains the exact source recipe for retry or retirement"
+    )]
     fn prepare_resident_call_trace_publication(
         &mut self,
         placeholder: ExecutionWord,
@@ -11461,6 +11585,10 @@ impl Inbox {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "preparation rejection retains the exact source recipe for retry or retirement"
+    )]
     fn prepare_resident_seq_trace_receive_publication(
         &mut self,
         placeholder: ExecutionWord,
@@ -11527,6 +11655,10 @@ impl Inbox {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "preparation rejection retains the exact source recipe for retry or retirement"
+    )]
     fn prepare_resident_send_trace_publication(
         &mut self,
         placeholder: ExecutionWord,
@@ -11589,6 +11721,10 @@ impl Inbox {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "preparation rejection retains the exact source recipe for retry or retirement"
+    )]
     fn prepare_resident_seq_trace_send_publication(
         &mut self,
         placeholder: ExecutionWord,
@@ -11662,6 +11798,10 @@ impl Inbox {
     /// existing owned-term cohort installer under the complete RootInventory
     /// before this process layer can add an install and publish terminal.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "preparation rejection retains the exact source recipe for retry or retirement"
+    )]
     pub(crate) fn prepare_resident_signal_publication(
         &mut self,
         _placeholder: ExecutionWord,
@@ -11716,6 +11856,10 @@ impl Inbox {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "preparation rejection retains the exact source recipe for retry or retirement"
+    )]
     fn prepare_resident_identity_signal_publication_from_signal(
         &mut self,
         signal: Signal,
@@ -11774,6 +11918,10 @@ impl Inbox {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "preparation rejection retains the exact source recipe for retry or retirement"
+    )]
     pub(crate) fn prepare_selected_staged_publication(
         &mut self,
         placeholder: ExecutionWord,
@@ -12602,7 +12750,7 @@ impl Inbox {
     /// callers which need accepted but not yet folded arrivals must combine
     /// this value with the process's arrival-owner claim under its exact lease.
     pub fn pending_message_len(&self) -> usize {
-        { self.message_len() }
+        self.message_len()
     }
 
     /// Whether the inbox holds no messages (signals may still be queued).
@@ -13784,6 +13932,10 @@ impl Inbox {
     }
 
     /// Restore one cancelled signal fold at its exact arrival position.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a stale placeholder returns the original signal for caller-controlled retirement"
+    )]
     pub(crate) fn restore_resident_signal_fold_placeholder(
         &mut self,
         generation: core::num::NonZeroU64,
