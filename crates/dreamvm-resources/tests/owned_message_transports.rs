@@ -131,6 +131,26 @@ fn native_recipe_clones_keep_exact_cancellation_identity_and_fifo() {
 #[test]
 fn prim_tty_recipe_retains_exact_reader_identity_and_delivery_metadata() {
     let reader_ref = reference(31);
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_term_owner, lease) = runtime
+        .claim_term_domain_owner()
+        .expect("fixture runtime claims one term domain");
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let reader = builder.reference(reader_ref)?;
+        builder.select_result(reader)
+    })
+    .expect("fixture reader reference plan");
+    let (reader_token, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+        &lease,
+        plan,
+        |atom| -> Result<_, core::convert::Infallible> {
+            Ok(dreamvm_term::atom_registry::intern(atom.as_str()))
+        },
+    )
+    .expect("fixture reader reference owner");
+    assert!(!retirement_incident);
+    let expected_reader = dreamvm_etf::owned_to_etf(reader_token.clone())
+        .expect("fixture reader reference is serializable");
     let tty = dreamvm_term::ResourceRef::from_erased(
         std::sync::Arc::new(TestResource),
         std::any::type_name::<TestResource>(),
@@ -138,7 +158,7 @@ fn prim_tty_recipe_retains_exact_reader_identity_and_delivery_metadata() {
     let envelope = OwnedMessageEnvelope::from_recipe(
         OwnedMessageBuildRecipe::PrimTtySelect {
             tty,
-            reader_ref: reader_ref.clone(),
+            reader_token,
         },
         StagedToken::Preserve,
         false,
@@ -151,13 +171,14 @@ fn prim_tty_recipe_retains_exact_reader_identity_and_delivery_metadata() {
     let OwnedMessagePayload::Recipe(recipe) = payload else {
         panic!("prim_tty readiness must remain a destination recipe")
     };
-    assert!(matches!(
-        recipe.as_ref(),
-        OwnedMessageBuildRecipe::PrimTtySelect {
-            reader_ref: retained,
-            ..
-        } if retained == &reader_ref
-    ));
+    let OwnedMessageBuildRecipe::PrimTtySelect { reader_token, .. } = recipe.as_ref() else {
+        panic!("prim_tty readiness must retain its reader token")
+    };
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reader_token.clone())
+            .expect("transported reader reference is serializable"),
+        expected_reader
+    );
 }
 
 #[derive(Debug)]
