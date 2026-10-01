@@ -35,6 +35,12 @@ payload, and no borrowed projection survives owner mutation.
 Callable metadata reuses one complete checked directory view for external-word
 validation, descriptor qualification, and its typed payload projection.
 
+A bounded rooted semantic pair qualifies its two canonical root roles once per
+invocation. The immutable owner and role slices remain borrowed while tasks
+advance. Descendant admission does not replace either canonical root; a
+required holder rebind returns first. The memo is lexical only, and the next
+invocation rechecks role receipts and publication before requalification.
+
 An activated literal batch retains its source VM qualification. Immediate-only
 batches consume that receipt under the exact destination lease and mint their
 small, atom, and nil outputs without changing owner storage or scope epoch.

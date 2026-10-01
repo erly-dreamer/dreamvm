@@ -33041,6 +33041,11 @@ impl RegionSetOwner {
         }
 
         let mut work_charged = 0_usize;
+        // The owner and role slices are immutably borrowed for this invocation.
+        // Canonical identities only gain descendants while its tasks advance;
+        // a duplicate-role rebind returns before the upper holder can change.
+        // Requalify both roots on the next invocation, including after movement.
+        let mut canonical_roots = None;
         loop {
             if let Some(role) = workspace.pending_resident_role {
                 match workspace.canonicalize_resident_role(self, roots, role) {
@@ -33090,59 +33095,70 @@ impl RegionSetOwner {
                 }
             }
 
-            let canonicalize = |workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
-                                identity: PreparedMapUpdateSemanticReceiptSource|
-             -> Result<
-                Option<usize>,
-                PreparedMapUpdateSemanticPlanRejection,
-            > {
-                match identity {
-                    PreparedMapUpdateSemanticReceiptSource::ResidentRole(role) => {
-                        match workspace.canonicalize_resident_role(self, roots, role)? {
-                            PreparedResidentRoleCanonicalization::Scalar => Ok(Some(role)),
-                            PreparedResidentRoleCanonicalization::Canonical(role) => Ok(Some(role)),
-                            PreparedResidentRoleCanonicalization::NeedCapacity => Ok(None),
+            let (canonical_left, canonical_right) = if let Some(canonical) = canonical_roots {
+                canonical
+            } else {
+                let canonicalize = |workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+                                    identity: PreparedMapUpdateSemanticReceiptSource|
+                 -> Result<
+                    Option<usize>,
+                    PreparedMapUpdateSemanticPlanRejection,
+                > {
+                    match identity {
+                        PreparedMapUpdateSemanticReceiptSource::ResidentRole(role) => {
+                            match workspace.canonicalize_resident_role(self, roots, role)? {
+                                PreparedResidentRoleCanonicalization::Scalar => Ok(Some(role)),
+                                PreparedResidentRoleCanonicalization::Canonical(role) => {
+                                    Ok(Some(role))
+                                }
+                                PreparedResidentRoleCanonicalization::NeedCapacity => Ok(None),
+                            }
                         }
+                        PreparedMapUpdateSemanticReceiptSource::ActivatedOrdinal(_) => Ok(None),
                     }
-                    PreparedMapUpdateSemanticReceiptSource::ActivatedOrdinal(_) => Ok(None),
+                };
+                let canonical_left =
+                    canonicalize(workspace, left_identity).map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
+                            work_charged,
+                        }
+                    })?;
+                if matches!(
+                    left_identity,
+                    PreparedMapUpdateSemanticReceiptSource::ResidentRole(_)
+                ) && canonical_left.is_none()
+                {
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                            work_charged,
+                        },
+                    );
                 }
+                let canonical_right =
+                    canonicalize(workspace, right_identity).map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
+                            work_charged,
+                        }
+                    })?;
+                if matches!(
+                    right_identity,
+                    PreparedMapUpdateSemanticReceiptSource::ResidentRole(_)
+                ) && canonical_right.is_none()
+                {
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                            work_charged,
+                        },
+                    );
+                }
+                let canonical = (canonical_left, canonical_right);
+                canonical_roots = Some(canonical);
+                canonical
             };
-            let canonical_left = canonicalize(workspace, left_identity).map_err(|rejection| {
-                workspace.clear();
-                PreparedMapUpdateCandidateSemanticFailure {
-                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
-                    work_charged,
-                }
-            })?;
-            if matches!(
-                left_identity,
-                PreparedMapUpdateSemanticReceiptSource::ResidentRole(_)
-            ) && canonical_left.is_none()
-            {
-                return Ok(
-                    PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
-                        work_charged,
-                    },
-                );
-            }
-            let canonical_right = canonicalize(workspace, right_identity).map_err(|rejection| {
-                workspace.clear();
-                PreparedMapUpdateCandidateSemanticFailure {
-                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
-                    work_charged,
-                }
-            })?;
-            if matches!(
-                right_identity,
-                PreparedMapUpdateSemanticReceiptSource::ResidentRole(_)
-            ) && canonical_right.is_none()
-            {
-                return Ok(
-                    PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
-                        work_charged,
-                    },
-                );
-            }
 
             if let Some((required_tasks, required_seen)) =
                 workspace.semantic.pending_pair_capacity()
@@ -81861,8 +81877,10 @@ mod tests {
         left_role: usize,
         right_role: usize,
         mut saw_nested_requester: Option<&mut bool>,
+        work_budget: usize,
     ) -> Result<PreparedLexicalSemanticResult, PreparedMapUpdateCandidateSemanticFailure> {
         let mut calls = 0_usize;
+        let mut saw_multiple_work = false;
         loop {
             calls += 1;
             assert!(
@@ -81878,7 +81896,7 @@ mod tests {
             {
                 *observed = true;
             }
-            match owner.start_or_resume_map_update_semantic_pair(
+            let progress = owner.start_or_resume_map_update_semantic_pair(
                 lease,
                 generation,
                 workspace,
@@ -81891,29 +81909,88 @@ mod tests {
                 PreparedLexicalSemanticOperandRef::Resident(roots[right_role]),
                 Some(right_role),
                 None,
-                1,
-            )? {
-                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 1 } => {}
+                work_budget,
+            )?;
+            let work_charged = match &progress {
+                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                    work_charged,
+                    ..
+                }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                    work_charged,
+                    ..
+                }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                    work_charged,
+                }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                    work_charged,
+                }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    ..
+                }
+                | PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                    work_charged,
+                    ..
+                }
+                | PreparedMapUpdateCandidateSemanticProgress::Ready { work_charged, .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                    work_charged,
+                    ..
+                }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { work_charged, .. } => {
+                    *work_charged
+                }
+                other => panic!("map-update semantic pair returned {other:?}"),
+            };
+            assert!(work_charged <= work_budget);
+            if work_budget == 1 {
+                let expected = usize::from(matches!(
+                    &progress,
+                    PreparedMapUpdateCandidateSemanticProgress::Pending { .. }
+                        | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
+                        | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
+                        | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. }
+                ));
+                assert_eq!(work_charged, expected);
+            }
+            saw_multiple_work |= work_charged > 1;
+            if matches!(
+                &progress,
+                PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. }
+            ) && work_budget > 1
+            {
+                assert!(
+                    saw_multiple_work,
+                    "wide budget must advance multiple semantic steps"
+                );
+            }
+            match progress {
+                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: _ } => {}
                 PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
-                    work_charged: 0,
+                    work_charged: _,
                     ..
                 } => workspace.try_reserve_pending_pair_capacity().unwrap(),
                 PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                    work_charged: 0,
+                    work_charged: _,
                     ..
                 } => workspace.try_reserve_pending_binding_capacity().unwrap(),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
-                    work_charged: 0,
+                    work_charged: _,
                 } => workspace
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap(),
                 PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
-                    work_charged: 0,
+                    work_charged: _,
                 } => workspace
                     .try_reserve_pending_hybrid_schedule_capacity()
                     .unwrap(),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
-                    work_charged: 0,
+                    work_charged: _,
                     need,
                 } => {
                     let mut child = ExecutionWord::nil();
@@ -81932,7 +82009,7 @@ mod tests {
                     workspace.bind_resident_semantic_root(&need, role).unwrap();
                 }
                 PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
-                    work_charged: 0,
+                    work_charged: _,
                     duplicate_role,
                     ..
                 } => {
@@ -81940,15 +82017,15 @@ mod tests {
                     roots.pop();
                 }
                 PreparedMapUpdateCandidateSemanticProgress::Ready {
-                    work_charged: 1,
+                    work_charged: _,
                     equal,
                 } => return Ok(PreparedLexicalSemanticResult::Equality(equal)),
                 PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
-                    work_charged: 1,
+                    work_charged: _,
                     selected,
                 } => return Ok(PreparedLexicalSemanticResult::Membership(selected)),
                 PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
-                    work_charged: 1,
+                    work_charged: _,
                     order,
                 } => return Ok(PreparedLexicalSemanticResult::Ordering(order)),
                 other => panic!("map-update semantic pair returned {other:?}"),
@@ -83502,6 +83579,7 @@ mod tests {
                 1,
                 0,
                 None,
+                8,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Equality(true),
@@ -83522,6 +83600,7 @@ mod tests {
                 0,
                 1,
                 None,
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Equality(true)
@@ -83541,6 +83620,7 @@ mod tests {
                 0,
                 1,
                 None,
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Equal)
@@ -83560,6 +83640,7 @@ mod tests {
                 0,
                 1,
                 None,
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Equal)
@@ -83579,6 +83660,7 @@ mod tests {
                 0,
                 1,
                 None,
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Equal)
@@ -83600,6 +83682,7 @@ mod tests {
                 0,
                 key_role,
                 None,
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Membership(Some(1))
@@ -83625,6 +83708,7 @@ mod tests {
                 0,
                 overlay_key_role,
                 None,
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Membership(Some(1))
@@ -83675,6 +83759,7 @@ mod tests {
                 0,
                 base_key_role,
                 None,
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Membership(Some(0))
@@ -83709,6 +83794,7 @@ mod tests {
                 0,
                 absent_key_role,
                 None,
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Membership(None)
@@ -83780,6 +83866,7 @@ mod tests {
             0,
             1,
             None,
+            1,
         );
         assert!(
             result.is_err(),
@@ -83877,6 +83964,7 @@ mod tests {
             0,
             1,
             Some(&mut saw_nested_requester),
+            1,
         )
         .unwrap_err();
         assert_eq!(
@@ -83985,6 +84073,7 @@ mod tests {
                 0,
                 1,
                 Some(&mut saw_nested_requester),
+                1,
             )
             .unwrap(),
             PreparedLexicalSemanticResult::Equality(true)
