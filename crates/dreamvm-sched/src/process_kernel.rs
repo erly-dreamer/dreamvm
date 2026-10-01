@@ -2935,6 +2935,10 @@ fn parse_taskless_selected_introspect_request(
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parsed request, execution snapshot, process snapshot and pin ordinals remain separately validated inputs"
+)]
 fn prepare_selected_introspect_plan(
     parsed: dreamvm_interp::SelectedIntrospectParsedRequest,
     execution: dreamvm_interp::SelectedIntrospectExecutionSnapshot,
@@ -8328,6 +8332,10 @@ fn park_selected_owner_exit_on_lease(
 /// Prepare selected owner-exit fanout while the caller's exact lease remains
 /// withdrawn. The active BEAM path has already sealed and folded its stable
 /// prefix under the running task inventory before entering this function.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the exact resident lease joins independent directory, reason, supplemental-root and post-close authorities"
+)]
 fn prepare_selected_owner_exit_close_on_lease(
     state: &mut ProcessState,
     lease: &mut RunLease<'_>,
@@ -20062,6 +20070,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "publication consumes its exact completion, provider generation, trace owners and payload in one terminal"
+    )]
     fn finish_prepared_selected_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26897,6 +26909,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Detach, decode, invoke, and build one selected `port_control/3`
     /// transaction under the running slot's single root inventory.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the caller heap, port lease and decoded control operands retain independent scoped authority"
+    )]
     fn build_running_selected_port_control<'table>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29243,6 +29259,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// roots before any wheel mutation. A sibling-home request carries only
     /// canonical reference identity and returns before its owner reads the
     /// wheel, as in OTP `access_bif_timer`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact caller transaction retains reference, timer home and decoded operation flags"
+    )]
     fn settle_running_selected_async_timer_access(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29692,6 +29712,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit one direct BEAM exit without advancing a sequential token.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the caller transaction joins the exact target, port authority and decoded exit semantics"
+    )]
     fn settle_running_selected_direct_exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29948,6 +29972,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Install the private terminal before publishing OTP's authored event.
     /// No BEAM continuation can run until this synchronous transaction returns.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact relationship transaction joins caller roots, provider tables and decoded link semantics"
+    )]
     fn settle_running_selected_relationship(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -30655,6 +30683,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit the exact print event before advancing its sole token counter.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the caller transaction joins trace providers with separately validated label and message ordinals"
+    )]
     fn settle_running_selected_seq_trace_print(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31482,6 +31514,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit the complete scalar owner fanout before trapping and publication.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact caller roots, provider tables, decoded query and code service join one terminal"
+    )]
     fn settle_running_selected_native_info(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33128,6 +33164,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Supply exact VM services only to the selected native diagnostic effect.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact caller roots and provider services consume the staged invocation and effect together"
+    )]
     pub(crate) fn settle_running_process_bif_with_services(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33169,6 +33209,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact caller roots and provider tables consume the staged invocation and effect together"
+    )]
     pub(crate) fn settle_running_direct_process_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -34102,6 +34146,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// destination. This frame runs the host-only body once, builds any
     /// destination value under the sole running inventory, and publishes the
     /// terminal without replaying the lexical instruction.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the caller roots, port owner, runtime handle and profile publication retain distinct authorities"
+    )]
     pub(crate) fn settle_running_direct_port_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -36252,6 +36300,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// containment seat is private before the lexical terminal publishes.
     /// The borrowed close then commits allocation-free, followed by the
     /// already-prepared link signal and contained source retirement.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the caller roots and port owner consume the detached exit reason with its exact missing-port semantics"
+    )]
     fn settle_running_selected_port_exit_effect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -48058,6 +48110,10 @@ impl ProcessKernel {
     /// authorities for this transaction. The regular Rust-host scanner sees
     /// the published message on a later pass, after every heap borrow ends.
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the retained payload, token purpose, delivery provenance and publication options join one exact owner transaction"
+    )]
     fn publish_selected_rust_host_mailbox_payload(
         &mut self,
         target: &DreamPid,
