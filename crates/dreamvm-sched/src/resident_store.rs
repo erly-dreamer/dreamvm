@@ -5685,7 +5685,6 @@ impl<'store> RunLease<'store> {
         closing: Option<&PreparedClosingLeaseDisposition>,
         run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
     ) -> R {
-        let execution_kind = self.body().execution.kind();
         let terminal_attachment = self.body().execution.terminal_attachment();
         let address = self.address;
         let lease_generation = self.lease_generation;
@@ -5725,7 +5724,6 @@ impl<'store> RunLease<'store> {
         heap.with_term_scope(|heap_scope| {
             run(
                 ActiveBeamResidentScope {
-                    execution_kind,
                     #[cfg(feature = "beam")]
                     startup_child_kind,
                     terminal_attachment,
