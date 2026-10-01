@@ -56,45 +56,6 @@ thread_local! {
         }) };
 }
 
-fn count_from_usize(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
-}
-
-pub(crate) fn record_bytes_to_charlist(input_bytes: usize) {
-    SOCKET_LIST_CONSTRUCTION_COUNTS.with(|cell| {
-        let mut counts = cell.get();
-        counts.bytes_to_charlist_invocations =
-            counts.bytes_to_charlist_invocations.saturating_add(1);
-        let input_bytes = count_from_usize(input_bytes);
-        counts.bytes_to_charlist_input_bytes = counts
-            .bytes_to_charlist_input_bytes
-            .saturating_add(input_bytes);
-        counts.list_cells_constructed = counts.list_cells_constructed.saturating_add(input_bytes);
-        cell.set(counts);
-    });
-}
-
-pub(crate) fn record_binary_payload_list_prefix(list_cells: usize) {
-    SOCKET_LIST_CONSTRUCTION_COUNTS.with(|cell| {
-        let mut counts = cell.get();
-        counts.binary_payload_list_prefix_branches =
-            counts.binary_payload_list_prefix_branches.saturating_add(1);
-        counts.list_cells_constructed = counts
-            .list_cells_constructed
-            .saturating_add(count_from_usize(list_cells));
-        cell.set(counts);
-    });
-}
-
-pub(crate) fn record_binary_payload_proper_list() {
-    SOCKET_LIST_CONSTRUCTION_COUNTS.with(|cell| {
-        let mut counts = cell.get();
-        counts.binary_payload_proper_list_branches =
-            counts.binary_payload_proper_list_branches.saturating_add(1);
-        cell.set(counts);
-    });
-}
-
 /// Reset socket list-construction counts for the calling thread.
 ///
 /// Call this immediately before a focused run. Other threads have independent
