@@ -771,12 +771,14 @@ pub(crate) enum PendingResidentServiceKind {
     /// Selected arrival drain or parked system work.
     General,
     /// Same-IP operand-local semantic continuation.
+    #[cfg(any(feature = "beam", test))]
     LexicalSemantic,
     /// Same-IP selected mailbox candidate/trace settlement.
     ReceiveRemoval,
 }
 
 /// Exact non-withdrawing observation of one resident-service FIFO front.
+#[cfg(any(feature = "beam", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingResidentServiceObservation {
     address: ResidentAddress,
@@ -784,6 +786,7 @@ pub(crate) struct PendingResidentServiceObservation {
     pub(crate) retry: PendingResidentServiceRetry,
 }
 
+#[cfg(any(feature = "beam", test))]
 impl PendingResidentServiceObservation {
     pub(crate) fn pid(&self) -> &Pid {
         &self.pid
@@ -1254,6 +1257,7 @@ impl PendingResidentIndex {
         self.order.push(address);
     }
 
+    #[cfg(any(feature = "beam", test))]
     fn restore_prepared_front(&mut self, address: ResidentAddress) {
         debug_assert!(
             self.order.len() < self.order.capacity(),
@@ -2596,6 +2600,7 @@ impl ResidentStore {
         Ok(Some(read(&body.process)))
     }
 
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_execution_kind(
         &self,
         pid: &Pid,
@@ -3465,6 +3470,7 @@ impl ResidentStore {
     }
 
     /// Earliest absolute retry deadline retained by the owner-exit index.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_owner_exit_earliest_deadline(&self) -> Option<u64> {
         self.pending_owner_exit
             .order
@@ -3504,6 +3510,7 @@ impl ResidentStore {
     }
 
     /// Coalesce one allocation-complete resident-service retry nomination.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn nominate_pending_service(
         &mut self,
         pid: &Pid,
@@ -3519,6 +3526,7 @@ impl ResidentStore {
     }
 
     /// Coalesce one same-IP lexical semantic Service nomination.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn nominate_pending_lexical_semantic_service(
         &mut self,
         pid: &Pid,
@@ -3615,6 +3623,7 @@ impl ResidentStore {
     }
 
     /// Whether one exact live resident retains the stable-ingress Action.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_has_pending_action(&self, pid: &Pid) -> Result<bool, ResidentSeatError> {
         let Some(address) = self.observe(pid)? else {
             return Ok(false);
@@ -3624,6 +3633,7 @@ impl ResidentStore {
     }
 
     /// Whether one exact live resident owns a receive-removal cutoff.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_has_pending_receive_removal_service(
         &self,
         pid: &Pid,
@@ -3655,6 +3665,7 @@ impl ResidentStore {
     }
 
     /// Observe the exact FIFO front without withdrawing its retry authority.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_service_front(&self) -> Option<PendingResidentServiceObservation> {
         let address = *self.pending_service.order.first()?;
         self.prevalidate_address(address)
@@ -3671,6 +3682,7 @@ impl ResidentStore {
     }
 
     /// Earliest absolute resident-service retry deadline.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_service_earliest_deadline(&self) -> Option<u64> {
         self.pending_service
             .order
@@ -3687,11 +3699,13 @@ impl ResidentStore {
     }
 
     /// Rotate one not-yet-due resident-service retry behind its FIFO peers.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn rotate_pending_service_front(&mut self) {
         self.pending_service.rotate_front_to_back();
     }
 
     /// Re-arm and rotate the still-indexed resident-service front.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn renew_pending_service_front(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -3725,6 +3739,7 @@ impl ResidentStore {
     }
 
     /// Retire one successfully completed resident-service front.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn complete_pending_service_front(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -5036,6 +5051,7 @@ impl<'store> RunLease<'store> {
         self.store_mut().commit_prepared_pending(prepared);
     }
 
+    #[cfg(any(feature = "beam", test))]
     fn restore_pending_front(&mut self, prepared: PreparedPendingResident) {
         assert!(
             prepared.insert,
@@ -5074,6 +5090,7 @@ impl<'store> RunLease<'store> {
     /// runnable. The holder remains the execution authority, so the Action
     /// consumer restores `TrapWaiting` and uses this allocation-complete
     /// purpose instead of publishing the saved bytecode continuation.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn retain_immediate_receive_removal_service(&mut self) -> bool {
         self.retain_immediate_service(PendingResidentServiceKind::ReceiveRemoval)
     }
@@ -5124,6 +5141,7 @@ impl<'store> RunLease<'store> {
         true
     }
 
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn origin_is_queued(&self) -> bool {
         matches!(self.origin, LeaseOrigin::Queued(_))
     }
@@ -6774,6 +6792,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
 
 impl ActiveBeamResidentScope<'_> {
     /// Whether the withdrawn current resident retains a service retry marker.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn has_pending_service(&self) -> bool {
         self.store
             .pending_service
@@ -6782,6 +6801,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Current allocation-retry attempt for a semantic Service barrier.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
         self.pending_service.as_ref().and_then(|pending| {
             (pending.kind == PendingResidentServiceKind::LexicalSemantic).then_some(pending.attempt)
@@ -6789,6 +6809,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Current allocation retry attempt for a selected receive removal.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn receive_removal_service_attempt(&self) -> Option<u8> {
         self.pending_service.as_ref().and_then(|pending| {
             (pending.kind == PendingResidentServiceKind::ReceiveRemoval).then_some(pending.attempt)
@@ -6796,6 +6817,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Retire the semantic Service marker after its instruction settles.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn complete_lexical_semantic_service(&mut self) -> bool {
         if !self
             .pending_service
@@ -6809,6 +6831,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Retire the selected receive Service marker after removal or abort.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn complete_receive_removal_service(&mut self) -> bool {
         if !self
             .pending_service
@@ -7160,6 +7183,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Whether the active resident owns this exact pending action.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn has_current_pending_action(&self) -> bool {
         self.store
             .pending_action
@@ -7169,6 +7193,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Retire the active resident's exact action after its transaction settles.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn complete_current_pending_action(&mut self) {
         assert!(
             self.has_current_pending_action(),

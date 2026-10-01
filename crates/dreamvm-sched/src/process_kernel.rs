@@ -202,7 +202,9 @@ use crate::resident_store::{
 #[cfg(feature = "beam")]
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 
-use crate::resident_store::{PendingResidentServiceObservation, PreparedClosingResident};
+#[cfg(any(feature = "beam", test))]
+use crate::resident_store::PendingResidentServiceObservation;
+use crate::resident_store::PreparedClosingResident;
 #[cfg(feature = "beam")]
 use crate::root_inventory::{
     DeferredMessageSliceOutcome, ResidentSignalFoldSliceOutcome, RustHostRootInventory,
@@ -6253,6 +6255,7 @@ enum SelectedSupervisedHostStop {
 }
 
 /// Why one root-free terminal plan could not become a heap-independent value.
+#[cfg(feature = "beam")]
 #[derive(Debug)]
 pub(crate) enum RunningOwnedTermBuildFailure {
     BuildPlan,
@@ -8496,10 +8499,14 @@ fn assemble_selected_owner_exit_post_close(
     } = post_close
         .take()
         .expect("the process close was prevalidated");
+    // Native-only shutdown has no application-controller policy.
+    #[cfg(all(not(feature = "beam"), not(test)))]
+    let _ = was_application_controller;
     *post_prepared = Some(PreparedSelectedResidentTerminal {
         prepared,
         owner_exit,
         closing,
+        #[cfg(any(feature = "beam", test))]
         was_application_controller,
         containment: false,
         retry: None,
@@ -8735,10 +8742,14 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
                 retry: selected_retry,
             } = selected;
             debug_assert!(selected_retry.is_none());
+            // Native-only shutdown has no application-controller policy.
+            #[cfg(all(not(feature = "beam"), not(test)))]
+            let _ = was_application_controller;
             let mut prepared = PreparedSelectedResidentTerminal {
                 prepared,
                 owner_exit,
                 closing,
+                #[cfg(any(feature = "beam", test))]
                 was_application_controller,
                 containment: true,
                 retry: None,
@@ -9623,6 +9634,7 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
     owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
     closing: PreparedClosingResident,
+    #[cfg(any(feature = "beam", test))]
     was_application_controller: bool,
     containment: bool,
     retry: Option<PreparedPendingResident>,
@@ -9648,14 +9660,17 @@ impl PreparedSelectedResidentTerminal {
         &self.prepared.pid
     }
 
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn reason(&self) -> &OwnedTerm {
         self.owner_exit.external_reason()
     }
 
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn take_reason(&mut self) -> OwnedTerm {
         self.owner_exit.take_external_reason()
     }
 
+    #[cfg(any(feature = "beam", test))]
     fn take_exit_traces(&mut self) -> Vec<dreamvm_process::SelectedPreparedExitTrace> {
         self.owner_exit.take_exit_traces()
     }
@@ -9675,10 +9690,12 @@ impl PreparedSelectedResidentTerminal {
             .is_some_and(|completion| completion.preserves_transient_route())
     }
 
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn port_monitors_out(&self) -> &[(DreamRef, dreamvm_process::PortMonitorOut)] {
         self.owner_exit.port_monitors_out()
     }
 
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn was_application_controller(&self) -> bool {
         self.was_application_controller
     }
@@ -9695,6 +9712,7 @@ impl PreparedSelectedResidentTerminal {
         self.retry_attempt = attempt;
     }
 
+    #[cfg(any(feature = "beam", test))]
     fn take_retry(&mut self) -> PreparedPendingResident {
         self.retry
             .take()
@@ -42083,7 +42101,9 @@ pub(crate) struct DrivenBeam<R> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum KernelShutdownAuthority {
     Standalone,
+    #[cfg(feature = "beam")]
     EmbeddedActive,
+    #[cfg(feature = "beam")]
     EmbeddedConsumed,
 }
 
@@ -42423,6 +42443,7 @@ impl Drop for ProcessKernel {
     fn drop(&mut self) {
         self.retire_selected_shutdown_ingress();
         match self.shutdown_authority {
+            #[cfg(feature = "beam")]
             KernelShutdownAuthority::EmbeddedConsumed => {
                 assert!(
                     self.residents.is_empty()
@@ -42432,6 +42453,7 @@ impl Drop for ProcessKernel {
                 );
                 return;
             }
+            #[cfg(feature = "beam")]
             KernelShutdownAuthority::EmbeddedActive => {
                 panic!("an embedded ProcessKernel reached Drop without scheduler shutdown")
             }
@@ -51663,6 +51685,9 @@ impl ProcessKernel {
             closing,
             was_application_controller,
         } = post_close.expect("selected owner exit hands off one exact close");
+        // Native-only shutdown has no application-controller policy.
+        #[cfg(all(not(feature = "beam"), not(test)))]
+        let _ = was_application_controller;
         let closing_disposition = lease.prepare_closing_disposition(&closing, &owner_exit);
         let source_retirement =
             lease.with_prepared_closing_resident(&closing_disposition, |resident, _| {
@@ -51680,6 +51705,7 @@ impl ProcessKernel {
             prepared: selected.prepared,
             owner_exit,
             closing,
+            #[cfg(any(feature = "beam", test))]
             was_application_controller,
             containment,
             retry: selected.retry.take(),
@@ -51747,6 +51773,7 @@ impl ProcessKernel {
     /// original claim. Installing this purpose and restoring the index are
     /// therefore allocation-free, and the resident remains physically live
     /// until the scheduler can prepare every external retirement.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn park_prepared_selected_owner_exit_retry(
         &mut self,
         mut prepared: PreparedSelectedResidentTerminal,
@@ -51905,16 +51932,19 @@ impl ProcessKernel {
     }
 
     /// Number of exact owner-exit retry holders currently parked.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_owner_exit_retry_len(&self) -> usize {
         self.residents.pending_len(PendingResidentKind::OwnerExit)
     }
 
     /// Earliest absolute owner-exit retry deadline.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_owner_exit_retry_deadline(&self) -> Option<u64> {
         self.residents.pending_owner_exit_earliest_deadline()
     }
 
     /// Number of coalesced resident-service nominations currently indexed.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_resident_service_len(&self) -> usize {
         self.residents.pending_len(PendingResidentKind::Service)
     }
@@ -51926,6 +51956,7 @@ impl ProcessKernel {
     /// but idle parking and virtual-clock compression must observe both through
     /// one scalar authority or a short owner-exit retry can hide behind a much
     /// later receive timer.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn next_scheduler_deadline(&mut self) -> Option<u64> {
         let process = self.state.next_timer_deadline();
         let owner_exit = self.residents.pending_owner_exit_earliest_deadline();
@@ -52208,6 +52239,7 @@ impl ProcessKernel {
     }
 
     /// Coalesce one resident-service retry under exact Store authority.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn nominate_pending_resident_service(
         &mut self,
         pid: &DreamPid,
@@ -52219,6 +52251,7 @@ impl ProcessKernel {
     }
 
     /// Coalesce one same-IP lexical semantic Service nomination.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn nominate_pending_lexical_semantic_service(
         &mut self,
         pid: &DreamPid,
@@ -52241,6 +52274,7 @@ impl ProcessKernel {
     }
 
     /// Observe one due service front without withdrawing its unwind authority.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_resident_service_due(
         &mut self,
         now_ms: u64,
@@ -52257,17 +52291,20 @@ impl ProcessKernel {
     }
 
     /// Observe the exact-generation resident at the owner-action FIFO front.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_resident_action_front(&self) -> Option<DreamPid> {
         self.residents.pending_action_front_pid()
     }
 
     /// Snapshot the finite owner-action frontier for one scheduler turn.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_resident_action_len(&self) -> usize {
         self.residents
             .pending_len(crate::resident_store::PendingResidentKind::Action)
     }
 
     /// Commit one exact routed owner action after its sibling handoff arrives.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn commit_routed_resident_action(
         &mut self,
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
@@ -52283,6 +52320,7 @@ impl ProcessKernel {
     }
 
     /// Re-arm one still-current service observation after a retryable result.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn renew_pending_resident_service(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -52294,6 +52332,7 @@ impl ProcessKernel {
     }
 
     /// Remove one still-current completed service observation.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn complete_pending_resident_service(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -53124,6 +53163,7 @@ impl ProcessKernel {
             mut prepared,
             owner_exit,
             closing,
+            #[cfg(any(feature = "beam", test))]
             was_application_controller: _,
             containment: _,
             retry,
@@ -53216,6 +53256,7 @@ impl ProcessKernel {
             mut prepared,
             owner_exit,
             closing,
+            #[cfg(any(feature = "beam", test))]
             was_application_controller: _,
             containment: _,
             retry,
@@ -58684,7 +58725,6 @@ impl ProcessKernel {
                 envelope,
             } => {
                 self.accept_selected_off_vm_call(alias, from, dest, envelope);
-                return;
             }
             HostOp::Wait {
                 alias,
@@ -59791,6 +59831,8 @@ impl ProcessKernel {
                 };
                 let commit = prepared.build();
                 let Ok(commit) = commit else {
+                    // End the inventory loan before cancelling its resident reservation.
+                    #[allow(clippy::drop_non_drop)]
                     drop(retained_zero_roots);
                     let _ = process.cancel_resident_signal_fold_publication(
                         publication
@@ -59808,6 +59850,8 @@ impl ProcessKernel {
                     panic!("one signal fold selects its single-message tuple");
                 }
                 retained_zero_roots.retain();
+                // End the inventory loan before publishing into the resident.
+                #[allow(clippy::drop_non_drop)]
                 drop(retained_zero_roots);
                 process.publish_resident_signal_fold(
                     request,
@@ -63203,6 +63247,7 @@ impl ProcessKernel {
 
     /// Establish a monitor on a registered name, answering whether the name
     /// resolved to a live target.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn monitor_by_name(
         &mut self,
         observer: &DreamPid,
@@ -64064,6 +64109,7 @@ impl ProcessKernel {
     }
 
     /// Whether one removed selected timer still owns the FIFO delivery head.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn has_pending_selected_timer_delivery(&self) -> bool {
         self.pending_selected_timer_delivery.is_some()
     }
@@ -64630,6 +64676,7 @@ impl ProcessKernel {
     }
 
     /// Whether a staged direct kill must precede a semantic Service barrier.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_has_staged_high_priority_signal(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,
@@ -64640,6 +64687,7 @@ impl ProcessKernel {
 
     /// Whether one public system-task request awaits the resident's exact FIFO
     /// ingress fold.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_has_staged_system_task_request(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,
@@ -64656,6 +64704,7 @@ impl ProcessKernel {
     }
 
     /// Whether `pid` owns an unpublished receive-removal cutoff.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_has_pending_receive_removal_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_receive_removal_service(pid)
@@ -64887,6 +64936,7 @@ impl ProcessKernel {
     }
 
     /// Route one cross-scheduler signal to its owning sibling.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn try_route_cross_sched(
         &self,
         signal: dreamvm_resources::cross_sched::CrossSchedSignal,
@@ -64908,6 +64958,7 @@ impl ProcessKernel {
     }
 
     /// Resume one autoload waiter through an exact-generation owner action.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn publish_selected_autoload_ready(&mut self, target: &DreamPid) -> bool {
         let route = match self.state.pid_directory_handle().resolve_route(target) {
             Ok(route) => route,
@@ -64943,6 +64994,7 @@ impl ProcessKernel {
     }
 
     /// Release one dead suspender under the target's current exact generation.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn commit_selected_release_suspend(
         &mut self,
         target: &DreamPid,
@@ -65927,11 +65979,11 @@ impl ProcessKernel {
                 dreamvm_fiber::channel::MultiCallCompletion::Pending
             )
         }));
-        if let Some(request) = scatter.request.take() {
-            if retire_selected_native_multi_call_request(request) {
-                self.terminate_process(caller, ExitReason::SystemLimit);
-                return None;
-            }
+        if let Some(request) = scatter.request.take()
+            && retire_selected_native_multi_call_request(request)
+        {
+            self.terminate_process(caller, ExitReason::SystemLimit);
+            return None;
         }
         let _ = self.with_resident_mut(caller, |process| process.take_fiber_wake_timer());
         Some(Some(Resume::MultiCallDone {
@@ -66746,6 +66798,7 @@ impl ProcessKernel {
         let (owned, plan) = match source {
             PendingNativeResidentSendSource::Encode(recipe) => recipe.into_parts(),
             PendingNativeResidentSendSource::Build { owned, plan } => (owned, plan),
+            #[cfg(feature = "beam")]
             PendingNativeResidentSendSource::Owned(source) => {
                 return RunningNativeEncodeBuild::Ready {
                     source,
@@ -66843,6 +66896,8 @@ impl ProcessKernel {
                         | ProcessRecoverableOwnedTermBuildFailure::Publication { .. },
                     ) => RunningNativeEncodeBuild::Fatal,
                 };
+                // End the inventory loan before restoring the exact resident lease.
+                #[allow(clippy::drop_non_drop)]
                 drop(zero);
                 result
             },
