@@ -75,14 +75,12 @@
 //! scheduler-owned services through [`ProcessBifCtx`]. Generated executable
 //! hooks and parked native frames are not part of this runtime boundary.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-use smallvec::SmallVec;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{NetKernelStartOpts, ProcessBifKind, ProcessBifTable};
+use dreamvm_bif_erlang::{NetKernelStartOpts, ProcessBifTable};
 
 use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
 
@@ -112,10 +110,10 @@ use dreamvm_ets::{
     ResidentEtsOrderedTableQueryStep, ResidentEtsPreparedCreate, ResidentEtsPublicHandle,
     ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsTable,
     ResidentEtsTableLookup, SelectedTraceBodyOutcome, SelectedTraceCallOpcode,
-    SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
+    SelectedTraceInputPathId, SelectedTraceInputPathStep,
     SelectedTraceMatchCompileWorkspace, SelectedTraceMatchEvaluationWorkspace,
-    SelectedTraceMatchProgram, SelectedTraceProgramNode, SelectedTraceProgramNodeShape,
-    SelectedTraceSemanticOperation, SelectedTraceSemanticRequest, SelectedTraceValueRecipeId,
+    SelectedTraceMatchProgram, SelectedTraceProgramNodeShape,
+    SelectedTraceSemanticOperation, SelectedTraceSemanticRequest,
     SelectedTraceValueRecipeOpcode, SelectedTraceValueShape,
 };
 use dreamvm_ir::{
@@ -124,7 +122,6 @@ use dreamvm_ir::{
 };
 
 use dreamvm_ir::{ModuleTermIndex, PortableModuleTermRef};
-use dreamvm_mailbox::SweepAction;
 #[cfg(feature = "test-observability")]
 use dreamvm_native_code::{
     NativeBoundaryEvent, NativeBoundaryScope, NativeFunctionIdentity, NativeFunctionRole,
@@ -1139,25 +1136,6 @@ impl Default for SchedulerInfo {
             // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 bytes.
             // Source: erts/emulator/beam/dist.h line 213.
             dist_buf_busy_limit: 1_048_576,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ProcessBifCtx -- self-mailbox flush
-// ---------------------------------------------------------------------------
-
-impl ProcessBifCtx<'_> {
-    /// Pid of the process running this slot, or `fallback` when no current
-    /// process is installed (constructed / non-scheduler contexts).
-    ///
-    /// The returned reference borrows `self`; a caller that must touch the
-    /// table mutably in the same statement should `clone()` it first.
-    #[inline]
-    fn current_pid<'p>(&'p self, fallback: &'p dreamvm_term::Pid) -> &'p dreamvm_term::Pid {
-        match &self.current_process {
-            Some(slot) => slot.pid,
-            None => fallback,
         }
     }
 }
@@ -3131,10 +3109,6 @@ impl ActiveExecutionModule {
         self.0
             .take()
             .expect("the active execution owner is saved exactly once")
-    }
-
-    fn as_ref(&self) -> &ActivatedExecutionModule {
-        self.owner().activated_module()
     }
 
     fn activated_module(&self) -> &ActivatedExecutionModule {
