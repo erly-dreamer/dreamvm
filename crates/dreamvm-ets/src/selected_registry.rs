@@ -1487,15 +1487,20 @@ impl ResidentEtsTable {
         })
     }
 
-    /// Freeze one backend-order traversal for `erts_internal:ets_raw_first/1`
-    /// and `ets_raw_next/2`. Access and live-table checks belong to the
+    /// Freeze one backend-order traversal for selected key navigation.
+    /// Ordered tables traverse backward when `reverse` is true. Hash tables
+    /// retain forward backend order, since their last/previous operations are
+    /// synonymous with first/next. Access and live-table checks belong to the
     /// caller before this snapshot is taken.
     ///
     /// # Errors
     ///
     /// Returns `Allocation` if the frozen backend cursor cannot reserve storage,
     /// or `Projection` if the immutable backend cannot supply its object cursor.
-    pub fn begin_raw_keys(&self) -> Result<ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection> {
+    pub fn begin_raw_keys(
+        &self,
+        reverse: bool,
+    ) -> Result<ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection> {
         let source = match &self.storage {
             ResidentEtsTableStorage::Hash(table) => {
                 ResidentEtsBinaryInfoSource::Hash(table.snapshot().begin_objects(false).map_err(
@@ -1508,7 +1513,7 @@ impl ResidentEtsTable {
                 )?)
             }
             ResidentEtsTableStorage::Ordered(table) => ResidentEtsBinaryInfoSource::Ordered(
-                table.snapshot().begin_objects(false).map_err(|reason| {
+                table.snapshot().begin_objects(reverse).map_err(|reason| {
                     if reason == crate::ResidentEtsOrderedRejection::Allocation {
                         ResidentEtsRawKeyRejection::Allocation
                     } else {

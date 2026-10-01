@@ -47,8 +47,14 @@ backing, and closure environments. Nested result lists use the bounded postfix
 builder and the existing complete result import transaction.
 
 The selected `ResidentEtsOperation` path handles table creation, lookup,
-mutation, information, folds, `match/2`, `match_object`, and
+mutation, information, key navigation, folds, `match/2`, `match_object`, and
 `internal_select_delete`.
+Public `first/1`, `last/1`, `next/2`, and `prev/2` share the retained raw-key
+cursor and destination-owned key import. Ordered navigation uses arithmetic
+term order, accepts absent anchors, and reverses the immutable cursor for
+last/previous. Hash last/previous retain first/next backend order and reject
+absent anchors. The cursor retains a refused object for retry; candidate keys
+remain inventoried while semantic comparison yields.
 It keeps table objects in owned storage and routes exact comparison and arithmetic ordering through the
 resident term owner. `SelectedTraceMatchCompileWorkspace` and
 `SelectedTraceMatchEvaluationWorkspace` compile and evaluate the pinned OTP

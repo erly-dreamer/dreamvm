@@ -281,6 +281,26 @@ ets_probes() ->
                               {nested_key,
                                #{{key, '$256'} => #{x => '$1'}}, '$1'}),
     ets:delete(PatternTab),
+    NavigationTab = ets:new(map_term_order_navigation, [ordered_set]),
+    ets:insert(NavigationTab, [{1, one}, {2, two}, {3, three}]),
+    ReverseNavigation = {ets:last(NavigationTab),
+                         ets:prev(NavigationTab, 3),
+                         ets:prev(NavigationTab, 2.5),
+                         ets:next(NavigationTab, 1.0),
+                         ets:prev(NavigationTab, 1.0),
+                         ets:next(NavigationTab, 0)},
+    ets:delete(NavigationTab),
+    HashTab = ets:new(map_term_order_hash_navigation, [set]),
+    ets:insert(HashTab, [{1, one}, {2, two}]),
+    HashFirst = ets:first(HashTab),
+    MissingPrevious = try ets:prev(HashTab, missing_navigation_key) of
+                          _ -> unexpected_key
+                      catch error:badarg -> badarg
+                      end,
+    HashNavigation = {ets:last(HashTab) =:= HashFirst,
+                      ets:prev(HashTab, HashFirst) =:= ets:next(HashTab, HashFirst),
+                      MissingPrevious},
+    ets:delete(HashTab),
     [{t1_iteration_agrees_with_sort, sigs(Keys) =:= sorted_corpus()},
      {t2_first, sig(First)},
      {t3_last, sig(Last)},
@@ -289,7 +309,9 @@ ets_probes() ->
      {t6_match_nested_map_subset,
       Nested =:= [{nested_key,
                   #{{key, '$256'} => #{x => 1, y => 9}, extra => 0},
-                  1}]}].
+                  1}]},
+     {t7_reverse_absent_and_numeric_navigation, ReverseNavigation},
+     {t8_hash_navigation_aliases_and_missing_anchor, HashNavigation}].
 
 %% --- large maps take the hash-array representation ------------------------
 
@@ -459,6 +481,8 @@ expected() ->
      {t4_next, {[1], [x]}},
      {t5_match_repeated_variable, true},
      {t6_match_nested_map_subset, true},
+     {t7_reverse_absent_and_numeric_navigation, {3, 2, 2, 2, '$end_of_table', 1}},
+     {t8_hash_navigation_aliases_and_missing_anchor, {true, true, badarg}},
 
      {l1_size, 41},
      {l2_key_decides, lt},

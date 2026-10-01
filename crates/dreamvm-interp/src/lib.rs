@@ -3701,7 +3701,9 @@ pub enum ResidentEtsOperation {
     Match,
     SelectDelete,
     RawFirst,
+    RawLast,
     RawNext,
+    RawPrevious,
     SuperUser,
     LookupBinaryInfo,
 }
@@ -18580,6 +18582,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     | ResidentEtsOperation::Match
                     | ResidentEtsOperation::SelectDelete
                     | ResidentEtsOperation::RawNext
+                    | ResidentEtsOperation::RawPrevious
                     | ResidentEtsOperation::LookupBinaryInfo
             )
             .then_some(self.x_regs[1]),
@@ -20819,7 +20822,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         if let ResidentEtsStage::RawStart { table } = &holder.stage {
             let cursor = table
-                .begin_raw_keys()
+                .begin_raw_keys(matches!(
+                    holder.operation,
+                    ResidentEtsOperation::RawLast | ResidentEtsOperation::RawPrevious
+                ))
                 .map_err(|rejection| match rejection {
                     ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
                     ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
@@ -20865,7 +20871,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         match key {
             Some(key) => {
                 owned.push(key);
-                holder.stage = if holder.operation == ResidentEtsOperation::RawFirst {
+                holder.stage = if matches!(
+                    holder.operation,
+                    ResidentEtsOperation::RawFirst | ResidentEtsOperation::RawLast
+                ) {
                     ResidentEtsStage::ResultImport {
                         owned: Some(owned),
                         plan: Some(plan),
@@ -20883,7 +20892,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 };
             }
             None => {
-                holder.stage = if holder.operation == ResidentEtsOperation::RawNext
+                holder.stage = if matches!(
+                    holder.operation,
+                    ResidentEtsOperation::RawNext | ResidentEtsOperation::RawPrevious
+                )
                     && !ordered
                     && !seen_anchor
                 {
@@ -56049,6 +56061,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("all", 0) => (ResidentEtsOperation::All, "all"),
                 ("info", 2) => (ResidentEtsOperation::Info, "info"),
                 ("whereis", 1) => (ResidentEtsOperation::Whereis, "whereis"),
+                ("first", 1) => (ResidentEtsOperation::RawFirst, "first"),
+                ("last", 1) => (ResidentEtsOperation::RawLast, "last"),
+                ("next", 2) => (ResidentEtsOperation::RawNext, "next"),
+                ("prev", 2) => (ResidentEtsOperation::RawPrevious, "prev"),
                 ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
                 ("lookup", 2) => (ResidentEtsOperation::Lookup, "lookup"),
                 ("lookup_element", 3) => (ResidentEtsOperation::LookupElement, "lookup_element"),
@@ -56341,7 +56357,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::MatchObject
                                 | ResidentEtsOperation::Match
                                 | ResidentEtsOperation::RawFirst
+                                | ResidentEtsOperation::RawLast
                                 | ResidentEtsOperation::RawNext
+                                | ResidentEtsOperation::RawPrevious
                                 | ResidentEtsOperation::LookupBinaryInfo,
                                 dreamvm_ets::AccessMode::Public
                                 | dreamvm_ets::AccessMode::Protected,
@@ -56368,7 +56386,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     if matches!(
                         operation,
-                        ResidentEtsOperation::RawFirst | ResidentEtsOperation::RawNext
+                        ResidentEtsOperation::RawFirst
+                            | ResidentEtsOperation::RawLast
+                            | ResidentEtsOperation::RawNext
+                            | ResidentEtsOperation::RawPrevious
                     ) {
                         self.process
                             .resident_ets
@@ -56619,7 +56640,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.fcalls = fcalls;
                     let (selected, anchor_found) = match result {
                         Ok(PreparedLexicalSemanticResult::Ordering(order)) if ordered => {
-                            (order == core::cmp::Ordering::Less, false)
+                            let wanted = if operation == ResidentEtsOperation::RawPrevious {
+                                core::cmp::Ordering::Greater
+                            } else {
+                                core::cmp::Ordering::Less
+                            };
+                            (order == wanted, false)
                         }
                         Ok(PreparedLexicalSemanticResult::Equality(equal)) if !ordered => {
                             (seen_anchor && !equal, equal)
