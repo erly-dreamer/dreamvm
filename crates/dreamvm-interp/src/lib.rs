@@ -8924,11 +8924,10 @@ impl ResidentMapUpdateHolder {
                 .ok_or(MapUpdateSettlementFailure::RootInventory)
                 .map(|role| role.is_none())
         };
-        if let ResidentMapUpdateOperandLocus::Activated(ordinal) = self.source {
-            if unresolved(ordinal)? {
+        if let ResidentMapUpdateOperandLocus::Activated(ordinal) = self.source
+            && unresolved(ordinal)? {
                 return Ok(Some(ordinal));
             }
-        }
         for selection in &self.selections {
             let pair_index = self
                 .pair_order
@@ -8941,11 +8940,10 @@ impl ResidentMapUpdateHolder {
                 .copied()
                 .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
             for locus in [key, value] {
-                if let ResidentMapUpdateOperandLocus::Activated(ordinal) = locus {
-                    if unresolved(ordinal)? {
+                if let ResidentMapUpdateOperandLocus::Activated(ordinal) = locus
+                    && unresolved(ordinal)? {
                         return Ok(Some(ordinal));
                     }
-                }
             }
         }
         Ok(None)
@@ -8978,11 +8976,10 @@ impl ResidentMapUpdateHolder {
         {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
-        if let Some((candidate, role)) = self.resident_candidate_root {
-            if role == duplicate_role {
+        if let Some((candidate, role)) = self.resident_candidate_root
+            && role == duplicate_role {
                 self.resident_candidate_root = Some((candidate, canonical_role));
             }
-        }
         self.semantic_roots.pop();
         Ok(())
     }
@@ -13209,7 +13206,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
         process.x_regs.resize(args.len(), process.nil_value());
     }
     for (i, arg) in args.iter().enumerate() {
-        process.x_regs[i] = arg.clone();
+        process.x_regs[i] = *arg;
     }
 
     // Switch to the resume module and point at its entry. Persist
@@ -14420,10 +14417,10 @@ impl ResidentBinaryMatchAnswer {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         word: ProcessWord,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, ResidentStatelessBifFailure> {
-        Ok(scope
+        scope
             .with_term_ref(word, |term| term.prepare_binary_match_source())
             .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
-            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?)
+            .map_err(|_| ResidentStatelessBifFailure::Dispatch)
     }
 
     fn prepare_plan(
@@ -16424,10 +16421,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .retry
             .take()?;
 
-        return Some(Box::pin(async move {
+        Some(Box::pin(async move {
             let _ = retry.wait().await;
             dreamvm_error::TrapCompletion::Resume(Box::new(ModuleActivationRetryWake))
-        }));
+        }))
     }
 
     /// Consume a retry whose scheduler trap publication failed.
@@ -16571,10 +16568,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         debug_assert!(state.direct, "selected callable admission is direct-only");
 
-        return Some(Box::pin(async move {
+        Some(Box::pin(async move {
             let _ = retry.wait().await;
             dreamvm_error::TrapCompletion::Resume(Box::new(CallableAdmissionRetryWake))
-        }));
+        }))
     }
 
     fn restore_direct_callable_admission(&mut self) {
@@ -16962,10 +16959,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let new_top = self.y_top.saturating_add(need);
         let nil = self.nil_value();
         if self.y_stack.len() < new_top {
-            self.y_stack.resize(new_top, nil.clone());
+            self.y_stack.resize(new_top, nil);
         } else {
             for slot in &mut self.y_stack[self.y_top..new_top] {
-                *slot = nil.clone();
+                *slot = nil;
             }
         }
         self.y_top = new_top;
@@ -16996,7 +16993,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         debug_assert!(end <= self.y_stack.len());
         let nil = self.nil_value();
         for slot in &mut self.y_stack[start..end] {
-            *slot = nil.clone();
+            *slot = nil;
         }
     }
 
@@ -17105,7 +17102,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     fn new_with_nil(pid: Pid, nil: ProcessWord) -> Self {
         Self {
-            x_regs: vec![nil.clone(); X_REG_INITIAL],
+            x_regs: vec![nil; X_REG_INITIAL],
             y_stack: Vec::new(),
 
             nil_word: nil,
@@ -17239,7 +17236,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             resume_via_sentinel_return: false,
             hibernating: false,
 
-            caught_stacktrace: nil.clone(),
+            caught_stacktrace: nil,
 
             caught_catch_value: None,
             caught_class: dreamvm_error::Class::Error,
@@ -17383,7 +17380,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.ip = continuation.resume_ip();
         let nil = self.nil_value();
         for x in self.x_regs.iter_mut().skip(live_x) {
-            *x = nil.clone();
+            *x = nil;
         }
     }
 
@@ -20581,11 +20578,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if matches!(
             holder.operation,
             ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match
-        ) {
-            if holder.match_program.is_none() {
+        )
+            && holder.match_program.is_none() {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
-        }
         holder.stage = ResidentEtsStage::FoldCursor { cursor };
         Ok(())
     }
@@ -23773,7 +23769,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             destinations
                 .iter()
                 .copied()
-                .map(|destination| Operand::Register(destination)),
+                .map(Operand::Register),
         );
         let answer = ResidentBinaryMatchAnswer {
             operation,
@@ -29940,11 +29936,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     holder.enter_failure(ResidentMapUpdateExceptionKind::BadMap)?;
                     return Ok(MapUpdateSettlementAction::BadMap);
                 };
-                if let Some(kind) = source_kind {
-                    if holder.source_kind.replace(kind).is_some() {
+                if let Some(kind) = source_kind
+                    && holder.source_kind.replace(kind).is_some() {
                         return Err(MapUpdateSettlementFailure::StaleRequest);
                     }
-                }
                 holder.begin_key_processing()?;
                 return Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
@@ -30034,13 +30029,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             .copied()
                     }
                     .ok_or(MapUpdateSettlementFailure::RootInventory)?;
-                    if holder.semantic_roots.len() == holder.semantic_roots.capacity() {
-                        if holder.semantic_roots.try_reserve(1).is_err() {
+                    if holder.semantic_roots.len() == holder.semantic_roots.capacity()
+                        && holder.semantic_roots.try_reserve(1).is_err() {
                             return Ok(MapUpdateSettlementAction::Service {
                                 allocation_retry: true,
                             });
                         }
-                    }
                     let ordinal = holder.semantic_roots.len();
                     holder.semantic_roots.push(source);
                     holder.current_result_semantic_ordinal = Some(ordinal);
@@ -39000,9 +38994,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let mut backtrace = Vec::new();
         for (module, function, arity) in &frames {
             use std::io::Write;
-            write!(
+            writeln!(
                 &mut backtrace,
-                "{}:{}/{}\n",
+                "{}:{}/{}",
                 module.as_str(),
                 function.as_str(),
                 arity
@@ -39199,7 +39193,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         if self.ip != request.resume_ip
-            || request.continuation_ip != request.resume_ip.checked_add(1).unwrap_or(usize::MAX)
+            || request.continuation_ip != request.resume_ip.saturating_add(1)
             || !same_owner
             || !destinations_valid
         {
@@ -39245,7 +39239,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .is_some_and(|owner| request.owner.same_owner(owner));
         if self.ip != request.resume_ip
-            || request.continuation_ip != request.resume_ip.checked_add(1).unwrap_or(usize::MAX)
+            || request.continuation_ip != request.resume_ip.saturating_add(1)
             || !same_owner
             || !self.prepared_operand_destination_matches(
                 request.destination,
@@ -39293,7 +39287,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .is_some_and(|owner| request.owner.same_owner(owner));
         if self.ip != request.resume_ip
-            || request.continuation_ip != request.resume_ip.checked_add(1).unwrap_or(usize::MAX)
+            || request.continuation_ip != request.resume_ip.saturating_add(1)
             || !same_owner
             || !self.prepared_operand_destination_matches(
                 request.destination,
@@ -44492,7 +44486,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // hot loop.
         if self.process.terminate_on_resume {
             self.process.terminate_on_resume = false;
-            return Ok(self.process.x_regs[0].clone());
+            return Ok(self.process.x_regs[0]);
         }
         // A direct selected tail process BIF has already completed its body and
         // installed its private result/trap terminal. Consume only the scalar
@@ -44998,7 +44992,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // The result term rides in `x_regs[0]` (op_return's empty-stack
             // path put it there), NOT on the variant -- read it back here so
             // `DispatchStep` stays drop-free.
-            DispatchStep::Halt => Ok(self.process.x_regs[0].clone()),
+            DispatchStep::Halt => Ok(self.process.x_regs[0]),
             DispatchStep::HaltCaller => Err(InterpError::HaltCalled),
             DispatchStep::Yield { resume_ip } => {
                 self.save_dispatch_module();
@@ -45177,12 +45171,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
                 return false;
             };
-            return with_selected_resident_term(terms, self.process.x_regs[1], |order| {
+            with_selected_resident_term(terms, self.process.x_regs[1], |order| {
                 order.callable_arity().map_err(|_| ())
             })
             .ok()
             .flatten()
-            .is_some();
+            .is_some()
         }
     }
 
@@ -45215,14 +45209,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
                 return false;
             };
-            return [self.process.x_regs[1], self.process.x_regs[2]]
+            [self.process.x_regs[1], self.process.x_regs[2]]
                 .into_iter()
                 .any(|encoding| {
                     with_selected_resident_term(terms, encoding, |encoding| {
                         Self::selected_is_utf16_or_utf32_encoding(&encoding)
                     })
                     .unwrap_or(false)
-                });
+                })
         }
     }
 
@@ -45555,7 +45549,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip = ip;
             self.process.x_regs[0] = target_module;
             self.process.x_regs[1] = target_function;
-            return Ok(UndefinedFunctionHandlerDisposition::CustomDispatched);
+            Ok(UndefinedFunctionHandlerDisposition::CustomDispatched)
         }
     }
 
@@ -45681,7 +45675,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             self.process.ip = ip;
             self.process.x_regs[0] = target_function;
-            return Ok(true);
+            Ok(true)
         }
     }
 
@@ -45823,10 +45817,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip += 1;
             Ok(DispatchStep::Continue)
         } else {
-            return Err(self
+            Err(self
                 .process
                 .request_error_atom_materialization("badarith")
-                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
         }
     }
 
@@ -47247,8 +47241,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(ResidentStatelessBifFailure::Dispatch.into());
         }
         let owner = self.cur_module.owner().dispatch_borrow();
-        if operation == ResidentMapQueryBifOperation::MapsTake {
-            if let Some(holder) = self.process.resident_map_update.as_ref() {
+        if operation == ResidentMapQueryBifOperation::MapsTake
+            && let Some(holder) = self.process.resident_map_update.as_ref() {
                 if !matches!(holder.completion, ResidentMapUpdateCompletion::Take { site: retained, .. } if retained == site)
                     || holder.resume_ip != self.process.ip
                     || !holder.owner.same_dispatch_owner(&owner)
@@ -47275,7 +47269,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     },
                 });
             }
-        }
 
         if self
             .process
@@ -47969,7 +47962,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .resident_map_update
             .as_ref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-        return Err(InterpError::MapUpdateSettlementRequested {
+        Err(InterpError::MapUpdateSettlementRequested {
             request: MapUpdateSettlementRequest {
                 generation: holder.generation,
                 resume_ip,
@@ -47978,7 +47971,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 owner: owner.shared_dispatch_borrow(),
                 _thread_bound: core::marker::PhantomData,
             },
-        });
+        })
     }
 
     fn selected_get_map_elements(
@@ -48928,10 +48921,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let _ = (fi_module, fi_function, module);
             let arity =
                 usize::try_from(*fi_arity).map_err(|_| InterpError::MalformedLexicalOperand)?;
-            return Err(self
+            Err(self
                 .process
                 .request_function_clause_materialization(arity)
-                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
         }
     }
 
@@ -49757,11 +49750,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !tail_call {
             let cp = self.process.ip.saturating_add(1);
             caller = describe(&current, self.process.ip, cp);
-            if cap != 0 {
-                if let Some(frame) = describe(&current, self.process.ip, self.process.ip) {
+            if cap != 0
+                && let Some(frame) = describe(&current, self.process.ip, self.process.ip) {
                     frames.push(frame);
                 }
-            }
             previous = Some((current.shared_dispatch_borrow(), cp));
         }
         let mut active = None;
@@ -49808,11 +49800,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let duplicate = previous.as_ref().is_some_and(|(owner, previous_cp)| {
                 *previous_cp == cp && owner.same_dispatch_owner(module)
             });
-            if !duplicate && frames.len() < cap {
-                if let Some(frame) = describe(module, cp.saturating_sub(1), cp.saturating_sub(1)) {
+            if !duplicate && frames.len() < cap
+                && let Some(frame) = describe(module, cp.saturating_sub(1), cp.saturating_sub(1)) {
                     frames.push(frame);
                 }
-            }
             previous = Some((module.shared_dispatch_borrow(), cp));
             if !caller_pending && frames.len() == cap {
                 break;
@@ -49833,8 +49824,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
         let module = callee_module.atom(callee_module.name).atom().clone();
         let name = callee_module.atom(function.name).atom().clone();
-        if let Some(entry) = self.process.selected_completed_call_trace_entry.take() {
-            if entry.ip == self.process.ip
+        if let Some(entry) = self.process.selected_completed_call_trace_entry.take()
+            && entry.ip == self.process.ip
                 && entry.owner.same_owner(self.cur_module.owner())
                 && entry.module == module
                 && entry.function == name
@@ -49873,7 +49864,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             // A callback/new site retires only the rootless completed-admission
             // record. Parent native marks remain on their actual trace frame.
-        }
         self.selected_call_trace_preflight_mfa(module, name, function.arity, true, false, tail_call)
     }
 
@@ -50022,10 +50012,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(dreamvm_ets::SelectedTraceMatchEvaluationProgress::Pending { work_charged }) => {
                 self.process
                     .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                return Err(InterpError::SelectedTraceSemanticService {
+                Err(InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: false,
-                });
+                })
             }
             Ok(dreamvm_ets::SelectedTraceMatchEvaluationProgress::NeedCapacity {
                 work_charged,
@@ -50040,10 +50030,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .and_then(|holder| holder.workspace.as_mut())
                     .expect("a program route retains its evaluator")
                     .reserve_capacity(required);
-                return Err(InterpError::SelectedTraceSemanticService {
+                Err(InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: reserve.is_err(),
-                });
+                })
             }
             Ok(dreamvm_ets::SelectedTraceMatchEvaluationProgress::NeedSemantic {
                 work_charged,
@@ -50117,10 +50107,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.selected_call_trace = None;
                     return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
                 }
-                return Err(InterpError::SelectedTraceSemanticService {
+                Err(InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: false,
-                });
+                })
             }
             Ok(dreamvm_ets::SelectedTraceMatchEvaluationProgress::Ready {
                 work_charged,
@@ -50153,7 +50143,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process
                     .charge_reductions(u32::try_from(failure.work_charged).unwrap_or(u32::MAX));
                 self.process.selected_call_trace = None;
-                return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
+                Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into())
             }
         }
     }
@@ -50463,16 +50453,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?;
         let function = Atom::from_utf8(function.as_bytes())
             .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?;
-        if let Some(entry) = self.process.selected_completed_call_trace_entry.as_ref() {
-            if entry.ip == self.process.ip
+        if let Some(entry) = self.process.selected_completed_call_trace_entry.as_ref()
+            && entry.ip == self.process.ip
                 && entry.owner.same_owner(self.cur_module.owner())
                 && entry.module == module
                 && entry.function == function
                 && entry.arity == arity
                 && entry.tail == tail_call
             {
-                if let Some(depth) = entry.trace_frame_depth {
-                    if self
+                if let Some(depth) = entry.trace_frame_depth
+                    && self
                         .process
                         .call_stack
                         .get(depth)
@@ -50482,10 +50472,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     {
                         return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
                     }
-                }
                 return Ok(());
             }
-        }
         if self.process.selected_call_trace.is_none()
             && !self
                 .proc_ctx
@@ -51412,7 +51400,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Selected calls either submitted one of the typed operations
             // above or continue in loaded code. The compatibility dispatcher
             // owns Terms and cannot serve as a resident fallback.
-            return None;
+            None
         }
     }
 
@@ -52054,8 +52042,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // mutation in this same slot. The process retains its exact structural
         // execution owner and callable-generation lease until exit cleanup, so
         // removing the registry's old slot is memory-safe.
-        if completion.kill_self {
-            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+        if completion.kill_self
+            && let Some(ctx) = self.proc_ctx.as_deref_mut() {
                 match ctx
                     .resident_ops
                     .publish_hard_purge_kills(std::slice::from_ref(&self_erl))
@@ -52075,7 +52063,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
             }
-        }
         let completed = self.complete_callable_purge_token(server_arc.as_ref());
         match scan.purpose {
             dreamvm_process::PendingPurgePurpose::Return(return_shape) => {
@@ -52887,8 +52874,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_ref()?
                     .code_path
                     .as_deref()
-                    .map(|code_path| code_path.read().ok())
-                    .flatten()
+                    .and_then(|code_path| code_path.read().ok())
                     .map(|code_path| {
                         code_path
                             .get_path()
@@ -57295,9 +57281,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
                 });
             }
-            return Some(Err(self
+            Some(Err(self
                 .process
-                .request_persistent_term_settlement(owner, operation)));
+                .request_persistent_term_settlement(owner, operation)))
         }
     }
 
@@ -57953,11 +57939,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     line,
                 },
             };
-            return Some(
+            Some(
                 self.process
                     .prepare_selected_erl_debugger_breakpoint_verdict(site, is_tail, owner, verdict)
                     .and_then(|()| self.finish_resident_stateless_bif_replay()),
-            );
+            )
         }
     }
 
@@ -58164,11 +58150,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             };
             let verdict = ErlDebuggerBreakpointVerdict::Enumeration(verdict);
-            return Some(
+            Some(
                 self.process
                     .prepare_selected_erl_debugger_breakpoint_verdict(site, is_tail, owner, verdict)
                     .and_then(|()| self.finish_resident_stateless_bif_replay()),
-            );
+            )
         }
     }
 
@@ -58302,7 +58288,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip = entry_ip;
             self.process.x_regs[0] = target_module;
             self.process.x_regs[1] = target_function;
-            return Some(MfaDispatchOutcome::Handled(Ok(DispatchStep::Continue)));
+            Some(MfaDispatchOutcome::Handled(Ok(DispatchStep::Continue)))
         }
     }
 
@@ -58429,11 +58415,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 install,
                 count,
             };
-            return Some(
+            Some(
                 self.process
                     .prepare_selected_erts_debug_breakpoint_verdict(site, is_tail, owner, verdict)
                     .and_then(|()| self.finish_resident_stateless_bif_replay()),
-            );
+            )
         }
     }
 
@@ -60319,13 +60305,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let result = self.selected_arithmetic_order(a, b, ip, &mut fcalls);
             self.process.fcalls = fcalls;
             let passed = result? != std::cmp::Ordering::Less;
-            return if passed {
+            if passed {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
-        };
+            }
+        }
     }
 
     /// is_lt {fail, a, b} -- branch to fail if a >= b.
@@ -60345,13 +60331,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let result = self.selected_arithmetic_order(a, b, ip, &mut fcalls);
             self.process.fcalls = fcalls;
             let passed = result? == std::cmp::Ordering::Less;
-            return if passed {
+            if passed {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
-        };
+            }
+        }
     }
 
     /// is_integer {fail, src}
@@ -60364,9 +60350,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::Integer)
-        });
+        })
     }
 
     /// is_atom {fail, src}
@@ -60379,8 +60365,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self
-            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Atom));
+        self
+            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Atom))
     }
 
     fn dispatch_resident_stateless_opcode(
@@ -60733,7 +60719,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .map_err(|_| InterpError::MalformedLexicalOperand)
                 },
             )?;
-            return match converted {
+            match converted {
                 LexicalFconvF64::Value(value) => {
                     write_freg(self.process, *dst, value);
                     self.process.ip += 1;
@@ -60743,7 +60729,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .process
                     .request_error_atom_materialization("badarith")
                     .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
-            };
+            }
         }
     }
 
@@ -60776,7 +60762,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .map_err(|_| InterpError::MalformedLexicalOperand)
                 },
             )?;
-            return match value {
+            match value {
                 Some(value) => {
                     write_freg(self.process, *dst, value);
                     self.process.ip += 1;
@@ -60786,7 +60772,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .process
                     .request_error_atom_materialization("badarith")
                     .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
-            };
+            }
         }
     }
 
@@ -60810,7 +60796,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 core::iter::empty(),
                 ResidentDataConstructionAnswer::Float { value: d },
             )?;
-            return self.finish_resident_stateless_bif_replay();
+            self.finish_resident_stateless_bif_replay()
         }
     }
 
@@ -60927,8 +60913,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 operands.into_iter(),
                 ResidentDataConstructionAnswer::Cons,
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// put_tuple {dst, elements} -- build a tuple
@@ -60951,8 +60937,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     arity: elements.len(),
                 },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// get_tuple_element {src, index, dst}
@@ -61011,13 +60997,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .map_err(|_| InterpError::MalformedLexicalOperand)
                 },
             )?;
-            return if passed {
+            if passed {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
-        };
+            }
+        }
     }
 
     /// is_pid {fail, src}
@@ -61030,8 +61016,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self
-            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Pid));
+        self
+            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Pid))
     }
 
     /// is_list {fail, src}
@@ -61044,9 +61030,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::Nil | LexicalTermClass::ListCell)
-        });
+        })
     }
 
     /// is_nil {fail, src}
@@ -61059,8 +61045,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self
-            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Nil));
+        self
+            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Nil))
     }
 
     /// is_any_native_record {fail, src} -- OTP-29 native-record type test
@@ -61076,9 +61062,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::NativeRecord { .. })
-        });
+        })
     }
 
     /// is_native_record {fail, rec, module, name} -- OTP-29 named native-record
@@ -61126,12 +61112,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     LexicalOperandRef::Activated(_) => Ok(false),
                 },
             )?;
-            return if is_match {
+            if is_match {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
+            }
         }
     }
 
@@ -61156,7 +61142,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .ok_or(InterpError::MissingLexicalTermLender)?;
             self.process
                 .selected_native_record_elements(terms, module, *fail, rec, elements)?;
-            return Ok(DispatchStep::Continue);
+            Ok(DispatchStep::Continue)
         }
     }
 
@@ -61205,12 +61191,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     LexicalOperandRef::Activated(_) => Ok(false),
                 },
             )?;
-            return if accessible {
+            if accessible {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
+            }
         }
     }
 
@@ -61252,7 +61238,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 field,
                 *dst,
             )?;
-            return Ok(DispatchStep::Continue);
+            Ok(DispatchStep::Continue)
         }
     }
 
@@ -61289,7 +61275,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return self.put_record_create_resident(id, *dst, updates, module);
             }
-            return self.put_record_update_resident(src, *dst, updates, module);
+            self.put_record_update_resident(src, *dst, updates, module)
         }
     }
 
@@ -61887,7 +61873,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         for &idx in regs {
             let idx = idx as usize;
             if idx < y_top {
-                self.process.y_stack[y_top - 1 - idx] = nil.clone();
+                self.process.y_stack[y_top - 1 - idx] = nil;
             }
             // Out-of-range: ignore; the slot was never allocated.
         }
@@ -62151,7 +62137,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
-            return Ok(DispatchStep::Continue);
+            Ok(DispatchStep::Continue)
         }
     }
 
@@ -62180,7 +62166,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.resident_receive_candidate = None;
             self.process.charge_reductions(1);
             self.process.ip = resolve_label(&self.cur_module, *start)?;
-            return Ok(DispatchStep::Continue);
+            Ok(DispatchStep::Continue)
         }
     }
 
@@ -62195,14 +62181,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .resident_receive_candidate
                 .as_ref()
                 .ok_or(ResidentReceiveFailure::StaleCandidate)?;
-            return Err(InterpError::ResidentReceiveRemovalRequested {
+            Err(InterpError::ResidentReceiveRemovalRequested {
                 request: ResidentReceiveRemovalRequest {
                     generation: holder.candidate.generation(),
                     selection_ip: holder.selection_ip,
                     resume_ip: self.process.ip,
                     _thread_bound: core::marker::PhantomData,
                 },
-            });
+            })
         }
     }
 
@@ -62294,14 +62280,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return Err(self
+        Err(self
             .process
             .request_tagged_operand_error_materialization(
                 src,
                 self.cur_module.owner().dispatch_borrow(),
                 "case_clause",
             )
-            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
     }
 
     /// get_hd {src, dst} -- extract the head of a cons cell.
@@ -62406,8 +62392,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         {
             self.selected_get_map_elements(*fail, src, pairs)?;
-            return Ok(DispatchStep::Continue);
-        };
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// Opcode helper for [`Instruction::HasMapFields`].
@@ -62423,8 +62409,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         {
             self.selected_has_map_fields(*fail, src, keys)?;
-            return Ok(DispatchStep::Continue);
-        };
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// put_map_assoc {fail, src, dst, pairs} -- insert/update map keys.
@@ -62447,7 +62433,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.admit_selected_map_update(
+        self.admit_selected_map_update(
             ResidentMapUpdateOperation::Assoc,
             *fail,
             *_live,
@@ -62455,7 +62441,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             *dst,
             pairs,
             false,
-        );
+        )
     }
 
     /// put_map_exact {fail, src, dst, pairs} -- update existing keys only.
@@ -62478,7 +62464,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.admit_selected_map_update(
+        self.admit_selected_map_update(
             ResidentMapUpdateOperation::Exact,
             *fail,
             *_live,
@@ -62486,7 +62472,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             *dst,
             pairs,
             false,
-        );
+        )
     }
 
     /// is_map {fail, src} -- type-test guard.
@@ -62501,9 +62487,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::Map { .. })
-        });
+        })
     }
 
     /// is_tuple {fail, src} -- type-test guard.
@@ -62518,9 +62504,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::Tuple { .. })
-        });
+        })
     }
 
     /// select_tuple_arity {src, fail, cases} -- dispatch on tuple arity.
@@ -62650,7 +62636,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 *dst,
                 updates,
             )?;
-            return Ok(DispatchStep::Continue);
+            Ok(DispatchStep::Continue)
         }
     }
 
@@ -62840,9 +62826,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::ListCell)
-        });
+        })
     }
 
     /// badrecord {src} -- raise error:{badrecord, Src}.
@@ -62861,14 +62847,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return Err(self
+        Err(self
             .process
             .request_tagged_operand_error_materialization(
                 src,
                 self.cur_module.owner().dispatch_borrow(),
                 "badrecord",
             )
-            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
     }
 
     /// catch {y, fail} -- push a catch frame.
@@ -63051,7 +63037,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // release is `try_end; x(0) = x(3);`).
         //
         // Move class atom from X[3] to X[0]. OTP try_case: x(0) = x(3);
-        self.process.x_regs[0] = self.process.x_regs[3].clone();
+        self.process.x_regs[0] = self.process.x_regs[3];
 
         {
             self.process.caught_catch_value.take();
@@ -63159,7 +63145,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             roles[1] = trace;
             let exception = metadata.finish_installed(roles, self.process.nil_word);
             self.process.install_resident_exception(exception);
-            return Err(InterpError::ResidentExceptionReady);
+            Err(InterpError::ResidentExceptionReady)
         }
     }
 
@@ -63214,7 +63200,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             self.process
                 .prepare_resident_make_fun3(*dst, module.shared(), env, answer)?;
-            return self.finish_resident_stateless_bif_replay();
+            self.finish_resident_stateless_bif_replay()
         }
     }
 
@@ -63290,13 +63276,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(request);
             }
-            return self.dispatch_selected_call_fun(
+            self.dispatch_selected_call_fun(
                 Register::X(fun_index),
                 *arity,
                 "CallFun",
                 DispatchSite::CallFun,
                 None,
-            );
+            )
         }
         // Read the fun slot via `read_x`: a never-written valid index (>= the
         // grown bank, < X_REG_COUNT) yields nil rather than panicking on a raw
@@ -63328,13 +63314,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(request);
             }
-            return self.dispatch_selected_call_fun(
+            self.dispatch_selected_call_fun(
                 Register::X(fun_index),
                 *arity,
                 "CallFunLast",
                 DispatchSite::CallFunLast,
                 Some(*dealloc),
-            );
+            )
         }
     }
 
@@ -63611,13 +63597,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(request);
         }
 
-        return self.dispatch_selected_call_fun(
+        self.dispatch_selected_call_fun(
             *fun_reg,
             *arity,
             "CallFun2",
             DispatchSite::CallFun,
             None,
-        );
+        )
     }
 
     /// Opcode helper for [`Instruction::CallFun2Last`] -- the tail-call form of
@@ -63636,13 +63622,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(request);
         }
 
-        return self.dispatch_selected_call_fun(
+        self.dispatch_selected_call_fun(
             *fun_reg,
             *arity,
             "CallFun2Last",
             DispatchSite::CallFunLast,
             Some(*dealloc),
-        );
+        )
     }
 
     /// Insert the synthetic tail-trace return frame for a tail call whose
@@ -63829,7 +63815,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             DispatchOutcome::Undef,
                         );
 
-                        return Err(self
+                        Err(self
                             .process
                             .request_synthetic_undef_materialization(
                                 mod_idx.atom().clone(),
@@ -63837,7 +63823,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 *arity as usize,
                                 false,
                             )
-                            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
                     }
                     DirectMfaTargetResolution::Absent => self.signal_autoload(
                         "Apply",
@@ -64023,9 +64009,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::Tuple { arity: actual } if actual == *arity as usize)
-        });
+        })
     }
 
     /// recv_marker_reserve {dst} -- reserve a receive marker slot.
@@ -64114,8 +64100,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
 
         {
-            return self.selected_start_binary_match(*mode, src, *dst);
-        };
+            self.selected_start_binary_match(*mode, src, *dst)
+        }
     }
 
     /// Opcode helper for [`Instruction::BsStartMatch4`].
@@ -64129,8 +64115,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
 
         {
-            return self.selected_start_binary_match(*mode, src, *dst);
-        };
+            self.selected_start_binary_match(*mode, src, *dst)
+        }
     }
 
     /// bs_get_tail {src, dst, live}
@@ -64153,8 +64139,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::Tail,
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_match {fail, ctx, commands}
@@ -64221,8 +64207,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::Match(commands.clone().into_boxed_slice()),
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_get_position {ctx, dst, live} -- save the match position.
@@ -64243,8 +64229,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::Position,
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_set_position {ctx, pos} -- restore a saved match position.
@@ -64274,8 +64260,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::SetPosition,
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     fn selected_start_binary_match(
@@ -64491,7 +64477,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         {
             let _ = module;
-            return self.selected_admit_writable_construction(*fail, *live, *dst, segments);
+            self.selected_admit_writable_construction(*fail, *live, *dst, segments)
         }
     }
 
@@ -64524,8 +64510,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::Skip { unit: *unit },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// `bs_test_tail2 {fail, ms, bits}` -- assert the match context has exactly
@@ -64557,8 +64543,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::TestTail { bits: *bits },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// Opcode helper for [`Instruction::BsMatchString`] (v0.5 Phase 6.3).
@@ -64593,8 +64579,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     bytes: bytes.into_boxed_slice(),
                 },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_get_binary2 {fail, ms, live, size, unit, flags, dst} --
@@ -64642,8 +64628,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     operation,
                 )?;
             }
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// Opcode helper for [`Instruction::BsGetInteger2`] (v0.5 Phase 5 iter 8).
@@ -64681,8 +64667,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     flags: *flags,
                 },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// Opcode helper for [`Instruction::BsGetFloat2`].
@@ -64719,8 +64705,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     flags: *flags,
                 },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_get_utf8 {fail, ms, dst} -- decode one UTF-8 code point from
@@ -64750,8 +64736,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::GetUtf8,
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_skip_utf8 {fail, ms} -- decode + discard one UTF-8 code point.
@@ -64779,8 +64765,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::SkipUtf8,
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_skip_utf16 {fail, ms, flags} -- decode and discard one UTF-16 code
@@ -64811,8 +64797,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::SkipUtf16 { flags: *flags },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_skip_utf32 {fail, ms, flags} -- decode and discard one UTF-32 code
@@ -64842,8 +64828,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::SkipUtf32 { flags: *flags },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_get_utf16 {fail, ms, flags, dst} -- decode one UTF-16 code
@@ -64873,8 +64859,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::GetUtf16 { flags: *flags },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_get_utf32 {fail, ms, flags, dst} -- read 32 bits BE/LE per
@@ -64905,8 +64891,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::GetUtf32 { flags: *flags },
             )?;
-            return self.finish_resident_stateless_bif_replay();
-        };
+            self.finish_resident_stateless_bif_replay()
+        }
     }
 
     /// bs_init_writable replaces X(0) with an empty active-writable binary.
@@ -64940,7 +64926,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 y_extent: self.process.y_top,
                 _thread_bound: core::marker::PhantomData,
             };
-            return Err(InterpError::WritableInitializationRequested { request });
+            Err(InterpError::WritableInitializationRequested { request })
         }
     }
 
@@ -64969,13 +64955,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
             self.process.fcalls = fcalls;
             let passed = result?;
-            return if passed {
+            if passed {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
-        };
+            }
+        }
     }
 
     /// is_ne {fail, a, b} -- branch to fail if a == b (structural /=).
@@ -65002,13 +64988,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
             self.process.fcalls = fcalls;
             let passed = !result?;
-            return if passed {
+            if passed {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
-        };
+            }
+        }
     }
 
     /// is_float {fail, src} -- branch to fail if src is not a float.
@@ -65022,8 +65008,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self
-            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Float));
+        self
+            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Float))
     }
 
     /// is_number {fail, src} -- branch to fail if src is neither int nor float.
@@ -65037,9 +65023,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::Integer | LexicalTermClass::Float)
-        });
+        })
     }
 
     /// is_reference {fail, src} -- branch to fail if src is not a reference.
@@ -65053,12 +65039,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(
                 class,
                 LexicalTermClass::Reference | LexicalTermClass::Resource
             )
-        });
+        })
     }
 
     /// is_port {fail, src} -- branch to fail if src is not a port.
@@ -65072,8 +65058,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self
-            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Port));
+        self
+            .selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Port))
     }
 
     /// is_binary {fail, src} -- branch to fail if src is not a binary.
@@ -65087,9 +65073,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::Binary { bit_len } if bit_len.is_multiple_of(8))
-        });
+        })
     }
 
     /// is_function {fail, src} -- branch to fail if src is not a fun.
@@ -65120,13 +65106,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 },
             )?
             .is_some();
-            return if callable {
+            if callable {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
-        };
+            }
+        }
     }
 
     /// is_function2 {fail, src, arity} -- fun test with arity check.
@@ -65169,12 +65155,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             let passed = matches!(requested, LexicalFunctionArityArgument::Exact(arity)
                 if callable == Some(arity));
-            return if passed {
+            if passed {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
+            }
         }
         // Read-only default guard: both operands are inspected, never stored.
         // Borrow them rather than cloning (a boxed fun or bignum arity would clone).
@@ -65212,13 +65198,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(is_true || is_false)
                 },
             )?;
-            return if passed {
+            if passed {
                 self.process.ip += 1;
                 Ok(DispatchStep::Continue)
             } else {
                 self.record_guard_fail(fail)
-            };
-        };
+            }
+        }
     }
 
     /// is_bitstring {fail, src} -- bitstring test (treated as is_binary at v0.4).
@@ -65232,9 +65218,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return self.selected_class_guard(fail, src, |class| {
+        self.selected_class_guard(fail, src, |class| {
             matches!(class, LexicalTermClass::Binary { .. })
-        });
+        })
     }
 
     /// badmatch {src} -- raise error:{badmatch, Src}.
@@ -65247,14 +65233,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        return Err(self
+        Err(self
             .process
             .request_tagged_operand_error_materialization(
                 src,
                 self.cur_module.owner().dispatch_borrow(),
                 "badmatch",
             )
-            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
     }
 
     /// raw_raise -- re-raise exception from X[0]=class, X[1]=reason, X[2]=trace.
@@ -65343,7 +65329,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.install_resident_exception(
                 metadata.finish_installed(roles, self.process.nil_word),
             );
-            return Err(InterpError::ResidentExceptionReady);
+            Err(InterpError::ResidentExceptionReady)
         }
     }
 
@@ -65382,14 +65368,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         // raise error:{try_clause, Src}
 
-        return Err(self
+        Err(self
             .process
             .request_tagged_operand_error_materialization(
                 src,
                 self.cur_module.owner().dispatch_borrow(),
                 "try_clause",
             )
-            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
     }
 
     /// Opcode helper for [`Instruction::IfEnd`].
@@ -65397,10 +65383,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         // raise error:if_clause
 
-        return Err(self
+        Err(self
             .process
             .request_error_atom_materialization("if_clause")
-            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
     }
 }
 
@@ -66061,13 +66047,13 @@ fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>)
         }
     };
 
-    return match dreamvm_term::execution_word_proof()
+    match dreamvm_term::execution_word_proof()
         .classify(*resident)
         .expect("a resident execution word remains structurally valid")
     {
         dreamvm_term::DecodedExecutionWord::Small(value) => Some(value),
         _ => None,
-    };
+    }
 
     // `as_int()` routes through the dedicated `tagged::small_int` tag probe
     // (inlines to one tag compare), NOT the full `view()` -- the gc_bif
