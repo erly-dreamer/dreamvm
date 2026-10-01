@@ -20,16 +20,14 @@
 //!   `{sockaddr, Map}` for `bind` and `sendto`, `{msg, addr, #{addr => Map}}`
 //!   for `sendmsg`.
 //!
-//! DREAM intercepts the public entry points ahead of `enc_sockaddr`, so it
-//! reproduces both halves and the split between them. It had neither: a map
-//! with no `family` was read as IPv4, and IPv4 and IPv6 took any key at all,
-//! so `socket:bind(S, {1,2,3})` returned `ok` after binding `0.0.0.0:0`.
+//! The loaded OTP wrapper owns address encoding. Selected private NIFs
+//! validate the encoded address and return the cause for that same wrapper
+//! to attach to the original input.
 //!
-//! Two rows are deliberately absent from the oracle. A well-formed *native*
-//! (`#{family => 2, ...}`) or `unspec` address reaches the host as a raw
-//! `struct sockaddr` on OTP and this host models neither, so it stays a
-//! structured `invalid` where OTP reports the host's `einval`; and
-//! `connect`'s malformed-*address* row is an upstream defect (`nif_connect`
+//! Valid Linux native sendto addresses are covered by actual UDP delivery,
+//! including an iodata suffix. Native and `unspec` bind/connect behavior
+//! remains outside this probe. The malformed-address connect row is an
+//! upstream defect (`nif_connect`
 //! connects with the address a failed decode left behind), recorded in the
 //! upstream registers rather than matched. Their key-validation rows *are*
 //! here, because those fail before either difference is reached.
