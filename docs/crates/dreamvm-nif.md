@@ -82,8 +82,8 @@ source projection; it is not another value owner.
 
 A `Vec<u8>` field requires `#[term(byte_list)]` to acknowledge its list
 shape. `Bytes` is the owned binary codec. Incoming map fields beyond those
-required by a struct are ignored; an optional field may be absent. Unknown
-enum tags return a conversion error without atom admission.
+required by a struct or named enum variant are ignored; an optional field may
+be absent. Unknown enum tags return a conversion error without atom admission.
 
 ## Dependencies and verification
 

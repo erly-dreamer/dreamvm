@@ -1482,7 +1482,10 @@ fn selected_decode_map_struct_impl(
         unreachable!("map-shaped structs always have named fields")
     };
     validate_unique_map_fields(&named.named)?;
-    let state_ident = format_ident!("__DreamvmSelectedMapDecodeStateFor{}", ident);
+    let state_ident = format_ident!(
+        "__DreamvmSelectedMapDecodeStateFor{}",
+        ident.to_string().trim_start_matches('_'),
+    );
     let field_count = named.named.len();
     let mut wire_names = Vec::new();
     let mut decoder_types = Vec::new();
@@ -1539,7 +1542,7 @@ fn selected_decode_map_struct_impl(
             quote!(__value)
         };
         field_steps.push(quote! {
-            if __state.phase == #index {
+            if __state.phase == #index && __work_charged < __work_budget {
                 let ::core::option::Option::Some(__node) = __state.nodes[#index] else {
                     #missing
                 };
