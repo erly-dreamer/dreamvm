@@ -474,6 +474,9 @@ impl SockType {
 /// `send`. The local/peer addresses are captured at accept/connect time because
 /// the split halves do not expose them.
 struct StreamState {
+    /// The primary I/O descriptor, before splitting the stream. Control-plane
+    /// duplicates must not change the descriptor exposed by OTP's fd option.
+    primary_fd: i32,
     rd: Arc<tokio::sync::Mutex<ModernReadHalf>>,
     /// `Option` lets abortive close consume the write half through
     /// `OwnedWriteHalf::forget`, suppressing Tokio's implicit graceful
@@ -872,6 +875,7 @@ impl SocketOrigin {
 
 struct Slot {
     registry: SocketRegistryEntry,
+    primary_fd: i32,
     /// How this descriptor was created, which drives `ctype` and the `{otp, fd}`
     /// answer for an adoption that kept the caller's own number.
     origin: SocketOrigin,
@@ -925,8 +929,18 @@ impl Slot {
         owner: Option<Pid>,
         state: SockState,
     ) -> Self {
+        use std::os::fd::AsRawFd;
+        let primary_fd = match &state {
+            SockState::Raw(socket) => socket.as_raw_fd(),
+            SockState::Listener(listener) => listener.as_fd().as_raw_fd(),
+            SockState::Stream(stream) => stream.primary_fd,
+            SockState::Udp(socket) => socket.as_fd().as_raw_fd(),
+            SockState::Connecting(stream) => stream.as_fd().as_raw_fd(),
+            SockState::Closed => -1,
+        };
         Slot {
             registry,
+            primary_fd,
             origin: SocketOrigin::Created,
             domain,
             typ,
@@ -2013,7 +2027,9 @@ fn stream_addrs(stream: &ModernStream) -> (SocketEndpoint, SocketEndpoint) {
 }
 
 fn make_stream_state(stream: impl Into<ModernStream>) -> SockState {
+    use std::os::fd::AsRawFd;
     let stream = stream.into();
+    let primary_fd = stream.as_fd().as_raw_fd();
     let (local, peer) = stream_addrs(&stream);
     let control = socket2::SockRef::from(&stream).try_clone().ok();
     let (rd, wr) = match stream {
@@ -2027,6 +2043,7 @@ fn make_stream_state(stream: impl Into<ModernStream>) -> SockState {
         }
     };
     SockState::Stream(StreamState {
+        primary_fd,
         rd: Arc::new(tokio::sync::Mutex::new(rd)),
         wr: Arc::new(Mutex::new(Some(wr))),
         control,
@@ -3145,8 +3162,6 @@ pub fn bif_ps_nif_open_2_selected<'call>(
     if !duplicate {
         return selected_socket_raise(call, ExceptionSpec::SystemLimit);
     }
-    let descriptor = socket_descriptor::duplicate(fd);
-    let live = descriptor.as_ref().ok();
     let option = |name| match args.with_term_ref(1, |value| {
         value.atom_map_scalar(&Atom::known(name), usize::MAX)
     }) {
@@ -3168,7 +3183,7 @@ pub fn bif_ps_nif_open_2_selected<'call>(
         Ok(value) => value.and_then(|(_, value)| value).and_then(|value| i32::try_from(value).ok()),
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    let domain = match live.and_then(|fd| adopted_socket_int(fd, libc::SO_DOMAIN)) {
+    let domain = match socket_descriptor::integer_option(fd, libc::SO_DOMAIN).ok() {
         Some(libc::AF_INET) => Some(SockDomain::Inet),
         Some(libc::AF_INET6) => Some(SockDomain::Inet6),
         Some(libc::AF_UNIX) => Some(SockDomain::Local),
@@ -3185,7 +3200,7 @@ pub fn bif_ps_nif_open_2_selected<'call>(
     let Some(domain) = domain else {
         return selected_open_result(call, args, "invalid", "domain");
     };
-    let typ = match live.and_then(|fd| adopted_socket_int(fd, libc::SO_TYPE)) {
+    let typ = match socket_descriptor::integer_option(fd, libc::SO_TYPE).ok() {
         Some(libc::SOCK_STREAM) => Some(SockType::Stream),
         Some(libc::SOCK_DGRAM) => Some(SockType::Dgram),
         Some(libc::SOCK_SEQPACKET) => Some(SockType::SeqPacket),
@@ -3204,12 +3219,12 @@ pub fn bif_ps_nif_open_2_selected<'call>(
     let Some(typ) = typ else {
         return selected_open_result(call, args, "invalid", "type");
     };
-    let descriptor = match descriptor {
+    let protocol = socket_descriptor::integer_option(fd, libc::SO_PROTOCOL)
+        .ok().or(protocol_option).unwrap_or(0);
+    let descriptor = match socket_descriptor::duplicate(fd) {
         Ok(descriptor) => descriptor,
         Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
     };
-    let protocol = adopted_socket_int(&descriptor, libc::SO_PROTOCOL)
-        .or(protocol_option).unwrap_or(0);
     let listening = adopted_socket_int(&descriptor, libc::SO_ACCEPTCONN)
         .is_some_and(|value| value != 0);
     let socket = socket2::Socket::from(descriptor);
@@ -4814,18 +4829,11 @@ pub fn bif_ps_nif_getopt_3_selected<'call>(
     }
     if option == 1008 {
         let fd = {
-            use std::os::fd::AsRawFd;
             let state = slot.state.lock().expect("socket slot poisoned");
             if matches!(&*state, SockState::Closed) {
                 return selected_open_result(call, args, "error", "closed");
             }
-            slot.origin.reported_fd().map(Ok).unwrap_or_else(|| {
-                with_host_socket(&state, |socket| Ok(socket.as_fd().as_raw_fd()))
-            })
-        };
-        let fd = match fd {
-            Ok(fd) => fd,
-            Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+            slot.origin.reported_fd().unwrap_or(slot.primary_fd)
         };
         return call.return_built(args, &[], move |builder| {
             let ok = builder.atom(Atom::known("ok"))?;

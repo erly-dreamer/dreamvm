@@ -20,3 +20,22 @@ pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
     // owner exists, and OwnedFd closes it exactly once on every exit path.
     Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
+
+pub(super) fn integer_option(fd: RawFd, option: i32) -> io::Result<i32> {
+    let mut value: libc::c_int = 0;
+    let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+    // SAFETY: value and length are writable objects with the supplied sizes.
+    // The kernel validates the ordinal; no descriptor borrow or ownership is
+    // inferred from an Erlang integer.
+    let result = unsafe {
+        libc::getsockopt(fd, libc::SOL_SOCKET, option,
+            (&mut value as *mut libc::c_int).cast(), &mut length)
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of_val(&value) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(value)
+}
