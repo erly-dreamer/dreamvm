@@ -87,50 +87,26 @@ eval(Bin) when is_binary(Bin) ->
             erlang:raise(Class, Reason, Stack)
     end.
 
-%% Mirror `erl_init:start/2`'s static-NIF on_load block, which runs the
-%% `prim_socket`/`prim_net` `on_load/0` initialisers *before* the boot
-%% script proper. In real ERTS those modules are preloaded, so
-%% `erl_init`'s `if_loaded(prim_socket, ...)` guard always fires and
-%% `prim_socket:on_load/0` populates the `persistent_term` tables
-%% (`{prim_socket, protocols}`, `{prim_socket, options}`, ...) that the
-%% `socket` module's encoders consult. DREAM ships its own boot driver and
-%% does NOT preload `prim_socket`, so that block never ran: the tables
-%% stayed empty and `socket:open(inet, stream, tcp)` bottomed out in a raw
-%% `persistent_term:get/1` `badarg` (missing key) instead of the
-%% OTP-faithful esock-disabled value.
-%%
-%% DREAM does not ship the `socket_nif` C NIF, so `erlang:load_nif/2`
-%% reports it is unavailable and every `prim_socket:nif_*` falls back to
-%% its `erlang:nif_error(notsup)` body -- exactly the OTP "esock support
-%% disabled" build. With the tables populated, `socket:open/3` then returns
-%% `{error, {invalid, {protocol, _}}}` for a named protocol and `notsup`
-%% for the default, matching an esock-disabled OTP node rather than
-%% crashing with a bare `badarg`.
-%%
-%% Unlike `prim_socket`, these are lazy-loaded from the code path in DREAM,
-%% so we `code:ensure_loaded/1` first (the analogue of ERTS preloading
-%% them) before running `on_load/0`. The whole block is best-effort: a code
-%% path without the `socket`/`prim_socket` modules, or an `on_load` that
-%% raises, must not abort the boot -- so each step is wrapped and its
-%% failure swallowed (the `socket` surface then stays at its
-%% pre-initialisation behaviour, which is no worse than before).
+%% Run OTP's static socket initialization before the boot script. The
+%% selected private NIFs supply the real support tables; prim_socket publishes
+%% them through persistent_term. A minimal bootstrap may omit the module,
+%% but a loaded module's initialization failure must retain its BEAM stack.
 init_static_nifs() ->
-    %% Idempotency guard. In real ERTS `erl_init:start/2` runs this block
-    %% exactly once, before the boot script. DREAM's boot path can re-enter
-    %% `run/1` (interactive kernel boot then the escript/-eval run), and
-    %% `prim_socket:on_load/0` spawns the `socket_registry` system process
-    %% *unconditionally* (it has no internal guard -- it relies on being
-    %% called once). Re-running it would spawn duplicate registries that
-    %% immediately crash on `erlang:register(socket_registry, _)` (name
-    %% already taken), emitting a spurious emulator crash report on every
-    %% boot. `whereis(socket_registry)` is the registry's liveness signal:
-    %% once the first `on_load` registered it, skip the whole block.
-    case erlang:whereis(socket_registry) of
-        undefined ->
-            init_static_nif(prim_socket),
-            init_static_nif(prim_net),
-            ok;
-        _Pid ->
+    case code:ensure_loaded(prim_socket) of
+        {module, prim_socket} ->
+            case erlang:whereis(socket_registry) of
+                undefined ->
+                    handle_apply(prim_socket, on_load, []),
+                    init_static_nif(prim_net);
+                _Pid ->
+                    %% on_load spawns the registry unconditionally. Repair an
+                    %% incomplete earlier initialization through init instead.
+                    case persistent_term:get({prim_socket, protocols}, undefined) of
+                        undefined -> handle_apply(prim_socket, init, []);
+                        _Protocols -> ok
+                    end
+            end;
+        {error, _} ->
             ok
     end.
 

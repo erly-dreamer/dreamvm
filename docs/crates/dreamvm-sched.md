@@ -3379,6 +3379,13 @@ Missing driver wiring, interpreter crashes, drained-run-queue wedges, slot
 budgets, and spawn-loop watchdogs use separate diagnostic variants. Callers
 must not infer a failure class by parsing `Display` output.
 
+Before script execution, the boot driver runs a loaded `prim_socket` module's
+real static initialization. Its failure retains the existing typed apply
+envelope and BEAM stack instead of leaving missing persistent support tables.
+A minimal bootstrap without that module remains valid. If a socket registry
+already exists but the protocols table is absent, the driver invokes
+`prim_socket:init/0` without spawning another registry.
+
 Boot integrations may install a progress hook for out-of-band work that must
 advance while the run queue remains busy. It is opt-in and runs exactly once
 before each bounded scheduler slot; ordinary boots install no hook. The CLI's
