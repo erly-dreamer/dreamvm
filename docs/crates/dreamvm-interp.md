@@ -34,6 +34,15 @@ after label and line metadata. A retained callback therefore issues and resumes
 at one instruction position rather than first issuing at the entry label.
 
 
+Selected `erlang:demonitor/2` dispatch with a valid `flush` option resolves
+the pinned OTP
+`erts_internal:flush_monitor_messages/3` export before reserving its call
+holder. A missing module uses the ordinary scheduler autoload and instruction
+retry, before any monitor effect can publish. Failed autoload consumes the
+existing refusal hint instead of retrying indefinitely. Flush settlement keeps
+OTP's receive body as its single selective-message authority.
+
+
 ## Runtime boundary
 
 The interpreter runs a process slot. It does not own the run queue or decide

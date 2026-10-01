@@ -59027,6 +59027,83 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         owner: ExecutionModuleDispatchBorrow,
         argument_count: usize,
     ) -> Result<DispatchStep, InterpError> {
+        // OTP demonitor traps to this preloaded receive body. Resolve it before
+        // reserving the call holder, so an autoload retry cannot repeat an effect.
+        let demonitor = self.proc_ctx.as_ref().is_some_and(|ctx| {
+            let table = ctx.process_bif_table;
+            table
+                .lookup("erlang", "demonitor", 2)
+                .and_then(|index| table.selected_index(index))
+                == Some(bif)
+        });
+        let needs_flush = demonitor
+            && (|| {
+                use dreamvm_bif_traits::{TermRefListItem, TermRefListVisit};
+                let ctx = self.proc_ctx.as_deref()?;
+                let context = ctx.term_context?;
+                let arguments = self.process.x_regs.get(..2)?;
+                let backend = DirectProcessBifTermBackend { arguments, context };
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+                let mut flush = false;
+                let mut invalid = false;
+                let visit = args
+                    .with_term_ref(1, |value| {
+                        value.visit_list(usize::MAX, |item| match item {
+                            TermRefListItem::ImproperTail(_) => {
+                                invalid = true;
+                                false
+                            }
+                            TermRefListItem::Element(value) => match value.as_atom() {
+                                Ok(Some(atom)) if atom.as_str() == "flush" => {
+                                    flush = true;
+                                    true
+                                }
+                                Ok(Some(atom)) if atom.as_str() == "info" => true,
+                                _ => {
+                                    invalid = true;
+                                    false
+                                }
+                            },
+                        })
+                    })
+                    .ok()?
+                    .ok()?;
+                Some(flush && !invalid && matches!(visit, TermRefListVisit::Proper { .. }))
+            })()
+            .unwrap_or(false);
+        if needs_flush {
+            let module = AtomIndex::pack(Atom::known("erts_internal"), 0, 0);
+            let target = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.module_table.as_ref())
+                .or(self.process.module_table.as_ref())
+                .and_then(|modules| modules.get(&module));
+            let ready = target.is_some_and(|target| {
+                ExecutionModuleOwner::activated(Arc::clone(target))
+                    .dispatch_borrow()
+                    .resolve_exported_function(&Atom::known("flush_monitor_messages"), 3)
+                    .is_some()
+            });
+            if !ready {
+                let can_autoload = target.is_none()
+                    && self
+                        .proc_ctx
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.code_server.is_some());
+                if can_autoload && !self.process.autoload_already_failed(&module) {
+                    self.save_dispatch_module();
+                    return Err(InterpError::ModuleNotLoaded {
+                        module,
+                        resume_ip: self.process.ip,
+                    });
+                }
+                return Err(InterpError::ProcessBifPrepublicationFailed {
+                    failure: ResidentStatelessBifFailure::Dispatch,
+                });
+            }
+        }
         let call = self
             .process
             .prepare_direct_process_bif_call(
