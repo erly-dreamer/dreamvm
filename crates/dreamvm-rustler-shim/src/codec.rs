@@ -360,7 +360,7 @@ impl Encoder for f64 {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         if self.is_finite() {
-            { root_selected(env, crate::SelectedCallTerm::Float(self.to_bits())) }
+            root_selected(env, crate::SelectedCallTerm::Float(self.to_bits()))
         } else {
             env.make_badarg_term()
         }
@@ -415,7 +415,7 @@ impl Encoder for bool {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         let atom = erly_symbols::Atom::known(if *self { "true" } else { "false" });
-        { root_selected(env, crate::SelectedCallTerm::Atom(atom)) }
+        root_selected(env, crate::SelectedCallTerm::Atom(atom))
     }
 }
 
@@ -537,7 +537,7 @@ where
 impl Encoder for () {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        { root_selected(env, crate::SelectedCallTerm::Tuple(Vec::new())) }
+        root_selected(env, crate::SelectedCallTerm::Tuple(Vec::new()))
     }
 }
 
@@ -636,7 +636,7 @@ impl Encoder for LocalPid {
             self.belongs_to(&env.local_pid_domain()),
             "cannot encode a LocalPid in a different DREAM VM"
         );
-        { root_selected(env, crate::SelectedCallTerm::Pid(self.0.clone())) }
+        root_selected(env, crate::SelectedCallTerm::Pid(self.0.clone()))
     }
 }
 

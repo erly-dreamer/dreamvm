@@ -310,7 +310,7 @@ impl<'a> Term<'a> {
     ///
     #[inline]
     pub fn list_new_empty(env: Env<'a>) -> Term<'a> {
-        { Term::from_selected(env, std::sync::Arc::new(crate::SelectedCallTerm::Nil)) }
+        Term::from_selected(env, std::sync::Arc::new(crate::SelectedCallTerm::Nil))
     }
 
     /// Iterate over this list's cells.
