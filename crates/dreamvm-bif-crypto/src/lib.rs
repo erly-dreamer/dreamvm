@@ -126,7 +126,6 @@ mod trap_resume;
 pub use pki_selected::decode_otp_certificate_deep_etf;
 
 /// Retain the selected lexical streaming-hash NIF provider in the final binary.
-
 #[doc(hidden)]
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {

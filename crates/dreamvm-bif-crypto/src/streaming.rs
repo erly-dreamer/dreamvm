@@ -220,7 +220,6 @@ impl XofStateInner {
 }
 
 /// Host-owned SHAKE reader retained by the selected bounded XOF continuation.
-
 pub(crate) enum XofReaderInner {
     Shake128(sha3::Shake128Reader),
     Shake256(sha3::Shake256Reader),
