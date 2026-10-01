@@ -815,6 +815,32 @@ mod off_vm_owned_plan_tests {
     }
 
     #[test]
+    fn foreign_owned_role_is_terminal_instead_of_retry() {
+        let (_source_runtime, _source_owner, source_lease) = lease();
+        let source_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(42)?;
+            let tuple = builder.tuple(&[value])?;
+            builder.select_result(tuple)
+        }).unwrap();
+        let (source, _) = ProcessHeap::build_off_vm_owned_plan(
+            &source_lease, source_plan,
+            |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
+        ).unwrap();
+        let (_runtime, _owner, destination_lease) = lease();
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let value = builder.existing(roots.get(0).unwrap())?;
+            builder.select_result(value)
+        }).unwrap();
+        let failure = ProcessHeap::build_off_vm_owned_plan_recoverable(
+            &destination_lease, vec![source], plan,
+            |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
+        ).expect_err("foreign provenance cannot change on retry");
+        assert!(matches!(failure, OffVmRecoverableOwnedTermBuildFailure::Fatal {
+            retirement_incident: false,
+        }));
+    }
+
+    #[test]
     fn zero_root_plan_publishes_only_canonical_owned_value() {
         let (_runtime, _owner, lease) = lease();
         let expected = dreamvm_term::atom_registry::intern("off_vm_owned_plan_ok")
@@ -8016,11 +8042,38 @@ impl ProcessHeap {
                 Err(ProcessRecoverableOwnedTermBuildFailure::Install {
                     owned,
                     plan,
-                    failure: _,
-                }) => Err(OffVmQualifiedOwnedTermBuildFailure {
-                    preparation: None,
-                    outcome: OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan },
-                }),
+                    failure,
+                }) => {
+                    if failure.rejection == dreamvm_term::RegionSetFragmentInstallRejection::SourceVmMismatch {
+                        // Retrying the unchanged foreign source cannot change its
+                        // VM provenance. Retire the original roles only at this
+                        // consuming terminal, with destructor panic containment.
+                        let mut retirement_incident = failure.retirement_incident;
+                        for owner in owned {
+                            if let Err(incident) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| drop(owner)),
+                            ) {
+                                core::mem::forget(incident);
+                                retirement_incident = true;
+                            }
+                        }
+                        if let Err(incident) = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| drop(plan)),
+                        ) {
+                            core::mem::forget(incident);
+                            retirement_incident = true;
+                        }
+                        Err(OffVmQualifiedOwnedTermBuildFailure {
+                            preparation: None,
+                            outcome: OffVmRecoverableOwnedTermBuildFailure::Fatal { retirement_incident },
+                        })
+                    } else {
+                        Err(OffVmQualifiedOwnedTermBuildFailure {
+                            preparation: None,
+                            outcome: OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan },
+                        })
+                    }
+                }
                 Err(
                     ProcessRecoverableOwnedTermBuildFailure::Detach {
                         retirement_incident,

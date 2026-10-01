@@ -1161,7 +1161,8 @@ impl ProcessHandle {
     /// [`SendError::Resolve`] and [`SendError::Destination`] cannot occur
     /// here. Returns [`SendError::VmStopped`] if the VM stops accepting
     /// external work before the send is queued, and [`SendError::Transfer`]
-    /// when `msg` carries an identity that cannot safely enter this VM.
+    /// when `msg` retains a compound graph from another VM or an identity
+    /// that cannot safely enter this VM.
     ///
     /// # Cancellation
     ///
@@ -2713,6 +2714,11 @@ impl Node {
 
     /// Selected counterpart to [`Self::send`] retaining the Rust value until
     /// the scheduler prepares its bounded semantic build plan.
+    ///
+    /// Success reports ingress admission, not completed delivery. Any embedded
+    /// compound [`OwnedTerm`] must originate in this VM; an incompatible source
+    /// is rejected during delayed preparation. Use [`Self::send_owned`] to
+    /// check a whole owned payload before ingress.
 
     pub async fn send<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
@@ -2722,14 +2728,25 @@ impl Node {
             .await
     }
 
-    /// Selected counterpart to [`Self::send_owned`] retaining the immutable
-    /// owner as the semantic source's sole owned role.
+    /// Queue an immutable owner as the semantic source's sole owned role.
+    ///
+    /// Compound owners must originate in this VM. Portable immediates can
+    /// enter any VM. Ownership is checked before destination resolution or
+    /// ingress admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::Transfer`] for an incompatible source VM, or the
+    /// destination resolution and stopped-VM errors of [`Self::send`].
 
     pub async fn send_owned(
         &self,
         to: impl IntoNodeDest,
         message: OwnedTerm,
     ) -> Result<(), SendError> {
+        if !message.can_import_into(self.eval.vm_identity_domain()) {
+            return Err(SendError::Transfer);
+        }
         self.send_source(
             to.into_node_dest(),
             SelectedHostSendSource::from_typed(message),
@@ -2768,6 +2785,9 @@ impl Node {
         to: impl IntoNodeDest,
         message: OwnedTerm,
     ) -> Result<(), SendError> {
+        if !message.can_import_into(self.eval.vm_identity_domain()) {
+            return Err(SendError::Transfer);
+        }
         self.send_source_blocking(
             to.into_node_dest(),
             SelectedHostSendSource::from_typed(message),
@@ -4307,6 +4327,8 @@ impl std::error::Error for DetachedReplyError {
 pub enum SendError {
     /// The VM stopped before the operation was queued.
     VmStopped,
+    /// The payload's owned graph cannot enter this VM's process heaps.
+    Transfer,
     /// A `global` or `via` destination could not be resolved to a pid.
     /// Native-only runtimes do not produce this variant; it remains part of
     /// the public shape so additive Cargo feature unification cannot break an
@@ -4321,6 +4343,7 @@ impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::VmStopped => f.write_str("VM stopped before send was queued"),
+            Self::Transfer => f.write_str("owned payload belongs to another VM"),
             Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
             Self::Destination(error) => write!(f, "send destination invalid: {error}"),
         }
@@ -4332,7 +4355,7 @@ impl std::error::Error for SendError {
         match self {
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
-            Self::VmStopped => None,
+            Self::VmStopped | Self::Transfer => None,
         }
     }
 }
@@ -5388,6 +5411,27 @@ mod detached_reply_tests {
             .unwrap();
         drop(heap);
         owned
+    }
+
+    #[tokio::test]
+    async fn foreign_owned_send_rejects_before_ingress() {
+        let (node, _ingress, mut inbox, _domain, _scope, target, _runtime) = fixture();
+        let (_foreign_node, _sender, _inbox, _foreign_domain, _scope, _target, foreign) = fixture();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(42)?;
+            let tuple = builder.tuple(&[value])?;
+            builder.select_result(tuple)
+        }).unwrap();
+        let source = materialize(&foreign, plan);
+        assert!(matches!(
+            node.send_owned(target.clone(), source.clone()).await,
+            Err(SendError::Transfer)
+        ));
+        assert!(matches!(
+            node.send_owned_blocking(target, source),
+            Err(SendError::Transfer)
+        ));
+        assert!(matches!(inbox.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
     }
 
     fn drive<T: Decode>(mut session: SelectedDeliverySession<T>) -> Delivery<T> {

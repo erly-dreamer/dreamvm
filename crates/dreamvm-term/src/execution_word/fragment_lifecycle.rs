@@ -4201,6 +4201,18 @@ impl DoubleEndedIterator for OwnedTermCohortIter {
 impl std::iter::FusedIterator for OwnedTermCohortIter {}
 
 impl OwnedTerm {
+    /// Whether this owner can enter a process heap in the given VM.
+    ///
+    /// Portable immediates have no source VM. Compound owners retain their
+    /// original VM provenance and can enter only that VM's heaps.
+    #[must_use]
+    pub fn can_import_into(&self, vm: &VmIdentityDomain) -> bool {
+        match &self.storage {
+            OwnedTermStorage::Inline(_) => true,
+            OwnedTermStorage::FragmentRoot(root) => root.belongs_to_vm(vm),
+        }
+    }
+
     /// Retain one private semantic source without moving the detached owner.
     /// A comparison retry therefore keeps the same exact Fragment or portable
     /// immediate even when its scratch allocation is refused.
@@ -5552,10 +5564,6 @@ impl SharedFragmentRoot {
         self.fragment.backing.vm()
     }
 
-    #[allow(
-        dead_code,
-        reason = "VM admission is consumed only by the private persistent store precursor"
-    )]
     pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
         self.fragment.backing.vm().same_vm(vm)
     }

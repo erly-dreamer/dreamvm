@@ -54715,7 +54715,13 @@ impl ProcessKernel {
                 }
             }
             #[cfg(feature = "beam")]
-            PendingSelectedHostPublicationPurpose::Send { .. } => {}
+            PendingSelectedHostPublicationPurpose::Send { .. } => {
+                tracing::error!(
+                    target: "dreamvm_sched::off_vm_send",
+                    ?failure,
+                    "accepted send source rejected during delayed preparation"
+                );
+            }
             PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => {}
             #[cfg(not(feature = "beam"))]
             PendingSelectedHostPublicationPurpose::NativeSend { .. } => {}
