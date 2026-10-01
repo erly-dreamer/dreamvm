@@ -19,6 +19,11 @@ pub use dreamvm_resources::native_trap::{
 ///
 /// The off-slot branch returns its host result directly. The trap branch
 /// retains only host data and a recipe factory until its process resumes.
+///
+/// # Errors
+///
+/// Returns `NoRuntime` if no Tokio runtime is current, or `Storage` if the
+/// off-slot driver thread cannot be created.
 pub fn trap_io<F, T, DeadHost, Build, Dead>(
     future: F,
     off_slot_dead: DeadHost,

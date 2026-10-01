@@ -346,6 +346,12 @@ impl InetDriverPort {
     /// request order. Any invalid ID discards the partial reply. The host
     /// option family remains a separate selected producer and is explicitly
     /// rejected until its socket and error semantics are available.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` for an unknown ID or a reply exceeding the bounded
+    /// byte limit, `Unsupported` for a host option outside this local producer,
+    /// or `Storage` if reply reservation fails. No partial reply is returned.
     pub fn local_getopts(&self, ids: &[u8]) -> Result<Vec<u8>, InetDriverGetoptsError> {
         let reply_len = ids
             .len()
@@ -384,6 +390,12 @@ impl InetDriverPort {
     ///
     /// OTP ignores the request payload. This returns the full private byte
     /// reply, including status 1, without changing socket or descriptor state.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unopened` without a socket, `Host` if the local-address query
+    /// fails, `Invalid` for an unrepresentable address, or `Storage` if reply
+    /// reservation fails. Descriptor state remains unchanged.
     pub fn local_name_reply(&self) -> Result<Vec<u8>, InetDriverNameError> {
         use InetDriverNameError as Error;
         use std::net::SocketAddr;
@@ -477,6 +489,11 @@ impl InetDriverPort {
     ///
     /// A UDP driver answers `exbadport` even when it owns an opened socket.
     /// This method does not call the host or change descriptor state.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BadPort` for UDP or an unopened driver, before validating the
+    /// payload, or `Invalid` unless the backlog occupies exactly two bytes.
     pub fn prepare_listen_request(
         &self,
         data: &[u8],
@@ -522,6 +539,12 @@ impl InetDriverPort {
     /// trailing bytes. Each record is an option byte followed by a big-endian
     /// signed 32-bit value. Options with socket, event, or message effects
     /// require separate complete transactions and are rejected here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedInetDriverOption`] for an option requiring a
+    /// separate host, event, or message transaction. The live descriptor's
+    /// options remain unchanged until the prepared result commits.
     pub fn prepare_local_setopts(
         &mut self,
         data: &[u8],
@@ -560,6 +583,14 @@ impl InetDriverPort {
     /// opening a nonblocking socket. An allocation or host failure leaves
     /// this driver unopened and returns the exact error class to the port
     /// layer for reply-byte construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` for a malformed request or socket type,
+    /// `UnsupportedFamily` or `UnsupportedProtocol` for unsupported selectors,
+    /// `BadSequence` if already opened, `ResourceLimit` if the generation is
+    /// exhausted, or `Host` if socket creation or nonblocking setup fails.
+    /// No candidate socket is installed on rejection.
     pub fn prepare_open(
         &mut self,
         data: &[u8],
@@ -629,6 +660,13 @@ impl InetDriverPort {
     /// descriptor state, then lets `inet_set_faddress` choose a concrete
     /// family from the tag. ANY and LOOPBACK use the opened socket family.
     /// Extra bytes after one complete address are ignored by that parser.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` for an incomplete or unrepresentable address,
+    /// `BadPort` if no socket is open, `UnsupportedFamily` for an unknown
+    /// family tag, or `Host` for another Unix-address construction failure.
+    /// The host socket remains unbound.
     pub fn prepare_bind_request(
         &self,
         data: &[u8],
