@@ -6673,12 +6673,12 @@ fn selected_sendto_address_arg(args: BifArgs<'_>) -> Result<Option<socket2::Sock
         if let Some(family) = native {
             let Some(bytes) = value.atom_map_iodata(&Atom::known("addr"))
                 .map_err(selected_option_projection_failure)? else { return Ok(None); };
-            return Ok(raw_sockopt::sendto_native_address(family, &bytes));
+            return Ok(crate::raw_sockopt::sendto_native_address(family, &bytes));
         }
         if matches!(family, Some(LexicalBoundedMapField::Atom(family)) if family.as_str() == "local") {
             let Some(path) = value.atom_map_iodata(&Atom::known("path"))
                 .map_err(selected_option_projection_failure)? else { return Ok(None); };
-            return Ok(raw_sockopt::sendto_local_address(&path));
+            return Ok(crate::raw_sockopt::sendto_local_address(&path));
         }
         match selected_endpoint_ref_with_pair_limit(value, usize::MAX)? {
             Some(SocketEndpoint::Inet(address)) => Ok(Some(address.into())),
@@ -6721,10 +6721,10 @@ fn selected_try_sendto_now(
         SockState::Stream(stream) => {
             let write = stream.wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(write) = write.as_ref() else { return Err("closed"); };
-            return Ok(selected_sendto_attempt(raw_sockopt::sendto_ordinal(write.as_fd().as_raw_fd(), data, flags, address), data.len()));
+            return Ok(selected_sendto_attempt(crate::raw_sockopt::sendto_ordinal(write.as_fd().as_raw_fd(), data, flags, address), data.len()));
         }
     };
-    Ok(selected_sendto_attempt(raw_sockopt::sendto_ordinal(fd, data, flags, address), data.len()))
+    Ok(selected_sendto_attempt(crate::raw_sockopt::sendto_ordinal(fd, data, flags, address), data.len()))
 }
 
 fn selected_sendto_attempt(result: io::Result<usize>, length: usize) -> WriteNow {
