@@ -10306,10 +10306,9 @@ impl PreparedResidentTerminal {
 
     /// Select an active BEAM exit without cloning or projecting its reason.
     ///
-    /// A running BEAM holder cannot also be a Rust host or native fiber. Its
-    /// startup runtime has already won readiness, so that terminal consumes no
-    /// reason. The non-ready startup and live-host roles are prepared by the
-    /// supplemental owned fanout path rather than being fabricated here.
+    /// A running BEAM holder cannot also be a Rust host or native fiber. A
+    /// ready startup consumes no reason. A startup still awaiting readiness
+    /// keeps its cleanup baton for the supplemental owned-reason fanout.
     #[cfg(feature = "beam")]
     fn select_active_exit_selected(
         &mut self,
@@ -10321,11 +10320,8 @@ impl PreparedResidentTerminal {
         if !matches!(self.attachment, PreparedTerminalAttachment::None) {
             return Err(ResidentTerminalPrepareError::UnexpectedHostAttachment);
         }
-        if !resident.select_ready_startup_terminal() {
-            return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
-        }
+        self.startup_selected = resident.select_ready_startup_terminal();
         resident.process_mut().transition_to_exiting(status);
-        self.startup_selected = true;
         Ok(reason)
     }
 }
