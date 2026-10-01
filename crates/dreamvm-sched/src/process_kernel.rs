@@ -54246,12 +54246,7 @@ impl ProcessKernel {
         source: SelectedHostSendSource,
         ack: Option<ProcessEffectAck>,
     ) {
-        if self
-            .state()
-            .pid_directory_handle()
-            .directory_generation(&from)
-            != Some(generation)
-            || !self.contains_resident(&from)
+        if !self.hosted_terminal_effect_matches(&from, generation, true)
             || self.selected_host_op_cutoff_active()
         {
             if let Some(ack) = ack {
@@ -55378,13 +55373,7 @@ impl ProcessKernel {
         reason: OwnedTerm,
         ack: Option<ProcessEffectAck>,
     ) -> bool {
-        if self
-            .state()
-            .pid_directory_handle()
-            .directory_generation(&from)
-            != Some(generation)
-            || !self.contains_resident(&from)
-        {
+        if !self.hosted_terminal_effect_matches(&from, generation, true) {
             if let Some(ack) = ack {
                 ack.complete(Err(ProcessEffectError::ProcessGone));
             }
@@ -72757,7 +72746,9 @@ mod tests {
             Some(OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"))),
         );
         assert!(!kernel.resident_is_alive(&source));
-        assert_eq!(kernel.state.pid_directory_handle().directory_generation(&source), Some(generation));
+        assert_eq!(kernel.state.pid_directory_handle().directory_generation(&source), None);
+        assert!(kernel.hosted_terminal_effect_matches(&source, generation, false),
+            "the exact retained host close authorizes its callback effect");
         assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
 
         kernel.apply_host_op(HostOp::Resident {
@@ -72777,6 +72768,19 @@ mod tests {
             !kernel.resident_is_alive_observed(&target),
             "terminate callbacks retain their existing fire-and-forget exit capability"
         );
+        let completed = kernel.select_hosted_exit_owned_completion(&source)
+            .expect("the same retained close authorizes completion");
+        let ResidentTerminalStart::Prepared(completed) = completed else {
+            panic!("the retained source close prepares its completion");
+        };
+        kernel.finish_prepared_selected_resident_terminal(completed);
+        assert!(!kernel.hosted_terminal_effect_matches(&source, generation, true),
+            "physical retirement removes the callback authority");
+        let (ack, reply) = ProcessEffectAck::channel();
+        kernel.accept_selected_host_exit_source(source.clone(), generation, target.clone(),
+            SelectedHostSendSource::from_typed(erly_symbols::Atom::known("late_cleanup")), Some(ack));
+        assert!(matches!(reply.blocking_recv().expect("retired source rejection"),
+            Err(ProcessEffectError::ProcessGone)));
     }
 
     #[cfg(not(feature = "beam"))]
