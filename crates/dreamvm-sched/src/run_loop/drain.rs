@@ -6264,7 +6264,15 @@ impl Scheduler {
         fn decode_pid(result: OwnedTerm) -> Result<(OwnedTerm, DreamPid), OwnedTerm> {
             use dreamvm_nif::{OwnedDecodeProgress, OwnedDecodeSession};
 
-            let first = OwnedDecodeSession::<DreamPid>::new(result).resume(1);
+            // A pid needs one source cursor slot before its bounded scalar
+            // visit. Capacity refusal retains the exact returned owner.
+            let session = match OwnedDecodeSession::<DreamPid>::new(result)
+                .reserve_cursor_capacity(1)
+            {
+                Ok(session) => session,
+                Err(failure) => return Err(failure.session.into_source()),
+            };
+            let first = session.resume(1);
             let session = match first {
                 OwnedDecodeProgress::Ready { source, value, .. } => {
                     return Ok((source, value));
@@ -11219,6 +11227,9 @@ impl Scheduler {
                 deadline_ms,
             } => {
                 self.apply_selected_fiber_gen_call(pid, server, req, deadline_ms);
+                // Both accepted calls and typed destination refusals settle
+                // through the retained Task before the body may resume.
+                return false;
             }
 
             Desire::ResolveGenCall {
@@ -11255,6 +11266,7 @@ impl Scheduler {
                 deadline_ms,
             } => {
                 self.apply_selected_fiber_multi_call(pid, servers, req, deadline_ms);
+                return false;
             }
         }
         true
@@ -11440,10 +11452,6 @@ impl Scheduler {
         self.kernel.with_rescheduled_resident_mut(pid, |process| {
             process.status = ProcessStatus::Runnable;
         });
-        let fiber = self
-            .kernel
-            .resident_pid(pid)
-            .expect("an admitted selected gen-call retains its fiber resident");
     }
 
     /// Admit one selected multi-call transaction. Its task-owned scatter and
@@ -11474,10 +11482,6 @@ impl Scheduler {
         self.kernel.with_rescheduled_resident_mut(pid, |process| {
             process.status = ProcessStatus::Runnable;
         });
-        let fiber = self
-            .kernel
-            .resident_pid(pid)
-            .expect("an admitted selected multi-call retains its fiber resident");
     }
 
     /// Publish the terminal for a trap whose future and recipe are consumed.
