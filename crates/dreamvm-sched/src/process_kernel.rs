@@ -51564,6 +51564,9 @@ impl ProcessKernel {
             }
         };
         if selection == ResidentTerminalSelection::Deferred {
+            // The completion fence reserves its own retry insertion. Awaiting
+            // that fence owns the parked close, not the initial prepare retry.
+            drop(terminal.retry.take());
             park_deferred_selected_owner_exit_on_lease(lease, terminal);
             // The complete close now owns the callback's reason and terminal
             // authority. Release its rootless FIFO head so the callback's
