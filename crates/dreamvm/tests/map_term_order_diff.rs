@@ -48,7 +48,20 @@ fn map_ordering_matches_otp_across_every_ordered_surface() {
     let vm = build_vm();
     let result = vm
         .run_scheduled("map_term_order_diff", "check", &[])
-        .expect("map_term_order_diff:check/0 must run");
+        .unwrap_or_else(|error| match error {
+            dreamvm::VmError::CallError(dreamvm_interp::InterpError::OwnedUncaughtException(
+                exception,
+            )) => {
+                let (class, flags, reason, stacktrace) = exception.into_parts();
+                let reason = dreamvm_etf::owned_to_etf(reason);
+                let stacktrace = dreamvm_etf::owned_to_etf(stacktrace);
+                panic!(
+                    "map_term_order_diff:check/0 raised {class:?} ({flags:?}); \
+                     reason ETF: {reason:?}; stack ETF: {stacktrace:?}"
+                );
+            }
+            error => panic!("map_term_order_diff:check/0 must run: {error:?}"),
+        });
 
     if selected_value::atom(&result) != Some("ok") {
         panic!(
