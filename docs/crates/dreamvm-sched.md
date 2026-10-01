@@ -1657,9 +1657,15 @@ tail starts.
 Reduction accounting includes the boundary operation that crosses zero. The
 calculation is `SLOT_BUDGET - fcalls`, without clamping a negative `fcalls`,
 matching OTP's schedule-out treatment in `erl_process.c`. BIFs and ETS scans
-charge explicit costs. Native host work is not reported as BEAM reductions
-because arbitrary Rust work has no reduction safepoints and claiming a precise
-equivalence would be false.
+charge explicit costs. Bounded VM-owned Rust-host source refresh and
+detachment charge their reported work to the exact resident and VM counters
+on both retry and completion. Arbitrary native callback work is not reported
+as BEAM reductions because it has no reduction safepoints and claiming a
+precise equivalence would be false.
+
+NIF initialization retains its exact request while making deterministic
+progress. Allocation refusal parks that request until the existing delayed
+resident service; it cannot immediately requeue as ordinary yielded work.
 
 Rustler-compatible calls preserve that same rule. Their descriptor owns a
 fixed one-reduction baseline, and a normal `consume_timeslice` call owns the
