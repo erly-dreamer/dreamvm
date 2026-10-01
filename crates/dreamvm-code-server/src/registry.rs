@@ -2822,6 +2822,12 @@ struct RecordedBootLoad {
 impl CodeServer {
     /// Install the actual boot script's prim-load positions before admission.
     /// Existing fetch claims and notifications keep their earlier identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if the position count overflows or storage cannot
+    /// be reserved, or `GenerationExhausted` if a load-group identity is
+    /// unavailable. Rejection leaves the installed plan and cursor unchanged.
     pub fn prepare_boot_load_plan(
         &mut self,
         script: &crate::BootScript,
@@ -2859,6 +2865,11 @@ impl CodeServer {
     }
 
     /// Consume one exact script position, including already-loaded requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invariant` if the next script position is absent or names a
+    /// different module. Rejection does not advance the cursor.
     pub fn admit_boot_load_position(
         &mut self,
         module: &Atom,
@@ -2875,6 +2886,13 @@ impl CodeServer {
 
     /// Prepare a successful boot-origin load notification before publication.
     /// Only the exact pending generation's filesystem source produces notices.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invariant` if the token and position do not identify this
+    /// registry's exact pending module generation, or `Allocation` if filename
+    /// or notification storage cannot be reserved. No notice is published on
+    /// rejection. A pending generation without a filesystem path returns `None`.
     pub fn prepare_boot_loaded_notification(
         &mut self,
         token: &StagedModuleToken,
@@ -2938,17 +2956,23 @@ impl CodeServer {
     }
 
     /// Publish preallocated notices under the same module-publication lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invariant` if the notice belongs to another registry, is empty,
+    /// does not name the current callable generation, or lacks reserved storage.
+    /// Rejection publishes no notification.
     pub fn commit_boot_loaded_notification(
         &mut self,
         notice: BootLoadedNotification,
     ) -> Result<(), BootLoadedRejection> {
         if notice.server != self.code_server_id
             || notice.entries.is_empty()
-            || !self
+            || self
                 .modules
                 .get(&notice.entries[0].entry.module)
                 .and_then(|entry| entry.callable.as_ref())
-                .is_some_and(|callable| callable.identity.generation == notice.generation)
+                .is_none_or(|callable| callable.identity.generation != notice.generation)
             || self.boot_loaded.capacity() - self.boot_loaded.len() < notice.entries.len()
         {
             return Err(BootLoadedRejection::Invariant);
@@ -2959,6 +2983,12 @@ impl CodeServer {
 
     /// Claim the exact current prefix without removing any notification.
     /// Concurrent publication can append entries while this claim is retained.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Busy` while another claim is retained, `GenerationExhausted`
+    /// when no claim identity remains, or `Allocation` if the retained prefix
+    /// cannot be reserved. Rejection leaves notifications and claim state intact.
     pub fn claim_boot_loaded(&mut self) -> Result<BootLoadedClaim, BootLoadedRejection> {
         if self.boot_loaded_claim.is_some() {
             return Err(BootLoadedRejection::Busy);
@@ -2996,6 +3026,12 @@ impl CodeServer {
     }
 
     /// Clear only the claimed prefix after its process result publishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invariant` if the claim belongs to another registry, is not
+    /// the current claim, or exceeds the retained notification count. Rejection
+    /// leaves the notifications and current claim unchanged.
     pub fn commit_boot_loaded_claim(
         &mut self,
         claim: BootLoadedClaim,
@@ -3012,6 +3048,11 @@ impl CodeServer {
     }
 
     /// Cancel a claim without discarding any successful boot notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invariant` if the claim does not identify this registry's
+    /// current claim. Rejection leaves that claim and all notifications intact.
     pub fn cancel_boot_loaded_claim(
         &mut self,
         claim: BootLoadedClaim,
