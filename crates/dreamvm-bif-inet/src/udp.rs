@@ -3931,7 +3931,6 @@ pub(crate) fn apply_selected_udp_setopt(
                 }
             }
             crate::tcp::SetoptsEntry::Other => {}
-            _ => return Err(atom_einval()),
         },
     }
     Ok(())

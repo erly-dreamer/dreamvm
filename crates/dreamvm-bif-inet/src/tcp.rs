@@ -3638,7 +3638,6 @@ fn selected_tcp_setopt_apply(
                 }
             }
             SetoptsEntry::Other => {}
-            _ => return Err(atom_einval()),
         },
     }
     Ok(())
