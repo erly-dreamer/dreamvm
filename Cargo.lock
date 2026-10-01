@@ -1841,6 +1841,7 @@ dependencies = [
  "dreamvm",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-bif-macro",
  "dreamvm-bif-os-mon",
  "dreamvm-bif-traits",
  "dreamvm-code-server",

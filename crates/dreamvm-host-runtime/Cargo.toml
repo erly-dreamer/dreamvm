@@ -148,6 +148,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # (no mocking; the host runs std::fs against a TempDir).
 tempfile = { workspace = true }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # ADR 0015 C7 round-trip test: parse + lower the .beam bytes the code host
 # served and run the loaded module, proving the served bytes are runnable
 # bytecode (the "real .beam" leg). Dev-only; the 8->6 edges are downward and

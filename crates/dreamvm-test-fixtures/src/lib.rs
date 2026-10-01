@@ -216,6 +216,8 @@ static BOOT_ACTION_NATIVE_FIBER_BEAM: &[u8] =
 // Fiber process-home resolver callbacks. These deliberately return a pid from
 // a non-pid name so tests cannot pass without executing whereis_name/1.
 static FIBER_VIA_REGISTRY_BEAM: &[u8] = include_bytes!("../fixtures/fiber_via_registry.beam");
+static EMBEDDED_SHUTDOWN_HOOK_BEAM: &[u8] =
+    include_bytes!("../fixtures/embedded_shutdown_hook.beam");
 // Host-runtime Node and typed-service probes. These stay committed so ordinary
 // Rust test runs never discover or invoke an Erlang compiler.
 static NATIVE_GET_STATE_PROBE_BEAM: &[u8] =
@@ -2182,6 +2184,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
         "boot_action_native_fiber" => BOOT_ACTION_NATIVE_FIBER_BEAM,
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
+        "embedded_shutdown_hook" => EMBEDDED_SHUTDOWN_HOOK_BEAM,
         "dreamvm_native_get_state_mailbox" => DREAMVM_NATIVE_GET_STATE_MAILBOX_BEAM,
         "selected_send_destinations" => SELECTED_SEND_DESTINATIONS_BEAM,
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
@@ -2917,6 +2920,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "fairness_spawn_burst",
         "fib",
         "fiber_via_registry",
+        "embedded_shutdown_hook",
         "file_bif_test",
         "float_arith",
         "foldl_closure_env_test",

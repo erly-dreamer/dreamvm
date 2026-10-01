@@ -5,25 +5,28 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::NativeOutcome;
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_host_runtime::{
     SchedulerRuntime, SchedulerRuntimeError, SchedulerRuntimeService, SchedulerRuntimeStartError,
     ShutdownOutcome,
 };
-use dreamvm_ir::{
-    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
-};
+use dreamvm_ir::lower;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Term;
 
 static SHUTDOWN_HOOK_RAN: AtomicBool = AtomicBool::new(false);
 
-fn record_shutdown(_args: &[Term]) -> NativeOutcome {
+#[dreamvm_bif_macro::bif(module = "embedded_shutdown_hook", name = "record", arity = 0)]
+fn record_shutdown<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     SHUTDOWN_HOOK_RAN.store(true, Ordering::Release);
-    NativeOutcome::Return(Term::atom(erly_symbols::Atom::known("ok")))
+    call.return_atom(args, erly_symbols::Atom::known("ok"))
+        .expect("shutdown instrumentation result installs")
 }
 
 #[test]
@@ -32,84 +35,36 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
 
     let atoms = AtomTable::default();
     let mut bifs = BifTable::new();
-    bifs.extend_entries([dreamvm_error::BifRegistration::manual(
-        "embedded_shutdown_hook",
-        "record",
-        0,
-        1,
-        record_shutdown as dreamvm_error::BifFn,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )]);
-    let record_bif = bifs
-        .lookup("embedded_shutdown_hook", "record", 0)
-        .expect("test BIF is registered");
-    let mut scheduler = Scheduler::new(atoms, bifs);
-
-    let canonical = ["embedded_shutdown_hook", "run", "record"]
-        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec())
-        .expect("build shutdown-hook portable atom image");
-    let [module_atom, run_atom, record_atom] = &canonical;
-    let module_locus = atom_image.locus_of(module_atom).expect("module locus");
-    let run_locus = atom_image.locus_of(run_atom).expect("run locus");
-    let record_locus = atom_image.locus_of(record_atom).expect("record locus");
-    let module_name = scheduler
-        .atom_table()
-        .intern(module_atom.as_str())
-        .expect("intern module");
-    let run = scheduler
-        .atom_table()
-        .intern(run_atom.as_str())
-        .expect("intern run");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::CallExt {
-            arity: 0,
-            dest: ExtFunc::new(module_locus, record_locus, 0).with_bif_ref(record_bif),
-        },
-        Instruction::Return,
-    ];
-    let mut labels = LabelOffsets::new();
-    labels.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        module_locus,
-        vec![FunctionIr {
-            name: run_locus,
-            arity: 1,
-            entry: Label(1),
-        }],
-        instructions,
-        labels,
-    );
-    let activated = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate shutdown hook through the canonical module owner");
-    scheduler.register_module(activated);
-
+    bifs.extend_process_bif_resolver();
+    let mut scheduler = Scheduler::new(atoms, bifs.clone());
+    for bytes in [
+        dreamvm_test_fixtures::fixture_bytes("otp/ets"),
+        dreamvm_test_fixtures::fixture_bytes("embedded_shutdown_hook"),
+    ] {
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse real shutdown fixture");
+        let module = lower(&repr, &bifs).expect("lower real shutdown fixture");
+        let activated = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate shutdown fixture through its canonical module owner");
+        scheduler.register_module(activated);
+    }
     scheduler.init_otp_ac_tab_ets();
-    let atoms = scheduler.arc_atom_table();
-    let caller = scheduler.test_resident_pids().into_iter().next().unwrap();
-    let row_key = Term::tuple3(
-        Term::atom_indexed(atoms.intern("env").unwrap()),
-        Term::atom_indexed(atoms.intern("kernel").unwrap()),
-        Term::atom_indexed(atoms.intern("shutdown_func").unwrap()),
-    );
-    let value = Term::tuple2(Term::atom_indexed(module_name), Term::atom_indexed(run));
-    scheduler
-        .ets_registry()
-        .read()
-        .unwrap()
-        .insert(
-            &Term::atom_indexed(atoms.intern("ac_tab").unwrap()),
-            &caller,
-            Term::tuple2(row_key, value),
-        )
-        .unwrap();
 
     let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
+    let setup = vm
+        .node()
+        .eval_selected_sources_blocking(
+            "embedded_shutdown_hook",
+            "setup",
+            Vec::new(),
+            Duration::from_secs(5),
+        )
+        .expect("real BEAM setup publishes the kernel shutdown environment row");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(setup).expect("project setup result"),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+    );
+    assert!(!SHUTDOWN_HOOK_RAN.load(Ordering::Acquire));
     assert_eq!(vm.shutdown(), ShutdownOutcome::Drained);
     assert!(
         SHUTDOWN_HOOK_RAN.load(Ordering::Acquire),

@@ -1059,12 +1059,3 @@ pub(crate) fn query_memory(tx: &Sender<SubstrateQuery>) -> dreamvm_bif_traits::M
         total_message_queue_len: 0,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pid(domain: &dreamvm_term::VmIdentityDomain, id: u32) -> dreamvm_term::Pid {
-        domain.mint_pid(id, 0).expect("valid local test pid")
-    }
-}
