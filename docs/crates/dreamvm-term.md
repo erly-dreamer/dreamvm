@@ -26,6 +26,11 @@ use the existing small-binary copy rule. Destination builds reuse the
 selected binary writer.
 Comparison and hashing observe visible bits rather than backing identity.
 
+A stopped root admission borrows one lazy direct-layout view of its exact
+resident owner. Each word still checks the scan stamp and its own direct or
+cold locus. Immediate-only scans need no layout projection. The view retains
+no roots and cannot outlive the immutable owner borrow or cross a mutation.
+
 This is a VM foundation crate, not the application authoring API. Rust
 applications use the owned-value surface from `dreamvm-native`; the process
 heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.

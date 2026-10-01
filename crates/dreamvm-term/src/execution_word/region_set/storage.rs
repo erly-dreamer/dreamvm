@@ -2412,6 +2412,67 @@ pub struct PreparedResidentBinaryMatchSource {
     bit_end: u64,
 }
 
+/// Borrowed root validation for one unchanged resident owner.
+///
+/// Compound roots share one lazily reconstructed direct layout. Each word
+/// still validates the supplied scan identity and its exact direct or cold
+/// locus. The immutable borrow ends before any owner mutation or relocation.
+#[doc(hidden)]
+pub struct RegionSetRootAdmissionView<'owner> {
+    owner: &'owner RegionSetOwner,
+    source: Option<LiveB5Source<'owner>>,
+}
+
+impl RegionSetRootAdmissionView<'_> {
+    /// Validate one inert word against this admission's exact owner.
+    ///
+    /// # Errors
+    /// Returns the same malformed, foreign, stale or missing-locus rejection
+    /// as individual root validation, before any root inventory can seal.
+    pub fn admit(
+        &mut self,
+        identity: &RegionRootScanIdentity,
+        word: ExecutionWord,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        self.owner.validate_root_scan_identity(identity)?;
+        let decoded = word.decode().map_err(RegionRootValidationRejection::Word)?;
+        match decoded {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
+            DecodedExecutionWord::Direct(reference) => {
+                if self.source.is_none() {
+                    self.source = Some(
+                        LiveB5Source::open_region_set_detach(self.owner)
+                            .map_err(map_root_storage_rejection)?,
+                    );
+                }
+                self.source
+                    .as_ref()
+                    .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_root_storage_rejection)?;
+                Ok(RegionRootLocus::Direct)
+            }
+            DecodedExecutionWord::External(reference) => {
+                if self.source.is_none() {
+                    self.source = Some(
+                        LiveB5Source::open_region_set_detach(self.owner)
+                            .map_err(map_root_storage_rejection)?,
+                    );
+                }
+                self.source
+                    .as_ref()
+                    .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_root_storage_rejection)?;
+                Ok(RegionRootLocus::External)
+            }
+        }
+    }
+}
+
 /// An immutable binary range retaining its exact backing resource.
 ///
 /// Visible bytes use BEAM's MSB-first bit order, with zero unused final bits.
@@ -34092,6 +34153,25 @@ impl RegionSetOwner {
         identity: &RegionRootScanIdentity,
         word: ExecutionWord,
     ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        self.root_admission_view().admit(identity, word)
+    }
+
+    /// Borrow one lazy direct-layout view for an unchanged root admission.
+    ///
+    /// Every admitted word retains its exact identity and locus checks. The
+    /// view cannot survive mutation of this owner and allocates no storage.
+    #[doc(hidden)]
+    pub fn root_admission_view(&self) -> RegionSetRootAdmissionView<'_> {
+        RegionSetRootAdmissionView {
+            owner: self,
+            source: None,
+        }
+    }
+
+    fn validate_root_scan_identity(
+        &self,
+        identity: &RegionRootScanIdentity,
+    ) -> Result<(), RegionRootValidationRejection> {
         let handle = self
             .handle
             .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?;
@@ -34113,32 +34193,7 @@ impl RegionSetOwner {
             });
         }
 
-        let decoded = word.decode().map_err(RegionRootValidationRejection::Word)?;
-        match decoded {
-            DecodedExecutionWord::Small(_)
-            | DecodedExecutionWord::Atom(_)
-            | DecodedExecutionWord::Nil
-            | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
-            DecodedExecutionWord::Direct(reference) => {
-                // The live owner is already published with a validated dense
-                // layout. A shallow root check needs this exact coordinate,
-                // not a second walk of every cold descriptor in the owner.
-                let source = LiveB5Source::open_region_set_detach(self)
-                    .map_err(map_root_storage_rejection)?;
-                source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map_err(map_root_storage_rejection)?;
-                Ok(RegionRootLocus::Direct)
-            }
-            DecodedExecutionWord::External(reference) => {
-                let source = LiveB5Source::open_region_set_detach(self)
-                    .map_err(map_root_storage_rejection)?;
-                source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(map_root_storage_rejection)?;
-                Ok(RegionRootLocus::External)
-            }
-        }
+        Ok(())
     }
 
     /// Lend one exact owner-joined term to a lexical read callback.
@@ -76266,6 +76321,44 @@ mod tests {
             foreign_owner.shallow_validate_root_word(&identity, proof.nil()),
             Err(RegionRootValidationRejection::DomainMismatch)
         );
+
+        {
+            let mut admission = owner.root_admission_view();
+            assert!(admission.source.is_none());
+            assert_eq!(
+                admission.admit(&identity, proof.nil()),
+                Ok(RegionRootLocus::Immediate)
+            );
+            assert!(admission.source.is_none());
+            assert_eq!(
+                admission.admit(&identity, direct),
+                Ok(RegionRootLocus::Direct)
+            );
+            assert!(admission.source.is_some());
+            // Every later word retains its own exact locus check while the
+            // unchanged owner's direct layout stays borrowed by this scan.
+            for word in [
+                interior,
+                wrong_direct_shape,
+                external_word(1),
+                external_interior,
+                wrong_external_shape,
+                external_word(3),
+                direct,
+            ] {
+                assert_eq!(
+                    admission.admit(&identity, word),
+                    owner.shallow_validate_root_word(&identity, word)
+                );
+            }
+            let foreign_identity = foreign_owner
+                .root_scan_identity(&foreign_domain.lease)
+                .unwrap();
+            assert_eq!(
+                admission.admit(&foreign_identity, direct),
+                Err(RegionRootValidationRejection::DomainMismatch)
+            );
+        }
 
         owner
             .corrupt_flat_map_payload_for_test(NonZeroU32::new(1).unwrap())

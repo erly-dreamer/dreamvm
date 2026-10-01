@@ -73,7 +73,7 @@ pub use storage::{
     RegionSetScalarOverlaySnapshotBatchCommit, RegionSetTermBuildCommit,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
     RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
-    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags, RetainedBinaryRange,
+    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags, RegionSetRootAdmissionView, RetainedBinaryRange,
     SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildStep,
     TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort,
     TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,

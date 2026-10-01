@@ -153,7 +153,7 @@ pub use execution_word::{
     RegionSetResidentListCell, RegionSetScalarOverlaySnapshotBatchCommit, RegionSetTermBuildCommit,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
     RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
-    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags, RetainedBinaryRange,
+    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags, RegionSetRootAdmissionView, RetainedBinaryRange,
     RootGroup, RootId, RustPanicReasonBuildRejection, SchedulerTermLease,
     SchedulerTermLeaseRejection, SealedUniqueFragment, SegmentId, SelectedTermBuildProgress,
     SelectedTermBuildSession, SelectedTermBuildStep, SelectedUniqueFragmentRoot,

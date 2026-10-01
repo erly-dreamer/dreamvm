@@ -2583,7 +2583,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionMapUpdateSemanticRootFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -2637,7 +2637,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionMapUpdateSemanticRootFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -2708,7 +2708,7 @@ impl ProcessTermScope<'_> {
             }
         };
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -2846,7 +2846,7 @@ impl ProcessTermScope<'_> {
                 promotion: None,
             })?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -3889,7 +3889,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -3941,7 +3941,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionWritableAppendPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4087,7 +4087,7 @@ impl ProcessTermScope<'_> {
             .prepare_same_vm_process_term_build(resolve_atom, root_map)
             .map_err(ProcessRegionTermBuildPreparationFailure::Plan)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4261,7 +4261,7 @@ impl ProcessTermScope<'_> {
             return Err(Build(RegionSetTermBuildRejection::InvalidBuiltTerm));
         }
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4345,7 +4345,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionTermBuildPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity: identity.clone(),
             _thread_bound: core::marker::PhantomData,
         };
@@ -4413,7 +4413,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionRootlessTermBuildPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity: identity.clone(),
             _thread_bound: core::marker::PhantomData,
         };
@@ -4494,7 +4494,7 @@ impl ProcessTermScope<'_> {
             .prepare_same_vm_module_literal_term_build(imported, resolve_atom)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Build)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4547,7 +4547,7 @@ impl ProcessTermScope<'_> {
             .prepare_same_vm_native_record_term_build(imported, resolve_atom, root_map)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Build)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4619,7 +4619,7 @@ impl ProcessTermScope<'_> {
             .prepare_same_vm_owned_term_term_build(owned, resolve_atom)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Build)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4685,7 +4685,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4784,7 +4784,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionPersistentMapPairFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4874,7 +4874,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionResidentMapSnapshotFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -4946,7 +4946,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionResidentMapSnapshotFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5039,7 +5039,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionPersistentMapPairFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5104,7 +5104,7 @@ impl ProcessTermScope<'_> {
             .prepare_same_vm_process_install(resolve_atom)
             .map_err(ProcessRegionOwnedTermInstallPreparationFailure::OwnedTerm)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5163,7 +5163,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionModuleLiteralBatchInstallPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5240,7 +5240,7 @@ impl ProcessTermScope<'_> {
             .prepare_same_vm_process_cohort_install(resolve_atom)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5314,7 +5314,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5399,7 +5399,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5465,7 +5465,7 @@ impl ProcessTermScope<'_> {
             .root_scan_identity(lease)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5518,7 +5518,7 @@ impl ProcessTermScope<'_> {
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(owned, resolve_atom)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OwnedTerm)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.heap.region_set,
+            view: self.heap.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -5610,7 +5610,7 @@ impl ProcessDetachedMessageRootBatch {
 /// collection or Fragment-import root inventory.
 #[doc(hidden)]
 pub struct ProcessRegionRootAdmission<'scan> {
-    owner: &'scan mut RegionSetOwner,
+    view: dreamvm_term::RegionSetRootAdmissionView<'scan>,
     identity: RegionRootScanIdentity,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -6179,7 +6179,7 @@ impl ProcessRegionRootAdmission<'_> {
         &mut self,
         word: ExecutionWord,
     ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
-        self.owner.shallow_validate_root_word(&self.identity, word)
+        self.view.admit(&self.identity, word)
     }
 }
 
@@ -8473,7 +8473,7 @@ impl ProcessHeap {
             .root_scan_identity(lease)
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.region_set,
+            view: self.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
@@ -8580,7 +8580,7 @@ impl ProcessHeap {
             .root_scan_identity(lease)
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission = ProcessRegionRootAdmission {
-            owner: &mut self.region_set,
+            view: self.region_set.root_admission_view(),
             identity,
             _thread_bound: core::marker::PhantomData,
         };
