@@ -15,6 +15,17 @@ the owner's unrelated descriptor directory. Cold children retain their own
 exact owner qualification when projected. The old owning `Term`, detached
 `OffHeapTerm`, arena collector, and representation views are retired.
 
+Owned binary projection can retain an immutable, exact bit range for Rust
+NIF documents. The opt-in visitor leaf keeps the actual ordinary or native
+resource backing; other visitors keep their balanced binary event stream.
+Visible bytes normalize unaligned ranges and partial-byte padding while
+retaining the original backing charge. Captured source values preserve their
+backing descriptor even when small. Whole native resource values preserve
+the resource association; constructed ordinary binaries and checked subranges
+use the existing small-binary copy rule. Destination builds reuse the
+selected binary writer.
+Comparison and hashing observe visible bits rather than backing identity.
+
 This is a VM foundation crate, not the application authoring API. Rust
 applications use the owned-value surface from `dreamvm-native`; the process
 heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.

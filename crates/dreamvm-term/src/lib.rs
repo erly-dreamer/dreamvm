@@ -120,7 +120,7 @@ pub use execution_word::{
     PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
     PreparedModuleLiteralTermBuild, PreparedModuleLiteralValueBatch, PreparedOwnedTerm,
     PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild,
-    PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue,
+    RetainedBinaryRange, PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue,
     PreparedResidentMapSnapshotEntry, PreparedResidentMapSnapshotOrder,
     PreparedResidentMapSnapshotProgress, PreparedResidentScalarOverlaySnapshotBatch,
     PreparedTermBuild, PreparedTermBuildPlan, PrimLoaderPersistentTermSeed,

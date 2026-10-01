@@ -172,7 +172,7 @@ pub use region_set::{
     PreparedMapUpdateResidentRootSet, PreparedMapUpdateResidentSemanticRootNeed,
     PreparedMapUpdateSemanticBindingCapacity, PreparedMapUpdateSemanticPlanReceipt,
     PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
-    PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild, PreparedResidentBinaryMatchSource,
+    PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild, RetainedBinaryRange, PreparedResidentBinaryMatchSource,
     PreparedResidentBinaryMatchValue, PreparedResidentMapSnapshotEntry,
     PreparedResidentMapSnapshotOrder, PreparedResidentMapSnapshotProgress,
     PreparedResidentScalarOverlaySnapshotBatch, PreparedTermBuild, PreparedTermBuildPlan,

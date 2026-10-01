@@ -2412,6 +2412,273 @@ pub struct PreparedResidentBinaryMatchSource {
     bit_end: u64,
 }
 
+/// An immutable binary range retaining its exact backing resource.
+///
+/// Visible bytes use BEAM's MSB-first bit order, with zero unused final bits.
+/// Subranges retain the original backing charge. Building a range keeps the
+/// ordinary small-binary copy rule and exact native-resource ownership.
+#[derive(Clone, Copy)]
+enum RetainedBinaryRangeOrigin {
+    Source,
+    ConstructedOrCheckedRange,
+}
+
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct RetainedBinaryRange {
+    source: Arc<PreparedResidentBinaryMatchSource>,
+    origin: RetainedBinaryRangeOrigin,
+    bit_start: u64,
+    bit_len: u64,
+}
+
+impl RetainedBinaryRange {
+    /// Number of visible bits.
+    pub fn bit_len(&self) -> u64 {
+        self.bit_len
+    }
+
+    /// Stable normalized visible bytes, including a padded partial final byte.
+    pub fn bytes(&self) -> &[u8] {
+        let start = usize::try_from((self.source.backing_bit_start() + self.bit_start) / 8)
+            .expect("validated binary range start");
+        let len = usize::try_from(self.bit_len.div_ceil(8)).expect("validated binary range length");
+        &self.source.bytes()[start..start + len]
+    }
+
+    /// Backing ownership information, independent of the visible range size.
+    pub fn refc_info(&self) -> Option<crate::BinaryRefcInfo> {
+        match &self.source.backing {
+            PreparedResidentBinaryMatchBacking::Inline(_) => None,
+            PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } => {
+                Some(descriptor.owner.refc_info())
+            }
+        }
+    }
+
+    /// Select a whole-byte subrange without copying or changing backing charge.
+    pub fn checked_byte_subrange(&self, offset: usize, length: usize) -> Option<Self> {
+        let start = u64::try_from(offset).ok()?.checked_mul(8)?;
+        let bit_len = u64::try_from(length).ok()?.checked_mul(8)?;
+        if start.checked_add(bit_len)? > self.bit_len {
+            return None;
+        }
+        Some(Self {
+            source: self.source.clone(),
+            origin: RetainedBinaryRangeOrigin::ConstructedOrCheckedRange,
+            bit_start: self.bit_start.checked_add(start)?,
+            bit_len,
+        })
+    }
+
+    /// Retain a complete shared-byte backing.
+    ///
+    /// # Errors
+    /// Returns a typed extent or owner-admission rejection.
+    pub fn try_from_shared_bytes(bytes: Arc<[u8]>) -> Result<Self, RegionSetTermBuildRejection> {
+        Self::from_storage(
+            BinaryStorage::ordinary(bytes),
+            RetainedBinaryRangeOrigin::ConstructedOrCheckedRange,
+        )
+    }
+
+    /// Retain a complete native-resource binary backing.
+    ///
+    /// # Errors
+    /// Returns a typed extent or owner-admission rejection.
+    pub fn try_from_native_resource(
+        lease: NativeResourceBinaryLease,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        Self::from_storage(
+            BinaryStorage::native_resource(lease),
+            RetainedBinaryRangeOrigin::Source,
+        )
+    }
+
+    pub(in crate::execution_word) fn from_fragment_projection(
+        projection: crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection<'_>,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+        let (backing, bit_len) = match projection {
+            JoinedFragmentBinaryProjection::Inline { bit_len, data, .. } => {
+                let len = usize::try_from(bit_len.div_ceil(8))
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(len)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for word in data {
+                    let packed = word.scalar_payload_bits().to_be_bytes();
+                    let remaining = len - bytes.len();
+                    bytes.extend_from_slice(&packed[..remaining.min(packed.len())]);
+                }
+                if bytes.len() != len {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                (
+                    PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(bytes)),
+                    bit_len,
+                )
+            }
+            JoinedFragmentBinaryProjection::Leased {
+                bit_len,
+                bit_start,
+                owner,
+                ..
+            } => {
+                let owner = owner
+                    .clone_pinned_exact()
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                (
+                    PreparedResidentBinaryMatchBacking::Leased {
+                        descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            owner,
+                        ),
+                        bit_start,
+                    },
+                    bit_len,
+                )
+            }
+        };
+        Self::from_source(
+            RetainedBinaryRangeOrigin::Source,
+            PreparedResidentBinaryMatchSource {
+                backing,
+                bit_len,
+                bit_position: 0,
+                bit_end: bit_len,
+            },
+        )
+    }
+
+    fn from_storage(
+        storage: BinaryStorage,
+        origin: RetainedBinaryRangeOrigin,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let descriptor =
+            ResidentBinaryLeaseDescriptor::try_from_storage(BinaryLeaseGeneration::Young, storage)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let bit_len = u64::try_from(descriptor.owner.accessible_bytes().len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        Self::from_source(
+            origin,
+            PreparedResidentBinaryMatchSource {
+                backing: PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor,
+                    bit_start: 0,
+                },
+                bit_len,
+                bit_position: 0,
+                bit_end: bit_len,
+            },
+        )
+    }
+
+    fn from_source(
+        origin: RetainedBinaryRangeOrigin,
+        mut source: PreparedResidentBinaryMatchSource,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        if source.bit_len > BINARY_SYSTEM_LIMIT_BITS {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let start = source.backing_bit_start();
+        let end = start
+            .checked_add(source.bit_len)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end
+            > u64::try_from(source.bytes().len())
+                .ok()
+                .and_then(|len| len.checked_mul(8))
+                .ok_or(RegionSetTermBuildRejection::Capacity)?
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let needs_padding = start.is_multiple_of(8)
+            && !source.bit_len.is_multiple_of(8)
+            && source.bytes()[usize::try_from((end - 1) / 8)
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?]
+                & ((1 << (8 - end % 8)) - 1)
+                != 0;
+        if !start.is_multiple_of(8) || needs_padding {
+            let len = usize::try_from(source.bit_len.div_ceil(8))
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            bytes.resize(len, 0);
+            copy_bits(&mut bytes, 0, source.bytes(), start, source.bit_len);
+            source.backing = match source.backing {
+                PreparedResidentBinaryMatchBacking::Inline(_) => {
+                    PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(bytes))
+                }
+                PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } => {
+                    let owner = descriptor
+                        .owner
+                        .try_repacked_retaining_root(bytes)
+                        .map_err(|failure| match failure {
+                            BinaryOwnerLeaseRepackFailure::Allocation => {
+                                RegionSetTermBuildRejection::Allocation
+                            }
+                            BinaryOwnerLeaseRepackFailure::Owner => {
+                                RegionSetTermBuildRejection::OwnerStorageInvariant
+                            }
+                        })?;
+                    PreparedResidentBinaryMatchBacking::Leased {
+                        descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            owner,
+                        ),
+                        bit_start: 0,
+                    }
+                }
+            };
+        }
+        let bit_len = source.bit_len;
+        Ok(Self {
+            source: Arc::new(source),
+            origin,
+            bit_start: 0,
+            bit_len,
+        })
+    }
+}
+impl core::fmt::Debug for RetainedBinaryRange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RetainedBinaryRange")
+            .field("bit_len", &self.bit_len)
+            .field("bytes", &self.bytes())
+            .finish()
+    }
+}
+impl PartialEq for RetainedBinaryRange {
+    fn eq(&self, other: &Self) -> bool {
+        self.bit_len == other.bit_len && self.bytes() == other.bytes()
+    }
+}
+impl Eq for RetainedBinaryRange {}
+impl PartialOrd for RetainedBinaryRange {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RetainedBinaryRange {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.bytes()
+            .cmp(other.bytes())
+            .then(self.bit_len.cmp(&other.bit_len))
+    }
+}
+impl Hash for RetainedBinaryRange {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bit_len.hash(state);
+        self.bytes().hash(state);
+    }
+}
+
 impl PreparedResidentBinaryMatchSource {
     /// Retain OTP's common `term_to_iovec` copied buffer without another copy.
     ///
@@ -14895,6 +15162,49 @@ impl<'build> TermBuilder<'build> {
             payload: Some(payload),
         });
         self.push_value(TermBuildValue::Node(node))
+    }
+
+    /// Stage an exact immutable binary range.
+    ///
+    /// Captured source values preserve their backing descriptor. Constructed
+    /// ordinary binaries and checked subranges follow the small-binary copy rule.
+    ///
+    /// # Errors
+    /// Returns a typed extent, allocation or owner-admission rejection.
+    #[doc(hidden)]
+    pub fn retained_binary_range(
+        &mut self,
+        range: &RetainedBinaryRange,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if matches!(range.origin, RetainedBinaryRangeOrigin::Source) {
+            if let PreparedResidentBinaryMatchBacking::Leased {
+                descriptor,
+                bit_start,
+            } = &range.source.backing
+            {
+                self.nodes
+                    .try_reserve(1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                let node = self.nodes.len();
+                self.nodes.push(TermBuildNode::Binary {
+                    kind: if range.bit_len.is_multiple_of(8) {
+                        ObjectKind::Binary
+                    } else {
+                        ObjectKind::BitBinary
+                    },
+                    bit_start: *bit_start,
+                    bit_len: range.bit_len,
+                    payload: Some(TermBuildBinaryPayload::Leased(
+                        ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            descriptor.owner.clone_exact(),
+                        ),
+                    )),
+                });
+                return self.push_value(TermBuildValue::Node(node));
+            }
+        }
+        self.stage_binary_match_range(&range.source, range.bit_start, range.bit_len)
     }
 
     fn stage_binary_match_range(
@@ -51035,6 +51345,108 @@ mod tests {
                 .expect("test native allocation")
                 .bytes
         })
+    }
+
+    #[test]
+    fn retained_binary_range_preserves_captured_backing_and_checked_copy_policy() {
+        let bytes: Arc<[u8]> = (0_u8..160).collect::<Vec<_>>().into();
+        let descriptor = ResidentBinaryLeaseDescriptor::try_from_storage(
+            BinaryLeaseGeneration::Young,
+            BinaryStorage::ordinary(bytes.clone()),
+        )
+        .unwrap_or_else(|_| panic!("shared binary owner admission must succeed"));
+        let captured = RetainedBinaryRange::from_source(
+            RetainedBinaryRangeOrigin::Source,
+            PreparedResidentBinaryMatchSource {
+                backing: PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor,
+                    bit_start: 16,
+                },
+                bit_len: 32,
+                bit_position: 0,
+                bit_end: 32,
+            },
+        )
+        .unwrap();
+        drop(bytes);
+        assert_eq!(captured.bytes(), &[2, 3, 4, 5]);
+        assert!(captured.checked_byte_subrange(4, 1).is_none());
+        assert!(captured.checked_byte_subrange(usize::MAX, 1).is_none());
+        let checked = captured.checked_byte_subrange(1, 2).unwrap();
+        assert_eq!(checked.bytes(), &[3, 4]);
+        let constructed =
+            RetainedBinaryRange::try_from_shared_bytes(Arc::from([7_u8; 80])).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let whole = builder.retained_binary_range(&captured)?;
+            let small = builder.retained_binary_range(&checked)?;
+            let large = builder.retained_binary_range(&constructed)?;
+            let tuple = builder.tuple(&[whole, small, large])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        drop(captured);
+        drop(checked);
+        drop(constructed);
+        let TermBuildNode::Binary {
+            bit_start,
+            payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+            ..
+        } = &plan.nodes[0]
+        else {
+            panic!("captured binary must retain its source");
+        };
+        assert_eq!(*bit_start, 16);
+        assert_eq!(descriptor.owner.retained_byte_charge(), 160);
+        assert_eq!(&descriptor.owner.accessible_bytes()[2..6], &[2, 3, 4, 5]);
+        assert!(matches!(
+            &plan.nodes[1],
+            TermBuildNode::Binary {
+                payload: Some(TermBuildBinaryPayload::Inline(_)),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &plan.nodes[2],
+            TermBuildNode::Binary {
+                payload: Some(TermBuildBinaryPayload::Leased(_)),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let range = RetainedBinaryRange::try_from_native_resource(native_binary_lease(
+            vec![41; 8],
+            drops.clone(),
+        ))
+        .unwrap();
+        let checked = range.checked_byte_subrange(0, 8).unwrap();
+        let original = PreparedTermBuildPlan::build(0, |builder, _| {
+            let binary = builder.retained_binary_range(&range)?;
+            builder.select_result(binary)
+        })
+        .unwrap();
+        let copied = PreparedTermBuildPlan::build(0, |builder, _| {
+            let binary = builder.retained_binary_range(&checked)?;
+            builder.select_result(binary)
+        })
+        .unwrap();
+        drop(range);
+        drop(checked);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(original);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(matches!(
+            &copied.nodes[0],
+            TermBuildNode::Binary {
+                payload: Some(TermBuildBinaryPayload::Inline(_)),
+                ..
+            }
+        ));
+        drop(copied);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     fn native_binary_lease(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> NativeResourceBinaryLease {

@@ -5514,6 +5514,15 @@ impl SharedFragmentRoot {
         self.fragment.backing.joined_binary_semantic_view(resolved)
     }
 
+    pub(super) fn retained_binary_range(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<super::RetainedBinaryRange, FragmentBuildRejection> {
+        let projection = self.fragment.backing.joined_binary_projection(resolved)?;
+        super::RetainedBinaryRange::from_fragment_projection(projection)
+            .map_err(|_| FragmentBuildRejection::ManifestMetadata)
+    }
+
     pub(super) fn joined_binary_observation(
         &self,
         resolved: ResolvedFragmentRoot,

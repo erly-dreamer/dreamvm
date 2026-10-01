@@ -300,6 +300,17 @@ pub trait OwnedTermBoundedVisitor {
     /// Consume one bounded event before the source advances.
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error>;
 
+    /// Whether this consumer retains exact immutable binary backing ranges.
+    fn wants_retained_binary(&self) -> bool {
+        false
+    }
+
+    /// Consume one retained binary leaf instead of ordinary binary events.
+    /// The default keeps the balanced ordinary semantic event stream.
+    fn retain_binary(&mut self, _range: crate::RetainedBinaryRange) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// Whether this consumer retains canonical owners for syntax nodes.
     /// The default avoids extra root handles for serialization consumers.
     fn retain_owned_nodes(&self) -> bool {
@@ -1414,6 +1425,23 @@ impl OwnedTermVisitCursor {
                                 }),
                                 work_charged
                             );
+                            if visitor.wants_retained_binary() {
+                                let range = match owner.retained_binary_range(resolved) {
+                                    Ok(range) => range,
+                                    Err(_) => fail!(
+                                        OwnedTermVisitCursorRejection::Projection,
+                                        work_charged
+                                    ),
+                                };
+                                match visitor.retain_binary(range) {
+                                    Ok(true) => continue,
+                                    Ok(false) => {}
+                                    Err(error) => fail!(
+                                        OwnedTermVisitCursorRejection::Visitor(error),
+                                        work_charged
+                                    ),
+                                }
+                            }
                             self.work.push(BoundedVisitWork::EndBinary);
                             if visit_chunks {
                                 self.work.push(BoundedVisitWork::BinaryChunks {
