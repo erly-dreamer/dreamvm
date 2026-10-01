@@ -96,7 +96,7 @@ fn application_boot_preserves_the_executor_and_beam_failure_reason() {
     assert_eq!(module, "application_controller");
     assert_eq!(function, "start");
 
-    let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(reason.clone())
+    let erly_etf::Term::Tuple(ref fields) = dreamvm_etf::owned_to_etf(reason.clone())
         .expect("caught exception remains structurally decodable")
     else {
         panic!("caught exception is a tuple");

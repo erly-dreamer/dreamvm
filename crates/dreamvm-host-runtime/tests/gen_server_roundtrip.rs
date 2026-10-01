@@ -431,7 +431,7 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usi
         let _ = sched.run_one();
         match sched.test_take_mailbox_message(caller) {
             Ok(Some(message)) => {
-                let EtfTerm::Tuple(pair) =
+                let EtfTerm::Tuple(ref pair) =
                     dreamvm_etf::owned_to_etf(message).expect("project gen_call reply")
                 else {
                     panic!("reply must be a tagged pair");

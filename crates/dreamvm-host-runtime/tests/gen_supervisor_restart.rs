@@ -109,7 +109,7 @@ impl RustProcess for MonitorProbe {
 }
 
 fn down_pid_and_reason(term: &OwnedTerm) -> Option<(erly_symbols::Pid, String)> {
-    let EtfTerm::Tuple(fields) = dreamvm_etf::owned_to_etf(term.clone()).ok()? else {
+    let EtfTerm::Tuple(ref fields) = dreamvm_etf::owned_to_etf(term.clone()).ok()? else {
         return None;
     };
     if fields.len() != 5 || !matches!(&fields[0], EtfTerm::Atom(a) if a.as_str() == "DOWN") {

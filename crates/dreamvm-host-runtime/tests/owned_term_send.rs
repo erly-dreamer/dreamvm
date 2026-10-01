@@ -239,8 +239,8 @@ async fn async_and_blocking_owned_sends_preserve_large_and_deep_terms() {
 
     let deep = retain_encoded(&node, (0_i64..4_096).rev().collect::<Vec<_>>());
     let binary = retain_encoded(&node, Bytes::from(vec![0xA5; 64 * 1024]));
-    let expected_deep = deep.clone();
-    let expected_binary = binary.clone();
+    let expected_deep = decode_owned::<Vec<i64>>(deep.clone());
+    let expected_binary = decode_owned::<Bytes>(binary.clone());
 
     process
         .send_owned(deep.clone())
@@ -256,10 +256,16 @@ async fn async_and_blocking_owned_sends_preserve_large_and_deep_terms() {
         .expect("node blocking retained send");
 
     let messages = recv_messages(rx, 4);
-    assert_eq!(messages[0], expected_deep);
-    assert_eq!(messages[1], expected_binary);
-    assert_eq!(messages[2], expected_deep);
-    assert_eq!(messages[3], expected_binary);
+    assert_eq!(decode_owned::<Vec<i64>>(messages[0].clone()), expected_deep);
+    assert_eq!(
+        &*decode_owned::<Bytes>(messages[1].clone()),
+        &*expected_binary
+    );
+    assert_eq!(decode_owned::<Vec<i64>>(messages[2].clone()), expected_deep);
+    assert_eq!(
+        &*decode_owned::<Bytes>(messages[3].clone()),
+        &*expected_binary
+    );
 }
 
 #[test]
@@ -313,10 +319,7 @@ fn same_vm_send_retains_native_binary_allocation_and_magic_payload() {
             .expect("resource remains open"),
         41
     );
-    assert_eq!(
-        decode_owned::<Bytes>(messages[1].clone()).as_ref(),
-        &[0xBC; 4_096]
-    );
+    assert_eq!(&*decode_owned::<Bytes>(messages[1].clone()), &[0xBC; 4_096]);
     assert_eq!(magic_observer.upgrade().map(|probe| probe.value), Some(73));
     assert!(decode_owned::<DreamRef>(messages[2].clone()).is_internal());
     assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
@@ -424,7 +427,9 @@ async fn cancellation_drops_the_consumed_owner_once() {
     let observer = sched.test_admit_resident(dreamvm_process::SpawnOpts::default());
     saturated
         .send_blocking(
-            observer.clone(),
+            saturated
+                .try_assume_pid_scope(observer.to_erly())
+                .expect("scope the exact observer minted by this VM"),
             retained_binary_source(vec![1; 128], Arc::clone(&cancelled_drops)),
         )
         .expect("encode cancellation owner in the tested VM");
