@@ -43,7 +43,7 @@ use dreamvm_term::{
 use erly_erldist_tokio::MonitorTarget;
 
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{NodeName, Pid as ErlPid};
+use erly_symbols::NodeName;
 use futures_util::future::join_all;
 
 use crate::error::NodeCoordError;
