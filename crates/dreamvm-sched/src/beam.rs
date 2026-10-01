@@ -9479,37 +9479,31 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with `DistEvent::Link` pushes a `Signal::Link` onto
-    /// the live target's signal queue and records a wakeup entry.
+    /// A distribution link folds into the live target's relationship state
+    /// and wakes its scheduler task.
     #[test]
     fn apply_link_live_target_pushes_signal() {
-        use dreamvm_process::signal_queue::Signal;
         use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let pid = spawn_waiting_pid(&mut sched);
+        let pid = spawn_waiting_dist_beam(&mut sched);
         let from = make_erl_pid_remote("remote@host");
+        let remote = DreamPid::external(from);
 
-        sched.apply_dist_events(vec![DistEvent::Link {
+        sched.dist_inbox_sender().push(DistEvent::Link {
             to: resident_pid(&sched, &pid),
-            from: DreamPid::external(from),
-        }]);
+            from: remote.clone(),
+        });
+        let _ = sched.run_one();
 
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&pid, |process| {
-                process.next_signal().expect("Link signal must be queued")
-            })
-            .unwrap();
-        assert!(
-            matches!(sig, Signal::Link { .. }),
-            "DistEvent::Link must push Signal::Link; got {sig:?}"
-        );
-        assert!(
-            !sched.test_pending_wakeup_nominations().is_empty(),
-            "Link to Waiting process must record a wakeup"
-        );
+        sched.test_with_resident(&pid, |process| {
+            assert_eq!(process.selected_process_link_state(&remote), (true, false));
+            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+        }).unwrap();
+        assert!(sched.has_runnable_work());
+        assert!(sched.dist_outbox().take_relationship_noprocs().is_empty());
     }
 
     /// `apply_dist_events` with `DistEvent::Link` to a dead pid parks an exact
@@ -9544,40 +9538,32 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with `DistEvent::MonitorP` pushes a `Signal::Monitor`
-    /// onto the live target's signal queue and records a wakeup.
+    /// A distribution monitor folds into the live target's incoming monitor
+    /// state and wakes its scheduler task.
     #[test]
     fn apply_monitor_p_live_target_pushes_signal() {
-        use dreamvm_process::signal_queue::Signal;
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let pid = spawn_waiting_pid(&mut sched);
+        let pid = spawn_waiting_dist_beam(&mut sched);
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 55);
 
-        sched.apply_dist_events(vec![DistEvent::MonitorP {
+        let remote = DreamPid::external(watcher);
+        sched.dist_inbox_sender().push(DistEvent::MonitorP {
             to: resident_pid(&sched, &pid),
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
-            ref_,
-            by: DreamPid::external(watcher),
-        }]);
+            ref_: ref_.clone(),
+            by: remote.clone(),
+        });
+        let _ = sched.run_one();
 
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&pid, |process| {
-                process
-                    .next_signal()
-                    .expect("Monitor signal must be queued")
-            })
-            .unwrap();
-        assert!(
-            matches!(sig, Signal::Monitor { .. }),
-            "DistEvent::MonitorP must push Signal::Monitor; got {sig:?}"
-        );
-        assert!(
-            !sched.test_pending_wakeup_nominations().is_empty(),
-            "MonitorP to Waiting process must record a wakeup"
-        );
+        sched.test_with_resident(&pid, |process| {
+            assert_eq!(process.rare_opt().unwrap().monitors_in.get(&ref_), Some(&remote));
+            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+        }).unwrap();
+        assert!(sched.has_runnable_work());
+        assert!(sched.dist_outbox().take_relationship_noprocs().is_empty());
     }
 
     /// `apply_dist_events` with `DistEvent::MonitorP` to a dead pid pushes a
@@ -9703,50 +9689,44 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with a name-target `DistEvent::MonitorPName` to a
-    /// LIVE registered name delivers `Signal::Monitor` to the resolved pid and
-    /// pushes NO noproc reply.
+    /// A distribution name monitor retains the registered identity on the
+    /// resolved target and produces no noproc reply.
     #[test]
     fn apply_monitor_p_name_live_name_delivers_monitor_signal() {
-        use dreamvm_process::signal_queue::Signal;
         let atom_table = AtomTable::default();
         let name_idx = atom_table.intern("live_server").unwrap();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let target = spawn_waiting_pid(&mut sched);
+        let target = spawn_waiting_dist_beam(&mut sched);
         let registered_target = resident_pid(&sched, &target);
         sched
             .test_with_resident_ops(|residents| {
-                residents.register_name(name_idx, registered_target)
+                residents.register_name(name_idx.clone(), registered_target)
             })
             .unwrap();
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 72);
 
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::MonitorPName {
+        let remote = DreamPid::external(watcher);
+        sched.dist_inbox_sender().push(DistEvent::MonitorPName {
             name: "live_server".to_string(),
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
-            ref_,
-            by: DreamPid::external(watcher),
-        }]);
+            ref_: ref_.clone(),
+            by: remote.clone(),
+        });
+        let _ = sched.run_one();
 
         assert!(
-            sched.take_pending_dist_replies().is_empty(),
+            sched.dist_outbox().take_relationship_noprocs().is_empty(),
             "a live name-target monitor must NOT push a noproc reply"
         );
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
-                process
-                    .next_signal()
-                    .expect("Monitor signal must be queued")
-            })
-            .unwrap();
-        assert!(
-            matches!(sig, Signal::Monitor { .. }),
-            "MonitorPName to a live name must push Signal::Monitor; got {sig:?}"
-        );
+        sched.test_with_resident(&target, |process| {
+            let rare = process.rare_opt().unwrap();
+            assert_eq!(rare.monitors_in.get(&ref_), Some(&remote));
+            assert_eq!(rare.name_monitors_in.get(&ref_), Some(&name_idx));
+            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+        }).unwrap();
+        assert!(sched.has_runnable_work());
     }
 
     /// `apply_dist_events` with `DistEvent::RegExit` to a LIVE registered name
@@ -10191,21 +10171,23 @@ mod tests {
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 64);
 
-        sched.apply_dist_events(vec![DistEvent::MonitorP {
+        let remote = DreamPid::external(watcher);
+        sched.dist_inbox_sender().push(DistEvent::MonitorP {
             to: resident_pid(&sched, &watched),
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             ref_: ref_.clone(),
-            by: DreamPid::external(watcher),
-        }]);
+            by: remote.clone(),
+        });
+        let _ = sched.run_one();
+        sched.test_with_resident(&watched, |process| {
+            assert_eq!(process.rare_opt().unwrap().monitors_in.get(&ref_), Some(&remote));
+        }).unwrap();
 
-        sched.apply_dist_events(vec![DistEvent::DemonitorP {
+        sched.dist_inbox_sender().push(DistEvent::DemonitorP {
             to: resident_pid(&sched, &watched),
             ref_: ref_.clone(),
-        }]);
-        assert!(
-            sched.kernel.drain_native_process_signals(&watched),
-            "the demonitor must be queued for ordered target-side application"
-        );
+        });
+        let _ = sched.run_one();
 
         assert!(
             sched
@@ -10229,11 +10211,16 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let ref_ = make_local_ref(&sched, 7);
 
-        // Must not panic.
-        sched.apply_dist_events(vec![DistEvent::DemonitorP {
+        let resident_count = sched.test_resident_count();
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::DemonitorP {
             to: absent_local_pid(&sched, &dead),
             ref_,
-        }]);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+        assert_eq!(sched.test_resident_count(), resident_count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
+        assert!(sched.dist_outbox().take_relationship_noprocs().is_empty());
     }
 
     #[test]
