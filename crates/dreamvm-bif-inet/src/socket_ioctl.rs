@@ -28,7 +28,6 @@ use erly_symbols::Atom;
 
 /// Host-only result of one device-control read. No process term leaves the
 /// descriptor lock; the caller builds this value in its selected destination.
-
 pub(crate) enum SelectedIoctlRead {
     Integer(i32),
     Boolean(bool),
@@ -474,7 +473,6 @@ pub(crate) fn selected_ioctl_set(
 /// Keep OTP's GET-before-flag-map-validation order within one descriptor lock.
 /// The caller's decoder borrows the lexical process argument only after the
 /// host has returned the current flags, and no process term enters this owner.
-
 pub(crate) fn selected_ioctl_set_flags<E>(
     fd: impl AsFd,
     request: libc::c_ulong,

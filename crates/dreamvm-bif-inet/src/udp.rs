@@ -829,7 +829,6 @@ pub(crate) fn register_udp(res: Resource<UdpSocketState>) -> (usize, dreamvm_ter
 /// has been installed. The SCTP owner retains the private delivery until this
 /// insertion succeeds, then arms its reader and transfers that delivery to the
 /// socket. Before this call, dropping the preparation releases the descriptor.
-
 pub(crate) fn publish_selected_sctp_resource(resource: Resource<UdpSocketState>) {
     let _ = register_udp(resource);
 }
@@ -987,7 +986,6 @@ fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
 }
 
 /// The exact static POSIX spelling used by a selected error exception.
-
 fn io_error_name(error: &std::io::Error) -> &'static str {
     use std::io::ErrorKind;
     if matches!(
@@ -1373,7 +1371,6 @@ fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
 /// Prepared selected UDP open. The delivery registration remains passive until
 /// the destination has installed `{ok, Socket}`. Dropping the preparation
 /// retracts that private registration and releases the descriptor.
-
 struct PreparedSelectedUdpOpen {
     resource: Option<Resource<UdpSocketState>>,
     socket: dreamvm_term::ResourceRef,
@@ -2284,7 +2281,6 @@ pub fn close_owned_udp_for_owner(
 /// # Panics
 ///
 /// Panics if `registry`'s socket mutex is poisoned.
-
 pub fn close_owned_udp_for_owner_with_owned_reason(
     registry: &UdpRegistry,
     monitor_registry: &crate::monitor::InetMonitorRegistry,
@@ -3034,7 +3030,6 @@ fn build_udp_recv_native_ip<'build>(
 /// Off-slot completion uses the same output shape as the destination resume
 /// recipe. It builds directly into the selected caller instead of creating an
 /// owning `Term` or returning process storage from the worker.
-
 fn build_udp_recv_native(
     io: Result<ReceivedDatagram, std::io::Error>,
     binary_mode: bool,
@@ -3500,7 +3495,6 @@ fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: Option<Endpoint
 /// The selected walk uses an explicit owner stack, so nesting cannot consume
 /// the native call stack. A binary is valid at the root or as an improper
 /// list tail; integers are valid only as list heads.
-
 fn selected_udp_send_iodata(
     value: dreamvm_bif_traits::TermRef<'_>,
 ) -> Result<Vec<u8>, SelectedUdpOpenParseFailure> {
@@ -3697,7 +3691,6 @@ fn selected_udp_ancillary_item(
 /// The public OTP clause requires a proper list. A well-shaped list with
 /// unsupported entries is the inet driver's `{error, einval}`; an improper
 /// spine is `badarg` even when an earlier item exceeded the driver's limit.
-
 fn selected_udp_send_ancillary(
     value: dreamvm_bif_traits::TermRef<'_>,
 ) -> Result<Option<SendAncillary>, SelectedUdpOpenParseFailure> {
@@ -3831,7 +3824,6 @@ pub fn bif_udp_send_5_selected<'call>(
 /// Apply one already validated, detached classic inet option to this UDP
 /// resource. The caller owns the reversed OTP option walk and stops on the
 /// first reported driver error. This method never reads a process-local term.
-
 pub(crate) enum SelectedUdpMembership {
     V4 {
         group: Ipv4Addr,
@@ -4078,7 +4070,6 @@ enum UdpMembership {
 /// clause and falls through to `{error,einval}` (probed against OTP 29.0.5:
 /// `inet:gethostbyname_tm("127.0.0.1", any, infinity) => {error,einval}`). The
 /// `Timer` is dropped (literal/loopback are synchronous, the name path traps).
-
 enum SelectedHostentReply {
     Found {
         name: String,
@@ -4330,7 +4321,6 @@ pub fn bif_gethostbyname_tm_3_selected<'call>(
 /// is intercepted directly above. The family is `inet` (OTP's `gethostbyname/1`
 /// defaults to `inet` unless `res_option(inet6)` is set, which DREAM leaves
 /// false).
-
 enum SelectedInetIpArg {
     Direct(IpAddr),
     Name(String),

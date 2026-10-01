@@ -584,7 +584,6 @@ enum ConnectKernelOptName {
 impl ConnectKernelOpt {
     /// `inet_drv.c::inet_set_opts` starts each option with `propagate = 0`
     /// and opts into a returned driver error only for these cases.
-
     pub(crate) fn propagates_setopt_error(&self) -> bool {
         matches!(
             self,
@@ -2013,7 +2012,6 @@ enum SelectedTcpConnectTarget {
 
 /// Project the public `connect/3` sockaddr overload without retaining any
 /// resident map node across the host operation.
-
 fn selected_tcp_sockaddr_map(value: TermRef<'_>) -> Result<Option<SocketAddr>, ExceptionSpec> {
     use dreamvm_term::{LexicalBoundedMapField as Field, RegionSetBoundedMapProjection};
 
@@ -2098,7 +2096,6 @@ fn selected_tcp_sockaddr_map(value: TermRef<'_>) -> Result<Option<SocketAddr>, E
 }
 
 /// Detach a selected connect host before any DNS or descriptor work begins.
-
 fn selected_tcp_connect_host(value: TermRef<'_>) -> Result<ConnectHost, ExceptionSpec> {
     if selected_tcp_projection(value.bitstring_bit_len())?.is_some() {
         return Err(ExceptionSpec::ExitBadarg);
@@ -2232,7 +2229,6 @@ async fn selected_tcp_connect_attempt(
 
 /// Copy iodata under its lexical root before the host send leaves the slot.
 /// A list tail may be a binary, while byte integers are valid only as heads.
-
 fn selected_tcp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
     let mut bytes = Vec::new();
     let mut failure = None;
@@ -3077,7 +3073,6 @@ pub(crate) type RetainedSocketMonitorReason = dreamvm_term::OwnedTerm;
 /// # Panics
 ///
 /// Panics if `registry`'s socket or listener mutex is poisoned.
-
 pub fn close_owned_sockets_for_owner_with_owned_reason(
     registry: &TcpRegistry,
     monitor_registry: &crate::monitor::InetMonitorRegistry,

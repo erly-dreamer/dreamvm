@@ -2288,7 +2288,6 @@ impl SocketInner {
     /// returned future completes, the reader can no longer publish an
     /// old-owner delivery; bytes observed across the transition remain in the
     /// shared framing buffer for a later re-arm.
-
     pub(crate) async fn quiesce_active_reader(&self) -> Result<(), ()> {
         self.arm_budget(dreamvm_resources::socket_delivery::ActiveMode::Passive);
         match passive_read_half(self).await {

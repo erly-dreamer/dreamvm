@@ -64,7 +64,6 @@ use erly_symbols::Atom;
 /// produces (the lowercase symbolic name). Only the values these calls actually
 /// raise are mapped by name; anything else falls back to `einval`, which is the
 /// value `prim_net_nif.c` uses for its own unmapped-error defaults.
-
 fn errno_name(errno: i32) -> &'static str {
     match errno {
         libc::ENODEV => "enodev",
@@ -118,7 +117,6 @@ fn selected_ai_arg_shape(args: BifArgs<'_>, ordinal: usize) -> Result<AiArgShape
 /// `esock_decode_string` uses `enif_get_string` after the wrapper's list
 /// guard. Every element must be a Latin-1 byte, and an embedded NUL truncates
 /// the name passed to libc only after the entire list has been validated.
-
 fn selected_ai_arg(args: BifArgs<'_>, ordinal: usize) -> Result<CString, ExceptionSpec> {
     let parsed = args.with_term_ref(ordinal, |value| {
         let mut bytes = Vec::new();
@@ -249,7 +247,6 @@ fn selected_hostname_raise<'call>(
 
 /// One resolved `addrinfo` node, copied out of the C list so no raw pointer
 /// crosses an `await`.
-
 struct AddrInfoOwned {
     family: i32,
     socktype: i32,
@@ -258,7 +255,6 @@ struct AddrInfoOwned {
 }
 
 /// A copied-out socket address. `getaddrinfo` only ever yields inet / inet6.
-
 enum SockAddrOwned {
     V4 {
         port: u16,
@@ -361,7 +357,6 @@ impl ResumeRecipe for SelectedGetaddrinfoResume {
 
 /// Drive `getaddrinfo(3)` and copy every node out into owned Rust values.
 /// Returns the raw `EAI_*` code on failure (mapped to an atom by the caller).
-
 fn getaddrinfo_blocking(
     host: Option<CString>,
     service: Option<CString>,
@@ -413,7 +408,6 @@ fn getaddrinfo_blocking(
 /// # Safety
 /// `sa` must be a valid, non-null sockaddr pointer at least wide enough for its
 /// family-specific struct.
-
 unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> SockAddrOwned {
     let family = unsafe { (*sa).sa_family } as i32;
     match family {
@@ -441,7 +435,6 @@ unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> SockAddrOwned {
 
 /// Combine the 16 network-order bytes of an IPv6 address into 8 host-order
 /// u16 segments (big-endian pairs), matching OTP's tuple form.
-
 fn segments(bytes: [u8; 16]) -> [u16; 8] {
     let mut segs = [0u16; 8];
     for (i, seg) in segs.iter_mut().enumerate() {
@@ -472,7 +465,6 @@ fn build_getaddrinfo(
 
 /// A direct off-slot call uses the same copied resolver result but installs it
 /// through the synchronous selected call owner instead of a trap recipe.
-
 fn selected_getaddrinfo_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -696,7 +688,6 @@ fn build_sockaddr<'build>(
 
 /// Map an `EAI_*` return code to the atom `prim_net_nif.c enet_getaddrinfo`
 /// produces (`esock_make_error`).
-
 fn eai_reason(code: i32) -> &'static str {
     // glibc exposes EAI_ADDRFAMILY under GNU feature flags, while the Rust
     // libc crate deliberately omits that non-POSIX constant on Linux. OTP's
@@ -878,7 +869,6 @@ pub fn bif_pn_getservbyport_2_selected<'call>(
 /// of the returned fields so a concurrent scheduler thread cannot overwrite the
 /// buffer mid-copy. (glibc ships `getservby*_r`, but the `libc` crate does not
 /// expose them, so the locked non-reentrant form is the safe portable path.)
-
 fn servent_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -888,7 +878,6 @@ fn servent_lock() -> &'static Mutex<()> {
 ///
 /// # Safety
 /// `name`/`proto` are valid NUL-terminated C strings (or NULL for `proto`).
-
 fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -> Option<u16> {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `name`/`proto` outlive the call; the lock serializes the shared
@@ -906,7 +895,6 @@ fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -
 /// Resolve a detached service name with the same serialized host lookup as
 /// `prim_net:getservbyname/2`. SCTP connect supplies `"sctp"` here rather
 /// than accepting a TCP service with the same name.
-
 pub(crate) fn selected_named_service_port(name: &str, protocol: &str) -> Option<u16> {
     let name = std::ffi::CString::new(name).ok()?;
     let protocol = std::ffi::CString::new(protocol).ok()?;
@@ -919,7 +907,6 @@ pub(crate) fn selected_named_service_port(name: &str, protocol: &str) -> Option<
 /// # Safety
 /// `proto` is a valid NUL-terminated C string or NULL; `port` is in network
 /// byte order.
-
 enum ServiceNameLookup {
     Name(Vec<u8>),
     Missing,
@@ -960,7 +947,6 @@ enum SelectedCString {
 
 /// `prim_net.erl` first guards `is_list/1`; the NIF then copies a bounded
 /// Latin-1 charlist into its interface or service C buffer.
-
 fn selected_cstring(value: TermRef<'_>, capacity: usize) -> SelectedCString {
     match value.class() {
         Ok(LexicalTermClass::Nil | LexicalTermClass::ListCell) => {}
@@ -1171,7 +1157,6 @@ pub fn bif_pn_if_names_0_selected<'call>(
 
 /// The host allocation is released on every successful, rejected, or panicking
 /// path. Only copied index and name bytes reach the selected result builder.
-
 struct IfNameIndexArray(*mut libc::if_nameindex);
 
 impl Drop for IfNameIndexArray {
@@ -1233,7 +1218,6 @@ fn selected_if_names_host() -> SelectedIfNamesHost {
 
 /// One copied libc interface node. The selected terminal owns these host
 /// fields; no sockaddr pointer or process-local term crosses the build seam.
-
 struct SelectedIfaddrEntry {
     name: Vec<u8>,
     flags: libc::c_uint,
@@ -1280,7 +1264,6 @@ fn selected_copy_ifaddr_bytes(bytes: &[u8]) -> Result<Vec<u8>, ()> {
 
 /// Copy one sockaddr before freeifaddrs; unsupported families omit the map
 /// field, exactly as OTP make_ifaddrs omits an undefined encoded address.
-
 unsafe fn selected_copy_if_sockaddr(
     sa: *const libc::sockaddr,
 ) -> Result<Option<SelectedIfaddr>, ()> {
@@ -1312,7 +1295,6 @@ unsafe fn selected_copy_if_sockaddr(
 }
 
 /// The libc list is fully retired before a selected result plan is installed.
-
 fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills one owned list, guarded by SelectedIfaddrsList.

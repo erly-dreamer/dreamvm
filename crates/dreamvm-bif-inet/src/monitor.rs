@@ -93,7 +93,6 @@ impl InetMonitorRegistry {
     /// The caller publishes the socket and reference identities before this
     /// operation, then rechecks socket liveness so a concurrent close either
     /// drains this record or the caller queues an immediate `noproc` DOWN.
-
     pub(crate) fn register_owned(
         &self,
         socket: ResourceRef,
@@ -135,7 +134,6 @@ impl InetMonitorRegistry {
     ///
     /// A foreign watcher consumes the cancel lookup but leaves the monitor
     /// active for its original watcher's eventual DOWN, as in OTP `inet_db`.
-
     pub(crate) fn cancel_owned_with_terminal<R, E>(
         &self,
         mref: &Ref,
@@ -175,7 +173,6 @@ impl InetMonitorRegistry {
     }
 
     /// Queue typed selected DOWN envelopes for one terminating socket.
-
     pub(crate) fn socket_down_owned(&self, socket_key: usize, reason: &OwnedTerm) {
         let monitors = self.remove_socket_monitors(socket_key);
         if monitors.is_empty() {
@@ -207,7 +204,6 @@ impl InetMonitorRegistry {
     }
 
     /// Drain selected socket DOWN envelopes in monitor-registration order.
-
     #[doc(hidden)]
     pub fn take_owned_downs(&self) -> Vec<InetMonitorDown> {
         let mut state = self.state.lock().expect("inet monitor registry poisoned");

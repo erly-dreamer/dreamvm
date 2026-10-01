@@ -909,7 +909,7 @@ fn certificate_etf(value: &CertificateResult) -> EtfTerm {
 ///
 /// # Errors
 ///
-/// Returns [`CertificateDecodeError`] if the DER certificate cannot be parsed
+/// Returns a certificate decoding error if the DER certificate cannot be parsed
 /// or its required fields cannot be represented by the deep OTP certificate
 /// schema. No VM term is allocated or published.
 pub fn decode_otp_certificate_deep_etf(der: &[u8]) -> Result<EtfTerm, CertificateDecodeError> {

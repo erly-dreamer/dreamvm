@@ -894,7 +894,6 @@ fn selected_open_options(term: TermRef<'_>, opts: &mut OpenOpts) -> Result<(), E
 
 /// Decode the record fields used by both selected open-time SCTP options and
 /// the later send producer, without retaining any resident root.
-
 pub(crate) fn selected_sndrcvinfo(term: TermRef<'_>) -> Result<sys::SndRcvInfo, ExceptionSpec> {
     if selected_projection(term.tuple_arity())? != Some(10)
         || selected_field(term, 0, selected_atom)?.as_str() != "sctp_sndrcvinfo"
@@ -1066,7 +1065,6 @@ fn selected_sctp_flags_field(value: TermRef<'_>) -> Result<(), SelectedSctpInfoF
 
 /// Validate the selected send record in prim_inet:type_value_record order.
 /// Fields ignored by the kernel encoder still require literal undefined.
-
 fn selected_sctp_send_info(
     record: TermRef<'_>,
 ) -> Result<sys::SndRcvInfo, SelectedSctpInfoFailure> {
@@ -1098,7 +1096,6 @@ fn selected_sctp_send_info(
 /// Collect iodata under the lexical argument root before admitting a host
 /// send. The owner walker is iterative, accepts binary improper tails, and
 /// refuses cycles without retaining a resident word in the async task.
-
 fn selected_sctp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
     let mut bytes = Vec::new();
     let mut failure = None;
@@ -1206,7 +1203,6 @@ fn default_event_subscribe() -> sys::EventSubscribe {
 /// Private descriptor and delivery receipt until `{ok, Socket}` is installed.
 /// Dropping a failed selected terminal closes the socket and retracts the
 /// private delivery without exposing a live ResourceRef in the UDP registry.
-
 struct PreparedSelectedSctpOpen {
     resource: Option<Resource<UdpSocketState>>,
     socket: dreamvm_term::ResourceRef,
@@ -2196,7 +2192,6 @@ fn spawn_sctp_reader(
 
 /// The peer leaves the lexical process borrow as either an IP socket address
 /// or a host name to resolve on the asynchronous host lane.
-
 enum SelectedSctpConnectTarget {
     Direct(SocketAddr, bool),
     Name(String, u16),
@@ -2266,7 +2261,6 @@ fn selected_sctp_addr_target(
 /// `inet:ensure_sockaddr/1` consumes the map as a whole. The bounded map
 /// projection joins Flat and Hybrid entries under the owner borrow and exports
 /// only scalar/short-tuple roles, not a resident word or map coordinate.
-
 fn selected_sctp_sockaddr_target(
     map: TermRef<'_>,
 ) -> Result<SelectedSctpConnectTarget, ExceptionSpec> {
@@ -2397,7 +2391,6 @@ fn selected_sctp_sockaddr_target(
 
 /// Preserve `prim_inet:chgopts/2`'s list order. A later failed option does not
 /// undo earlier kernel writes on the already published descriptor.
-
 enum SelectedSctpConnectOption {
     Sctp(crate::sctp_opts::SelectedOpenOption),
     Kernel(OpenOpts),
@@ -2973,7 +2966,6 @@ fn selected_sctp_send_resume(reply: SctpTrapReply) -> Box<dyn ResumeRecipe + Sen
 /// prim_inet:type_value_record throws this exact source-backed type reason.
 /// The original record is a builder argument root, so GC may rewrite it while
 /// the error term is built without copying or exposing a resident word.
-
 fn selected_sctp_type_error_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -3310,7 +3302,6 @@ const ERROR_STRINGS: &[&str] = &[
 /// OTP: `lib/kernel/src/gen_sctp.erl:error_string/1`. `0` answers the atom
 /// `ok`, `1..13` answer the RFC 4960 cause text, and every other integer
 /// answers `unknown_error`.
-
 fn selected_sctp_error_raise<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,

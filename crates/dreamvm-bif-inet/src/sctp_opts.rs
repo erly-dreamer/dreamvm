@@ -21,7 +21,6 @@ use crate::sctp_sys as sys;
 
 /// Source-free SCTP socket option prepared under one lexical process borrow.
 /// The kernel write receives no process term or owner coordinate.
-
 pub(crate) enum SelectedOpenOption {
     Int(i32, i32),
     InitMsg(sys::InitMsg),

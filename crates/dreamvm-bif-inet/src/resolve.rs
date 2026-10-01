@@ -165,7 +165,6 @@ enum SelectedForwardHost {
 
 /// OTP's tuple clauses precede the `visible_string/1` clause. Only atoms and
 /// proper ASCII-visible lists can reach name resolution; binaries cannot.
-
 fn selected_forward_host(
     host: TermRef<'_>,
 ) -> Result<SelectedForwardHost, SelectedReverseAddressFailure> {
@@ -311,7 +310,6 @@ fn selected_one_address_terminal<'call>(
 
 /// Keep the resolver's address order, including repeated addresses. The
 /// worker owns only Rust IP identities and never constructs a BEAM list.
-
 async fn selected_resolve_host(name: String, want_v6: bool) -> SelectedAddrsReply {
     let lookup = match tokio::net::lookup_host((name.as_str(), 0u16)).await {
         Ok(lookup) => lookup,
@@ -347,7 +345,6 @@ fn selected_addrs_error<'call>(
 
 /// Both exported timer-bearing entries share OTP's `getaddrs_tm/3` lexical
 /// decision. `getaddr_tm/3` selects only the first address in resolver order.
-
 fn selected_addrs_bif<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -485,7 +482,6 @@ fn selected_reverse_projection<T>(
 
 /// Project one reverse-address argument while the call still owns its roots.
 /// The worker receives only the copied IP identity, never a resident word.
-
 fn selected_reverse_address(
     address: TermRef<'_>,
 ) -> Result<Option<IpAddr>, SelectedReverseAddressFailure> {
