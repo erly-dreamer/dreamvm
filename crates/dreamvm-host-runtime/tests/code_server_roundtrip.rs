@@ -18,9 +18,10 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedCodeHost};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{RegName, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RootRustHostConfig, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
+use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler};
+use dreamvm_term::{AtomIndex, Pid};
 use erly_code_host_core::ModuleEntry;
+use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
@@ -31,8 +32,8 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn atom_term(s: &str) -> DreamTerm {
-    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+fn atom_term(s: &str) -> EtfTerm {
+    EtfTerm::Atom(atom(s))
 }
 
 fn arith_entry() -> ModuleEntry {
@@ -112,13 +113,13 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
 
     // This is the request code_server:call/1 sends after monitoring code_server
     // (code_server.erl:162).
-    let request = DreamTerm::tuple(vec![
+    let request = EtfTerm::Tuple(vec![
         atom_term("code_call"),
-        DreamTerm::pid(caller_pid.clone()),
-        DreamTerm::tuple(vec![atom_term("get_object_code"), atom_term("arith")]),
+        EtfTerm::Pid(caller_pid.to_erly()),
+        EtfTerm::Tuple(vec![atom_term("get_object_code"), atom_term("arith")]),
     ]);
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(&server_pid, request)),
+        send_message(&mut sched, &server_pid, request),
         "code_call must enqueue into code_server's mailbox"
     );
 
@@ -130,26 +131,26 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
 
     // The reply is {code_server, {arith, Binary, Filename}}.
-    let ReprView::Tuple(outer) = reply_term.view() else {
+    let EtfTerm::Tuple(outer) = &reply_term else {
         panic!("reply must be a 2-tuple {{code_server, Reply}}, got {reply_term:?}");
     };
     assert_eq!(outer.len(), 2, "outer reply tuple arity: {outer:?}");
     assert!(
-        matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "code_server"),
+        matches!(&outer[0], EtfTerm::Atom(a) if a.as_str() == "code_server"),
         "reply tag must be the code_server atom, got {:?}",
         outer[0]
     );
-    let ReprView::Tuple(obj) = outer[1].view() else {
+    let EtfTerm::Tuple(obj) = &outer[1] else {
         panic!("expected {{Module, Binary, Filename}}, got {:?}", outer[1]);
     };
     assert_eq!(obj.len(), 3, "object_code tuple arity: {obj:?}");
     assert!(
-        matches!(obj[0].view(), ReprView::Atom(a) if a.atom().as_str() == "arith"),
+        matches!(&obj[0], EtfTerm::Atom(a) if a.as_str() == "arith"),
         "first field must be the module atom, got {:?}",
         obj[0]
     );
-    let served_bytes = match obj[1].view() {
-        ReprView::Binary(bytes) => bytes.to_vec(),
+    let served_bytes = match &obj[1] {
+        EtfTerm::Binary(bytes) => bytes.to_vec(),
         other => panic!("expected the object code as a binary, got {other:?}"),
     };
     assert_eq!(
@@ -165,17 +166,20 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
         .activate_portable_module(Arc::new(module))
         .expect("activate served module owner");
     let add_fn = sched.atom_table().intern("add").expect("intern add");
+    let runner_entry = sched
+        .prepare_selected_direct_entry(
+            add_fn,
+            &[EtfTerm::SmallInteger(20), EtfTerm::SmallInteger(22)],
+        )
+        .expect("admit runner arguments");
     let runner = sched.spawn_activated_module(
         module,
-        EntryPoint {
-            function: add_fn,
-            args: vec![DreamTerm::from(20_i64), DreamTerm::from(22_i64)],
-        },
+        runner_entry,
         SpawnOpts::default(),
     );
     let value = run_for_exit_value(&mut sched, &runner, 200);
     assert!(
-        matches!(value.view(), ReprView::Int(42)),
+        matches!(value, EtfTerm::SmallInteger(42)),
         "arith:add/2 loaded from the host-served bytes must return 42, got {value:?}"
     );
 }
@@ -225,16 +229,16 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
 
     // {'$gen_call', {CallerPid, Mref}, all_loaded} -- the bare-atom request.
     let mref = ErlRef::new(atom(GEN_CALL_NODE), 0, &[9, 0, 0]).expect("3-word ref");
-    let envelope = DreamTerm::tuple(vec![
+    let envelope = EtfTerm::Tuple(vec![
         atom_term("$gen_call"),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller_pid.clone()),
-            DreamTerm::reference(common::local_ref(&sched, mref.clone())),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(caller_pid.to_erly()),
+            EtfTerm::Reference(mref.clone()),
         ]),
         atom_term("all_loaded"),
     ]);
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(&server_pid, envelope)),
+        send_message(&mut sched, &server_pid, envelope),
         "gen_call must enqueue into code_server's mailbox"
     );
 
@@ -242,44 +246,44 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
 
     // The reply is {Mref, [{arith, Filename}]} -- the bare-Mref tag form.
-    let ReprView::Tuple(pair) = reply_term.view() else {
+    let EtfTerm::Tuple(pair) = &reply_term else {
         panic!("reply must be a 2-tuple {{Tag, Reply}}, got {reply_term:?}");
     };
     assert_eq!(pair.len(), 2, "reply tuple arity: {pair:?}");
-    match pair[0].view() {
-        ReprView::Ref(r) => assert_eq!(r.to_erly(), mref, "reply tag must be the caller's Mref"),
+    match &pair[0] {
+        EtfTerm::Reference(r) => assert_eq!(r, &mref, "reply tag must be the caller's Mref"),
         other => panic!("reply tag must be the bare Mref, got {other:?}"),
     }
     // [{arith, Filename}] -- a one-element proper list of a 2-tuple.
-    let ReprView::Cons(head, tail) = pair[1].view() else {
+    let EtfTerm::List { elements, tail } = &pair[1] else {
         panic!("all_loaded reply must be a list, got {:?}", pair[1]);
     };
-    let ReprView::Tuple(entry) = head.view() else {
+    assert_eq!(elements.len(), 1, "one snapshot module");
+    let EtfTerm::Tuple(entry) = &elements[0] else {
         panic!("list element must be a {{Module, Filename}} tuple");
     };
     assert_eq!(entry.len(), 2, "{{Module, Filename}} arity");
     assert!(
-        matches!(entry[0].view(), ReprView::Atom(a) if a.atom().as_str() == "arith"),
+        matches!(&entry[0], EtfTerm::Atom(a) if a.as_str() == "arith"),
         "all_loaded must list the snapshot module, got {:?}",
         entry[0]
     );
-    assert!(
-        matches!(tail.view(), ReprView::Nil),
-        "one snapshot module -> a single-element proper list"
-    );
+    assert!(tail.is_none(), "one snapshot module -> a single-element proper list");
 }
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning it.
-fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> EtfTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(caller, |process| {
-                process.inbox.try_receive(|_| true)
-            })
-            .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
-            return msg;
+        match sched.test_take_mailbox_message(caller) {
+            Ok(Some(message)) => {
+                return dreamvm_etf::owned_to_etf(message).expect("project reply ETF");
+            }
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -288,10 +292,12 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTer
 
 /// Run scheduler slots until the given pid exits normally, returning its
 /// top-level return value.
-fn run_for_exit_value(sched: &mut Scheduler, pid: &dreamvm_term::Pid, tries: usize) -> DreamTerm {
+fn run_for_exit_value(sched: &mut Scheduler, pid: &dreamvm_term::Pid, tries: usize) -> EtfTerm {
     for _ in 0..tries {
         match sched.run_one() {
-            RunResult::Exited(exited, _, value) if &exited == pid => return value,
+            RunResult::Exited(exited, _, value) if &exited == pid => {
+                return dreamvm_etf::owned_to_etf(value).expect("project runner ETF");
+            }
             RunResult::Exception(exc_pid, err) if &exc_pid == pid => {
                 panic!("runner {pid:?} raised an exception: {err:?}");
             }
@@ -299,4 +305,21 @@ fn run_for_exit_value(sched: &mut Scheduler, pid: &dreamvm_term::Pid, tries: usi
         }
     }
     panic!("runner process never exited within {tries} slots");
+}
+
+/// Publish an exact classified request through the admitted host's real ingress.
+fn send_message(sched: &mut Scheduler, server: &Pid, message: EtfTerm) -> bool {
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &message,
+        sched.vm_identity_domain(),
+    )
+    .expect("classify request source");
+    sched
+        .host_op_sender()
+        .send_selected_host_source(
+            server.clone(),
+            dreamvm_node_substrate::SendDest::LocalPid(server.clone()),
+            source,
+        )
+        .is_ok()
 }
