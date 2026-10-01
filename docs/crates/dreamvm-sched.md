@@ -3546,3 +3546,9 @@ resident status until terminal commit while suppressing live introspection
 service boundaries. The complete sealed arrival prefix still folds under its
 ordinary owner and root authority; queued and folded introspection requests
 retire through the existing exact-once default-undefined reply transaction.
+
+An entirely resident `get_map_elements` selection publishes through a consuming
+nonmoving cohort after exact activated qualification and publication-stamped
+pin validation. This path does not construct a root inventory or mutate storage,
+epoch, or binary accounting. Mixed and imported selections retain the complete
+original moving installation path; refusals retain the original batch.

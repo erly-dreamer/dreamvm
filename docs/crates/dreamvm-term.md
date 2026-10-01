@@ -327,3 +327,9 @@ in the runtime crates establish observable BEAM behavior. During integration,
 run affected direct-crate checks before the workspace gate and nextest; the
 final candidate needs the single serialized preflight described in
 `AGENTS.md`.
+
+An entirely resident `get_map_elements` selection publishes through a consuming
+nonmoving cohort after exact activated qualification and publication-stamped
+pin validation. This path does not construct a root inventory or mutate storage,
+epoch, or binary accounting. Mixed and imported selections retain the complete
+original moving installation path; refusals retain the original batch.

@@ -24017,6 +24017,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let transaction = (|| {
             let selection = task.interp.take_get_map_elements_selection(&request)?;
+            let capability = request.lexical_semantic_capability();
+            let selection = match heap_scope.try_install_resident_get_map_elements_selection(
+                self.context.state.term_domain_lease(),
+                selection,
+                &capability,
+            ) {
+                Ok(Ok(results)) => return Ok(results),
+                Ok(Err(selection)) => selection,
+                Err((selection, failure)) => {
+                    // The original batch retires here under the same contained
+                    // source-owner contract as the moving installer.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(selection)))
+                        .is_err()
+                    {
+                        return Err(Failure::HeapInstall);
+                    }
+                    return Err(match failure.rejection {
+                        dreamvm_term::RegionSetPersistentMapPairRejection::Allocation => {
+                            Failure::Allocation
+                        }
+                        _ => Failure::HeapInstall,
+                    });
+                }
+            };
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);

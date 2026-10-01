@@ -4996,6 +4996,43 @@ impl ProcessTermScope<'_> {
         )))
     }
 
+    /// Publish qualified resident map values without collecting or moving storage.
+    ///
+    /// # Errors
+    ///
+    /// Retains the selection on activation, publication, pin, or allocation refusal.
+    pub fn try_install_resident_get_map_elements_selection(
+        &self,
+        lease: &SchedulerTermLease,
+        selection: PreparedGetMapElementsSelectionBatch,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+    ) -> Result<
+        Result<ProcessBuiltTermCohort, PreparedGetMapElementsSelectionBatch>,
+        (
+            PreparedGetMapElementsSelectionBatch,
+            RegionSetPersistentMapPairFailure<core::convert::Infallible>,
+        ),
+    > {
+        if !selection.matches_activated_qualification(capability) {
+            return Err((
+                selection,
+                RegionSetPersistentMapPairFailure {
+                    rejection: dreamvm_term::RegionSetPersistentMapPairRejection::InvalidSource,
+                    retirement_incident: false,
+                },
+            ));
+        }
+        self.heap
+            .region_set
+            .try_install_resident_get_map_elements_selection(lease, selection)
+            .map(|result| {
+                result.map(|words| ProcessBuiltTermCohort {
+                    words,
+                    _thread_bound: core::marker::PhantomData,
+                })
+            })
+    }
+
     /// Install the current GetMapElements value as one opaque cohort.
     ///
     /// The lexical selection, complete holder inventory, transient resident

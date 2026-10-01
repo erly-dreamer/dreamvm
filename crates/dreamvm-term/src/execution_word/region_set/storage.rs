@@ -25422,6 +25422,76 @@ impl RegionSetOwner {
         }
     }
 
+    /// Consume an entirely resident selection without moving its owner.
+    /// Mixed selections retain their original batch for the moving installer.
+    ///
+    /// # Errors
+    ///
+    /// Retains the selection on publication, pin, domain, or allocation refusal.
+    pub fn try_install_resident_get_map_elements_selection(
+        &self,
+        lease: &SchedulerTermLease,
+        selection: PreparedGetMapElementsSelectionBatch,
+    ) -> Result<
+        Result<Box<[ExecutionWord]>, PreparedGetMapElementsSelectionBatch>,
+        (
+            PreparedGetMapElementsSelectionBatch,
+            RegionSetPersistentMapPairFailure<core::convert::Infallible>,
+        ),
+    > {
+        if selection
+            .values
+            .iter()
+            .any(|value| matches!(value, PreparedGetMapElementsValueSelection::Imported(_)))
+        {
+            return Ok(Err(selection));
+        }
+        let prepare = (|| {
+            let identity = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetPersistentMapPairRejection::TermDomain)?;
+            if !identity.same_publication(&selection.identity) {
+                return Err(RegionSetPersistentMapPairRejection::InvalidSource);
+            }
+            self.validate_pinned_terms(
+                &identity,
+                selection.values.iter().map(|value| match value {
+                    PreparedGetMapElementsValueSelection::Resident(pin) => pin,
+                    PreparedGetMapElementsValueSelection::Imported(_) => {
+                        unreachable!("resident selection")
+                    }
+                }),
+            )
+            .map_err(|_| RegionSetPersistentMapPairRejection::InvalidSource)?;
+            let count = selection.values.len();
+            let mut words = Vec::new();
+            words
+                .try_reserve_exact(count)
+                .map_err(|_| RegionSetPersistentMapPairRejection::Allocation)?;
+            if !has_exact_capacity(&words, count) {
+                return Err(RegionSetPersistentMapPairRejection::Allocation);
+            }
+            for value in selection.values.iter() {
+                let PreparedGetMapElementsValueSelection::Resident(pin) = value else {
+                    unreachable!("resident selection")
+                };
+                words.push(pin.word);
+            }
+            finish_exact_box(words, count)
+                .map_err(|_| RegionSetPersistentMapPairRejection::Allocation)
+        })();
+        match prepare {
+            Ok(words) => Ok(Ok(words)),
+            Err(rejection) => Err((
+                selection,
+                RegionSetPersistentMapPairFailure {
+                    rejection,
+                    retirement_incident: false,
+                },
+            )),
+        }
+    }
+
     /// Install the value selected for the current GetMapElements pair.
     ///
     /// The caller supplies the complete resident root inventory. Resident
@@ -34433,6 +34503,39 @@ impl RegionSetOwner {
         ))
     }
 
+    // Validate captured pins against the current publication before extraction.
+    fn validate_pinned_terms<'pin>(
+        &self,
+        identity: &RegionRootScanIdentity,
+        pins: impl Iterator<Item = &'pin RegionSetPinnedTerm>,
+    ) -> Result<(), RegionSetPinnedTermBatchRejection> {
+        let marker =
+            self.publication_marker()
+                .map_err(|_| RegionSetPinnedTermBatchRejection::Pin {
+                    index: 0,
+                    rejection: RegionSetPinnedTermRejection::StaleRoot(
+                        RegionRootValidationRejection::OwnerStorageMalformed,
+                    ),
+                })?;
+        for (index, pin) in pins.enumerate() {
+            let rejection = if !marker.same_domain(&pin.stamp) {
+                Some(RegionSetPinnedTermRejection::ForeignDomain)
+            } else if marker.generation() != pin.stamp.generation() {
+                Some(RegionSetPinnedTermRejection::OwnerGenerationMismatch)
+            } else if marker.epoch() != pin.stamp.epoch() {
+                Some(RegionSetPinnedTermRejection::ScopeEpochMismatch)
+            } else {
+                self.shallow_validate_root_word(identity, pin.word)
+                    .err()
+                    .map(RegionSetPinnedTermRejection::StaleRoot)
+            };
+            if let Some(rejection) = rejection {
+                return Err(RegionSetPinnedTermBatchRejection::Pin { index, rejection });
+            }
+        }
+        Ok(())
+    }
+
     /// Join transaction-local pins after one complete root inventory.
     ///
     /// The returned scratch is ordered as the complete inventory prefix
@@ -34451,30 +34554,7 @@ impl RegionSetOwner {
         complete_roots: impl Iterator<Item = ExecutionWord>,
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<Box<[ExecutionWord]>, RegionSetPinnedTermBatchRejection> {
-        let marker =
-            self.publication_marker()
-                .map_err(|_| RegionSetPinnedTermBatchRejection::Pin {
-                    index: 0,
-                    rejection: RegionSetPinnedTermRejection::StaleRoot(
-                        RegionRootValidationRejection::OwnerStorageMalformed,
-                    ),
-                })?;
-        for (index, pin) in pins.iter().enumerate() {
-            let rejection = if !marker.same_domain(&pin.stamp) {
-                Some(RegionSetPinnedTermRejection::ForeignDomain)
-            } else if marker.generation() != pin.stamp.generation() {
-                Some(RegionSetPinnedTermRejection::OwnerGenerationMismatch)
-            } else if marker.epoch() != pin.stamp.epoch() {
-                Some(RegionSetPinnedTermRejection::ScopeEpochMismatch)
-            } else {
-                self.shallow_validate_root_word(identity, pin.word)
-                    .err()
-                    .map(RegionSetPinnedTermRejection::StaleRoot)
-            };
-            if let Some(rejection) = rejection {
-                return Err(RegionSetPinnedTermBatchRejection::Pin { index, rejection });
-            }
-        }
+        self.validate_pinned_terms(identity, pins.iter())?;
         let combined_len = complete_root_count
             .checked_add(pins.len())
             .ok_or(RegionSetPinnedTermBatchRejection::Allocation)?;
@@ -85238,6 +85318,27 @@ mod tests {
             "cardinality rejection leaves the published map intact"
         );
 
+        let before = owner_projection_state(&owner);
+        let foreign = Domain::new();
+        let selected = select_resident(&owner, map, &key);
+        let (selected, failure) =
+            match owner.try_install_resident_get_map_elements_selection(&foreign.lease, selected) {
+                Err(failure) => failure,
+                _ => panic!("a foreign VM cannot publish resident selection words"),
+            };
+        assert!(matches!(
+            failure.rejection,
+            RegionSetPersistentMapPairRejection::TermDomain(_)
+        ));
+        assert_eq!(owner_projection_state(&owner), before);
+        let words =
+            match owner.try_install_resident_get_map_elements_selection(&domain.lease, selected) {
+                Ok(Ok(words)) => words,
+                _ => panic!("same-publication resident selection publishes without movement"),
+            };
+        assert_eq!(words[0].decode().unwrap(), DecodedExecutionWord::Small(20));
+        assert_eq!(owner_projection_state(&owner), before);
+        let stale = select_resident(&owner, map, &key);
         let selected = select_resident(&owner, map, &key);
         assert_eq!(selected.len(), 1);
         assert!(selected.matches_activated_qualification(&key.lexical_semantic_capability()));
@@ -85263,6 +85364,18 @@ mod tests {
             DecodedExecutionWord::Small(20)
         );
         assert_eq!(commit.report.exported_roots, 1);
+        let after = owner_projection_state(&owner);
+        assert!(matches!(
+            owner.try_install_resident_get_map_elements_selection(&domain.lease, stale),
+            Err((
+                _,
+                RegionSetPersistentMapPairFailure {
+                    rejection: RegionSetPersistentMapPairRejection::InvalidSource,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(owner_projection_state(&owner), after);
         owner.close();
     }
 

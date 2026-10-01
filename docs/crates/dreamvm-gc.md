@@ -528,3 +528,9 @@ Use `just gate` for runtime integration changes. Relevant references:
 - `docs/design/term/execution-word-holder-inventory.md`
 - `docs/stewardship/test-discipline.md`
 - OTP `erts/emulator/beam/erl_gc.c`, `erl_vm.h`, and `erl_init.c`
+
+An entirely resident `get_map_elements` selection publishes through a consuming
+nonmoving cohort after exact activated qualification and publication-stamped
+pin validation. This path does not construct a root inventory or mutate storage,
+epoch, or binary accounting. Mixed and imported selections retain the complete
+original moving installation path; refusals retain the original batch.
