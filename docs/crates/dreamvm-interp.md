@@ -1783,3 +1783,9 @@ steps, including every detach root in the complete running inventory. Resuming
 continues that request before opcode dispatch. The scheduler consumes the
 immutable source before preparing a port effect or arming its terminal credit;
 capacity refusal retains the unpublished transaction for retry.
+
+A completed BEAM process return retains its terminal word and bounded cohort
+session in the interpreter until immutable publication succeeds. Each resumed
+slot observes that completed return before opcode dispatch, preserving its
+exact value through collection and capacity retry. Unpublished port sources
+and completed results retire under the existing native-destructor containment.

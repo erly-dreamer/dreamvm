@@ -125,6 +125,7 @@ define_root_categories! {
     ResidentNifInit => (MutableSlots, "resident_nif_init"),
     ResidentEts => (MutableSlots, "resident_ets"),
     ResidentPortSource => (MutableSlots, "resident_port_source"),
+    ResidentCompletedReturn => (MutableSlots, "resident_completed_return"),
     ResidentWritableConstruction => (MutableSlots, "resident_writable_construction"),
     ResidentPutRecord => (MutableSlots, "resident_put_record"),
     ResidentModuleInfo => (MutableSlots, "resident_module_info"),
@@ -1864,6 +1865,10 @@ impl RootCountPlan {
                 RootCategory::ResidentPortSource,
             ),
             (
+                InterpreterExecutionRootRole::ResidentCompletedReturn,
+                RootCategory::ResidentCompletedReturn,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentWritableConstruction,
                 RootCategory::ResidentWritableConstruction,
             ),
@@ -3133,6 +3138,20 @@ pub(crate) enum RunningResidentDirectPortDetachFailure {
 }
 
 pub(crate) enum RunningResidentDirectPortDetachOutcome {
+    Retry { work_charged: usize },
+    SourcesReady { work_charged: usize },
+}
+
+pub(crate) enum RunningResidentCompletedReturnDetachFailure {
+    Request(dreamvm_interp::ResidentStatelessBifFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
+}
+
+pub(crate) enum RunningResidentCompletedReturnDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
 }
@@ -5236,6 +5255,166 @@ impl<'roots> RunningRootInventory<'roots> {
         Ok(outcome)
     }
 
+    pub(crate) fn advance_resident_completed_return_source_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        RunningResidentCompletedReturnDetachOutcome,
+        RunningResidentCompletedReturnDetachFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a completed return detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a completed return detach retains its complete running root plan"
+        );
+
+        if !interp
+            .completed_return_source_installed()
+            .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
+        {
+            interp
+                .start_completed_return_source_detach(heap_scope, term_lease)
+                .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
+                .map_err(
+                    |failure| RunningResidentCompletedReturnDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: 0,
+                    },
+                )?;
+            drop((process, zero, table));
+            return Ok(RunningResidentCompletedReturnDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_completed_return_source_detach_mut( |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentCompletedReturnDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                },
+            )?;
+        let progress = interp
+            .with_completed_return_source_detach_mut( |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentCompletedReturnDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: refresh_work,
+                },
+            )?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("completed return detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningResidentCompletedReturnDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_completed_return_source_detach_mut( |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentCompletedReturnDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentCompletedReturnDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_completed_return_source_detach_mut( |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentCompletedReturnDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentCompletedReturnDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_completed_return_source_detach()
+                    .map_err(RunningResidentCompletedReturnDetachFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(
+                        |failure| RunningResidentCompletedReturnDetachFailure::Source {
+                            // Finish consumes the session, so failure cannot
+                            // preserve this transaction for another retry.
+                            retry_safe: false,
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                if let Err(failure) =
+                    interp.finish_completed_return_source_detach(cohort)
+                {
+                    return Err(RunningResidentCompletedReturnDetachFailure::Request(failure));
+                }
+                RunningResidentCompletedReturnDetachOutcome::SourcesReady {
+                    work_charged: charged(work_charged),
+                }
+            }
+        };
+        drop((process, zero, table));
+        Ok(outcome)
+    }
+
     /// Advance one selected trace-pattern source without argument replay.
     pub(crate) fn advance_selected_trace_pattern_detach(
         self,
@@ -6030,6 +6209,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 InterpreterExecutionRootRole::ResidentNifInit => RootCategory::ResidentNifInit,
                 InterpreterExecutionRootRole::ResidentEts => RootCategory::ResidentEts,
                 InterpreterExecutionRootRole::ResidentPortSource => RootCategory::ResidentPortSource,
+                InterpreterExecutionRootRole::ResidentCompletedReturn => RootCategory::ResidentCompletedReturn,
                 InterpreterExecutionRootRole::ResidentWritableConstruction => {
                     RootCategory::ResidentWritableConstruction
                 }

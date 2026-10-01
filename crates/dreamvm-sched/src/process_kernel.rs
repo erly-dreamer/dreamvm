@@ -12737,6 +12737,39 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Detach an already completed BEAM return without rerunning its opcode.
+    pub(crate) fn advance_running_completed_return(
+        &mut self, task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>, value: dreamvm_term::ExecutionWord,
+    ) -> Result<Option<dreamvm_term::OwnedTerm>, dreamvm_interp::ResidentStatelessBifFailure> {
+        use crate::root_inventory::{RunningResidentCompletedReturnDetachFailure as Failure, RunningResidentCompletedReturnDetachOutcome as Outcome};
+        if !task.interp.completed_return_installed() {
+            task.interp.retain_completed_return(value);
+            return Ok(None);
+        }
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let progress = self.with_running_root_inventory(task, x_extent, y_extent, plan,
+            |lease, inventory| inventory.advance_resident_completed_return_source_detach(heap_scope, lease));
+        match progress {
+            Ok(Ok(Outcome::Retry { work_charged })) => {
+                task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                Ok(None)
+            }
+            Ok(Ok(Outcome::SourcesReady { work_charged })) => {
+                task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                task.interp.take_completed_return_source().map(Some)
+            }
+            Ok(Err(Failure::Request(failure))) => Err(failure),
+            Ok(Err(Failure::Source { failure, work_charged, retry_safe })) => {
+                task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                drop(failure);
+                if retry_safe { Ok(None) } else { Err(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall) }
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Advance and install one exact selected `trace_pattern` source.
     ///
     /// The first pass installs a one-role cohort session, then yields so the

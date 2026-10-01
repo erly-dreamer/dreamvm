@@ -3614,6 +3614,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentEts,
     /// Sources retained by one bounded direct port call detach.
     ResidentPortSource,
+    /// Completed process result awaiting immutable cohort publication.
+    ResidentCompletedReturn,
     /// Snapshotted operands and unpublished writer for binary construction.
     ResidentWritableConstruction,
     /// Resident inputs and result for one retried fresh native-record build.
@@ -7290,6 +7292,26 @@ struct ResidentPortSourceHolder {
     source: Option<dreamvm_term::OwnedTerm>,
 }
 
+impl Drop for ResidentPortSourceHolder {
+    fn drop(&mut self) {
+        contain_inline_owned_drop(self.source.take());
+        contain_inline_owned_drop(self.detach.take());
+    }
+}
+
+struct ResidentCompletedReturnHolder {
+    root: ProcessWord,
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    source: Option<dreamvm_term::OwnedTerm>,
+}
+
+impl Drop for ResidentCompletedReturnHolder {
+    fn drop(&mut self) {
+        contain_inline_owned_drop(self.source.take());
+        contain_inline_owned_drop(self.detach.take());
+    }
+}
+
 /// One decoded selected port call plus its exact lexical continuation.
 ///
 /// The carrier owns no process word, raw resident handle, or port-table
@@ -10888,7 +10910,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -10911,6 +10933,7 @@ impl InterpreterExecutionRootRole {
         Self::ResidentNifInit,
         Self::ResidentEts,
         Self::ResidentPortSource,
+        Self::ResidentCompletedReturn,
         Self::ResidentWritableConstruction,
         Self::ResidentPutRecord,
         Self::ResidentModuleInfo,
@@ -12861,6 +12884,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     resident_ets: Option<ResidentEtsHolder>,
     resident_port_source: Option<ResidentPortSourceHolder>,
     parked_port_request: Option<ResidentPortSettlementRequest>,
+    completed_return: Option<ResidentCompletedReturnHolder>,
     /// OTP's caller-local ETS super-user access flag.
     ets_super_user: bool,
     /// LIFO fold callbacks parked while their ordinary BEAM fun executes.
@@ -17573,6 +17597,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             parked_direct_process_bif_trap: _parked_direct_process_bif_trap,
             resident_port_source: _resident_port_source,
             parked_port_request: _parked_port_request,
+            completed_return: _completed_return,
 
             next_resident_stateless_bif_generation: _next_resident_stateless_bif_generation,
 
@@ -17847,6 +17872,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             resident_ets: None,
             resident_port_source: None,
             parked_port_request: None,
+            completed_return: None,
 
             ets_super_user: false,
 
@@ -36383,6 +36409,57 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
+    /// Retain a completed return before its first complete-root detach admission.
+    #[doc(hidden)]
+    pub fn retain_completed_return(&mut self, root: ProcessWord) {
+        assert!(self.completed_return.is_none());
+        self.completed_return = Some(ResidentCompletedReturnHolder { root, detach: None, source: None });
+    }
+
+    #[doc(hidden)]
+    pub fn completed_return_installed(&self) -> bool { self.completed_return.is_some() }
+
+    #[doc(hidden)]
+    pub fn completed_return_source_installed(&self) -> Result<bool, ResidentStatelessBifFailure> {
+        Ok(self.completed_return.as_ref().ok_or(ResidentStatelessBifFailure::StaleRequest)?.detach.is_some())
+    }
+
+    #[doc(hidden)]
+    pub fn start_completed_return_source_detach(&mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>, ResidentStatelessBifFailure> {
+        let holder = self.completed_return.as_mut().ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.detach.is_some() || holder.source.is_some() { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[holder.root]) { Ok(detach) => detach, Err(failure) => return Ok(Err(failure)) };
+        holder.detach = Some(detach);
+        Ok(Ok(()))
+    }
+
+    #[doc(hidden)]
+    pub fn with_completed_return_source_detach_mut<R>(&mut self, use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R) -> Result<R, ResidentStatelessBifFailure> {
+        Ok(use_detach(self.completed_return.as_mut().and_then(|holder| holder.detach.as_mut()).ok_or(ResidentStatelessBifFailure::StaleRequest)?))
+    }
+
+    #[doc(hidden)]
+    pub fn take_completed_return_source_detach(&mut self) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
+        self.completed_return.as_mut().and_then(|holder| holder.detach.take()).ok_or(ResidentStatelessBifFailure::StaleRequest)
+    }
+
+    #[doc(hidden)]
+    pub fn finish_completed_return_source_detach(&mut self, cohort: dreamvm_term::OwnedTermCohort) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self.completed_return.as_mut().ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.detach.is_some() || holder.source.is_some() || cohort.len() != 1 { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        holder.source = cohort.into_terms().next();
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn take_completed_return_source(&mut self) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
+        let source = self.completed_return.as_mut().and_then(|holder| holder.source.take()).ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        self.completed_return = None;
+        Ok(source)
+    }
+
     #[doc(hidden)]
     pub fn direct_port_source_ready(&self, request: &ResidentPortSettlementRequest) -> Result<bool, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
@@ -36391,8 +36468,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     #[doc(hidden)]
     pub fn cancel_direct_port_source(&mut self) {
-        self.resident_port_source = None;
-        self.parked_port_request = None;
+        contain_inline_owned_drop(self.resident_port_source.take());
+        contain_inline_owned_drop(self.parked_port_request.take());
     }
 
     /// Park the original port recipe without decoding or publishing its effect.
@@ -43585,6 +43662,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     });
                 }
 
+                if let Some(holder) = self.completed_return.as_mut() {
+                    visit(InterpreterExecutionRootRole::ResidentCompletedReturn, &mut holder.root);
+                    if let Some(detach) = holder.detach.as_mut() {
+                        detach.visit_roots_mut(|root| visit(InterpreterExecutionRootRole::ResidentCompletedReturn, root));
+                    }
+                }
                 if let Some(detach) = self.resident_port_source.as_mut().and_then(|holder| holder.detach.as_mut()) {
                     detach.visit_roots_mut(|root| visit(InterpreterExecutionRootRole::ResidentPortSource, root));
                 }
@@ -43950,6 +44033,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             )
                         })
                         .expect("resident NIF callback root count fits usize");
+                    counts[InterpreterExecutionRootRole::ResidentCompletedReturn as usize] = self.completed_return.as_ref()
+                        .map_or(0, |holder| 1 + holder.detach.as_ref().map_or(0, dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count));
                     counts[InterpreterExecutionRootRole::ResidentPortSource as usize] = self.resident_port_source.as_ref()
                         .and_then(|holder| holder.detach.as_ref()).map_or(0, dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count);
                     counts[InterpreterExecutionRootRole::ResidentEts as usize] = self
@@ -44195,8 +44280,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.parked_direct_process_bif_trap = None;
         self.resident_lexical_semantic.clear();
         self.resident_ets = None;
-        self.resident_port_source = None;
-        self.parked_port_request = None;
+        contain_inline_owned_drop(self.completed_return.take());
+        contain_inline_owned_drop(self.resident_port_source.take());
+        contain_inline_owned_drop(self.parked_port_request.take());
         self.parked_resident_ets_folds.clear();
         self.selected_trace_pattern_compile = None;
         self.exception = Some(exception);
@@ -45337,6 +45423,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(context) = self.proc_ctx.as_deref_mut() {
                 drain_signals(context, &caller)?;
             }
+        }
+
+        if let Some(holder) = self.process.completed_return.as_ref() {
+            return Ok(holder.root);
         }
 
         if let Some(request) = self.process.parked_port_request.take() {

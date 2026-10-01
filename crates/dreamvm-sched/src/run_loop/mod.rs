@@ -5015,15 +5015,24 @@ impl Scheduler {
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
                         }
-                        match active_kernel.detach_running_owned_term(
+                        match active_kernel.advance_running_completed_return(
                             task,
                             &mut heap_scope,
                             return_value,
                         ) {
-                            Ok(detached) => {
+                            Ok(Some(detached)) => {
                                 owned_return_value = Some(detached);
                                 break (
                                     Ok(return_value),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            Ok(None) => {
+                                break (
+                                    Err(InterpError::Yielded { resume_ip: task.interp.ip }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
