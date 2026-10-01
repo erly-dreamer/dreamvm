@@ -9934,7 +9934,6 @@ mod tests {
 
     #[test]
     fn inbound_alias_send_routes_to_sibling_owner() {
-        use dreamvm_process::signal_queue::Signal;
         let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
         let mut primary = schedulers.remove(0);
@@ -9945,21 +9944,18 @@ mod tests {
             residents.insert_alias(alias_ref.clone(), owner.clone())
         });
 
-        primary.apply_dist_events(vec![DistEvent::AliasSend {
+        primary.dist_inbox_sender().push(DistEvent::AliasSend {
             alias: local_fixture_ref(&primary, &alias_ref),
-            msg: off(Term::int(42)),
-            priority: false,
-            trace_token: None,
-        }]);
-        sibling.test_with_resident_ops(|residents| residents.ingest(&owner));
-        let signal = sibling
-            .test_with_resident_mut_preserving_membership(&owner, |process| {
-                process
-                    .next_signal()
-                    .expect("alias reply routed through the owner producer")
-            })
-            .expect("sibling alias owner");
-        assert!(matches!(signal, Signal::AliasMsg { .. }));
+            message: selected_dist_test_message(&primary, 42),
+        });
+        let _ = primary.run_one();
+        assert_eq!(sibling.test_with_resident(&owner, |process| process.inbox.message_len()), Some(0),
+            "the foreign scheduler cannot fold the alias owner's staged arrival");
+        let _ = sibling.run_one();
+        assert_eq!(sibling.test_take_mailbox_message(&owner).unwrap()
+            .expect("the sibling owner receives the alias payload").as_portable_small(), Some(42));
+        assert!(sibling.test_take_mailbox_message(&owner).unwrap().is_none());
+        assert_eq!(sibling.test_with_resident_ops(|residents| residents.resolve_alias(&alias_ref)), Some(owner));
     }
 
     #[test]
@@ -10054,20 +10050,19 @@ mod tests {
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 83);
 
-        sched.apply_dist_events(vec![DistEvent::MonitorPName {
+        let remote = DreamPid::external(watcher);
+        sched.dist_inbox_sender().push(DistEvent::MonitorPName {
             name: "mon_target".to_string(),
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             ref_: ref_.clone(),
-            by: DreamPid::external(watcher),
-        }]);
-        let monitor = sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
-                process
-                    .next_signal()
-                    .expect("the original name target receives the monitor")
-            })
-            .unwrap();
-        assert!(matches!(monitor, dreamvm_process::Signal::Monitor { .. }));
+            by: remote.clone(),
+        });
+        let _ = sched.run_one();
+        sched.test_with_resident(&target, |process| {
+            let rare = process.rare_opt().unwrap();
+            assert_eq!(rare.monitors_in.get(&ref_), Some(&remote));
+            assert_eq!(rare.name_monitors_in.get(&ref_), Some(&name_idx));
+        }).unwrap();
         assert!(sched.test_with_resident_ops(|residents| residents.unregister_name(&name_idx)));
         let registered_replacement = resident_pid(&sched, &replacement);
         sched
@@ -10076,23 +10071,17 @@ mod tests {
             })
             .unwrap();
 
-        sched.apply_dist_events(vec![DistEvent::DemonitorPName {
+        sched.dist_inbox_sender().push(DistEvent::DemonitorPName {
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             name: "mon_target".to_string(),
             ref_: ref_.clone(),
-        }]);
-
-        let signal = sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
-                process
-                    .next_signal()
-                    .expect("original target receives the demonitor signal")
-            })
-            .unwrap();
-        assert!(matches!(
-            signal,
-            dreamvm_process::Signal::Demonitor { ref_id } if ref_id == ref_
-        ));
+        });
+        let _ = sched.run_one();
+        sched.test_with_resident(&target, |process| {
+            let rare = process.rare_opt().unwrap();
+            assert!(!rare.monitors_in.contains_key(&ref_));
+            assert!(!rare.name_monitors_in.contains_key(&ref_));
+        }).unwrap();
         assert_eq!(
             sched
                 .test_with_resident(&replacement, |process| process.inbox.signal_len())
@@ -10110,12 +10099,17 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let ref_ = make_local_ref(&sched, 84);
-        // Must not panic, must not touch any table state.
-        sched.apply_dist_events(vec![DistEvent::DemonitorPName {
+        let count = sched.test_resident_count();
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::DemonitorPName {
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             name: "ghost_name".to_string(),
             ref_,
-        }]);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+        assert_eq!(sched.test_resident_count(), count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
+        assert!(sched.dist_outbox().take_relationship_noprocs().is_empty());
     }
 
     /// `apply_dist_events` with `DistEvent::DemonitorP` removes the `monitors_in`
