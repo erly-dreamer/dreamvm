@@ -10044,7 +10044,7 @@ mod tests {
 
         assert_eq!(
             *outcomes.lock().expect("outcome lock"),
-            vec![Ok(erly_etf::Term::Integer(42))],
+            vec![Ok(erly_etf::Term::SmallInteger(42))],
             "the first reply must complete the caller and later events must drop"
         );
         assert_eq!(
@@ -11199,6 +11199,23 @@ mod tests {
         ));
     }
 
+    fn assert_selected_node_info_message(sched: &mut Scheduler, pid: &DreamPid, tag: &str, node: &str, info: erly_etf::Term) {
+        let message = sched.test_take_mailbox_message(pid).unwrap().expect("the subscribed node notification arrives");
+        let erly_etf::Term::Tuple(mut fields) = dreamvm_etf::owned_to_etf(message).unwrap() else {
+            panic!("the node notification is a tuple");
+        };
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known(tag)));
+        assert_eq!(fields[1], erly_etf::Term::Atom(erly_symbols::Atom::known(node)));
+        match (fields.pop().unwrap(), info) {
+            (erly_etf::Term::Map(actual), erly_etf::Term::Map(expected)) => {
+                assert_eq!(actual.len(), expected.len(), "Info contains exactly the requested keys");
+                for pair in expected { assert!(actual.contains(&pair), "Info retains the exact key and value: {pair:?}"); }
+            }
+            (actual, expected) => assert_eq!(actual, expected),
+        }
+    }
+
     /// A `monitor_nodes` MAP-option subscriber
     /// (`net_kernel:monitor_nodes(true, #{connection_id => true})`, which is
     /// what OTP 29's `global_name_server` uses) must receive a MAP-shaped
@@ -11286,128 +11303,26 @@ mod tests {
             residents.take_pending_wakeups();
         });
 
-        sched.apply_dist_events(vec![DistEvent::NodeUp {
+        sched.dist_inbox_sender().push(DistEvent::NodeUp {
             is_hidden: false,
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             connection_id: Some(42),
-        }]);
+        });
+        let _ = sched.run_one();
 
-        let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
-        let peer_idx = sched.env.atom_table().intern("peer@host").unwrap();
-        let conn_id_idx = sched.env.atom_table().intern("connection_id").unwrap();
-        let node_type_idx = sched.env.atom_table().intern("node_type").unwrap();
-        let visible_idx = sched.env.atom_table().intern("visible").unwrap();
-
-        // Read a subscriber's single nodeup Info map as a Vec of (key,value).
-        let read_map_info = |sched: &Scheduler, pid: &DreamPid| -> Vec<(Term, Term)> {
-            let messages = sched
-                .test_with_resident(pid, |process| {
-                    assert_eq!(
-                        process.inbox.message_len(),
-                        1,
-                        "subscriber gets exactly one nodeup"
-                    );
-                    process.inbox.peek_all()
-                })
-                .unwrap();
-            match messages[0].view() {
-                ReprView::Tuple(elems) if elems.len() == 3 => {
-                    assert!(
-                        matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodeup_idx),
-                        "tag must be nodeup"
-                    );
-                    assert!(
-                        matches!(elems[1].view(), ReprView::Atom(idx) if *idx == peer_idx),
-                        "node must be peer@host"
-                    );
-                    match elems[2].view() {
-                        ReprView::Map(sm) => sm.iter().cloned().collect(),
-                        ReprView::HamtMap(hm) => {
-                            hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                        }
-                        other => panic!("Info must be a MAP; got {other:?}"),
-                    }
-                }
-                other => panic!("subscriber must get a 3-tuple nodeup; got {other:?}"),
-            }
-        };
-
-        // --- global shape: `#{connection_id => 42}` -- exactly ONE key.
-        let map = read_map_info(&sched, &map_sub);
-        assert_eq!(
-            map.len(),
-            1,
-            "connection_id-only subscriber gets a single-key Info map (NO node_type)"
-        );
-        let conn = map
-            .iter()
-            .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == conn_id_idx))
-            .map(|(_, v)| v.clone())
-            .expect("Info map must carry the connection_id key");
-        assert!(
-            matches!(conn.view(), ReprView::Int(42)),
-            "connection_id value must be 42; got {conn:?}"
-        );
-
-        // --- node_type-only shape: `#{node_type => visible}` -- ONE key, no cid.
-        let nt = read_map_info(&sched, &nt_sub);
-        assert_eq!(
-            nt.len(),
-            1,
-            "node_type-only subscriber gets a single-key Info map (NO connection_id)"
-        );
-        let node_type = nt
-            .iter()
-            .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == node_type_idx))
-            .map(|(_, v)| v.clone())
-            .expect("Info map must carry the node_type key");
-        assert!(
-            matches!(node_type.view(), ReprView::Atom(idx) if *idx == visible_idx),
-            "node_type must be visible"
-        );
-
-        // --- empty-options shape: `#{}` -- ZERO keys.
-        let empty = read_map_info(&sched, &empty_sub);
-        assert!(
-            empty.is_empty(),
-            "empty-options subscriber gets an EMPTY Info map; got {empty:?}"
-        );
-
-        // --- LIST subscriber `[connection_id]`: `[{connection_id, 42}]`.
-        let list_messages = sched
-            .test_with_resident(&list_sub, |process| {
-                assert_eq!(
-                    process.inbox.message_len(),
-                    1,
-                    "list subscriber gets one nodeup"
-                );
-                process.inbox.peek_all()
-            })
-            .unwrap();
-        match list_messages[0].view() {
-            ReprView::Tuple(elems) if elems.len() == 3 => match elems[2].view() {
-                ReprView::Cons(head, tail) => {
-                    assert!(
-                        matches!(tail.view(), ReprView::Nil),
-                        "Info list has exactly one element"
-                    );
-                    match head.view() {
-                        ReprView::Tuple(pair) if pair.len() == 2 => {
-                            assert!(
-                                matches!(pair[0].view(), ReprView::Atom(idx) if *idx == conn_id_idx),
-                                "list Info element key must be connection_id"
-                            );
-                            assert!(
-                                matches!(pair[1].view(), ReprView::Int(42)),
-                                "list Info connection_id value must be 42"
-                            );
-                        }
-                        other => panic!("list Info element must be a 2-tuple; got {other:?}"),
-                    }
-                }
-                other => panic!("list subscriber Info must be a proper LIST; got {other:?}"),
-            },
-            other => panic!("list subscriber must get a 3-tuple nodeup; got {other:?}"),
+        let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
+        assert_selected_node_info_message(&mut sched, &map_sub, "nodeup", "peer@host",
+            erly_etf::Term::Map(vec![(atom("connection_id"), erly_etf::Term::SmallInteger(42))]));
+        assert_selected_node_info_message(&mut sched, &nt_sub, "nodeup", "peer@host",
+            erly_etf::Term::Map(vec![(atom("node_type"), atom("visible"))]));
+        assert_selected_node_info_message(&mut sched, &empty_sub, "nodeup", "peer@host",
+            erly_etf::Term::Map(vec![]));
+        assert_selected_node_info_message(&mut sched, &list_sub, "nodeup", "peer@host",
+            erly_etf::Term::List { elements: vec![erly_etf::Term::Tuple(vec![
+                atom("connection_id"), erly_etf::Term::SmallInteger(42),
+            ])], tail: Box::new(erly_etf::Term::Nil) });
+        for pid in [&map_sub, &nt_sub, &empty_sub, &list_sub] {
+            assert!(sched.test_take_mailbox_message(pid).unwrap().is_none());
         }
     }
 
@@ -11487,126 +11402,38 @@ mod tests {
         });
 
         // A HIDDEN peer joins.
-        sched.apply_dist_events(vec![DistEvent::NodeUp {
+        sched.dist_inbox_sender().push(DistEvent::NodeUp {
             is_hidden: true,
             node: erly_symbols::NodeName::parse("hidden@host").unwrap(),
             connection_id: Some(7),
-        }]);
+        });
+        let _ = sched.run_one();
 
-        let node_type_idx = sched.env.atom_table().intern("node_type").unwrap();
-        let hidden_idx = sched.env.atom_table().intern("hidden").unwrap();
-
-        // visible-only subscriber: NO message for a hidden node.
-        assert_eq!(
-            sched
-                .test_with_resident(&visible_sub, |process| process.inbox.message_len())
-                .unwrap(),
-            0,
-            "a visible-only monitor_nodes subscriber must NOT see a hidden node's nodeup"
-        );
-
-        // Helper: read the single message's node_type Info value (a 3-tuple with
-        // a flat-map Info).
-        let read_node_type = |sched: &Scheduler, pid: &DreamPid| -> Term {
-            let messages = sched
-                .test_with_resident(pid, |process| {
-                    assert_eq!(
-                        process.inbox.message_len(),
-                        1,
-                        "subscriber gets exactly one message"
-                    );
-                    process.inbox.peek_all()
-                })
-                .unwrap();
-            match messages[0].view() {
-                ReprView::Tuple(elems) if elems.len() == 3 => {
-                    let pairs: Vec<(Term, Term)> = match elems[2].view() {
-                        ReprView::Map(sm) => sm.iter().cloned().collect(),
-                        ReprView::HamtMap(hm) => {
-                            hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                        }
-                        other => panic!("Info must be a MAP; got {other:?}"),
-                    };
-                    pairs
-                        .iter()
-                        .find(|(k, _)| {
-                            matches!(k.view(), ReprView::Atom(idx) if *idx == node_type_idx)
-                        })
-                        .map(|(_, v)| v.clone())
-                        .expect("Info map must carry the node_type key")
-                }
-                other => panic!("subscriber must get a 3-tuple; got {other:?}"),
-            }
-        };
-
-        // hidden-only + all subscribers: get the nodeup, node_type => hidden.
-        let hidden_nt = read_node_type(&sched, &hidden_sub);
-        assert!(
-            matches!(hidden_nt.view(), ReprView::Atom(idx) if *idx == hidden_idx),
-            "hidden-only subscriber must report node_type => hidden; got {hidden_nt:?}"
-        );
-        let all_nt = read_node_type(&sched, &all_sub);
-        assert!(
-            matches!(all_nt.view(), ReprView::Atom(idx) if *idx == hidden_idx),
-            "all subscriber must report the ACTUAL node_type => hidden (not visible); got {all_nt:?}"
-        );
+        assert!(sched.test_take_mailbox_message(&visible_sub).unwrap().is_none());
+        let hidden_info = erly_etf::Term::Map(vec![(
+            erly_etf::Term::Atom(erly_symbols::Atom::known("node_type")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("hidden")),
+        )]);
+        for pid in [&hidden_sub, &all_sub] {
+            assert_selected_node_info_message(&mut sched, pid, "nodeup", "hidden@host", hidden_info.clone());
+            assert!(sched.test_take_mailbox_message(pid).unwrap().is_none());
+        }
 
         // Now the hidden peer goes down. Same filtering applies.
-        sched.apply_dist_events(vec![DistEvent::NodeDown {
+        sched.dist_inbox_sender().push(DistEvent::NodeDown {
             is_hidden: true,
             node: erly_symbols::NodeName::parse("hidden@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             notify_node_observers: true,
             link_pairs: vec![],
             local_monitors: vec![],
-        }]);
+        });
+        let _ = sched.run_one();
 
-        // visible-only: STILL no message (neither nodeup nor nodedown).
-        assert_eq!(
-            sched
-                .test_with_resident(&visible_sub, |process| process.inbox.message_len())
-                .unwrap(),
-            0,
-            "a visible-only subscriber must NOT see a hidden node's nodedown either"
-        );
-
-        let nodedown_idx = sched.env.atom_table().intern("nodedown").unwrap();
-        // hidden-only subscriber: now has 2 messages (nodeup + nodedown); the
-        // second is the nodedown reporting node_type => hidden.
-        let hidden_messages = sched
-            .test_with_resident(&hidden_sub, |process| {
-                assert_eq!(
-                    process.inbox.message_len(),
-                    2,
-                    "hidden-only subscriber sees both the nodeup and the nodedown"
-                );
-                process.inbox.peek_all()
-            })
-            .unwrap();
-        match hidden_messages[1].view() {
-            ReprView::Tuple(elems) if elems.len() == 3 => {
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodedown_idx),
-                    "second message must be a nodedown"
-                );
-                let pairs: Vec<(Term, Term)> = match elems[2].view() {
-                    ReprView::Map(sm) => sm.iter().cloned().collect(),
-                    ReprView::HamtMap(hm) => {
-                        hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                    }
-                    other => panic!("nodedown Info must be a MAP; got {other:?}"),
-                };
-                let nt = pairs
-                    .iter()
-                    .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == node_type_idx))
-                    .map(|(_, v)| v.clone())
-                    .expect("nodedown Info must carry node_type");
-                assert!(
-                    matches!(nt.view(), ReprView::Atom(idx) if *idx == hidden_idx),
-                    "nodedown node_type must report hidden; got {nt:?}"
-                );
-            }
-            other => panic!("hidden subscriber nodedown must be a 3-tuple; got {other:?}"),
+        assert!(sched.test_take_mailbox_message(&visible_sub).unwrap().is_none());
+        for pid in [&hidden_sub, &all_sub] {
+            assert_selected_node_info_message(&mut sched, pid, "nodedown", "hidden@host", hidden_info.clone());
+            assert!(sched.test_take_mailbox_message(pid).unwrap().is_none());
         }
     }
 
@@ -11654,74 +11481,33 @@ mod tests {
         // Fire a FORCED disconnect first, then a PASSIVE drop. A monitor_nodes
         // subscriber sees every nodedown regardless of node, so the one mailbox
         // ends with two messages we can contrast directly.
-        sched.apply_dist_events(vec![
-            DistEvent::NodeDown {
+        sched.dist_inbox_sender().push(DistEvent::NodeDown {
                 is_hidden: false,
                 node: erly_symbols::NodeName::parse("forced@host").unwrap(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::Disconnect,
                 notify_node_observers: true,
                 link_pairs: vec![],
                 local_monitors: vec![],
-            },
-            DistEvent::NodeDown {
+            });
+        sched.dist_inbox_sender().push(DistEvent::NodeDown {
                 is_hidden: false,
                 node: erly_symbols::NodeName::parse("dropped@host").unwrap(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                 notify_node_observers: true,
                 link_pairs: vec![],
                 local_monitors: vec![],
-            },
-        ]);
+            });
+        let _ = sched.run_one();
 
-        let nodedown_reason_idx = sched.env.atom_table().intern("nodedown_reason").unwrap();
-
-        // Pull the `nodedown_reason` value out of the nth `{nodedown, Node, Info}`
-        // message's flat-map Info.
-        let read_reason = |sched: &Scheduler, pid: &DreamPid, n: usize| -> Term {
-            let messages = sched
-                .test_with_resident(pid, |process| {
-                    assert_eq!(
-                        process.inbox.message_len(),
-                        2,
-                        "subscriber sees both nodedowns"
-                    );
-                    process.inbox.peek_all()
-                })
-                .unwrap();
-            match messages[n].view() {
-                ReprView::Tuple(elems) if elems.len() == 3 => {
-                    let pairs: Vec<(Term, Term)> = match elems[2].view() {
-                        ReprView::Map(sm) => sm.iter().cloned().collect(),
-                        ReprView::HamtMap(hm) => {
-                            hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                        }
-                        other => panic!("nodedown Info must be a MAP; got {other:?}"),
-                    };
-                    pairs
-                        .iter()
-                        .find(|(k, _)| {
-                            matches!(k.view(), ReprView::Atom(idx) if *idx == nodedown_reason_idx)
-                        })
-                        .map(|(_, v)| v.clone())
-                        .expect("Info map must carry the nodedown_reason key")
-                }
-                other => panic!("nodedown must be a 3-tuple; got {other:?}"),
-            }
-        };
-
-        let disconnect_idx = sched.env.atom_table().intern("disconnect").unwrap();
-        let connection_closed_idx = sched.env.atom_table().intern("connection_closed").unwrap();
-
-        let forced = read_reason(&sched, &sub, 0);
-        assert!(
-            matches!(forced.view(), ReprView::Atom(idx) if *idx == disconnect_idx),
-            "a forced erlang:disconnect_node/1 must report nodedown_reason => disconnect; got {forced:?}"
-        );
-        let passive = read_reason(&sched, &sub, 1);
-        assert!(
-            matches!(passive.view(), ReprView::Atom(idx) if *idx == connection_closed_idx),
-            "a passive connection drop must report nodedown_reason => connection_closed; got {passive:?}"
-        );
+        let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
+        for (node, reason) in [("forced@host", "disconnect"), ("dropped@host", "connection_closed")] {
+            assert_selected_node_info_message(&mut sched, &sub, "nodedown", node,
+                erly_etf::Term::Map(vec![
+                    (atom("node_type"), atom("visible")),
+                    (atom("nodedown_reason"), atom(reason)),
+                ]));
+        }
+        assert!(sched.test_take_mailbox_message(&sub).unwrap().is_none());
     }
 
     /// A SINGLE process holding TWO DISTINCT `monitor_nodes` subscriptions must
@@ -11772,72 +11558,19 @@ mod tests {
         sched.test_with_resident_ops(|residents| {
             residents.take_pending_wakeups();
         });
-        sched.apply_dist_events(vec![DistEvent::NodeUp {
+        sched.dist_inbox_sender().push(DistEvent::NodeUp {
             is_hidden: false,
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             connection_id: Some(42),
-        }]);
+        });
+        let _ = sched.run_one();
 
-        let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
-        let conn_id_idx = sched.env.atom_table().intern("connection_id").unwrap();
-        let node_type_idx = sched.env.atom_table().intern("node_type").unwrap();
-        let visible_idx = sched.env.atom_table().intern("visible").unwrap();
-
-        // Read each delivered nodeup as a single-key map info, in order.
-        let map_of = |info: &Term| -> Vec<(Term, Term)> {
-            match info.view() {
-                ReprView::Map(sm) => sm.iter().cloned().collect(),
-                ReprView::HamtMap(hm) => hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                other => panic!("Info must be a MAP; got {other:?}"),
-            }
-        };
-
-        let msgs = sched
-            .test_with_resident(&sub, |process| process.inbox.peek_all())
-            .unwrap();
-        assert_eq!(
-            msgs.len(),
-            2,
-            "a process with TWO distinct monitor_nodes subscriptions must get TWO nodeup messages"
-        );
-
-        // Message 1: the connection_id subscription -> #{connection_id => 42}.
-        let m0 = match msgs[0].view() {
-            ReprView::Tuple(e) if e.len() == 3 => {
-                assert!(matches!(e[0].view(), ReprView::Atom(i) if *i == nodeup_idx));
-                map_of(&e[2])
-            }
-            other => panic!("msg 1 must be a 3-tuple nodeup; got {other:?}"),
-        };
-        assert_eq!(m0.len(), 1, "first subscription Info has exactly conn_id");
-        assert!(
-            m0.iter().any(
-                |(k, v)| matches!(k.view(), ReprView::Atom(i) if *i == conn_id_idx)
-                    && matches!(v.view(), ReprView::Int(42))
-            ),
-            "first message must carry #{{connection_id => 42}} only; got {m0:?}"
-        );
-
-        // Message 2: the node_type subscription -> #{node_type => visible}.
-        let m1 = match msgs[1].view() {
-            ReprView::Tuple(e) if e.len() == 3 => {
-                assert!(matches!(e[0].view(), ReprView::Atom(i) if *i == nodeup_idx));
-                map_of(&e[2])
-            }
-            other => panic!("msg 2 must be a 3-tuple nodeup; got {other:?}"),
-        };
-        assert_eq!(
-            m1.len(),
-            1,
-            "second subscription Info has exactly node_type"
-        );
-        assert!(
-            m1.iter().any(
-                |(k, v)| matches!(k.view(), ReprView::Atom(i) if *i == node_type_idx)
-                    && matches!(v.view(), ReprView::Atom(i) if *i == visible_idx)
-            ),
-            "second message must carry #{{node_type => visible}} only; got {m1:?}"
-        );
+        let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
+        assert_selected_node_info_message(&mut sched, &sub, "nodeup", "peer@host",
+            erly_etf::Term::Map(vec![(atom("connection_id"), erly_etf::Term::SmallInteger(42))]));
+        assert_selected_node_info_message(&mut sched, &sub, "nodeup", "peer@host",
+            erly_etf::Term::Map(vec![(atom("node_type"), atom("visible"))]));
+        assert!(sched.test_take_mailbox_message(&sub).unwrap().is_none());
     }
 
     /// `apply_dist_events` with `DistEvent::NodeDown` synthesizes EXIT signals
@@ -12083,7 +11816,7 @@ mod tests {
         );
         let reply = sched.test_take_mailbox_message(&pid).unwrap().expect("the tagged reply arrives");
         assert_eq!(dreamvm_etf::owned_to_etf(reply).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Integer(7), erly_etf::Term::Integer(99),
+            erly_etf::Term::SmallInteger(7), erly_etf::Term::SmallInteger(99),
         ]));
         // `spawn_waiting_pid` creates a taskless resident without a scheduler
         // task. The reply route is under test here; runnable scheduling is not.
@@ -12207,7 +11940,7 @@ mod tests {
                     if fields.len() == 5
                         && fields[1] == erly_etf::Term::Pid(sender.to_erly())
                         && fields[2] == erly_etf::Term::Atom(erly_symbols::Atom::known("send"))
-                        && fields[3] == erly_etf::Term::Integer(42)
+                        && fields[3] == erly_etf::Term::SmallInteger(42)
                         && fields[4] == erly_etf::Term::Pid(target.to_erly()))
             }),
             "the traced native sender must emit the ordinary send event; got {events:?}"
@@ -12233,7 +11966,7 @@ mod tests {
         );
         let (target, source) = capability.into_unscoped_node_reply_source(42_i64)
             .unwrap_or_else(|_| panic!("the fixture reply capability is unscoped"));
-        let reply = erly_etf::Term::Tuple(vec![erly_etf::Term::Integer(7), erly_etf::Term::Integer(42)]);
+        let reply = erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(7), erly_etf::Term::SmallInteger(42)]);
         sched
             .host_op_sender()
             .send_selected_reply_source(sender.clone(), target, source)
