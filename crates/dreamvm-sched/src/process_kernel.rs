@@ -71819,118 +71819,100 @@ mod tests {
             .expect("live process");
     }
 
-    /// Under `unsafe-arena` an off-heap msgq message is built in its own
-    /// fragment: never in the young region, never in the rootset. The safe
-    /// snapshot collector has no moving young region, so
-    /// `deferred_message_stored_off_heap` is deliberately forced `false`
-    /// there (see `Process::message_stored_off_heap`): every message is an
-    /// owned value that stays ROOTED, and no message ever enters the
-    /// snapshot heap accounting regardless of msgq mode. Both arms deliver
-    /// exactly one message without touching the young generation; only the
-    /// residency marker and rootset membership differ, and this test pins
-    /// each arm's contract.
+    #[cfg(feature = "beam")]
     #[test]
-    fn off_heap_taskless_http_builder_never_enters_process_heap_or_roots() {
-        let mut kernel = claimed_kernel();
-        let pid = kernel.spawn_resident(SpawnOpts {
-            message_queue_data_off_heap: Some(true),
-            ..SpawnOpts::default()
-        });
-        let (young_before, off_heap) = kernel
-            .with_resident_mut(&pid, |process| {
-                let young_before = process.heap.young_len();
-                let off_heap = process.deferred_message_stored_off_heap();
-                assert!(
-                    !off_heap,
-                    "the snapshot collector forces the residency marker off"
-                );
-                process.push_deferred_message_builder(Box::new(
-                    dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
-                        dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
-                        Term::int(55),
-                        dreamvm_resources::socket_delivery::SocketKind::Tcp,
-                        false,
-                        off_heap,
-                    ),
-                ));
-                (young_before, off_heap)
-            })
-            .expect("spawned process");
-
-        assert!(kernel.drain_native_process_signals(&pid));
-        kernel
-            .with_resident_mut(&pid, |process| {
-                assert!(process.has_deferred_message_builders());
-                if off_heap {
-                    assert_eq!(deferred_builder_root_count(process), 0);
-                } else {
-                    assert!(deferred_builder_root_count(process) > 0);
+    fn taskless_http_delivery_roots_partial_charlist_in_both_queue_modes() {
+        for off_heap in [false, true] {
+            let mut kernel = claimed_kernel();
+            let pid = kernel.spawn_resident(SpawnOpts {
+                message_queue_data_off_heap: Some(off_heap),
+                ..SpawnOpts::default()
+            });
+            let drops = Arc::new(AtomicUsize::new(0));
+            let socket = ResourceRef::from_erased(
+                Arc::new(EffectDropProbe(Arc::clone(&drops))),
+                "http_socket_probe",
+            );
+            assert!(matches!(
+                kernel.install_selected_http_delivery(
+                    &pid,
+                    dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                    socket,
+                    dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                    true,
+                ),
+                SelectedSocketDataAdmission::Installed
+            ));
+            assert!(matches!(
+                kernel.drive_selected_deferred_message(&pid),
+                DeferredMessageSliceOutcome::Yielded {
+                    retirement_incident: false
                 }
-                assert_eq!(process.heap.young_len(), young_before);
-            })
-            .expect("live process");
-
-        assert!(kernel.drain_native_process_signals(&pid));
-        kernel
-            .with_resident_mut(&pid, |process| {
-                assert!(!process.has_deferred_message_builders());
-                assert_eq!(process.heap.young_len(), young_before);
-                assert_eq!(
-                    inbox_root_count(process),
-                    usize::from(!off_heap),
-                    "off-heap DATA sits outside the rootset; a snapshot-collector \
-                     message stays rooted"
-                );
-                assert_eq!(process.inbox.message_len(), 1);
-            })
-            .expect("live process");
+            ));
+            kernel
+                .with_resident(&pid, |process| {
+                    assert!(process.has_deferred_message_builders());
+                    assert_eq!(deferred_builder_root_count(process), 1);
+                    assert_eq!(process.reductions, 256);
+                    assert_eq!(process.inbox.message_len(), 0);
+                })
+                .expect("partial HTTP source retains its receiver");
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                kernel.drive_selected_deferred_message(&pid),
+                DeferredMessageSliceOutcome::Installed {
+                    retirement_incident: false
+                }
+            ));
+            kernel
+                .with_resident(&pid, |process| {
+                    assert!(!process.has_deferred_message_builders());
+                    assert_eq!(process.reductions, 300);
+                    assert_eq!(process.inbox.message_len(), 2);
+                })
+                .expect("HTTP and PASSIVE publish together");
+            assert!(matches!(
+                kernel.drive_selected_deferred_message(&pid),
+                DeferredMessageSliceOutcome::Absent
+            ));
+            kernel
+                .shutdown_residents_contained()
+                .expect("retire delivered HTTP owners");
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
     }
 
-    /// Under `unsafe-arena` the on-heap builder bump-allocates its owner
-    /// cells directly in the receiver's young region, so completion adds
-    /// only the closing tuple words on top of the already-inserted cons
-    /// cells (no second copy) and the exact word growth is observable. The
-    /// safe snapshot collector has no physical region: builder terms are
-    /// owned values outside the snapshot heap, so the young count never
-    /// moves and the no-second-copy property has no word-level observable.
-    /// Both arms keep the builder rooted while incomplete and deliver
-    /// exactly one rooted message.
+    #[cfg(feature = "beam")]
     #[test]
-    fn on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy() {
+    fn taskless_http_partial_delivery_shutdown_retires_socket_once() {
         let mut kernel = claimed_kernel();
         let pid = kernel.spawn_resident(SpawnOpts::default());
-        let young_before = kernel
-            .with_resident_mut(&pid, |process| {
-                let young_before = process.heap.young_len();
-                process.push_deferred_message_builder(Box::new(
-                    dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
-                        dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
-                        Term::int(55),
-                        dreamvm_resources::socket_delivery::SocketKind::Tcp,
-                        false,
-                        false,
-                    ),
-                ));
-                young_before
-            })
-            .expect("spawned process");
-
-        assert!(kernel.drain_native_process_signals(&pid));
+        let drops = Arc::new(AtomicUsize::new(0));
+        assert!(matches!(
+            kernel.install_selected_http_delivery(
+                &pid,
+                dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                ResourceRef::from_erased(
+                    Arc::new(EffectDropProbe(Arc::clone(&drops))),
+                    "http_cancel_socket_probe",
+                ),
+                dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                true,
+            ),
+            SelectedSocketDataAdmission::Installed
+        ));
+        assert!(matches!(
+            kernel.drive_selected_deferred_message(&pid),
+            DeferredMessageSliceOutcome::Yielded {
+                retirement_incident: false
+            }
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
         kernel
-            .with_resident_mut(&pid, |process| {
-                assert_eq!(process.heap.young_len(), young_before);
-                assert!(deferred_builder_root_count(process) > 0);
-            })
-            .expect("live process");
-
-        assert!(kernel.drain_native_process_signals(&pid));
-        kernel
-            .with_resident_mut(&pid, |process| {
-                assert_eq!(process.heap.young_len(), young_before);
-                assert_eq!(inbox_root_count(process), 1);
-                assert_eq!(process.inbox.message_len(), 1);
-            })
-            .expect("live process");
+            .shutdown_residents_contained()
+            .expect("cancel the retained HTTP source");
+        assert!(!kernel.contains_resident(&pid));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(not(feature = "beam"))]
