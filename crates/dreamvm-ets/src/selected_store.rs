@@ -63,18 +63,27 @@ impl ResidentEtsSetTableSnapshot {
     }
 
     /// Look up one exact key in this immutable snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns lower storage, checked-bound, or VM-qualified term validation
+    /// refusal, retaining the exact key in the failure.
     pub fn lookup(&self, key: OwnedTerm) -> Result<Option<OwnedTerm>, ResidentEtsSetLookupFailure> {
         self.version.lookup(key)
     }
 
     /// Retain a bounded physical traversal of this exact version.
-    #[must_use]
     pub fn begin_rows(&self) -> ResidentEtsSetSnapshot {
         self.version.clone().begin_snapshot()
     }
 
     /// Prepare one last-wins replacement and retain the exact sources for a
     /// stale-publication retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns lower storage, checked-bound, or VM-qualified term validation
+    /// refusal, retaining the exact key and object in the failure.
     pub fn prepare_replace(
         &self,
         key: OwnedTerm,
@@ -94,6 +103,12 @@ impl ResidentEtsSetTableSnapshot {
     }
 
     /// Prepare one insert-if-absent operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns lower storage, checked-bound, or VM-qualified term validation
+    /// refusal with the key and object retained. An existing key is a successful
+    /// no-op receipt, not a rejection.
     pub fn prepare_insert_new(
         &self,
         key: OwnedTerm,
@@ -119,6 +134,11 @@ impl ResidentEtsSetTableSnapshot {
     }
 
     /// Prepare one exact-key erase.
+    ///
+    /// # Errors
+    ///
+    /// Returns lower storage, checked-bound, or VM-qualified term validation
+    /// refusal with the exact key retained.
     pub fn prepare_erase(
         &self,
         key: OwnedTerm,
@@ -172,7 +192,6 @@ impl ResidentEtsSetPreparedMutation {
     }
 
     /// Consume a rejected receipt into its exact retry sources.
-    #[must_use]
     pub fn into_sources(self) -> (OwnedTerm, Option<OwnedTerm>) {
         let Self {
             replacement,
@@ -216,7 +235,6 @@ impl fmt::Debug for ResidentEtsSetCommitFailure {
 
 impl ResidentEtsSetCommitFailure {
     /// Consume the failure into the exact mutation and rejection.
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (
@@ -260,7 +278,10 @@ impl ResidentEtsSetTable {
 
     /// Retain one coherent current version without holding its publication
     /// lock through semantic work.
-    #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier writer poisoned the publication lock.
     pub fn snapshot(&self) -> ResidentEtsSetTableSnapshot {
         let current = self.read();
         ResidentEtsSetTableSnapshot {
@@ -272,6 +293,18 @@ impl ResidentEtsSetTable {
 
     /// Publish one allocation-complete mutation after exact generation
     /// revalidation. A stale or overflowing commit retains the whole receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns the whole unpublished receipt for a foreign table, stale
+    /// generation, or publication-generation overflow.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier writer poisoned the publication lock.
+    // A refused commit returns move-only retry owners without allocating;
+    // boxing them could fail while reporting the original refusal.
+    #[allow(clippy::result_large_err)]
     pub fn commit(
         &self,
         mutation: ResidentEtsSetPreparedMutation,
