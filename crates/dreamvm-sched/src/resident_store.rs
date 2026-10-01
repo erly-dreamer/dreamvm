@@ -5624,7 +5624,7 @@ impl<'store> RunLease<'store> {
             .pending_action
             .members
             .contains(&address.slot)
-            .then(|| CurrentPendingResidentAction {
+            .then_some(CurrentPendingResidentAction {
                 index: &mut store.pending_action,
                 address,
             });
