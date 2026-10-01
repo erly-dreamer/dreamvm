@@ -20838,6 +20838,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             return Ok(());
         }
+        // Import restores RawKeys with its inventoried candidate. A yielded
+        // semantic comparison returns through this scheduler action too;
+        // resume that exact pair before advancing the immutable cursor again.
+        if matches!(&holder.stage, ResidentEtsStage::RawKeys { .. })
+            && holder.candidate_root.is_some()
+        {
+            return Ok(());
+        }
         if self.fcalls <= 0 {
             return Ok(());
         }
