@@ -44937,19 +44937,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   discipline; see each variant's own doc for the specific
     ///   precondition it guards.
     pub fn run(mut self) -> Result<ProcessWord, InterpError> {
-        {
-            let result = self.run_slot();
-            self.finish_deferred_message_yield(result)
+        let result = self.run_slot();
+        if result.is_err() {
+            // Prologue signal drains can request resident service before the
+            // dispatch loop reaches its explicit park arms. Preserve the same
+            // active module owner for every error terminal, including those
+            // early boundaries, so a resumed module-local IP keeps its owner.
+            self.save_dispatch_module();
         }
-    }
-
-    fn finish_deferred_message_yield(
-        &mut self,
-        result: Result<ProcessWord, InterpError>,
-    ) -> Result<ProcessWord, InterpError> {
-        match result {
-            other => other,
-        }
+        result
     }
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
