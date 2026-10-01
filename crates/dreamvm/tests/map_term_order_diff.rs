@@ -64,6 +64,7 @@ fn map_ordering_matches_otp_across_every_ordered_surface() {
         });
 
     if selected_value::atom(&result) != Some("ok") {
+        let result = dreamvm_etf::owned_to_etf(result);
         panic!(
             "map order diverged from OTP 29.0.5; each entry is \
              {{Probe, OtpResult, DreamResult}}:\n{result:?}"
