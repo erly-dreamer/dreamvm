@@ -553,11 +553,21 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Project the BEAM-visible family without exposing storage identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
         lexical_term_class(self).map_err(map_semantic_projection_rejection)
     }
 
     /// Project the exact OTP lexical role used by UTF construction sizing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn otp_utf_sizing_role(
         &self,
     ) -> Result<OtpUtfSizingRole, RegionSetTermProjectionRejection> {
@@ -565,6 +575,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Test one tuple's exact arity and leading canonical atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn is_tagged_tuple(
         &self,
         arity: usize,
@@ -575,21 +590,41 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Project only an exact finite floating-point value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn exact_f64(&self) -> Result<Option<f64>, RegionSetTermProjectionRejection> {
         lexical_exact_f64(self).map_err(map_semantic_projection_rejection)
     }
 
     /// Apply OTP's numeric to floating-point conversion without allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn fconv_f64(&self) -> Result<LexicalFconvF64, RegionSetTermProjectionRejection> {
         lexical_fconv_f64(self).map_err(map_semantic_projection_rejection)
     }
 
     /// Project the callable arity of one function value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn callable_arity(&self) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
         lexical_callable_arity(self).map_err(map_semantic_projection_rejection)
     }
 
     /// Classify one `is_function/2` arity operand without retaining its source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn function_arity_argument(
         &self,
     ) -> Result<LexicalFunctionArityArgument, RegionSetTermProjectionRejection> {
@@ -597,6 +632,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Project one signed small integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn as_small(&self) -> Result<Option<i64>, RegionSetTermProjectionRejection> {
         Ok(
             match self
@@ -614,6 +654,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     /// Binary construction performs this fallible allocation before a leading
     /// writable append becomes observable. The owned result retains no module
     /// storage coordinate or activation borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn as_number(&self) -> Result<Option<RegionSetNumber>, RegionSetTermProjectionRejection> {
         let value = self
             .root_value()
@@ -667,6 +712,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Copy one activated binary or bitstring for binary construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn owned_bitstring_bytes(
         &self,
     ) -> Result<Option<OwnedBitstringBytes>, RegionSetTermProjectionRejection> {
@@ -687,11 +737,21 @@ impl ActivatedModuleLiteralTermRef<'_> {
     ///
     /// The immutable literal owner remains private and no payload bytes are
     /// copied during writable-construction sizing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn bitstring_bit_len(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
         lexical_binary_bit_len(self).map_err(map_semantic_projection_rejection)
     }
 
     /// Stream one activated literal bitstring prefix into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn push_bitstring_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -703,6 +763,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Stream one activated literal integer into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn push_integer_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -713,6 +778,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Stream one activated literal number as a float into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn push_float_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -723,6 +793,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Compare one atom with a borrowed canonical spelling.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn atom_name_is(&self, expected: &str) -> Result<bool, RegionSetTermProjectionRejection> {
         Ok(matches!(
             self.root_value()
@@ -732,6 +807,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Project the arity of one tuple.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
         Ok(match self.class()? {
             LexicalTermClass::Tuple { arity } => Some(arity),
@@ -794,6 +874,12 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Lend one tuple element through the same activated owner borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
+    /// An out-of-range tuple child returns `TupleIndexOutOfBounds`.
     pub fn with_tuple_element<R>(
         &self,
         index: usize,
@@ -818,6 +904,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Lend one cons head and tail through the same activated owner borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn with_cons<R>(
         &self,
         read: impl for<'child> FnOnce(
@@ -845,6 +936,11 @@ impl ActivatedModuleLiteralTermRef<'_> {
 
 impl ActivatedModuleLiteralSelection<'_> {
     /// Lend this exact activated value through one non-escaping semantic view.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the sealed literal graph cannot be
+    /// read or required temporary storage cannot be admitted.
     pub fn with_term_ref<R>(
         &self,
         read: impl for<'term> FnOnce(ActivatedModuleLiteralTermRef<'term>) -> R,
@@ -961,14 +1057,15 @@ impl ActivatedModuleLiteralSelection<'_> {
         values: Vec<ActivatedModuleLiteralSelection<'activation>>,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
+        type GroupedLiteralRoot = (
+            usize,
+            SharedFragmentRoot,
+            Option<usize>,
+            Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+        );
         struct SharedBuilder {
             activation: Arc<()>,
-            roots: Vec<(
-                usize,
-                SharedFragmentRoot,
-                Option<usize>,
-                Option<Arc<ActivatedModuleLiteralHamtCohort>>,
-            )>,
+            roots: Vec<GroupedLiteralRoot>,
         }
 
         enum InputRole {

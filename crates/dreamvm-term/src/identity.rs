@@ -860,6 +860,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::mutable_key_type, reason = "canonical identity hashing excludes mutable lifetime metadata, which this test verifies")]
     fn identity_hashes_stay_stable_across_activation_and_mixed_origins() {
         let domain = VmIdentityDomain::new();
         let _owner = VmIdentityRuntimeOwner::new(domain.clone());

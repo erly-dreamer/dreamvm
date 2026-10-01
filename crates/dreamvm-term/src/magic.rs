@@ -111,6 +111,17 @@ impl Clone for MagicPayload {
 }
 
 impl MagicPayload {
+    /// Compare the retained program and save-hook shells in provenance tests.
+    #[cfg(test)]
+    pub(crate) fn same_shell(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self.opaque(), other.opaque())
+            && match (self.save_hook, other.save_hook) {
+                (None, None) => true,
+                (Some(left), Some(right)) => std::ptr::fn_addr_eq(left, right),
+                _ => false,
+            }
+    }
+
     /// Wrap a concrete compiled program as an opaque magic payload.
     pub fn new<T: Any + Send + Sync>(program: Arc<T>) -> Self {
         Self {

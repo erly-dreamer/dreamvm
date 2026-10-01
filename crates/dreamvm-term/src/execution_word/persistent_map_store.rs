@@ -2622,6 +2622,8 @@ where
     })
 }
 
+type LexicalAtomMapScalar = (Option<Atom>, Option<i64>);
+
 /// Project one atom-keyed map value into the scalar families needed by a
 /// bounded lexical admission parser.
 ///
@@ -2636,7 +2638,7 @@ pub(super) fn lexical_atom_map_scalar<Source>(
     source: &Source,
     key: &str,
     pair_limit: usize,
-) -> Result<Option<(Option<Atom>, Option<i64>)>, PersistentMapRejection>
+) -> Result<Option<LexicalAtomMapScalar>, PersistentMapRejection>
 where
     Source: ExactMapKeySemanticSource,
 {
@@ -8102,19 +8104,18 @@ impl PersistentSemanticPlanBindingSession {
     }
 }
 
+type FinishedPersistentSemanticPlan = (
+    Arc<PersistentSemanticPlan>,
+    Box<[PersistentFragmentSemanticEdge]>,
+    Box<[PersistentNestedStoreEdge]>,
+    Option<PersistentDenseNestedSemanticSchedule>,
+);
+
 impl PersistentSemanticPlan {
     fn finish(
         workspace: &mut PersistentSemanticWorkspace,
         budget: &SemanticWorkspaceBudget,
-    ) -> Result<
-        (
-            Arc<Self>,
-            Box<[PersistentFragmentSemanticEdge]>,
-            Box<[PersistentNestedStoreEdge]>,
-            Option<PersistentDenseNestedSemanticSchedule>,
-        ),
-        PersistentMapRejection,
-    > {
+    ) -> Result<FinishedPersistentSemanticPlan, PersistentMapRejection> {
         let mut fragment_bindings = Vec::new();
         budget.reserve_vec(
             &mut fragment_bindings,

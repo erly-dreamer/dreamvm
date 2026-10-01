@@ -162,6 +162,12 @@ impl OwnedTermExactCompareWorkspace {
     }
 
     /// Advance an exact value selection through the complete source schedule.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed semantic, source, or storage failure when the workspace
+    /// mode, work budget, or retained graph cannot complete this bounded step.
+    /// The failure reports work already charged and retains the source owners.
     pub fn resume_value_projection(
         &mut self,
         work_budget: usize,
@@ -185,6 +191,12 @@ impl OwnedTermExactCompareWorkspace {
     }
 
     /// Transfer the exact selected value, retaining its source on refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-storage failure if value projection is incomplete or has
+    /// the wrong workspace mode. Publication refusal retains the selected source
+    /// and distinguishes storage admission failure from an invalid projection.
     pub fn finish_value_projection(
         &mut self,
         lease: &SchedulerTermLease,
@@ -217,6 +229,12 @@ impl OwnedTermExactCompareWorkspace {
     }
 
     /// Advance map lookup through the complete source schedule and exact keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed semantic, source, or storage failure when the workspace
+    /// mode, work budget, or retained graph cannot complete this bounded step.
+    /// The failure reports work already charged and retains the source owners.
     pub fn resume_map_lookup(
         &mut self,
         work_budget: usize,
@@ -234,6 +252,17 @@ impl OwnedTermExactCompareWorkspace {
 
     /// Transfer a completed map value once, retaining its exact source on refusal.
     /// A missing key returns `None`; failed publication never changes that result.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-storage failure if map lookup is incomplete or has the
+    /// wrong workspace mode. Source or publication rejection retains the exact
+    /// lookup result and distinguishes storage failure from other refusals.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a completed lookup has lost its retained schedule or
+    /// lookup cursor, an internal invariant violation.
     pub fn finish_map_lookup(
         &mut self,
         lease: &SchedulerTermLease,
@@ -268,29 +297,30 @@ impl OwnedTermExactCompareWorkspace {
             .expect("completed map lookup cursor")
             .finish_owned(&left, lease)
             .map_err(|error| {
-                let storage = match error {
+                let storage = matches!(error,
+
                     OwnedSemanticMapLookupFinishRejection::Lookup(
                         PersistentMapRejection::Storage { .. },
-                    ) => true,
+                    ) |
                     OwnedSemanticMapLookupFinishRejection::Projection(
                         OwnedSemanticResultProjectionRejection::Detach(
                             RegionSetFragmentDetachRejection::AllocationFailure,
                         ),
-                    ) => true,
+                    ) |
                     OwnedSemanticMapLookupFinishRejection::Projection(
                         OwnedSemanticResultProjectionRejection::Detach(
                             RegionSetFragmentDetachRejection::Structural(
                                 StructuralFragmentSealRejection::TemporaryAllocation,
                             ),
                         ),
-                    ) => true,
+                    ) |
                     OwnedSemanticMapLookupFinishRejection::Projection(
                         OwnedSemanticResultProjectionRejection::Detach(
                             RegionSetFragmentDetachRejection::Fragment(
                                 FragmentBuildRejection::ManifestStorage,
                             ),
                         ),
-                    ) => true,
+                    ) |
                     OwnedSemanticMapLookupFinishRejection::Projection(
                         OwnedSemanticResultProjectionRejection::Publish(
                             OwnedTermPublicationRejection::Roots(
@@ -298,9 +328,8 @@ impl OwnedTermExactCompareWorkspace {
                                 | SharedRootPublicationRejection::FaultInjected,
                             ),
                         ),
-                    ) => true,
-                    _ => false,
-                };
+                    )
+                );
                 OwnedTermMapLookupFinishFailure { storage }
             })
     }
@@ -599,6 +628,17 @@ impl OwnedTermExactCompareWorkspace {
     }
 
     /// Advance a structural projection through the same bounded source stages.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed semantic, source, or storage failure when the workspace
+    /// mode, work budget, or retained graph cannot complete this bounded step.
+    /// The failure reports work already charged and retains the source owners.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a completed shape projection has no recorded shape, an
+    /// internal invariant violation.
     pub fn resume_container_shape(
         &mut self,
         work_budget: usize,
@@ -626,6 +666,12 @@ impl OwnedTermExactCompareWorkspace {
 
     /// Advance an exact pair through at most `work_budget` bounded units.
     /// A workspace constructed for container metadata refuses this operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed semantic, source, or storage failure when the workspace
+    /// mode, work budget, or retained graph cannot complete this bounded step.
+    /// The failure reports work already charged and retains the source owners.
     pub fn resume(
         &mut self,
         work_budget: usize,

@@ -258,6 +258,11 @@ pub enum OwnedTermNodePublicationRejection {
 impl OwnedTermNodeSource {
     /// Publish one canonical node without traversing its descendants.
     /// Store nodes use the existing audited opaque-map Fragment wrapper.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` if wrapper storage cannot be admitted, or `Projection`
+    /// if the retained Store fails its VM, lineage, or publication checks.
     pub fn publish_owned(
         &self,
         lease: &super::SchedulerTermLease,
@@ -394,6 +399,11 @@ pub const MAX_DEFERRED_MAGIC_REFERENCE_SAVES: usize = 64;
 
 impl DeferredMagicReferenceSave {
     /// Publish the weak recovery association exactly once.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IdentityMismatch` or `IdentityCollision` when the recovery
+    /// hook rejects the reference association.
     pub fn publish(self) -> Result<(), MagicReferenceSaveError> {
         self.payload.save_reference(&self.reference)
     }
@@ -459,36 +469,71 @@ impl OwnedTermRolePath {
     }
 
     /// Select one tuple field below this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` if the enlarged path cannot be allocated or counted.
+    /// Semantic child validation occurs when the path is selected from its source.
     pub fn tuple_field(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
         self.child(OwnedTermRolePathStep::TupleField(index))
     }
 
     /// Select the head of one cons cell below this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` if the enlarged path cannot be allocated or counted.
+    /// Semantic child validation occurs when the path is selected from its source.
     pub fn cons_head(&self) -> Result<Self, OwnedTermRolePathRejection> {
         self.child(OwnedTermRolePathStep::ConsHead)
     }
 
     /// Select the tail of one cons cell below this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` if the enlarged path cannot be allocated or counted.
+    /// Semantic child validation occurs when the path is selected from its source.
     pub fn cons_tail(&self) -> Result<Self, OwnedTermRolePathRejection> {
         self.child(OwnedTermRolePathStep::ConsTail)
     }
 
     /// Select one canonical map key below this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` if the enlarged path cannot be allocated or counted.
+    /// Semantic child validation occurs when the path is selected from its source.
     pub fn map_key(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
         self.child(OwnedTermRolePathStep::MapKey(index))
     }
 
     /// Select one canonical map value below this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` if the enlarged path cannot be allocated or counted.
+    /// Semantic child validation occurs when the path is selected from its source.
     pub fn map_value(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
         self.child(OwnedTermRolePathStep::MapValue(index))
     }
 
     /// Select one fun environment value below this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` if the enlarged path cannot be allocated or counted.
+    /// Semantic child validation occurs when the path is selected from its source.
     pub fn fun_env(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
         self.child(OwnedTermRolePathStep::FunEnv(index))
     }
 
     /// Select one native-record field value below this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` if the enlarged path cannot be allocated or counted.
+    /// Semantic child validation occurs when the path is selected from its source.
     pub fn native_record_field(&self, index: usize) -> Result<Self, OwnedTermRolePathRejection> {
         self.child(OwnedTermRolePathStep::NativeRecordField(index))
     }
@@ -942,6 +987,11 @@ impl OwnedTermVisitCursor {
     /// Grow the host-only work stack between source-read continuations.
     ///
     /// This method never projects or borrows the retained term graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Terminal` after cursor completion or failure, `CapacityShrink`
+    /// when required capacity is below live work, or `Storage` on allocation failure.
     pub fn reserve_work_capacity(
         &mut self,
         required: usize,
@@ -989,6 +1039,11 @@ impl OwnedTermVisitCursor {
     /// and internal representation redirect charges one work unit. A capacity
     /// outcome leaves the current task unchanged. A failure is terminal but
     /// preserves the exact source for [`Self::into_source`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the visitor failure or a source projection, storage, or bounded
+    /// representation rejection. Failure retains its work charge and exact source.
     pub fn resume<V: OwnedTermBoundedVisitor>(
         &mut self,
         visitor: &mut V,
@@ -1975,6 +2030,11 @@ impl OwnedTerm {
     /// Returns the exact source and caller path batch on empty input, storage
     /// failure, malformed projection, an invalid child ordinal, or a
     /// cross-backing path.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the validated role inventory loses its retained source or
+    /// root template during publication, an internal invariant violation.
     pub fn select_same_backing_roles(
         self,
         paths: Box<[OwnedTermRolePath]>,

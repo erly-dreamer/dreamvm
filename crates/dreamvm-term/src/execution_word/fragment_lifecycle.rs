@@ -4554,6 +4554,12 @@ impl PreparedSharedOwnedTermImport {
     }
 }
 
+type SelectedModuleLiteralRoot = (
+    SharedFragmentRoot,
+    Option<usize>,
+    Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+);
+
 impl PreparedSharedModuleLiteralImport {
     pub(in crate::execution_word) fn prepare_activation(
         selected: Box<[(SharedFragmentRoot, Option<usize>)]>,
@@ -4640,13 +4646,7 @@ impl PreparedSharedModuleLiteralImport {
     }
 
     pub(super) fn prepare(
-        selected: Box<
-            [(
-                SharedFragmentRoot,
-                Option<usize>,
-                Option<Arc<ActivatedModuleLiteralHamtCohort>>,
-            )],
-        >,
+        selected: Box<[SelectedModuleLiteralRoot]>,
     ) -> Result<Self, ModuleLiteralImportPreparationRejection> {
         if selected.is_empty() {
             return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);

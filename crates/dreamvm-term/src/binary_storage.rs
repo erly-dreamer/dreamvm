@@ -199,6 +199,16 @@ pub(crate) enum RetainedBinaryRoot {
 }
 
 impl RetainedBinaryRoot {
+    #[cfg(test)]
+    fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
+        match self {
+            Self::Ordinary(_) => None,
+            Self::NativeResource(lease) => Some(lease),
+            Self::PinnedWritable { .. } => None,
+            Self::Prepared(_) => None,
+        }
+    }
+
 
     #[inline]
     fn retained_byte_size(&self) -> usize {
@@ -305,6 +315,15 @@ pub(crate) enum RetainedBinaryStorage {
 }
 
 impl RetainedBinaryStorage {
+    #[cfg(test)]
+    fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
+        match self {
+            Self::NativeResource(lease) => Some(lease),
+            Self::Writable(_) => None,
+            Self::Repacked { root, .. } => root.native_resource_lease(),
+        }
+    }
+
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
@@ -1027,6 +1046,14 @@ const _: () = {
 };
 
 impl BinaryStorage {
+    #[cfg(test)]
+    pub(crate) fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
+        match self {
+            Self::Ordinary(_) => None,
+            Self::Retained(storage) => storage.native_resource_lease(),
+        }
+    }
+
     #[inline]
     pub(crate) fn ordinary(bytes: Arc<[u8]>) -> Self {
         Self::Ordinary(bytes)
