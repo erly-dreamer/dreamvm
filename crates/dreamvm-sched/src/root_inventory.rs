@@ -2530,6 +2530,7 @@ fn drive_deferred_message_slice(
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "complete root scope, heap authority, and signal operands join in one bounded transaction")]
 fn drive_resident_signal_fold_slice<'roots>(
     scope: RootScope<'roots>,
     root_plan: RootCountPlan,
@@ -2678,7 +2679,7 @@ impl<'roots> RustHostRootInventory<'roots> {
     }
 
     /// Drive one host-owned signal-fold message under complete inventory.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "complete root scope, heap authority, and signal operands join in one bounded transaction")]
     pub(crate) fn drive_resident_signal_fold_slice(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -3489,6 +3490,7 @@ impl<'roots> RunningRootInventory<'roots> {
     /// All retained ordinals are local to `ResidentMapUpdate`. Translation to
     /// raw global positions occurs only inside this typed stopped join.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::result_large_err, reason = "refusal retains the exact move-only retry owner without allocating on failure")]
     pub(crate) fn install_map_update_point(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -3536,6 +3538,8 @@ impl<'roots> RunningRootInventory<'roots> {
     /// Install one selected point deletion under the complete running roots.
     ///
     /// The source and key roles may alias when a map is used as its own key.
+    #[allow(clippy::too_many_arguments, reason = "exact map coordinates and stopped-owner authorities join in one transaction")]
+    #[allow(clippy::result_large_err, reason = "refusal retains the exact move-only retry owner without allocating on failure")]
     pub(crate) fn install_map_remove_point(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -3634,7 +3638,7 @@ impl<'roots> RunningRootInventory<'roots> {
     }
 
     /// Drive one running or taskless signal-fold message under inventory.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "complete root scope, heap authority, and signal operands join in one bounded transaction")]
     pub(crate) fn drive_resident_signal_fold_slice(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,

@@ -3183,6 +3183,7 @@ impl ResidentStore {
     }
 
     /// Reserve the pre-sized scheduler action index for one exact route.
+    #[allow(clippy::result_large_err, reason = "refusal retains the exact move-only retry owner without allocating on failure")]
     pub(crate) fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,
@@ -6733,7 +6734,9 @@ impl Drop for RunLease<'_> {
 /// Execution is deliberately absent: the same scope lends the task through a
 /// separate method, so a semantic peer callback cannot recover or replace it.
 pub(crate) struct CurrentResidentProjection<'scope> {
-    pub(crate) process: &'scope mut Process,
+    // Retain the current resident's exclusive borrow while peer bodies are
+    // withdrawn; callbacks cannot reacquire the current process through Store.
+    _current_process_borrow: &'scope mut Process,
 }
 
 /// Fresh-scope projection of one active BEAM [`RunLease`].
@@ -7227,6 +7230,7 @@ impl ActiveBeamResidentScope<'_> {
         })
     }
 
+    #[allow(clippy::result_large_err, reason = "refusal retains the exact move-only retry owner without allocating on failure")]
     pub(crate) fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,
@@ -7377,7 +7381,7 @@ impl ActiveBeamResidentScope<'_> {
         self.prevalidate()?;
         let mut peer = PeerWithdrawal::new(self.store, peer_address)?;
         let current = CurrentResidentProjection {
-            process: self.process,
+            _current_process_borrow: self.process,
         };
         let (value, disposition) = visit(current, peer.body_mut());
         peer.finish(
@@ -7429,7 +7433,7 @@ impl ActiveBeamResidentScope<'_> {
         *self.origin = repaired_origin;
         let (first, second) = peers.bodies_mut();
         let current = CurrentResidentProjection {
-            process: self.process,
+            _current_process_borrow: self.process,
         };
         let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             visit(current, first, second)
