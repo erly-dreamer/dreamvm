@@ -14,6 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "beam", feature = "fault-inject"))]
+thread_local! {
+    static TEST_NIF_INIT_CURSOR_RESERVATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
+}
+
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 thread_local! {
     static TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY: Cell<u8> = const { Cell::new(0) };
@@ -154,9 +159,7 @@ use dreamvm_process::{
 use dreamvm_resources::RustPanicMessage;
 #[cfg(test)]
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_resources::cross_sched::{
-    MigrationOverride, MigrationOverrideReservationError,
-};
+use dreamvm_resources::cross_sched::{MigrationOverride, MigrationOverrideReservationError};
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 #[cfg(feature = "beam")]
 use dreamvm_resources::{OwnedMessageEnvelope, OwnedMessagePayload, StagedToken};
@@ -8209,9 +8212,7 @@ impl Drop for DeferredSelectedOwnerExitClaim<'_> {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.as_ref() {
             assert!(
-                lease.body()
-                    .deferred_owner_exit
-                    .is_none(),
+                lease.body().deferred_owner_exit.is_none(),
                 "one resident parks at most one deferred owner exit"
             );
         }
@@ -16185,7 +16186,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             failure,
                         )
                     }
-                    Ok(Err(PreparationFailure::Source(_))) => {
+                    Ok(Err(PreparationFailure::Source)) => {
                         Self::rollback_running_resident_nif_init(
                             task,
                             code_server,
@@ -16258,9 +16259,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                         let (session, allocation_retry) = match capacity {
                             CapacityRequest::CursorWork(required) => {
-                                match session.reserve_cursor_capacity(required) {
-                                    Ok(session) => (session, false),
-                                    Err(failure) => (failure.session, true),
+                                #[cfg(feature = "fault-inject")]
+                                let refuse = TEST_NIF_INIT_CURSOR_RESERVATION_REFUSAL
+                                    .with(|pending| pending.replace(false));
+                                #[cfg(not(feature = "fault-inject"))]
+                                let refuse = false;
+                                if refuse {
+                                    (session, true)
+                                } else {
+                                    match session.reserve_cursor_capacity(required) {
+                                        Ok(session) => (session, false),
+                                        Err(failure) => (failure.session, true),
+                                    }
                                 }
                             }
                             CapacityRequest::DocumentWork(_) => (session, true),
@@ -43241,7 +43251,7 @@ impl ProcessKernel {
             host_attachments,
             fibers,
             #[cfg(feature = "beam")]
-            vm_registries: _,
+                vm_registries: _,
             ..
         } = self;
         let seat = residents
@@ -43636,25 +43646,10 @@ impl ProcessKernel {
                             plan,
                             failure,
                         } => {
-                            use crate::root_inventory::RustHostOwnedBuildPrecommitFailure;
-                            use dreamvm_term::{
-                                OwnedTermImportBatchPreparationRejection as ImportFailure,
-                                OwnedTermTermBuildPreparationRejection as BuildFailure,
-                                TermBuildPlanPreparationRejection as PlanFailure,
-                            };
-                            let atom_error = match &failure {
-                                RustHostOwnedBuildPrecommitFailure::Build(
-                                    BuildFailure::OwnedTerm(ImportFailure::AtomResolution(error)),
-                                )
-                                | RustHostOwnedBuildPrecommitFailure::Build(BuildFailure::Plan(
-                                    PlanFailure::AtomResolution(error),
-                                )) => Some(error),
-                                _ => None,
-                            };
-                            if matches!(atom_error, Some(
-                                dreamvm_atom_table::AtomTableError::CapExceeded { .. }
-                                | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
-                            )) {
+                            let disposition = failure.into_disposition();
+                            let retirement_incident =
+                                prior_retirement_incident || disposition.retirement_incident;
+                            if disposition.hard_atom_cap {
                                 // A hard atom cap cannot recover on another scheduling pass.
                                 // Retire the unpublished source once before selecting its exit.
                                 if let Some(incident) = retire_selected_send_values((owned, plan)) {
@@ -43664,7 +43659,7 @@ impl ProcessKernel {
                                         incident: Some(incident),
                                     };
                                 }
-                                if prior_retirement_incident {
+                                if retirement_incident {
                                     return RustHostSourceBuildPass::Fatal {
                                         failure: Failure::Publication,
                                         retirement_incident: true,
@@ -43678,7 +43673,7 @@ impl ProcessKernel {
                                     preflight,
                                     owned,
                                     plan,
-                                    retirement_incident: prior_retirement_incident,
+                                    retirement_incident,
                                 },
                             );
                         }
@@ -43687,8 +43682,8 @@ impl ProcessKernel {
                             retirement_incident,
                         } => {
                             let failure = match failure {
-                                RustHostOwnedBuildPostcommitFailure::Detach(_) => Failure::Detach,
-                                RustHostOwnedBuildPostcommitFailure::Publication(_) => {
+                                RustHostOwnedBuildPostcommitFailure::Detach => Failure::Detach,
+                                RustHostOwnedBuildPostcommitFailure::Publication => {
                                     Failure::Publication
                                 }
                             };
@@ -50169,6 +50164,16 @@ impl ProcessKernel {
     #[cfg(all(feature = "beam", feature = "fault-inject"))]
     pub(crate) fn clear_vm_registries_for_nif_init_send_fault(&mut self) {
         self.vm_registries = None;
+    }
+
+    #[cfg(all(feature = "beam", feature = "fault-inject"))]
+    pub(crate) fn set_nif_init_cursor_reservation_fault(&self) {
+        TEST_NIF_INIT_CURSOR_RESERVATION_REFUSAL.with(|pending| pending.set(true));
+    }
+
+    #[cfg(all(feature = "beam", feature = "fault-inject"))]
+    pub(crate) fn nif_init_cursor_reservation_fault_pending(&self) -> bool {
+        TEST_NIF_INIT_CURSOR_RESERVATION_REFUSAL.with(Cell::get)
     }
 
     /// Install the VM-wide selected persistent-term table.

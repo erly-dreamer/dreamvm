@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -38,6 +39,9 @@ fn staged_send_fatal_aborts_holder_resources_and_exact_module_attempt() {
         .expect("parse selected load_nif fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower load_nif fixture");
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let clock = scheduler.enable_virtual_clock();
+    clock.freeze();
+    scheduler.refuse_next_nif_init_cursor_reservation_for_test();
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate selected load_nif fixture");
@@ -53,6 +57,21 @@ fn staged_send_fatal_aborts_holder_resources_and_exact_module_attempt() {
         },
         SpawnOpts::default(),
     );
+
+    let mut refused = false;
+    for _ in 0..DRIVE_BUDGET {
+        let result = scheduler.run_one();
+        if !scheduler.nif_init_cursor_reservation_fault_pending_for_test() {
+            assert!(matches!(result, RunResult::Waiting(pid) if pid == entry));
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "the real load-info cursor must request capacity");
+    assert_eq!(CALLBACKS.load(Ordering::SeqCst), 0);
+    assert!(matches!(scheduler.run_one(), RunResult::Drained));
+    // General service attempt 1 uses 1 << min(attempt, 10) milliseconds.
+    clock.advance(Duration::from_millis(1_u64 << 1));
 
     for _ in 0..DRIVE_BUDGET {
         let result = scheduler.run_one();

@@ -2165,6 +2165,20 @@ impl Scheduler {
         self.kernel.clear_vm_registries_for_nif_init_send_fault();
     }
 
+    /// Refuse the next NIF-init cursor reservation on this scheduler thread.
+    #[doc(hidden)]
+    #[cfg(feature = "fault-inject")]
+    pub fn refuse_next_nif_init_cursor_reservation_for_test(&self) {
+        self.kernel.set_nif_init_cursor_reservation_fault();
+    }
+
+    /// Report whether the one-shot cursor reservation fault is still armed.
+    #[doc(hidden)]
+    #[cfg(feature = "fault-inject")]
+    pub fn nif_init_cursor_reservation_fault_pending_for_test(&self) -> bool {
+        self.kernel.nif_init_cursor_reservation_fault_pending()
+    }
+
     /// Poison the code-server lock immediately before a NIF-init abort.
     #[doc(hidden)]
     #[cfg(feature = "fault-inject")]

@@ -194,7 +194,6 @@ impl RootCategoryCounts {
         self.classified[index] = true;
     }
 
-
     fn record_n(&mut self, category: RootCategory, amount: usize) {
         let index = category.index();
         assert!(
@@ -407,11 +406,9 @@ impl<'roots> CollectorRootsetAdapter<'roots> {
         (Self { roots }, ranges, report)
     }
 
-
     fn into_rootset(self) -> Rootset<'roots> {
         self.roots
     }
-
 }
 
 struct ProcessRootScope<'roots> {
@@ -900,14 +897,14 @@ pub(crate) enum XRegisterTermBuildRootMapRejection {
 pub(crate) enum ResidentExceptionTermBuildRootMapRejection {
     RegisterOutOfRange,
     Allocation,
-    Map(TermBuildRootMapRejection),
+    Map,
 }
 
 /// Why one selected map-query result could not become a local build root.
 pub(crate) enum MapQueryTermBuildRootMapRejection {
     RootOutOfRange,
     Allocation,
-    Map(TermBuildRootMapRejection),
+    Map,
 }
 
 /// Why the complete exact resident-exception category could not become one
@@ -1158,8 +1155,8 @@ impl RootCountPlan {
                     XRegisterTermBuildRootMapRejection::Allocation => {
                         ResidentExceptionTermBuildRootMapRejection::Allocation
                     }
-                    XRegisterTermBuildRootMapRejection::Map(failure) => {
-                        ResidentExceptionTermBuildRootMapRejection::Map(failure)
+                    XRegisterTermBuildRootMapRejection::Map(_) => {
+                        ResidentExceptionTermBuildRootMapRejection::Map
                     }
                 },
             );
@@ -1192,7 +1189,7 @@ impl RootCountPlan {
                 self.capacity(),
                 ordinals.into_boxed_slice(),
             )
-            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+            .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Map);
         }
         if let Some(resident_roles) = selection.map_query_bif_resident_roles() {
             let selected = RootCategory::ResidentGetMapElementsSource;
@@ -1221,7 +1218,7 @@ impl RootCountPlan {
                 self.capacity(),
                 ordinals.into_boxed_slice(),
             )
-            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+            .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Map);
         }
         if let Some(local) = selection.get_map_elements_source_root_ordinal() {
             let selected = RootCategory::ResidentGetMapElementsSource;
@@ -1244,7 +1241,7 @@ impl RootCountPlan {
                 self.capacity(),
                 ordinals.into_boxed_slice(),
             )
-            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+            .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Map);
         }
         if selection.map_update_generation().is_some() {
             let mut ordinals = Vec::new();
@@ -1270,7 +1267,7 @@ impl RootCountPlan {
                 self.capacity(),
                 ordinals.into_boxed_slice(),
             )
-            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+            .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Map);
         }
         if selection.writable_construction_generation().is_some() {
             let mut ordinals = Vec::new();
@@ -1296,7 +1293,7 @@ impl RootCountPlan {
                 self.capacity(),
                 ordinals.into_boxed_slice(),
             )
-            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+            .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Map);
         }
         if let Some(register) = selection.register_coordinate() {
             let ordinal = register_ordinal(register)?;
@@ -1312,7 +1309,7 @@ impl RootCountPlan {
                 self.capacity(),
                 ordinals.into_boxed_slice(),
             )
-            .map_err(ResidentExceptionTermBuildRootMapRejection::Map)
+            .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Map)
         } else {
             Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange)
         }
@@ -1345,7 +1342,7 @@ impl RootCountPlan {
             self.capacity(),
             ordinals.into_boxed_slice(),
         )
-        .map_err(MapQueryTermBuildRootMapRejection::Map)
+        .map_err(|_| MapQueryTermBuildRootMapRejection::Map)
     }
 
     /// Translate the captured take value and removed map under the complete
@@ -1376,7 +1373,7 @@ impl RootCountPlan {
             self.capacity(),
             ordinals.into_boxed_slice(),
         )
-        .map_err(MapQueryTermBuildRootMapRejection::Map)
+        .map_err(|_| MapQueryTermBuildRootMapRejection::Map)
     }
 
     /// Derive the local build-root map for the complete exact Exception
@@ -2356,17 +2353,55 @@ pub(crate) enum RustHostOwnedBuildOutcome {
 
 /// Exact precommit refusal which still owns the original native recipe.
 pub(crate) enum RustHostOwnedBuildPrecommitFailure {
-    TermDomain(dreamvm_term::TermDomainClockRejection),
+    TermDomain,
     Build(dreamvm_term::OwnedTermTermBuildPreparationRejection<dreamvm_atom_table::AtomTableError>),
-    Inventory(RootInventoryAdmissionError),
+    Inventory,
     RootScratchAllocation,
     Install(dreamvm_term::RegionSetFragmentInstallFailure),
 }
 
+/// Terminal classification of an unpublished host recipe failure.
+pub(crate) struct RustHostOwnedBuildPrecommitDisposition {
+    pub(crate) hard_atom_cap: bool,
+    pub(crate) retirement_incident: bool,
+}
+
+impl RustHostOwnedBuildPrecommitFailure {
+    /// Consume the lower refusal before restoring the recipe for retry.
+    /// Atom caps cannot recover; a retired Fragment's incident must survive
+    /// even though the original recipe and plan remain independently owned.
+    pub(crate) fn into_disposition(self) -> RustHostOwnedBuildPrecommitDisposition {
+        use dreamvm_term::{
+            OwnedTermImportBatchPreparationRejection as ImportFailure,
+            OwnedTermTermBuildPreparationRejection as BuildFailure,
+            TermBuildPlanPreparationRejection as PlanFailure,
+        };
+        let (hard_atom_cap, retirement_incident) = match self {
+            Self::Build(BuildFailure::OwnedTerm(ImportFailure::AtomResolution(error)))
+            | Self::Build(BuildFailure::Plan(PlanFailure::AtomResolution(error))) => (
+                matches!(
+                    error,
+                    dreamvm_atom_table::AtomTableError::CapExceeded { .. }
+                        | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
+                ),
+                false,
+            ),
+            Self::Install(failure) => (false, failure.retirement_incident),
+            Self::TermDomain | Self::Build(_) | Self::Inventory | Self::RootScratchAllocation => {
+                (false, false)
+            }
+        };
+        RustHostOwnedBuildPrecommitDisposition {
+            hard_atom_cap,
+            retirement_incident,
+        }
+    }
+}
+
 /// Exact committed failure after the destination heap already changed.
 pub(crate) enum RustHostOwnedBuildPostcommitFailure {
-    Detach(dreamvm_term::RegionSetDetachedTermDetachRejection),
-    Publication(dreamvm_term::OwnedTermPublicationRejection),
+    Detach,
+    Publication,
 }
 
 /// Exact selected send-source refusal under one RustHost inventory.
@@ -2530,7 +2565,10 @@ fn drive_deferred_message_slice(
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "complete root scope, heap authority, and signal operands join in one bounded transaction")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "complete root scope, heap authority, and signal operands join in one bounded transaction"
+)]
 fn drive_resident_signal_fold_slice<'roots>(
     scope: RootScope<'roots>,
     root_plan: RootCountPlan,
@@ -2622,8 +2660,6 @@ impl<'roots> RustHostRootInventory<'roots> {
         RootInventory::admit(self.scope, self.plan, admission)
     }
 
-
-
     /// Drive one retained host-owned deferred-message placeholder.
     pub(crate) fn drive_deferred_message_slice(
         self,
@@ -2639,7 +2675,10 @@ impl<'roots> RustHostRootInventory<'roots> {
     }
 
     /// Drive one host-owned signal-fold message under complete inventory.
-    #[allow(clippy::too_many_arguments, reason = "complete root scope, heap authority, and signal operands join in one bounded transaction")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "complete root scope, heap authority, and signal operands join in one bounded transaction"
+    )]
     pub(crate) fn drive_resident_signal_fold_slice(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -2696,14 +2735,14 @@ impl<'roots> RustHostRootInventory<'roots> {
             Ok(installer) => installer,
             Err(failure) => {
                 let failure = match failure {
-                    PreparationFailure::TermDomain(failure) => {
-                        RustHostOwnedBuildPrecommitFailure::TermDomain(failure)
+                    PreparationFailure::TermDomain(_) => {
+                        RustHostOwnedBuildPrecommitFailure::TermDomain
                     }
                     PreparationFailure::Build(failure) => {
                         RustHostOwnedBuildPrecommitFailure::Build(failure)
                     }
-                    PreparationFailure::Inventory(failure) => {
-                        RustHostOwnedBuildPrecommitFailure::Inventory(failure)
+                    PreparationFailure::Inventory(_) => {
+                        RustHostOwnedBuildPrecommitFailure::Inventory
                     }
                     PreparationFailure::RootScratchAllocationFailure => {
                         RustHostOwnedBuildPrecommitFailure::RootScratchAllocation
@@ -2739,17 +2778,17 @@ impl<'roots> RustHostRootInventory<'roots> {
                 failure: RustHostOwnedBuildPrecommitFailure::Install(failure),
             },
             Err(ProcessRecoverableOwnedTermBuildFailure::Detach {
-                failure,
+                failure: _,
                 retirement_incident,
             }) => RustHostOwnedBuildOutcome::Postcommit {
-                failure: RustHostOwnedBuildPostcommitFailure::Detach(failure),
+                failure: RustHostOwnedBuildPostcommitFailure::Detach,
                 retirement_incident,
             },
             Err(ProcessRecoverableOwnedTermBuildFailure::Publication {
-                failure,
+                failure: _,
                 retirement_incident,
             }) => RustHostOwnedBuildOutcome::Postcommit {
-                failure: RustHostOwnedBuildPostcommitFailure::Publication(failure),
+                failure: RustHostOwnedBuildPostcommitFailure::Publication,
                 retirement_incident,
             },
         };
@@ -2992,7 +3031,7 @@ pub(crate) enum RunningResidentSendDetachOutcome {
 /// Why one complete running inventory could not advance Rustler load-info.
 pub(crate) enum RunningResidentNifInitPreparationFailure {
     Request(dreamvm_interp::ResidentNifInitFailure),
-    Source(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
+    Source,
 }
 
 /// One bounded Rustler load-info detach step under its owning interpreter.
@@ -3453,7 +3492,10 @@ impl<'roots> RunningRootInventory<'roots> {
     /// All retained ordinals are local to `ResidentMapUpdate`. Translation to
     /// raw global positions occurs only inside this typed stopped join.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::result_large_err, reason = "refusal retains the exact move-only retry owner without allocating on failure")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact move-only retry owner without allocating on failure"
+    )]
     pub(crate) fn install_map_update_point(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -3501,8 +3543,14 @@ impl<'roots> RunningRootInventory<'roots> {
     /// Install one selected point deletion under the complete running roots.
     ///
     /// The source and key roles may alias when a map is used as its own key.
-    #[allow(clippy::too_many_arguments, reason = "exact map coordinates and stopped-owner authorities join in one transaction")]
-    #[allow(clippy::result_large_err, reason = "refusal retains the exact move-only retry owner without allocating on failure")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "exact map coordinates and stopped-owner authorities join in one transaction"
+    )]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact move-only retry owner without allocating on failure"
+    )]
     pub(crate) fn install_map_remove_point(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -3543,8 +3591,6 @@ impl<'roots> RunningRootInventory<'roots> {
         Ok(commit)
     }
 
-
-
     /// Drive one retained running or taskless deferred-message placeholder.
     pub(crate) fn drive_deferred_message_slice(
         self,
@@ -3560,7 +3606,10 @@ impl<'roots> RunningRootInventory<'roots> {
     }
 
     /// Drive one running or taskless signal-fold message under inventory.
-    #[allow(clippy::too_many_arguments, reason = "complete root scope, heap authority, and signal operands join in one bounded transaction")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "complete root scope, heap authority, and signal operands join in one bounded transaction"
+    )]
     pub(crate) fn drive_resident_signal_fold_slice(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -4002,7 +4051,6 @@ impl<'roots> RunningRootInventory<'roots> {
         result
     }
 
-
     /// Advance one bounded BEAM-send source transaction without opcode replay.
     pub(crate) fn advance_exact_resident_send_source_detach(
         self,
@@ -4210,7 +4258,7 @@ impl<'roots> RunningRootInventory<'roots> {
                 .map_err(RunningResidentNifInitPreparationFailure::Request)?;
             let detach = term_context
                 .start_resident_nif_init_detach(term_lease, source)
-                .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
             interp
                 .install_resident_nif_init_detach(request, detach)
                 .map_err(RunningResidentNifInitPreparationFailure::Request)?;
@@ -4224,13 +4272,13 @@ impl<'roots> RunningRootInventory<'roots> {
                 term_context.refresh_resident_nif_init_detach_after_collection(term_lease, detach)
             })
             .map_err(RunningResidentNifInitPreparationFailure::Request)?
-            .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+            .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
         let progress = interp
             .with_resident_nif_init_detach_mut(request, |detach| {
                 term_context.advance_resident_nif_init_detach(term_lease, detach)
             })
             .map_err(RunningResidentNifInitPreparationFailure::Request)?
-            .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+            .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
         let work_charged = |work| {
             refresh_work
                 .checked_add(work)
@@ -4252,7 +4300,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         term_context.reserve_resident_nif_init_detach_capacity(detach, need)
                     })
                     .map_err(RunningResidentNifInitPreparationFailure::Request)?
-                    .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                    .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
                 RunningResidentNifInitDetachOutcome::Retry {
                     work_charged: work_charged(work),
                 }
@@ -4270,7 +4318,7 @@ impl<'roots> RunningRootInventory<'roots> {
                             )
                         })
                         .map_err(RunningResidentNifInitPreparationFailure::Request)?
-                        .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                        .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
                 } else {
                     interp
                         .with_resident_nif_init_detach_mut(request, |detach| {
@@ -4278,7 +4326,7 @@ impl<'roots> RunningRootInventory<'roots> {
                                 .prepare_resident_nif_init_detach_semantic_root(detach, &need)
                         })
                         .map_err(RunningResidentNifInitPreparationFailure::Request)?
-                        .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                        .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
                 }
                 RunningResidentNifInitDetachOutcome::Retry {
                     work_charged: work_charged(work),
@@ -4290,7 +4338,7 @@ impl<'roots> RunningRootInventory<'roots> {
                     .map_err(RunningResidentNifInitPreparationFailure::Request)?;
                 let source = term_context
                     .finish_resident_nif_init_detach(term_lease, detach)
-                    .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                    .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
                 interp
                     .install_resident_nif_init_document_session(request, source)
                     .map_err(RunningResidentNifInitPreparationFailure::Request)?;
@@ -4785,10 +4833,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::ResidentEtsRequest,
         source: dreamvm_interp::ResidentEtsDetachSource,
-    ) -> Result<
-        RunningResidentEtsDetachOutcome,
-        RunningResidentEtsDetachFailure,
-    > {
+    ) -> Result<RunningResidentEtsDetachOutcome, RunningResidentEtsDetachFailure> {
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -4818,13 +4863,11 @@ impl<'roots> RunningRootInventory<'roots> {
             interp
                 .start_ets_source_detach(request, source, heap_scope, term_lease)
                 .map_err(RunningResidentEtsDetachFailure::Request)?
-                .map_err(
-                    |failure| RunningResidentEtsDetachFailure::Source {
-                        retry_safe: cohort_detach_allocation_failure(&failure),
-                        failure,
-                        work_charged: 0,
-                    },
-                )?;
+                .map_err(|failure| RunningResidentEtsDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                })?;
             // Consume the lexical proofs before resuming access to their owners.
             let _ = (process, zero, table);
             return Ok(RunningResidentEtsDetachOutcome::Retry { work_charged: 0 });
@@ -4835,25 +4878,21 @@ impl<'roots> RunningRootInventory<'roots> {
                 heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
             })
             .map_err(RunningResidentEtsDetachFailure::Request)?
-            .map_err(
-                |failure| RunningResidentEtsDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                    work_charged: 0,
-                },
-            )?;
+            .map_err(|failure| RunningResidentEtsDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: 0,
+            })?;
         let progress = interp
             .with_ets_source_detach_mut(request, |detach| {
                 heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
             })
             .map_err(RunningResidentEtsDetachFailure::Request)?
-            .map_err(
-                |failure| RunningResidentEtsDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                    work_charged: refresh_work,
-                },
-            )?;
+            .map_err(|failure| RunningResidentEtsDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: refresh_work,
+            })?;
         let charged = |work| {
             refresh_work
                 .checked_add(work)
@@ -4875,13 +4914,11 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
                     })
                     .map_err(RunningResidentEtsDetachFailure::Request)?
-                    .map_err(
-                        |failure| RunningResidentEtsDetachFailure::Source {
-                            retry_safe: cohort_detach_allocation_failure(&failure),
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentEtsDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 RunningResidentEtsDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
@@ -4902,13 +4939,11 @@ impl<'roots> RunningRootInventory<'roots> {
                         }
                     })
                     .map_err(RunningResidentEtsDetachFailure::Request)?
-                    .map_err(
-                        |failure| RunningResidentEtsDetachFailure::Source {
-                            retry_safe: cohort_detach_allocation_failure(&failure),
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentEtsDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 RunningResidentEtsDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
@@ -4919,18 +4954,14 @@ impl<'roots> RunningRootInventory<'roots> {
                     .map_err(RunningResidentEtsDetachFailure::Request)?;
                 let cohort = heap_scope
                     .finish_owned_term_cohort_detach(term_lease, detach)
-                    .map_err(
-                        |failure| RunningResidentEtsDetachFailure::Source {
-                            // Finish consumes the session, so failure cannot
-                            // preserve this transaction for another retry.
-                            retry_safe: false,
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
-                if let Err(failure) =
-                    interp.finish_ets_source_detach(request, source, cohort)
-                {
+                    .map_err(|failure| RunningResidentEtsDetachFailure::Source {
+                        // Finish consumes the session, so failure cannot
+                        // preserve this transaction for another retry.
+                        retry_safe: false,
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                if let Err(failure) = interp.finish_ets_source_detach(request, source, cohort) {
                     return Err(RunningResidentEtsDetachFailure::Request(failure));
                 }
                 RunningResidentEtsDetachOutcome::SourcesReady {
@@ -4949,10 +4980,8 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::ResidentPortSettlementRequest,
         argument: usize,
-    ) -> Result<
-        RunningResidentDirectPortDetachOutcome,
-        RunningResidentDirectPortDetachFailure,
-    > {
+    ) -> Result<RunningResidentDirectPortDetachOutcome, RunningResidentDirectPortDetachFailure>
+    {
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -4982,13 +5011,11 @@ impl<'roots> RunningRootInventory<'roots> {
             interp
                 .start_direct_port_source_detach(request, argument, heap_scope, term_lease)
                 .map_err(RunningResidentDirectPortDetachFailure::Request)?
-                .map_err(
-                    |failure| RunningResidentDirectPortDetachFailure::Source {
-                        retry_safe: cohort_detach_allocation_failure(&failure),
-                        failure,
-                        work_charged: 0,
-                    },
-                )?;
+                .map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                })?;
             // Consume the lexical proofs before resuming access to their owners.
             let _ = (process, zero, table);
             return Ok(RunningResidentDirectPortDetachOutcome::Retry { work_charged: 0 });
@@ -4999,25 +5026,21 @@ impl<'roots> RunningRootInventory<'roots> {
                 heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
             })
             .map_err(RunningResidentDirectPortDetachFailure::Request)?
-            .map_err(
-                |failure| RunningResidentDirectPortDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                    work_charged: 0,
-                },
-            )?;
+            .map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: 0,
+            })?;
         let progress = interp
             .with_direct_port_source_detach_mut(request, |detach| {
                 heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
             })
             .map_err(RunningResidentDirectPortDetachFailure::Request)?
-            .map_err(
-                |failure| RunningResidentDirectPortDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                    work_charged: refresh_work,
-                },
-            )?;
+            .map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: refresh_work,
+            })?;
         let charged = |work| {
             refresh_work
                 .checked_add(work)
@@ -5039,13 +5062,11 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
                     })
                     .map_err(RunningResidentDirectPortDetachFailure::Request)?
-                    .map_err(
-                        |failure| RunningResidentDirectPortDetachFailure::Source {
-                            retry_safe: cohort_detach_allocation_failure(&failure),
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 RunningResidentDirectPortDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
@@ -5066,13 +5087,11 @@ impl<'roots> RunningRootInventory<'roots> {
                         }
                     })
                     .map_err(RunningResidentDirectPortDetachFailure::Request)?
-                    .map_err(
-                        |failure| RunningResidentDirectPortDetachFailure::Source {
-                            retry_safe: cohort_detach_allocation_failure(&failure),
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
+                    .map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
                 RunningResidentDirectPortDetachOutcome::Retry {
                     work_charged: charged(work_charged),
                 }
@@ -5083,18 +5102,14 @@ impl<'roots> RunningRootInventory<'roots> {
                     .map_err(RunningResidentDirectPortDetachFailure::Request)?;
                 let cohort = heap_scope
                     .finish_owned_term_cohort_detach(term_lease, detach)
-                    .map_err(
-                        |failure| RunningResidentDirectPortDetachFailure::Source {
-                            // Finish consumes the session, so failure cannot
-                            // preserve this transaction for another retry.
-                            retry_safe: false,
-                            failure,
-                            work_charged: charged(work_charged),
-                        },
-                    )?;
-                if let Err(failure) =
-                    interp.finish_direct_port_source_detach(request, cohort)
-                {
+                    .map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
+                        // Finish consumes the session, so failure cannot
+                        // preserve this transaction for another retry.
+                        retry_safe: false,
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                if let Err(failure) = interp.finish_direct_port_source_detach(request, cohort) {
                     return Err(RunningResidentDirectPortDetachFailure::Request(failure));
                 }
                 RunningResidentDirectPortDetachOutcome::SourcesReady {
@@ -5157,7 +5172,7 @@ impl<'roots> RunningRootInventory<'roots> {
         }
 
         let refresh_work = interp
-            .with_completed_return_source_detach_mut( |detach| {
+            .with_completed_return_source_detach_mut(|detach| {
                 heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
             })
             .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
@@ -5169,7 +5184,7 @@ impl<'roots> RunningRootInventory<'roots> {
                 },
             )?;
         let progress = interp
-            .with_completed_return_source_detach_mut( |detach| {
+            .with_completed_return_source_detach_mut(|detach| {
                 heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
             })
             .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
@@ -5197,7 +5212,7 @@ impl<'roots> RunningRootInventory<'roots> {
                 need,
             } => {
                 interp
-                    .with_completed_return_source_detach_mut( |detach| {
+                    .with_completed_return_source_detach_mut(|detach| {
                         heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
                     })
                     .map_err(RunningResidentCompletedReturnDetachFailure::Request)?
@@ -5218,7 +5233,7 @@ impl<'roots> RunningRootInventory<'roots> {
                 placeholder_prepared,
             } => {
                 interp
-                    .with_completed_return_source_detach_mut( |detach| {
+                    .with_completed_return_source_detach_mut(|detach| {
                         if placeholder_prepared {
                             heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
                                 term_lease, detach, &need,
@@ -5254,10 +5269,10 @@ impl<'roots> RunningRootInventory<'roots> {
                             work_charged: charged(work_charged),
                         },
                     )?;
-                if let Err(failure) =
-                    interp.finish_completed_return_source_detach(cohort)
-                {
-                    return Err(RunningResidentCompletedReturnDetachFailure::Request(failure));
+                if let Err(failure) = interp.finish_completed_return_source_detach(cohort) {
+                    return Err(RunningResidentCompletedReturnDetachFailure::Request(
+                        failure,
+                    ));
                 }
                 RunningResidentCompletedReturnDetachOutcome::SourcesReady {
                     work_charged: charged(work_charged),
@@ -5745,7 +5760,6 @@ impl<'roots> RootInventory<'roots> {
         })
     }
 
-
     /// Return the verified contiguous range containing every queued message
     /// root and queued sequence-trace label root.
     ///
@@ -5876,7 +5890,6 @@ impl<'roots> RootInventory<'roots> {
         );
         (adapter.into_rootset(), _zero_roots, post_collection)
     }
-
 
     #[cfg(any(test, feature = "test-observability"))]
     pub(crate) const fn report(&self) -> RootReport {
@@ -6059,8 +6072,12 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 }
                 InterpreterExecutionRootRole::ResidentNifInit => RootCategory::ResidentNifInit,
                 InterpreterExecutionRootRole::ResidentEts => RootCategory::ResidentEts,
-                InterpreterExecutionRootRole::ResidentPortSource => RootCategory::ResidentPortSource,
-                InterpreterExecutionRootRole::ResidentCompletedReturn => RootCategory::ResidentCompletedReturn,
+                InterpreterExecutionRootRole::ResidentPortSource => {
+                    RootCategory::ResidentPortSource
+                }
+                InterpreterExecutionRootRole::ResidentCompletedReturn => {
+                    RootCategory::ResidentCompletedReturn
+                }
                 InterpreterExecutionRootRole::ResidentWritableConstruction => {
                     RootCategory::ResidentWritableConstruction
                 }
@@ -6228,6 +6245,19 @@ fn visit_process<'roots>(
 
 #[cfg(test)]
 mod selected_tests {
+    #[test]
+    fn host_build_precommit_preserves_fragment_retirement_incident() {
+        let disposition = super::RustHostOwnedBuildPrecommitFailure::Install(
+            dreamvm_term::RegionSetFragmentInstallFailure {
+                rejection: dreamvm_term::RegionSetFragmentInstallRejection::InvalidSource,
+                retirement_incident: true,
+            },
+        )
+        .into_disposition();
+        assert!(!disposition.hard_atom_cap);
+        assert!(disposition.retirement_incident);
+    }
+
     use dreamvm_gc::{ProcessHeap, ProcessRegionCollectionFailure};
     use dreamvm_term::{
         AtomIndex, ExternalKind, PreparedTermBuildPlan, RegionRootValidationRejection,
