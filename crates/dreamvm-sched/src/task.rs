@@ -644,11 +644,6 @@ impl PendingResidentFiberMultiCallMonitors {
         Self(Some(monitors))
     }
 
-    pub(crate) fn into_inner(mut self) -> Vec<PendingResidentFiberMultiCallMonitor> {
-        self.0
-            .take()
-            .expect("a selected multi-call retains its exact monitor admissions")
-    }
 }
 
 
@@ -1647,21 +1642,6 @@ impl From<dreamvm_messaging::runtime::ReplyTarget> for PendingResidentSendTarget
 
 
 impl PendingResidentSendTarget {
-    pub(crate) fn into_reply_target(self) -> Result<dreamvm_messaging::runtime::ReplyTarget, Self> {
-        match self {
-            Self::Pid(pid) => Ok(dreamvm_messaging::runtime::ReplyTarget::Pid(pid)),
-            Self::Alias(alias) => Ok(dreamvm_messaging::runtime::ReplyTarget::Alias(alias)),
-            registered @ (Self::RemotePidGenCall { .. }
-            | Self::DisconnectedRemotePidGenCall { .. }
-            | Self::Registered { .. }
-            | Self::LocalRegistered { .. }
-            | Self::RemoteRegistered { .. }
-            | Self::MissingRegistered { .. }
-            | Self::InvalidTraceable { .. }
-            | Self::Port { .. }) => Err(registered),
-        }
-    }
-
     pub(crate) fn ordinary_trace_target(&self) -> dreamvm_process::ResidentSendTraceTarget {
         match self {
             Self::Pid(pid) => dreamvm_process::ResidentSendTraceTarget::Pid(pid.clone()),
@@ -3031,30 +3011,6 @@ impl<P: SchedulingPolicy> Task<P> {
         }
     }
 
-    /// Lazily materialize the task's sole lexical semantic workspace.
-    ///
-    /// The temporary vector proves one exact allocation before its
-    /// allocation-neutral conversion into a thin boxed array. Allocation
-    /// refusal leaves the task field absent, so the scheduler can repark the
-    /// same IP and source without publishing a partial semantic authority.
-
-    pub(crate) fn try_with_lexical_semantic_workspace<R, F>(
-        &mut self,
-        lend: F,
-    ) -> Result<R, PreparedLexicalSemanticWorkspaceRejection>
-    where
-        F: for<'scope> FnOnce(
-            &'scope mut ProcessImpl<P>,
-            &'scope mut PreparedLexicalSemanticWorkspace,
-            &'scope Arc<ActivatedExecutionModule>,
-        ) -> R,
-    {
-        self.try_prepare_lexical_semantic_workspace()?;
-        Ok(self
-            .with_existing_lexical_semantic_workspace(lend)
-            .expect("a successfully prepared workspace remains installed"))
-    }
-
     /// Fallibly materialize and preflight the cold root-task slot.
 
     pub(crate) fn try_prepare_lexical_semantic_workspace(
@@ -3079,26 +3035,6 @@ impl<P: SchedulingPolicy> Task<P> {
             .as_deref_mut()
             .expect("a successfully materialized semantic workspace remains installed")[0]
             .try_reserve_pair_capacity(1, 0)
-    }
-
-    /// Lend the already-materialized workspace beside disjoint task state.
-
-    pub(crate) fn with_existing_lexical_semantic_workspace<R, F>(&mut self, lend: F) -> Option<R>
-    where
-        F: for<'scope> FnOnce(
-            &'scope mut ProcessImpl<P>,
-            &'scope mut PreparedLexicalSemanticWorkspace,
-            &'scope Arc<ActivatedExecutionModule>,
-        ) -> R,
-    {
-        let Self {
-            interp,
-            module,
-            lexical_semantic_workspace,
-            ..
-        } = self;
-        let workspace = &mut lexical_semantic_workspace.as_deref_mut()?[0];
-        Some(lend(interp, workspace, module))
     }
 
     /// Lend execution state together with the optional lexical workspace.
