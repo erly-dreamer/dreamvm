@@ -77,6 +77,11 @@ impl EmbeddedBifCostOverlay {
     }
 
     /// Panic on an ambiguous exact key before the dispatch table is built.
+    ///
+    /// # Panics
+    ///
+    /// Panics if two overlay rows share the exact pole, module, function,
+    /// arity, implementation, and origin key.
     pub fn validate(self) {
         for (index, row) in self.entries.iter().enumerate() {
             for duplicate in &self.entries[index + 1..] {

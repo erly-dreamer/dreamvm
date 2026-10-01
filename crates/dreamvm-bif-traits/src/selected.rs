@@ -236,6 +236,11 @@ impl LexicalMagicRef<'_> {
     /// Publish this existing weak association before formatting its identity.
     ///
     /// Returns no payload owner or resident storage handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IdentityMismatch` if the shell does not own this reference, or
+    /// `IdentityCollision` if another live payload owns the same identity.
     pub fn save_text_identity(self) -> Result<Ref, dreamvm_term::MagicReferenceSaveError> {
         self.payload.save_reference(self.identity)?;
         Ok(self.identity.clone())
@@ -380,6 +385,11 @@ impl<'view> TermRef<'view> {
     ///
     /// Equal heap terms with distinct cells return false. This exposes only a
     /// boolean; neither execution word nor owner coordinate leaves the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the two views have different call
+    /// brands or resident owners.
     pub fn same_tagged_word(
         self,
         other: TermRef<'_>,
@@ -391,6 +401,11 @@ impl<'view> TermRef<'view> {
     }
 
     /// Project the BEAM-visible family without exposing resident storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn class(self) -> Result<dreamvm_term::LexicalTermClass, RegionSetTermProjectionRejection> {
         self.joined.class()
     }
@@ -400,6 +415,15 @@ impl<'view> TermRef<'view> {
     /// The nested option distinguishes a missing key from a present value
     /// outside those scalar families. `pair_limit` bounds the semantic map
     /// walk before any key is inspected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined map is malformed or
+    /// semantic projection scratch cannot be allocated.
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested options distinguish absent key, atom value, small integer and other scalar families"
+    )]
     pub fn atom_map_scalar(
         self,
         key: &Atom,
@@ -411,6 +435,12 @@ impl<'view> TermRef<'view> {
     /// Project one bounded map into source-free scalar and small-tuple roles.
     /// Hybrid Store entries and resident overlay entries are joined by the
     /// term owner; this lexical handle never exports a word or Fragment root.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the map or a selected field is
+    /// malformed, or projection storage cannot be allocated. Exceeding the
+    /// pair bound returns `Limit` instead.
     pub fn bounded_map_pairs(
         self,
         pair_limit: usize,
@@ -451,6 +481,11 @@ impl<'view> TermRef<'view> {
     }
 
     /// Inspect native-record metadata while the exact owner is borrowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the resident descriptor is invalid
+    /// for this exact owner.
     pub fn with_native_record<R>(
         self,
         read: impl for<'record> FnOnce(dreamvm_term::RegionSetNativeRecordRef<'record>) -> R,
@@ -462,6 +497,11 @@ impl<'view> TermRef<'view> {
     ///
     /// A non-record or absent field returns `None`. The child cannot escape
     /// the callback as an execution word or owner coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the resident record descriptor or
+    /// selected child word is invalid for this exact owner.
     pub fn with_native_record_field<R>(
         self,
         field: &Atom,
@@ -778,6 +818,11 @@ impl<'view> TermRef<'view> {
     ///
     /// Inline values report complete bytes in their visible bit extent;
     /// leased windows report their retained allocation, without exposing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the binary window, match context, or
+    /// retained lease does not satisfy this owner's projection contract.
     pub fn bitstring_referenced_byte_size(
         self,
     ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {

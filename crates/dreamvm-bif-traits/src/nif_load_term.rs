@@ -1778,7 +1778,6 @@ pub struct NifLoadTermDocumentSession {
 
 impl NifLoadTermDocumentSession {
     /// Retain `source` without reading it or allocating traversal storage.
-    #[must_use]
     pub fn new(source: OwnedTerm) -> Self {
         Self {
             cursor: OwnedTermVisitCursor::new(source),
@@ -1787,12 +1786,20 @@ impl NifLoadTermDocumentSession {
     }
 
     /// Recover the exact source retained by this session.
-    #[must_use]
     pub fn into_source(self) -> OwnedTerm {
         self.cursor.into_source()
     }
 
     /// Grow the opaque traversal stack between source-read continuations.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged session if the traversal stack cannot grow,
+    /// the requested capacity is below live work, or the cursor is terminal.
+    #[allow(
+        clippy::result_large_err,
+        reason = "capacity rejection retains the exact move-only session and source without another allocation"
+    )]
     pub fn reserve_cursor_capacity(
         mut self,
         required: usize,
