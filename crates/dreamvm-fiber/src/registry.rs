@@ -82,7 +82,11 @@ pub fn take_pending_fiber(token: i64) -> Option<FiberFuture> {
 /// successful terminal transfers the already-owned future directly into the
 /// scheduler trap holder. No resident word or compatibility `Term` is
 /// projected from the call.
-
+///
+/// # Panics
+///
+/// Panics if the backend cannot install the bootstrap's reserved exception
+/// terminal for a missing or invalid token, violating the admission contract.
 pub fn fiber_bootstrap<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

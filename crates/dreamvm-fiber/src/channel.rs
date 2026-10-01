@@ -29,6 +29,10 @@ use erly_symbols::{Atom, NodeName};
 #[doc(hidden)]
 #[derive(Debug)]
 
+#[expect(
+    clippy::manual_non_exhaustive,
+    reason = "Pending is the actual pre-reserved scheduler result slot, replaced once when a call settles"
+)]
 pub enum MultiCallCompletion {
     /// Scheduler-private placeholder for one pre-reserved result slot.
     #[doc(hidden)]

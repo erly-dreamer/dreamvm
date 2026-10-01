@@ -685,7 +685,11 @@ impl<'y> Fiber<'y> {
 
     /// Send one selected destination-owned message through the common
     /// scheduler send transaction.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns an encoding refusal or the scheduler routing failure for the
+    /// destination.
     pub fn send<T: Encode>(
         &mut self,
         dest: impl IntoDest,
@@ -705,7 +709,11 @@ impl<'y> Fiber<'y> {
     }
 
     /// Answer a selected gen-call through one destination-owned recipe.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns a reply-scope rejection, encoding refusal, or scheduler routing
+    /// failure.
     pub fn reply<T: Encode>(&mut self, to: ReplyTo, value: T) -> Result<(), ProcessEffectError> {
         let result = match channel::reply_scope() {
             Some(scope) => dreamvm_messaging::runtime::into_scoped_reply_parts(to, &scope, value),
@@ -968,7 +976,11 @@ impl<'y> Fiber<'y> {
     }
 
     /// Send one selected destination-owned exit reason.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns an encoding refusal or `RemoteUnsupported` when remote exits
+    /// cannot be routed.
     pub fn exit<T: Encode>(&mut self, target: Pid, reason: T) -> Result<(), ProcessEffectError> {
         let reason = self.prepare_encode_recipe(reason)?;
         channel::record_desire(Desire::Exit { target, reason });
@@ -1034,7 +1046,11 @@ impl<'y> Fiber<'y> {
     }
 
     /// Issue one selected typed gen-call through the common send transaction.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns an encoding refusal, unroutable destination, server-down reason,
+    /// timeout, or reply decoding error.
     pub fn call<R: Request>(
         &mut self,
         dest: impl IntoDest,
@@ -1055,7 +1071,7 @@ impl<'y> Fiber<'y> {
             Dest::Via(module, name) => self.resolved_gen_call_owned(module, name, req, timeout)?,
             server => self.gen_call_owned(server, req, timeout)?,
         };
-        self.decode_owned::<R::Reply>(reply).map_err(|error| error)
+        self.decode_owned::<R::Reply>(reply)
     }
 
     fn resolved_gen_call_owned(
@@ -1109,7 +1125,6 @@ impl<'y> Fiber<'y> {
     /// `servers` in input order, including duplicates. A failure retains its
     /// exact server-down reason, timeout, routing, or reply-decoding error.
     /// Scatter one selected request recipe and decode each owned reply.
-
     pub fn multi_call<R: Request>(
         &mut self,
         servers: &[Pid],
@@ -1206,7 +1221,11 @@ impl<'y> Fiber<'y> {
 
     /// Selected counterpart of [`Self::eval`] using only destination-owned
     /// argument recipes and one canonical owned result.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid target names, an encoding refusal, unavailable runtime,
+    /// timeout, raised exception, or result decoding error.
     pub fn eval<T: Decode, A: Encode>(
         &mut self,
         module: &str,
@@ -1232,7 +1251,11 @@ impl<'y> Fiber<'y> {
     }
 
     /// Selected counterpart of [`Self::eval_mfa`] using destination recipes.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns an arity mismatch, encoding refusal, unavailable runtime,
+    /// timeout, raised exception, or result decoding error.
     pub fn eval_mfa<T: Decode, A: Encode>(
         &mut self,
         target: &Mfa,
@@ -1263,7 +1286,11 @@ impl<'y> Fiber<'y> {
     }
 
     /// Selected open-term eval using canonical owners as recipe roles.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid target names, an encoding refusal, unavailable runtime,
+    /// timeout, or raised exception.
     pub fn eval_terms(
         &mut self,
         module: &str,
@@ -1282,7 +1309,11 @@ impl<'y> Fiber<'y> {
     }
 
     /// Selected open-term eval for a prevalidated MFA.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns an arity mismatch, encoding refusal, unavailable runtime,
+    /// timeout, or raised exception.
     pub fn eval_terms_mfa(
         &mut self,
         target: &Mfa,
@@ -1349,7 +1380,11 @@ impl<'y> Fiber<'y> {
 
     /// Selected pg subscription over a destination recipe and typed owned
     /// snapshot decode.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns an unroutable subscription (including encoding refusal), server-
+    /// down reason, timeout, or snapshot decoding error.
     pub fn pg_monitor(
         &mut self,
         scope: erly_symbols::Atom,

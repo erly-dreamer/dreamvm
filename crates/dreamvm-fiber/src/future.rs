@@ -201,7 +201,6 @@ impl ResumeRecipe for FiberResumeRecipe {
 }
 
 /// Construct the selected normal fiber terminal without a resident word.
-
 #[doc(hidden)]
 pub fn selected_normal_completion() -> TrapCompletion {
     TrapCompletion::Resume(Box::new(FiberResumeRecipe {
@@ -224,7 +223,6 @@ pub struct TestCoroutine(FiberCoroutine);
 
 impl TestCoroutine {
     /// Build a selected raw test coroutine returning one direct terminal.
-
     pub fn new<F>(body: F) -> Self
     where
         F: FnOnce(&corosensei::Yielder<(), ()>, ()) -> TrapCompletion + Send + 'static,
@@ -325,7 +323,6 @@ impl FiberFuture {
     /// # Errors
     ///
     /// Returns `Err` only if the coroutine stack allocation fails.
-
     pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
     where
         F: FnOnce(&mut Fiber) -> TrapCompletion + Send + 'static,
