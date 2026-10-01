@@ -32,6 +32,8 @@ extent, owner identity, generation, kind and payload; unrelated cold prefixes
 need no second traversal. Ordinary descriptor projection retains its complete
 canonical-prefix validation. A source from another owner cannot qualify a
 payload, and no borrowed projection survives owner mutation.
+Callable metadata reuses one complete checked directory view for external-word
+validation, descriptor qualification, and its typed payload projection.
 
 A stopped root admission borrows one lazy direct-layout view of its exact
 resident owner. Each word still checks the scan stamp and its own direct or

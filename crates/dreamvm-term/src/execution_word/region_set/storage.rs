@@ -12113,16 +12113,18 @@ impl RegionSetTermRef<'_> {
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let one_based_slot = NonZeroU32::new(reference.owner_slot())
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        // The complete immutable source already checks the canonical directory.
+        // Reuse it for both qualification and the typed payload projection.
         let qualified = self
             .owner
-            .descriptor_reference(one_based_slot)
+            .descriptor_reference_in_source(one_based_slot, Some(&source))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         if qualified.kind != DescriptorRecordKind::ResidentFun {
             return Ok(None);
         }
         let descriptor = self
             .owner
-            .project_fun_descriptor(qualified)
+            .project_fun_descriptor_in_source(qualified, Some(&source))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         Ok(Some(RegionSetFunMetadata {
             module: descriptor.module.clone(),
