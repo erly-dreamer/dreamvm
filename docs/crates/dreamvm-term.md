@@ -45,6 +45,11 @@ scheduler lease, that edge uses the existing constant-size detached HAMT
 Fragment wrapper. This publication preserves transitive payload ownership
 without traversing the Store or changing its representation authority.
 
+Activated literal HAMT states retain semantic roots after the public role
+prefix in the same literal-qualified forest. Their sibling owner shares that
+forest and its map lineage; it does not rebuild a generic Store forest that
+loses nested Fragment-map qualification.
+
 - `ExecutionWord`, `RegionSetOwner`, `RegionSetTermRef`, and the typed root and
   build receipts provide the selected process-storage contract. Raw word
   constructors, owner coordinates, pointer recovery, and descriptor mutation

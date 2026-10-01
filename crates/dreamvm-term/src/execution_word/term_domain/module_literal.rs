@@ -24,7 +24,7 @@ use super::super::fragment_lifecycle::{
 use super::super::persistent_map::{PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
     CanonicalSmall, ExactMapKeySemanticSource, ModuleLiteralMapRepresentation,
-    PersistentMapRejection, PersistentMapStore, PersistentSemanticForest,
+    PersistentMapRejection, PersistentMapStore, PersistentNestedStoreEdge, PersistentSemanticForest,
     PersistentSemanticForestRoot, PreparedSemanticObject, SemanticObjectHeader, SemanticScalar,
     SemanticValue, copy_semantic_binary, lexical_binary_bit_len, lexical_callable_arity,
     lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
@@ -310,14 +310,17 @@ impl PreparedActivatedModuleLiteralHamtCohort {
         &self.stores
     }
 
-    fn finish(self) -> Result<ActivatedModuleLiteralHamtCohort, PersistentMapRejection> {
-        let semantic = Arc::new(PersistentSemanticForest::from_store_cohort(&self.stores)?);
+    fn finish(
+        self,
+        semantic: Arc<PersistentSemanticForest>,
+        semantic_root_offset: usize,
+    ) -> Result<ActivatedModuleLiteralHamtCohort, PersistentMapRejection> {
         ActivatedModuleLiteralHamtCohort::new(
             self.source,
             self.declared_root_count,
             self.stores,
             semantic,
-            0,
+            semantic_root_offset,
         )
     }
 }
@@ -2352,7 +2355,7 @@ where
         )?;
         let semantic = Arc::new(semantic);
         let hamts = prepared_hamts
-            .map(|hamts| hamts.finish().map(Arc::new))
+            .map(|hamts| hamts.finish(Arc::clone(&semantic), roles.len()).map(Arc::new))
             .transpose()
             .map_err(|rejection| match rejection {
                 PersistentMapRejection::Storage { .. }
@@ -2523,7 +2526,9 @@ fn activated_semantic_forest<Error>(
     roots: &[SharedFragmentRoot],
     stores: &[Arc<PersistentMapStore>],
 ) -> Result<PersistentSemanticForest, ModuleLiteralActivationRejection<Error>> {
-    let mut semantic_roots = empty_exact_vec(roles.len())?;
+    let root_count = roles.len().checked_add(stores.len())
+        .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+    let mut semantic_roots = empty_exact_vec(root_count)?;
     for role in roles {
         let root = match &role.storage {
             ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Small(
@@ -2548,6 +2553,12 @@ fn activated_semantic_forest<Error>(
         };
         semantic_roots.push(root);
     }
+    // Public role ordinals stay the prefix. Each HAMT state then owns one
+    // source-qualified semantic root in the same literal forest, preserving
+    // nested Fragment map lineage instead of rebuilding a generic Store view.
+    semantic_roots.extend(stores.iter().cloned().map(|store| {
+        PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(store))
+    }));
     PersistentSemanticForest::from_module_literal_roots(semantic_roots, stores).map_err(
         |rejection| match rejection {
             PersistentMapRejection::Storage { .. }

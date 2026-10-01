@@ -8616,7 +8616,8 @@ impl PersistentSemanticForest {
         Self::finish_roots(roots, Some(stores), &budget, preparation_scratch)
     }
 
-    pub(super) fn from_store_cohort(
+    #[cfg(test)]
+    fn from_store_cohort(
         stores: &[Arc<PersistentMapStore>],
     ) -> Result<Self, PersistentMapRejection> {
         let mut cohort = Vec::new();
