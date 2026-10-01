@@ -2087,8 +2087,10 @@ mod selected_proc_route_tests {
         let second_id = second.identity().id();
         let mut sessions = SessionMap::default();
         for handle in [&first, &second] {
-            let mut row = TraceRegistry::default();
-            row.selected_session_handle = Some(Arc::downgrade(handle));
+            let row = TraceRegistry {
+                selected_session_handle: Some(Arc::downgrade(handle)),
+                ..TraceRegistry::default()
+            };
             sessions.0.insert(handle.identity().id(), row);
         }
         publish(
