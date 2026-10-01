@@ -9,7 +9,7 @@
 //!   `forward_node_event_to_net_kernel` producer both run end to end);
 //! - the real `dreamvm_host_runtime::SupervisedNetKernelHost` drive task on a
 //!   real tokio runtime;
-//! - the real `Scheduler::apply_dist_events` node-up/down producer path the
+//! - the real `Scheduler::dist_inbox_sender` node-up/down producer path the
 //!   node coordinator drives.
 //!
 //! The legs:
@@ -17,10 +17,10 @@
 //! 1. A caller `gen_server:call(net_kernel, {monitor_nodes, true})` -> `ok`
 //!    subscribes the caller at the HOST layer (the C11 substrate-side
 //!    subscription, distinct from the emulator process flag).
-//! 2. `apply_dist_events([NodeUp{peer}])` -> the scheduler forwards a
+//! 2. `dist_inbox_sender().push(NodeUp{peer})` -> the scheduler forwards a
 //!    `{'$nodeup', peer}` sentinel into net_kernel's mailbox; the host lifts it
 //!    to `SubstrateEvent::NodeUp` and sends `{nodeup, peer}` to the subscriber.
-//! 3. `apply_dist_events([NodeDown{peer}])` -> symmetric `{nodedown, peer}`.
+//! 3. `dist_inbox_sender().push(NodeDown{peer})` -> symmetric `{nodedown, peer}`.
 //! 4. A `nodename` gen_call -> the node name (the state-query surface).
 //! 5. `new_ticktime` requests cross the host/runtime-owner queue and preserve
 //!    OTP's `unchanged` / `change_initiated` reply shapes.
@@ -39,7 +39,8 @@ use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_resources::connect_queue::ConnectReq;
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
@@ -55,8 +56,8 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn atom_term(s: &str) -> DreamTerm {
-    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+fn atom_term(s: &str) -> EtfTerm {
+    EtfTerm::Atom(atom(s))
 }
 
 /// A multi-thread runtime so the drive task makes progress while the test thread
@@ -128,79 +129,103 @@ fn send_gen_call(
     server: &Pid,
     caller: &Pid,
     mref: &ErlRef,
-    request: DreamTerm,
+    request: EtfTerm,
 ) {
-    let envelope = DreamTerm::tuple(vec![
+    let envelope = EtfTerm::Tuple(vec![
         atom_term("$gen_call"),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller.clone()),
-            DreamTerm::reference(common::local_ref(sched, mref.clone())),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(caller.to_erly()),
+            EtfTerm::Reference(mref.clone()),
         ]),
         request,
     ]);
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &envelope,
+        sched.vm_identity_domain(),
+    )
+    .expect("classify gen_call source");
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(server, envelope)),
+        sched
+            .host_op_sender()
+            .send_selected_host_source(
+                server.clone(),
+                dreamvm_node_substrate::SendDest::LocalPid(server.clone()),
+                source,
+            )
+            .is_ok(),
         "gen_call must enqueue into net_kernel's mailbox"
     );
 }
 
-/// Poll `run_one` until the caller's mailbox holds a message, returning the
-/// `{Mref, Reply}` reply's `Reply` element.
-fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usize) -> DreamTerm {
+/// Retain unmatched messages while observing the exact selected owned mailbox.
+fn poll_for_message(
+    sched: &mut Scheduler,
+    caller: &Pid,
+    pending: &mut Vec<EtfTerm>,
+    tries: usize,
+    matches: impl Fn(&EtfTerm) -> bool,
+) -> EtfTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(caller, |process| {
-                process.inbox.try_receive(|term| {
-                    // Only consume the {Mref, Reply} reply tuple, not a later
-                    // {nodeup,_} fan-out message (the subscriber is the same pid).
-                    matches!(term.view(), ReprView::Tuple(p) if p.len() == 2
-                    && matches!(p[0].view(), ReprView::Ref(r) if r.to_erly() == *mref))
-                })
-            })
-            .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
-            let ReprView::Tuple(pair) = msg.view() else {
-                panic!("reply must be a 2-tuple {{Mref, Reply}}, got {msg:?}");
-            };
-            return pair[1].clone();
+        if let Some(index) = pending.iter().position(&matches) {
+            return pending.remove(index);
+        }
+        match sched.test_take_mailbox_message(caller) {
+            Ok(Some(message)) => {
+                let message = dreamvm_etf::owned_to_etf(message).expect("project mailbox ETF");
+                if matches(&message) {
+                    return message;
+                }
+                pending.push(message);
+            }
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("net_kernel reply never reached the caller within {tries} slots");
+    panic!("net_kernel message never reached the caller within {tries} slots");
 }
 
-/// Poll `run_one` until the subscriber's mailbox holds a `{Tag, Node}` message
-/// whose tag atom is `expect_tag`, returning the node atom string. Drives the
-/// host each iteration so a forwarded sentinel gets serviced.
+/// Poll for `{Mref, Reply}` without discarding node notifications.
+fn poll_for_reply(
+    sched: &mut Scheduler,
+    caller: &Pid,
+    pending: &mut Vec<EtfTerm>,
+    mref: &ErlRef,
+    tries: usize,
+) -> EtfTerm {
+    let message = poll_for_message(sched, caller, pending, tries, |term| {
+        matches!(term, EtfTerm::Tuple(pair) if pair.len() == 2
+            && matches!(&pair[0], EtfTerm::Reference(reference) if reference == mref))
+    });
+    let EtfTerm::Tuple(mut pair) = message else {
+        unreachable!("matched a reply tuple")
+    };
+    pair.remove(1)
+}
+
+/// Poll for `{Tag, Node}`, retaining other messages in mailbox order.
 fn poll_for_node_message(
     sched: &mut Scheduler,
     subscriber: &Pid,
+    pending: &mut Vec<EtfTerm>,
     expect_tag: &str,
     tries: usize,
 ) -> String {
-    for _ in 0..tries {
-        let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(subscriber, |process| {
-                process.inbox.try_receive(|term| {
-                    matches!(term.view(), ReprView::Tuple(p) if p.len() == 2
-                && matches!(p[0].view(), ReprView::Atom(a) if a.atom().as_str() == expect_tag))
-                })
-            })
-            .expect("subscriber alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
-            let ReprView::Tuple(pair) = msg.view() else {
-                unreachable!("matched a 2-tuple")
-            };
-            match pair[1].view() {
-                ReprView::Atom(a) => return a.atom().as_str().to_string(),
-                other => panic!("{expect_tag} node element must be an atom, got {other:?}"),
-            }
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    let message = poll_for_message(sched, subscriber, pending, tries, |term| {
+        matches!(term, EtfTerm::Tuple(pair) if pair.len() == 2
+            && matches!(&pair[0], EtfTerm::Atom(tag) if tag.as_str() == expect_tag))
+    });
+    let EtfTerm::Tuple(pair) = message else {
+        unreachable!("matched a node tuple")
+    };
+    match &pair[1] {
+        EtfTerm::Atom(node) => node.as_str().to_string(),
+        other => panic!("{expect_tag} node element must be an atom, got {other:?}"),
     }
-    panic!("subscriber never received a {{{expect_tag}, Node}} within {tries} slots");
 }
 
 #[test]
@@ -254,9 +279,10 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
 
     // A caller/subscriber that parks on each reply.
     let subscriber = sched.test_admit_resident(SpawnOpts::default());
+    let mut pending = Vec::new();
 
     // --- Leg 1: {monitor_nodes, true} -> ok (host-layer subscribe) ---
-    let mref1 = ErlRef::new(atom(NODE), NODE_EVENT_CREATION, &[1, 0, 0]).expect("ref");
+    let mref1 = ErlRef::new(subscriber.node_atom(), subscriber.creation(), &[1, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&subscriber, |process| {
             process.status = ProcessStatus::Waiting;
@@ -267,34 +293,34 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
         &server_pid,
         &subscriber,
         &mref1,
-        DreamTerm::tuple(vec![atom_term("monitor_nodes"), atom_term("true")]),
+        EtfTerm::Tuple(vec![atom_term("monitor_nodes"), atom_term("true")]),
     );
     let _ = sched.run_one();
-    let reply1 = poll_for_reply(&mut sched, &subscriber, &mref1, 300);
+    let reply1 = poll_for_reply(&mut sched, &subscriber, &mut pending, &mref1, 300);
     assert!(
-        matches!(reply1.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        matches!(&reply1, EtfTerm::Atom(a) if a.as_str() == "ok"),
         "monitor_nodes(true) must reply `ok`, got {reply1:?}"
     );
 
     // --- Leg 2: NodeUp forwards into net_kernel -> {nodeup, peer} to subscriber.
-    sched.apply_dist_events(vec![DistEvent::NodeUp {
+    sched.dist_inbox_sender().push(DistEvent::NodeUp {
         is_hidden: false,
         node: erly_symbols::NodeName::parse(PEER).expect("valid peer node"),
         connection_id: None,
-    }]);
-    let up_node = poll_for_node_message(&mut sched, &subscriber, "nodeup", 300);
+    });
+    let up_node = poll_for_node_message(&mut sched, &subscriber, &mut pending, "nodeup", 300);
     assert_eq!(up_node, PEER, "subscriber must receive {{nodeup, peer}}");
 
     // --- Leg 3: NodeDown forwards into net_kernel -> {nodedown, peer}. ---
-    sched.apply_dist_events(vec![DistEvent::NodeDown {
+    sched.dist_inbox_sender().push(DistEvent::NodeDown {
         is_hidden: false,
         node: erly_symbols::NodeName::parse(PEER).expect("valid peer node"),
         cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
         notify_node_observers: true,
         link_pairs: Vec::new(),
         local_monitors: Vec::new(),
-    }]);
-    let down_node = poll_for_node_message(&mut sched, &subscriber, "nodedown", 300);
+    });
+    let down_node = poll_for_node_message(&mut sched, &subscriber, &mut pending, "nodedown", 300);
     assert_eq!(
         down_node, PEER,
         "subscriber must receive {{nodedown, peer}}"
@@ -346,7 +372,8 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         };
 
     let caller = sched.test_admit_resident(SpawnOpts::default());
-    let mref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[9, 0, 0]).expect("ref");
+    let mut pending = Vec::new();
+    let mref = ErlRef::new(caller.node_atom(), caller.creation(), &[9, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&caller, |process| {
             process.status = ProcessStatus::Waiting;
@@ -360,16 +387,16 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         atom_term("nodename"),
     );
     let _ = sched.run_one();
-    let reply = poll_for_reply(&mut sched, &caller, &mref, 300);
+    let reply = poll_for_reply(&mut sched, &caller, &mut pending, &mref, 300);
     assert!(
-        matches!(reply.view(), ReprView::Atom(a) if a.atom().as_str() == NODE),
+        matches!(&reply, EtfTerm::Atom(a) if a.as_str() == NODE),
         "nodename must reply the node name atom, got {reply:?}"
     );
 
     // OTP's remote-shell handoff always synchronizes its local tick interval
     // with the target. The common equal-value case is a real net_kernel
     // operation, not an unsupported mutation.
-    let same_tick_ref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[10, 0, 0]).expect("ref");
+    let same_tick_ref = ErlRef::new(caller.node_atom(), caller.creation(), &[10, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&caller, |process| {
             process.status = ProcessStatus::Waiting;
@@ -380,10 +407,12 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         &server_pid,
         &caller,
         &same_tick_ref,
-        DreamTerm::tuple(vec![
+        EtfTerm::Tuple(vec![
             atom_term("new_ticktime"),
-            DreamTerm::from(i64::from(NET_TICKTIME) * 1000),
-            DreamTerm::from(60_000_i64),
+            EtfTerm::Integer(
+                i32::try_from(NET_TICKTIME * 1000).expect("ticktime fits ETF integer"),
+            ),
+            EtfTerm::Integer(60_000),
         ]),
     );
     let _ = sched.run_one();
@@ -391,15 +420,15 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         reply_to_next_ticktime_request(&net_ticktime_state, NetTicktimeReply::Unchanged),
         (60_000, 60_000)
     );
-    let same_tick_reply = poll_for_reply(&mut sched, &caller, &same_tick_ref, 300);
+    let same_tick_reply = poll_for_reply(&mut sched, &caller, &mut pending, &same_tick_ref, 300);
     assert!(
-        matches!(same_tick_reply.view(), ReprView::Atom(a) if a.atom().as_str() == "unchanged"),
+        matches!(&same_tick_reply, EtfTerm::Atom(a) if a.as_str() == "unchanged"),
         "same-value new_ticktime must reply `unchanged`, got {same_tick_reply:?}"
     );
 
     // A different value is admitted by the distribution owner and preserves
     // the native host's asynchronous gen-call reply authority.
-    let changed_tick_ref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[11, 0, 0]).expect("ref");
+    let changed_tick_ref = ErlRef::new(caller.node_atom(), caller.creation(), &[11, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&caller, |process| {
             process.status = ProcessStatus::Waiting;
@@ -410,10 +439,10 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         &server_pid,
         &caller,
         &changed_tick_ref,
-        DreamTerm::tuple(vec![
+        EtfTerm::Tuple(vec![
             atom_term("new_ticktime"),
-            DreamTerm::from(30_000_i64),
-            DreamTerm::from(60_000_i64),
+            EtfTerm::Integer(30_000),
+            EtfTerm::Integer(60_000),
         ]),
     );
     let _ = sched.run_one();
@@ -421,10 +450,10 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         reply_to_next_ticktime_request(&net_ticktime_state, NetTicktimeReply::ChangeInitiated),
         (30_000, 60_000)
     );
-    let changed_tick_reply = poll_for_reply(&mut sched, &caller, &changed_tick_ref, 300);
+    let changed_tick_reply = poll_for_reply(&mut sched, &caller, &mut pending, &changed_tick_ref, 300);
     assert!(
-        matches!(changed_tick_reply.view(), ReprView::Atom(a)
-            if a.atom().as_str() == "change_initiated"),
+        matches!(&changed_tick_reply, EtfTerm::Atom(a)
+            if a.as_str() == "change_initiated"),
         "tick-time mutation must return change_initiated, got {changed_tick_reply:?}"
     );
 
