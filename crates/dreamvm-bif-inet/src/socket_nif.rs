@@ -650,29 +650,6 @@ impl ModernDatagram {
         }
     }
 
-    async fn readable(&self) -> io::Result<()> {
-        match self {
-            Self::Inet(socket) => socket.readable().await,
-            Self::Unix(socket) => socket.readable().await,
-        }
-    }
-
-    async fn writable(&self) -> io::Result<()> {
-        match self {
-            Self::Inet(socket) => socket.writable().await,
-            Self::Unix(socket) => socket.writable().await,
-        }
-    }
-
-    /// Run `operation` once the reactor agrees the descriptor is writable,
-    /// clearing tokio's readiness on `WouldBlock` so the next poll re-arms.
-    fn try_write_io<R>(&self, operation: impl FnMut() -> io::Result<R>) -> io::Result<R> {
-        match self {
-            Self::Inet(socket) => socket.try_io(tokio::io::Interest::WRITABLE, operation),
-            Self::Unix(socket) => socket.try_io(tokio::io::Interest::WRITABLE, operation),
-        }
-    }
-
     /// The bound local address, or `None` when the host has not assigned one.
     fn local_endpoint(&self) -> Option<SocketEndpoint> {
         socket2::SockRef::from(self)
@@ -7507,18 +7484,6 @@ pub fn bif_ps_info_0_selected<'call>(
 // prim_socket:setopt/3, getopt/2
 // ---------------------------------------------------------------------------
 
-/// The result of an `otp`-level `setopt`, before it is wrapped in the option
-/// and value `prim_socket.erl` names in the error.
-enum OtpSet {
-    Ok,
-    /// `esock_make_invalid(env, esock_atom_value)`, which `setopt_common`
-    /// renders as `{invalid, {socket_option, Option, Value}}`.
-    InvalidValue,
-    /// `esock_make_error_invalid(env, esock_atom_not_owner)`. The NIF builds
-    /// this error whole, so it is not re-wrapped.
-    NotOwner,
-}
-
 // ---------------------------------------------------------------------------
 // The kernel option table
 // ---------------------------------------------------------------------------
@@ -8116,31 +8081,6 @@ fn supported_option_names(level: &str) -> Vec<&'static str> {
     }
     names.sort_unstable();
     names
-}
-
-/// Write a `c_int`-valued option to the live descriptor via `setsockopt(2)`.
-///
-/// Companion to socket2's typed setters for options socket2 0.5 does not
-/// expose (notably IPv6 `IPV6_TCLASS`). OTP applies the same options through
-/// `esock_setopt_int_opt` -> `setsockopt(2)` in `prim_socket_nif.c`.
-fn write_int_sockopt(
-    fd: impl std::os::fd::AsFd,
-    level: i32,
-    optname: i32,
-    val: i32,
-) -> io::Result<()> {
-    crate::raw_sockopt::raw_setsockopt(fd, level, optname, &(val as libc::c_int).to_ne_bytes())
-}
-
-/// Read a `c_int`-valued option from the live descriptor via `getsockopt(2)`.
-///
-/// Companion to [`write_int_sockopt`]; mirrors OTP's `esock_getopt_int_opt`.
-fn read_int_sockopt(fd: impl std::os::fd::AsFd, level: i32, optname: i32) -> io::Result<i32> {
-    let bytes = crate::raw_sockopt::raw_getsockopt(fd, level, optname, size_of::<libc::c_int>())?;
-    let mut buf = [0u8; size_of::<libc::c_int>()];
-    let n = bytes.len().min(buf.len());
-    buf[..n].copy_from_slice(&bytes[..n]);
-    Ok(libc::c_int::from_ne_bytes(buf))
 }
 
 /// OTP's `mtu_discover` names and their `IPV6_PMTUDISC_*` values.
