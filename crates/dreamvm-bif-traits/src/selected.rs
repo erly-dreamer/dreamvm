@@ -449,6 +449,21 @@ impl<'view> TermRef<'view> {
         self.joined.bounded_map_pairs(pair_limit, tuple_small_limit)
     }
 
+    /// Visit an atom-keyed map list without detaching its nested value.
+    /// Each callback receives a source-free scalar or small-tuple projection
+    /// while the complete map remains borrowed through this exact call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or allocation
+    /// failure. Missing keys and non-map inputs return `None`.
+    pub fn visit_atom_map_list(
+        self, key: &Atom, tuple_limit: usize,
+        visit: impl FnMut(LexicalBoundedMapField) -> bool,
+    ) -> Result<Option<RegionSetListVisit>, RegionSetTermProjectionRejection> {
+        self.joined.visit_atom_map_list(key, tuple_limit, visit)
+    }
+
     /// Project a signed small integer.
     #[must_use]
     pub fn as_small(self) -> Option<i64> {

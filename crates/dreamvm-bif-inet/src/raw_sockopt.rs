@@ -53,6 +53,20 @@ pub(crate) fn write_ipv4_membership_ordinal(
     if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Preserve OTP's distinct `null` filter as a null pointer and zero length.
+/// Non-null filters carry their fully initialized Linux ABI bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn write_ipv4_filter_ordinal(fd: i32, payload: Option<&[u8]>) -> io::Result<()> {
+    if let Some(payload) = payload {
+        return raw_setsockopt_ordinal(fd, libc::IPPROTO_IP, libc::IP_MSFILTER, payload);
+    }
+    // SAFETY: a null pointer with zero length is OTP's explicit filter reset
+    // request. The kernel validates the ordinal and never reads payload bytes.
+    let result = unsafe { libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_MSFILTER,
+        std::ptr::null(), 0) };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Dissolve a datagram socket's default peer with `connect(2)` to an
 /// `AF_UNSPEC` address.
 ///

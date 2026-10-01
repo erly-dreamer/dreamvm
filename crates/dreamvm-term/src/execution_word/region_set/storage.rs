@@ -121,6 +121,7 @@ use super::super::persistent_map_store::{
     SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
     SemanticWorkspaceScratchBudget, compare_scalars, hash_scalar, lexical_atom_map_scalar,
     lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
+    lexical_visit_projected_list, lexical_visit_persistent_list,
     lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
     lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, scalar_equal_with, scalar_rank,
     semantic_compare_prepared_operation, semantic_equal_prepared_operation,
@@ -10980,6 +10981,77 @@ impl RegionSetTermRef<'_> {
             .map_err(map_live_semantic_rejection)?;
         lexical_atom_map_scalar(&source, key.as_str(), pair_limit)
             .map_err(map_live_semantic_rejection)
+    }
+
+    /// Visit one atom-keyed map list through this exact owner. Each callback
+    /// receives only a scalar or bounded small-tuple projection; no nested
+    /// owner, execution word, or detached root escapes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or allocation
+    /// failure. Missing keys and non-map inputs return `None`; improper and
+    /// cyclic lists retain their distinct visit outcome.
+    pub fn visit_atom_map_list(
+        &self, key: &Atom, tuple_limit: usize,
+        mut visit: impl FnMut(LexicalBoundedMapField) -> bool,
+    ) -> Result<Option<RegionSetListVisit>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Object(map) = source.root_value().map_err(map_live_semantic_rejection)?
+            else { return Ok(None); };
+        let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)
+            .map_err(map_live_semantic_rejection)? else { return Ok(None); };
+        if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)) = map
+            && reference.kind == DescriptorRecordKind::HamtMap {
+            let descriptor = self.owner.project_hamt_descriptor(reference)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+            loop {
+                match descriptor.store.representation_snapshot_borrowed_entry(checkpoint,
+                    PersistentMapSnapshotDirection::Forward).map_err(map_live_semantic_rejection)? {
+                    PersistentMapSnapshotBorrowedSelection::End { .. } => break,
+                    PersistentMapSnapshotBorrowedSelection::Selected { key: candidate, value, next_checkpoint, .. } => {
+                        if matches!(lexical_bounded_persistent_root(candidate, 0).map_err(map_live_semantic_rejection)?,
+                            LexicalBoundedMapField::Atom(candidate) if candidate == *key) {
+                            return lexical_visit_persistent_list(value, tuple_limit, &mut visit)
+                                .map(Some).map_err(map_live_semantic_rejection);
+                        }
+                        checkpoint = next_checkpoint;
+                    }
+                }
+            }
+            let live = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            for entry in descriptor.origins.entries() {
+                let role_word = |token, role| {
+                    let qualified = live.qualify_resident_map_origin(descriptor, token, role,
+                        RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    qualified.descriptor.child(qualified.offset)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                };
+                let candidate = RegionSetTermRef { owner: self.owner,
+                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?, _thread_bound: PhantomData };
+                if candidate.as_atom()?.as_ref() != Some(key) { continue; }
+                let value_source = LiveRegionSemanticSource::new(self.owner,
+                    role_word(*entry.value(), ResidentMapOriginRole::Value)?)
+                    .map_err(map_live_semantic_rejection)?;
+                return lexical_visit_projected_list(&value_source,
+                    value_source.root_value().map_err(map_live_semantic_rejection)?, tuple_limit, &mut visit)
+                    .map(Some).map_err(map_live_semantic_rejection);
+            }
+            return Ok(None);
+        }
+        for index in 0..pair_count {
+            if matches!(source.object_field_value(map, index).map_err(map_live_semantic_rejection)?,
+                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str()) {
+                return lexical_visit_projected_list(&source,
+                    source.object_field_value(map, pair_count + index).map_err(map_live_semantic_rejection)?,
+                    tuple_limit, &mut visit).map(Some).map_err(map_live_semantic_rejection);
+            }
+        }
+        Ok(None)
     }
 
     /// Project at most `pair_limit` map pairs into source-free scalar roles.

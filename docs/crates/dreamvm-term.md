@@ -69,6 +69,11 @@ loses nested Fragment-map qualification.
 - A bounded map-pair projection visits Flat and Hybrid maps under one owner
   borrow. It returns only copied atom, integer, small-tuple, and short binary
   fields for lexical consumers; neither resident words nor Store roots escape.
+- An atom-keyed map list visitor joins resident and immutable Store values
+  under that same owner borrow. It projects one scalar or bounded small tuple
+  per callback, with distinct proper, improper, stopped, and cycle outcomes.
+  No nested owner or detached root is exported. The modern socket filter
+  decoder consumes it for the variable source-address list.
 - Native-record metadata and one named child field can be read under the same
   lexical owner borrow; the child view cannot escape into a durable word.
 - Two owner-joined term views can answer physical tagged-word identity as one

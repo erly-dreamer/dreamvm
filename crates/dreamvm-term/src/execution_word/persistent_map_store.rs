@@ -2758,6 +2758,40 @@ pub(super) fn lexical_bounded_persistent_root(
     lexical_bounded_map_field(&source, source.root_value()?, tuple_limit)
 }
 
+pub(super) fn lexical_visit_projected_list<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    mut value: SemanticValue<'source, Source::Object>,
+    tuple_limit: usize,
+    visit: &mut impl FnMut(LexicalBoundedMapField) -> bool,
+) -> Result<super::region_set::RegionSetListVisit, PersistentMapRejection> {
+    let mut seen = std::collections::HashSet::new();
+    let mut elements = 0usize;
+    loop {
+        let object = match value {
+            SemanticValue::Scalar(SemanticScalar::Nil) =>
+                return Ok(super::region_set::RegionSetListVisit::Proper { elements }),
+            SemanticValue::Object(object) if matches!(source.object_header(object)?, SemanticObjectHeader::Cons) => object,
+            _ => return Ok(super::region_set::RegionSetListVisit::Improper { elements }),
+        };
+        seen.try_reserve(1).map_err(|_| PersistentMapRejection::Storage { stage: "lexical map list visit" })?;
+        if !seen.insert(object) { return Ok(super::region_set::RegionSetListVisit::Cycle { elements }); }
+        let head = source.object_field_value(object, 0)?;
+        let projected = lexical_bounded_map_field(source, head, tuple_limit)?;
+        if !visit(projected) { return Ok(super::region_set::RegionSetListVisit::Stopped { elements }); }
+        elements = elements.checked_add(1).ok_or(PersistentMapRejection::CounterOverflow)?;
+        value = source.object_field_value(object, 1)?;
+    }
+}
+
+pub(super) fn lexical_visit_persistent_list(
+    root: &PersistentRoot,
+    tuple_limit: usize,
+    visit: &mut impl FnMut(LexicalBoundedMapField) -> bool,
+) -> Result<super::region_set::RegionSetListVisit, PersistentMapRejection> {
+    let source = PersistentRootSemanticSource::new(root)?;
+    lexical_visit_projected_list(&source, source.root_value()?, tuple_limit, visit)
+}
+
 pub(super) fn lexical_is_tagged_tuple<Source>(
     source: &Source,
     expected_arity: usize,

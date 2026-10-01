@@ -1307,6 +1307,11 @@ claims that the behavior is permanently out of scope.
   `sourceaddr` fields through the same source-free address shapes. Extra map
   fields remain accepted. The audited raw option seam constructs the host
   `ip_mreq` or `ip_mreq_source` payload; getters retain OTP's set-only refusal.
+  The selected `msfilter` setter accepts OTP's `null` request or the required
+  address, mode, and proper source-list map. The list is visited through the
+  exact lexical map owner, and only validated address bytes are retained.
+  Fallible scratch construction produces the initialized Linux variable-size
+  filter ABI; `null` reaches the syscall as a null pointer with zero length.
 - Stream receive failures now report OTP's specific reason: an orderly peer
   shutdown is `{error, closed}`, while a read error carries the mapped errno
   (`econnreset`, `etimedout`, ...), and a `Length > 0` receive that got some

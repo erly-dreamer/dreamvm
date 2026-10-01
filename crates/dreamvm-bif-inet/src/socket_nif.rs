@@ -5256,6 +5256,61 @@ fn selected_ipv4_membership(value: TermRef<'_>, source: bool)
     Ok(Some(SelectedIpv4Membership { multiaddr, interface, sourceaddr }))
 }
 
+#[cfg(target_os = "linux")]
+enum SelectedIpv4Filter {
+    Null,
+    Payload(Vec<u8>),
+}
+
+#[cfg(target_os = "linux")]
+fn selected_ipv4_filter(value: TermRef<'_>) -> Result<Option<SelectedIpv4Filter>, ExceptionSpec> {
+    if value.as_atom().map_err(selected_option_projection_failure)?
+        .is_some_and(|atom| atom.as_str() == "null") { return Ok(Some(SelectedIpv4Filter::Null)); }
+    let Some(addresses) = selected_ipv4_membership(value, false)? else { return Ok(None); };
+    let mode = value.atom_map_scalar(&Atom::known("mode"), usize::MAX)
+        .map_err(selected_option_projection_failure)?;
+    let mode = match mode.and_then(|(atom, _)| atom).as_ref().map(Atom::as_str) {
+        Some("include") => 1u32,
+        Some("exclude") => 0u32,
+        _ => return Ok(None),
+    };
+    let mut sources = Vec::new();
+    let mut failure = None;
+    let outcome = value.visit_atom_map_list(&Atom::known("slist"), 4, |field| {
+        let address = match field {
+            LexicalBoundedMapField::Atom(atom) => match atom.as_str() {
+                "any" => [0, 0, 0, 0], "loopback" => [127, 0, 0, 1],
+                "broadcast" => [255, 255, 255, 255], _ => return false,
+            },
+            LexicalBoundedMapField::SmallTuple(parts) if parts.len() == 4 => {
+                let mut bytes = [0u8; 4];
+                for (byte, part) in bytes.iter_mut().zip(parts.iter()) {
+                    let Ok(part) = u8::try_from(*part) else { return false; };
+                    *byte = part;
+                }
+                bytes
+            }
+            _ => return false,
+        };
+        if sources.try_reserve(1).is_err() { failure = Some(ExceptionSpec::SystemLimit); return false; }
+        sources.push(address);
+        true
+    }).map_err(selected_option_projection_failure)?;
+    if let Some(failure) = failure { return Err(failure); }
+    if !matches!(outcome, Some(dreamvm_term::RegionSetListVisit::Proper { .. })) { return Ok(None); }
+    let count = u32::try_from(sources.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
+    let length = sources.len().checked_mul(4).and_then(|length| length.checked_add(16))
+        .ok_or(ExceptionSpec::SystemLimit)?;
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(length).map_err(|_| ExceptionSpec::SystemLimit)?;
+    payload.extend_from_slice(&addresses.multiaddr);
+    payload.extend_from_slice(&addresses.interface);
+    payload.extend_from_slice(&mode.to_ne_bytes());
+    payload.extend_from_slice(&count.to_ne_bytes());
+    for source in sources { payload.extend_from_slice(&source); }
+    Ok(Some(SelectedIpv4Filter::Payload(payload)))
+}
+
 fn selected_named_int_payload(value: TermRef<'_>, kind: (&str, &str)) -> Result<Option<i32>, ExceptionSpec> {
     if kind == ("ip", "tos") && matches!(value.class().map_err(selected_option_projection_failure)?,
         dreamvm_term::LexicalTermClass::Map { .. }) {
@@ -5304,6 +5359,7 @@ fn selected_structured_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     if !matches!(kind, ("socket", "linger") | ("ip" | "ipv6", "mtu_discover")
         | ("ip", "tos")
         | ("ip", "multicast_if")
+        | ("ip", "msfilter")
         | ("ip", "add_membership" | "drop_membership" | "add_source_membership"
             | "drop_source_membership" | "block_source" | "unblock_source")
         | ("ipv6", "multicast_hops" | "unicast_hops")) {
@@ -5312,6 +5368,16 @@ fn selected_structured_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     let state = slot.state.lock().expect("socket slot poisoned");
     if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
     let result = args.with_term_ref(3, |value| -> Result<Option<io::Result<()>>, ExceptionSpec> {
+        #[cfg(target_os = "linux")]
+        if kind == ("ip", "msfilter") {
+            return Ok(selected_ipv4_filter(value)?.map(|filter| {
+                let payload = match &filter {
+                    SelectedIpv4Filter::Null => None,
+                    SelectedIpv4Filter::Payload(payload) => Some(payload.as_slice()),
+                };
+                crate::raw_sockopt::write_ipv4_filter_ordinal(slot.primary_fd, payload)
+            }));
+        }
         #[cfg(target_os = "linux")]
         if matches!(kind, ("ip", "add_membership" | "drop_membership" | "add_source_membership"
             | "drop_source_membership" | "block_source" | "unblock_source")) {
