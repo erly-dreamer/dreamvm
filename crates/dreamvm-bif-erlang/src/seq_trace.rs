@@ -64,7 +64,6 @@ fn selected_projection<T>(
 }
 
 /// Validate one token component operation through its exact lexical arguments.
-
 #[doc(hidden)]
 pub fn selected_seq_trace_operation(
     args: dreamvm_bif_traits::BifArgs<'_>,
@@ -299,7 +298,6 @@ fn selected_timestamp_type(flags: i64) -> u32 {
 }
 
 /// Select print output against the exact VM while preserving both arbitrary roots.
-
 #[doc(hidden)]
 pub fn prepare_selected_print_event(
     sender: &Pid,
@@ -353,7 +351,6 @@ pub fn prepare_selected_print_event(
 /// OTP emits the receive event before unlinking the mailbox entry and resuming
 /// process execution. See `erts/emulator/beam/emu/msg_instrs.tab:144-225` and
 /// the JIT mirror in `beam_jit_common.cpp:1078-1167`.
-
 #[doc(hidden)]
 pub fn prepare_selected_receive_event(
     vm: &VmRegistries,
@@ -397,7 +394,6 @@ pub fn prepare_selected_receive_event(
 /// and label as one source-conserving cohort. This gate consumes those roles,
 /// freezes the exact system tracer and timestamp, and fails closed if the
 /// prepared token lacks its exact sender identity.
-
 #[doc(hidden)]
 pub fn prepare_selected_send_event(
     vm: &VmRegistries,

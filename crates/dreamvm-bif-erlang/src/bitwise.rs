@@ -57,7 +57,7 @@ fn left_shift_width_fits(value: &NumBigInt, amount: u64) -> bool {
 // ---------------------------------------------------------------------------
 
 /// `erlang:band/2` -- bitwise AND.
-
+///
 /// Selected lexical `erlang:band/2` implementation.
 ///
 /// `TermNumber::Integer` preserves the complete arbitrary-precision operand,
@@ -155,7 +155,7 @@ fn selected_bitwise_install_exception(rejection: NativeCallInstallRejection) -> 
 // ---------------------------------------------------------------------------
 
 /// `erlang:bor/2` -- bitwise OR.
-
+///
 /// Selected lexical `erlang:bor/2` implementation.
 ///
 /// Both operands are classified before either arbitrary-precision value is
@@ -235,7 +235,7 @@ enum SelectedBorOperands {
 /// Raises `error:system_limit` when the result exceeds the maximum bignum
 /// (e.g. `max_integer bxor -1` = `-(max_integer+1)`). Fixed in OTP 29.0.5
 /// (`6f14f3bc50`); previously OTP returned the internal `[]` sentinel.
-
+///
 /// Selected lexical `erlang:bxor/2` implementation.
 ///
 /// Both operands are classified before either arbitrary-precision value is
@@ -317,7 +317,7 @@ enum SelectedBxorOperands {
 /// Raises `error:system_limit` when the result exceeds the maximum bignum
 /// (e.g. `bnot max_integer` = `-(max_integer+1)`). This follows OTP 29's
 /// `erl_arith.c::bnot_1` and `big_bnot` paths.
-
+///
 /// Selected lexical `erlang:bnot/1` implementation.
 ///
 /// The operand is classified before its complete arbitrary-precision value is
@@ -395,7 +395,7 @@ enum SelectedBnotOperand {
 /// OTP `erts_bsl` is `erts_shift(p, arg1, arg2, 0)`. The shift count may be
 /// negative, in which case it flips into a right shift. A non-zero left
 /// shift by a bignum count is `system_limit`.
-
+///
 /// Selected lexical `erlang:bsl/2` implementation.
 ///
 /// Both operands are classified as integers before boxed-count behavior is
@@ -595,7 +595,7 @@ enum SelectedShiftPlan {
 ///
 /// OTP `erl_arith.c::bsr_2` delegates to `erts_shift` with the right-shift
 /// flag set. A negative count therefore flips into a left shift.
-
+///
 /// Selected lexical `erlang:bsr/2` implementation.
 ///
 /// Both operands are classified as integers before boxed-count behavior is

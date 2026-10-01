@@ -734,7 +734,6 @@ fn selected_tty_init_errno(error: rustix::io::Errno) -> TtyInitReply {
 
 /// One host effect, serialized with resource close and reinit. No destination
 /// work occurs here, so an install refusal can retry only the saved reply.
-
 fn selected_tty_init_effect(state: &ShellState, input_raw: bool) -> TtyInitReply {
     let mut active = state
         .raw_active
@@ -1080,7 +1079,7 @@ impl dreamvm_error::ResumeRecipe for TtySetLocaleResumeRecipe {
 ///
 /// The selected watcher sends that same message through the native-message
 /// inbox after the `ok` terminal commits.
-
+///
 /// Keep the exact argv[1] term as a source-free role for a later readiness
 /// message. The NIF accepts any term as its select token, even though OTP's
 /// ordinary reader passes a reference.

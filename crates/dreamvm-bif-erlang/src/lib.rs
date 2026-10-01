@@ -132,29 +132,6 @@ mod extensions;
 
 pub(crate) mod io_format;
 
-fn owned_trap_reply(reply: dreamvm_term::DetachedTerm) -> dreamvm_error::TrapCompletion {
-    match reply.into_owned() {
-        Ok(reply) => {
-            dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_owned(reply))
-        }
-        Err(_) => dreamvm_error::TrapCompletion::Resume(Box::new(OwnedTrapReplyFailure)),
-    }
-}
-
-struct OwnedTrapReplyFailure;
-
-impl dreamvm_error::ResumeRecipe for OwnedTrapReplyFailure {
-    fn resume(
-        self: Box<Self>,
-        context: &mut dreamvm_error::ResumeContext<'_>,
-    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
-        context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
-            builder.select_result(reason)
-        })
-    }
-}
 // VM-owned state named by `erlang:prepare_loading/2` reference handles.
 // `dreamvm-interp` receives the typed owner explicitly for `finish_loading/1`.
 pub mod lifecycle;
@@ -209,7 +186,6 @@ mod zlib_mod;
 /// from every selected provider module before it walks the distributed
 /// inventory. `black_box` keeps these link-only references observable without
 /// constructing a duplicate dispatch table or calling a BIF body.
-
 #[doc(hidden)]
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {

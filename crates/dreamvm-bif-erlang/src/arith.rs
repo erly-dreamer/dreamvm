@@ -34,7 +34,6 @@ use num_bigint::BigInt as NumBigInt;
 /// Convert a selected integer with OTP's word-at-a-time `big_to_double`
 /// rounding order. `num_traits::ToPrimitive` rounds the complete integer and
 /// can differ at a limb boundary.
-
 pub(crate) fn selected_bigint_to_f64(value: &NumBigInt) -> Option<f64> {
     let mut converted = 0.0;
     #[cfg(target_pointer_width = "64")]
@@ -79,14 +78,6 @@ fn int_to_f64(n: &NumBigInt) -> f64 {
         }
     })
 }
-
-/// Wrap a float arithmetic result, raising `badarith` if it is non-finite.
-///
-/// OTP runs `ERTS_FP_ERROR` after every float `+`/`-`/`*` in `erts_mixed_*`
-/// (`erl_arith.c` `do_float` label, e.g. line 442) and jumps to `badarith`
-/// when the IEEE result is `inf`/`-inf`/`NaN`. DREAM matches: a non-finite
-/// product never becomes an observable float term -- the operation exits with
-/// `error:badarith` instead, so `term_to_binary` and friends never see one.
 
 // ---------------------------------------------------------------------------
 // erlang:+/2
@@ -154,7 +145,7 @@ pub fn bif_unary_plus_selected<'call>(
 /// OTP source: `erts/emulator/beam/erl_arith.c::sminus_1` routes to
 /// `erts_unary_minus`. Integers are negated with small-to-big promotion,
 /// floats have their IEEE sign flipped, and non-numbers raise `badarith`.
-
+///
 /// Selected lexical `erlang:-/1` implementation.
 ///
 /// The operand is projected as one complete finite number. Integer negation
@@ -656,14 +647,6 @@ mod selected_test_support {
     }
 }
 
-// ---------------------------------------------------------------------------
-// erlang:*/2
-// ---------------------------------------------------------------------------
-
-/// `erlang:*/2` -- multiplication.
-///
-/// OTP source: `erl_arith.c` line 85 (`stimes_2` calls `erts_mixed_times`).
-
 /// `erlang:'/2` as exported under the atom `'/'`.
 ///
 /// Floating division always returns a Float. Integer operands are converted to
@@ -734,7 +717,7 @@ pub fn bif_float_div_selected<'call>(
 /// OTP source: `erl_arith.c` lines 95-106 (`intdiv_2`):
 /// - Line 97: `if (BIF_ARG_2 == SMALL_ZERO) BIF_ERROR(BIF_P, BADARITH);`
 /// - Line 100: `Sint ires = signed_val(BIF_ARG_1) / signed_val(BIF_ARG_2);`
-
+///
 /// Selected lexical `erlang:div/2` implementation.
 ///
 /// The divisor is classified before either arbitrary-precision operand is
@@ -833,7 +816,7 @@ enum SelectedDivOperands {
 /// OTP source: `erl_arith.c` lines 108-120 (`rem_2`):
 /// - Line 110: `if (BIF_ARG_2 == SMALL_ZERO) BIF_ERROR(BIF_P, BADARITH);`
 /// - Line 117: `BIF_RET(make_small(signed_val(BIF_ARG_1) % signed_val(BIF_ARG_2)));`
-
+///
 /// Selected lexical `erlang:rem/2` implementation.
 ///
 /// The divisor is classified before either arbitrary-precision operand is
@@ -928,7 +911,7 @@ enum SelectedRemOperands {
 /// integers pass through. Floats use `f64::abs`. Any other type is badarg.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::abs_1`.
-
+///
 /// Selected lexical `erlang:abs/1` implementation.
 ///
 /// Nonnegative integers and positive-sign floats retain argument identity.
@@ -1124,7 +1107,7 @@ pub fn bif_ceil_selected<'call>(
 /// non-numbers raise badarg.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::floor_1`.
-
+///
 /// Selected lexical `erlang:floor/1` implementation.
 ///
 /// Integer arguments retain their original identity without projecting or
@@ -1201,7 +1184,7 @@ pub fn bif_floor_selected<'call>(
 /// raises `badarg`; non-finite values never become observable terms.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::float_1`.
-
+///
 /// Selected lexical `erlang:float/1` implementation.
 ///
 /// Float arguments retain their exact resident identity and IEEE-754 bits.
@@ -1268,7 +1251,7 @@ fn selected_float_exception<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::trunc_1` applies
 /// `floor()` to nonnegative floats and `ceil()` to negative floats before
 /// calling `double_to_integer()`.
-
+///
 /// Selected lexical `erlang:trunc/1` implementation.
 ///
 /// Integer arguments retain their original identity without projecting or
@@ -1356,7 +1339,7 @@ pub fn bif_trunc_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::round_1` uses C
 /// `round()` and then `double_to_integer()`.
-
+///
 /// Selected lexical `erlang:round/1` implementation.
 ///
 /// Integer arguments retain their original identity without projecting or

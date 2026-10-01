@@ -17,7 +17,6 @@
 //! section comment above `bif_get_0`.
 
 use std::io::{self, Write};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_bif_traits::{
@@ -265,7 +264,6 @@ const LENGTH_REDUCTIONS_PER_SLICE: i64 = 4_000;
 const LENGTH_CELLS_PER_SLICE: i64 = LENGTH_CELLS_PER_REDUCTION * LENGTH_REDUCTIONS_PER_SLICE;
 
 /// Intern one of the fixed atoms in `length/1`'s synthesised error frame.
-
 fn start_length() -> YieldingBifStart {
     YieldingBifStart::new(LengthSeed)
 }
@@ -562,7 +560,6 @@ fn selected_tuple_size_exception<'call>(
 ///
 /// OTP source: `bif.c` `delete_element_2` (line 3134).
 /// Deleting the only element returns the empty tuple `{}`.
-
 enum SelectedDeleteElementRejection {
     SystemLimit,
     Install(NativeCallInstallRejection),
@@ -810,7 +807,6 @@ fn selected_insert_element_exception<'call>(
 /// OTP source: `erts/emulator/beam/bif.c` `append_element_2` (line 3073):
 /// `if (is_not_tuple(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then copies the
 /// tuple's elements and writes `BIF_ARG_2` as the final element.
-
 enum SelectedAppendElementRejection {
     Badarg,
     SystemLimit,
@@ -927,7 +923,6 @@ fn selected_append_element_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::setelement_3` validates a small
 /// index and tuple before making a shallow copy with one replaced field.
-
 enum SelectedSetelementRejection {
     SystemLimit,
     Install(NativeCallInstallRejection),
@@ -1137,7 +1132,6 @@ fn selected_make_tuple_exception<'call>(
 /// or `InitList` is not a proper list of `{pos_integer(), term()}` pairs.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:7661-7665` (spec; BIF body in C).
-
 fn selected_make_tuple_pair_position(
     pair: TermRef<'_>,
     arity: usize,
@@ -2052,7 +2046,6 @@ fn selected_raise_stacktrace_syntax(
 /// syntax check, including proper list termination). The selected interpreter
 /// consumes this decision at every call site before installing the existing
 /// two-root re-raise exception product.
-
 #[doc(hidden)]
 pub fn selected_raise_3_decision(args: BifArgs<'_>) -> SelectedRaise3Decision {
     let class = match args.with_term_ref(0, |value| value.as_atom()) {
@@ -2210,7 +2203,6 @@ struct NodeSelection {
 /// - `am_known`     -> `visible = hidden = not_connected = this = 1`
 /// - `am_this`      -> `this = 1`
 /// - `am_connected` -> `visible = hidden = 1`
-
 fn apply_node_type_atom(name: &str, sel: &mut NodeSelection) -> bool {
     match name {
         "visible" => sel.visible = true,
@@ -2875,7 +2867,6 @@ pub fn bif_make_ref_0_selected<'call>(
 // ---------------------------------------------------------------------------
 
 /// Install the selected fail-closed terminal for an impossible pdict body.
-
 fn selected_pdict_misroute<'call>(
     call: &mut NativeCall<'call>,
     mfa: &'static str,
@@ -3300,7 +3291,6 @@ fn monotonic_time_ns() -> i64 {
 
 /// Install one exact clock integer, including values outside the immediate
 /// range, without constructing a detached VM term.
-
 fn selected_clock_integer<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -3781,7 +3771,6 @@ fn selected_posix_utc_fields(seconds: i64) -> [i64; 6] {
 /// OTP's `seconds_to_univ` uses truncating signed divisions when the year is
 /// negative. The proleptic civil-date helper differs by one day at the signed
 /// 64-bit minimum, so preserve the emulator arithmetic for negative seconds.
-
 fn otp_negative_days_to_civil(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let mut year = (10_000 * days + 14_780) / 3_652_425;
@@ -5195,7 +5184,6 @@ impl YieldingBifContinuation for SubtractContinuation {
 /// OTP source: `erts/emulator/beam/bif.c` `tuple_to_list_1`.
 /// The OTP implementation walks the tuple backwards building a list via CONS
 /// to avoid a reverse pass; DREAM does the same by iterating in reverse.
-
 enum SelectedTupleToListRejection {
     Badarg,
     SystemLimit,
@@ -6025,7 +6013,6 @@ pub fn bif_integer_to_binary_2_selected<'call>(
 /// guards) the f64 carries no fractional precision to round; OTP defers to
 /// `snprintf("%.*f")` there, so we defer to Rust's `format!` (the same
 /// half-to-even glibc behaviour) to stay byte-identical on that path.
-
 fn format_fixed_round_away(f: f64, decimals: usize) -> String {
     // OTP: MAX_FLOAT = 1 << 53, MAX_DECIMALS = 19 (length of pow10v).
     const MAX_FLOAT: f64 = (1u64 << 53) as f64;
@@ -6091,7 +6078,6 @@ fn format_fixed_round_away(f: f64, decimals: usize) -> String {
 /// OTP falls back to `snprintf("%.*f")` (glibc, half-to-even) only for values
 /// above `2^53` or `decimals >= 19`, where the f64 has no fractional precision
 /// to round; `format!` matches that path, so it is retained there.
-
 fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
     let mut s = format_fixed_round_away(f, decimals);
     if compact && decimals > 0 {
@@ -6548,7 +6534,6 @@ pub fn bif_list_to_float_1_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::binary_to_float_1` and
 /// `erts/emulator/sys/unix/sys_float.c::sys_chars_to_double`.
-
 fn parse_selected_float_c_string(bytes: &[u8]) -> Result<f64, ExceptionSpec> {
     let end = bytes
         .iter()
@@ -9005,7 +8990,6 @@ fn build_native_env_charlist<'build>(
 /// Decode one nested proper character list without constructing an owning term.
 /// Names reject `=` while values permit it; both reject NUL and invalid
 /// Unicode scalars, matching OTP's native environment conversion.
-
 fn selected_env_string_arg(
     args: BifArgs<'_>,
     index: usize,
@@ -10472,7 +10456,6 @@ pub fn bif_erts_internal_list_to_integer_selected<'call>(
 }
 
 /// OTP 29 `big.c::digits_per_small_lookup` on its 64-bit word build.
-
 const OTP_DIGITS_PER_SMALL: [u8; 35] = [
     59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
     12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
@@ -10945,7 +10928,6 @@ impl YieldingBifContinuation for SelectedStringListToFloat {
 /// With VM probes disabled, OTP ignores the tag value and returns
 /// `undefined`. DREAM has no VM probe substrate, so all selected tag getters
 /// and the setter share this exact fixed result.
-
 fn selected_dt_undefined<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -11038,7 +11020,6 @@ pub fn bif_dt_spread_tag_1_selected<'call>(
 
 /// The no-probe branch of OTP returns the original argument unchanged for
 /// both tag-data insertion helpers, including improper lists and non-iodata.
-
 fn selected_dt_return_argument<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

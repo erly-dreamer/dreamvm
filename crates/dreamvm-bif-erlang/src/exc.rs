@@ -61,7 +61,6 @@ fn selected_error_info_row(row: TermRef<'_>) -> Result<bool, RegionSetTermProjec
 
 /// OTP accepts only a proper list of valid `{error_info, Map}` rows. A later
 /// invalid row clears an earlier candidate; the final valid map wins.
-
 fn selected_error_info_index(
     options: TermRef<'_>,
 ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {

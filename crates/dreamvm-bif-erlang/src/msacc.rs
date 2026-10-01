@@ -69,7 +69,6 @@
 //! correctly. This keeps the value self-consistent with the perf-counter unit
 //! DREAM already reports rather than fabricating an OTP-internal tick scale.
 
-use std::collections::HashMap;
 
 use crate::vm_registries::current_or_fallback;
 

@@ -181,7 +181,6 @@ pub fn session_pattern_count_delta(delta: i64) {
 /// Retire one selected session after its final magic-reference owner drops or
 /// an explicit destroy succeeds. The registry entry is the only authority for
 /// trace patterns, monitor limits, and the derived fast-path counters.
-
 pub fn retire_selected_trace_session_on(vm: &crate::vm_registries::VmRegistries, id: u64) -> bool {
     let mut sessions = vm.trace.write().unwrap();
     let Some(registry) = retire_selected_trace_session_locked(vm, &mut sessions, id) else {
@@ -235,7 +234,6 @@ fn retire_selected_trace_session_locked(
 
 /// Drain final-handle cleanup after leaving any term destructor or trace lock.
 /// Each invocation is bounded so a process cannot monopolize a scheduler slot.
-
 pub fn drain_selected_trace_session_retirements_on(
     vm: &crate::vm_registries::VmRegistries,
     limit: usize,
@@ -310,7 +308,6 @@ fn selected_live_monitor_session(
 /// The returned strong owner freezes its lifetime until the selected caller
 /// has reserved and published the operation, while the registry retains only
 /// a weak association after the call releases it.
-
 #[doc(hidden)]
 pub fn resolve_selected_trace_session(
     vm: &crate::vm_registries::VmRegistries,
@@ -323,7 +320,6 @@ pub fn resolve_selected_trace_session(
 /// Resolve one selected trace session from an interpreter-owned lexical view.
 ///
 /// The BIF facade and interpreter both enter the same exact handle parser.
-
 #[doc(hidden)]
 pub fn resolve_selected_trace_session_region(
     vm: &crate::vm_registries::VmRegistries,
@@ -751,7 +747,6 @@ fn trace_vm() -> std::sync::Arc<crate::vm_registries::VmRegistries> {
 // ---------------------------------------------------------------------------
 
 /// One selected trace-pattern publication value.
-
 #[doc(hidden)]
 pub enum SelectedTracePatternPublication {
     /// Install an unconditional breakpoint.
@@ -763,7 +758,6 @@ pub enum SelectedTracePatternPublication {
 }
 
 /// A selected trace publication raced a newer registry generation.
-
 #[doc(hidden)]
 pub struct SelectedTracePatternPublicationConflict {
     /// Unpublished value returned intact to the caller.
@@ -775,7 +769,6 @@ pub struct SelectedTracePatternPublicationConflict {
 }
 
 /// Observe the current selected trace-pattern generation.
-
 #[doc(hidden)]
 #[must_use]
 pub fn selected_trace_pattern_generation(vm: &crate::vm_registries::VmRegistries) -> u64 {
@@ -783,7 +776,6 @@ pub fn selected_trace_pattern_generation(vm: &crate::vm_registries::VmRegistries
 }
 
 /// Read flags for the exact call program's session and current process.
-
 #[doc(hidden)]
 pub fn selected_session_process_flags(
     vm: &crate::vm_registries::VmRegistries,
@@ -803,7 +795,6 @@ pub fn selected_session_process_flags(
 /// The caller must have decoded the subject and compiled any source under its
 /// lexical scheduler authority. This lower provider retains only the exact
 /// immutable program owner and portable MFA identity.
-
 #[doc(hidden)]
 pub fn publish_selected_call_pattern(
     vm: &crate::vm_registries::VmRegistries,
@@ -822,7 +813,6 @@ pub fn publish_selected_call_pattern(
 /// A conflict returns the unpublished value intact. Registry mutation, the
 /// derived fast-path transition, and the generation advance share the write
 /// lock, so a reader cannot pair a new pattern with old derived authority.
-
 #[doc(hidden)]
 pub fn publish_selected_call_pattern_if_generation(
     vm: &crate::vm_registries::VmRegistries,
@@ -899,7 +889,6 @@ pub fn publish_selected_call_pattern_if_generation(
 ///
 /// The unpublished program returns intact on a conflict so a same-IP caller
 /// can retry without detaching or compiling its source again.
-
 #[doc(hidden)]
 pub fn publish_selected_message_pattern_if_generation(
     vm: &crate::vm_registries::VmRegistries,
@@ -943,7 +932,6 @@ pub fn publish_selected_message_pattern_if_generation(
 }
 
 /// Snapshot selected call routes without retaining the VM registry lock.
-
 #[doc(hidden)]
 pub fn snapshot_selected_call_routes(
     vm: &crate::vm_registries::VmRegistries,
@@ -965,7 +953,6 @@ pub fn snapshot_selected_call_routes(
 }
 
 /// Snapshot selected message-event routes without retaining the VM lock.
-
 #[doc(hidden)]
 pub fn snapshot_selected_message_routes(
     vm: &crate::vm_registries::VmRegistries,
@@ -986,7 +973,6 @@ pub fn snapshot_selected_message_routes(
 
 /// Snapshot every process-event session in the tracee's registration order.
 /// The returned destinations remain owned after the VM trace guard is dropped.
-
 #[doc(hidden)]
 pub fn snapshot_selected_proc_routes(
     vm: &crate::vm_registries::VmRegistries,
@@ -1003,7 +989,6 @@ pub fn snapshot_selected_proc_routes(
 /// A route carrying a compiled message match program is returned intact for
 /// the interpreter's bounded semantic evaluator. This helper never treats a
 /// program as unconditional and never consults ambient VM state.
-
 #[doc(hidden)]
 pub fn prepare_unconditional_selected_send_event(
     route: SelectedMessageTraceRoute,
@@ -1027,7 +1012,6 @@ pub fn prepare_unconditional_selected_send_event(
 
 /// Convert one unconditional selected send route whose authored target was
 /// detached from the running process as an owned source role.
-
 #[doc(hidden)]
 pub fn prepare_unconditional_selected_send_event_with_owned_target(
     route: SelectedMessageTraceRoute,
@@ -1065,7 +1049,6 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
 /// generation, tracer route, MFA, and timestamp before the traced body starts,
 /// matching OTP's return-trace continuation semantics without retaining the
 /// VM registry or a process-local word.
-
 #[doc(hidden)]
 pub struct SelectedExceptionFromTraceMark {
     expected_generation: u64,
@@ -1179,7 +1162,6 @@ impl SelectedExceptionFromTraceMark {
 }
 
 /// Prepared selected exception event plus its exact publication generation.
-
 #[doc(hidden)]
 #[must_use = "an exception-from event must publish, retry, or retire"]
 pub struct SelectedExceptionFromEvent {
@@ -1208,7 +1190,6 @@ impl SelectedExceptionFromEvent {
 /// A generation race returns the exact mark and immutable exception owner.
 /// The scheduler must compare the returned generation once more immediately
 /// before committing the prepared tracer publication.
-
 #[doc(hidden)]
 pub fn prepare_selected_exception_from_event(
     vm: &crate::vm_registries::VmRegistries,
@@ -1273,7 +1254,6 @@ enum SelectedTrace4RootItem {
 
 /// Lend one tuple child from the canonical yielding root slab and release its
 /// temporary slot on every result, including a rejected projection.
-
 fn with_selected_trace4_tuple_child<R>(
     context: &mut dreamvm_error::YieldingResumeContext<'_>,
     tuple: dreamvm_error::YieldingRootId,
@@ -1293,7 +1273,6 @@ fn with_selected_trace4_tuple_child<R>(
 /// call touches only a fixed number of roots, so the list holder can yield
 /// between elements and keep a module State root until detached ownership is
 /// ready.
-
 fn classify_selected_trace4_root_item(
     context: &mut dreamvm_error::YieldingResumeContext<'_>,
     head: dreamvm_error::YieldingRootId,
@@ -1366,7 +1345,6 @@ enum SelectedTrace4ParseStep {
 /// cursor and any unfinished module State stay in yielding root slots across
 /// GC and scheduler slices. Only canonical identity and detached `OwnedTerm`
 /// state can leave this holder after a complete proper list is observed.
-
 struct SelectedTrace4FlagParser {
     list_root: dreamvm_error::YieldingRootId,
     pending_head: Option<dreamvm_error::YieldingRootId>,
@@ -1695,7 +1673,6 @@ fn selected_trace4_raise(
 }
 
 /// Closed semantic operations admitted by the existing trace match catalog.
-
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub enum SelectedMatchTraceAction {
@@ -1729,7 +1706,6 @@ impl SelectedMatchTraceAction {
 
 /// Admit a trace body action under the calling VM and exact program session.
 /// The seed binds its actual flag-list operands to the existing yielding slab.
-
 #[doc(hidden)]
 pub fn selected_match_trace_start(
     vm: &crate::vm_registries::VmRegistries,
@@ -2134,14 +2110,12 @@ fn module_scope_key(module: &str) -> MfaKey {
 /// Retire selected call breakpoints when a module's code generation changes.
 /// The selected pattern table is the only source of call routes, so a module
 /// tombstone also prevents an earlier wildcard from tracing the new code.
-
 pub fn forget_module_breakpoints(module: &str) {
     forget_module_breakpoints_on(&trace_vm(), module);
 }
 
 /// Retire one code generation's breakpoints against its explicit VM owner.
 /// Module publication also runs outside a scheduler dispatch slot.
-
 pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, module: &str) {
     if vm.sessions_with_patterns.load(Ordering::Relaxed) == 0 {
         return;
@@ -2483,7 +2457,6 @@ fn selected_trace_info_sessions(
 }
 
 /// Clone only canonical trace state at the target owner's ordered serve point.
-
 #[doc(hidden)]
 pub fn selected_process_trace_info_snapshot(
     vm: &crate::vm_registries::VmRegistries,
@@ -3577,7 +3550,6 @@ pub fn system_profile_is_active_on(vm: &crate::vm_registries::VmRegistries) -> b
 }
 
 /// Build OTP's fixed-order read-back without borrowing a process heap.
-
 fn selected_build_system_profile<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     config: Option<&SelectedSystemProfileConfig>,
@@ -3633,7 +3605,6 @@ fn selected_build_native_system_profile<'build>(
 /// Clear a profiler whose receiver has exited. PortTable and LiveSet invoke
 /// this after releasing their liveness locks, so a concurrent setter can hold
 /// the profile lock across its exact live-target check and terminal commit.
-
 pub fn retire_selected_system_profile_target_on(
     vm: &crate::vm_registries::VmRegistries,
     target: &SelectedSystemProfileTarget,
@@ -4069,7 +4040,6 @@ impl SelectedMonitorTouched {
 /// Apply one completely projected option to a private copy. `false` means an
 /// OTP badarg, while a typed failure leaves the pending option root available
 /// for a later slice.
-
 fn yielding_monitor_apply_option(
     context: &mut YieldingResumeContext<'_>,
     name: &str,
@@ -4715,7 +4685,6 @@ pub struct SystemMonitorSnapshotAllocationFailure;
 
 /// Whether any trace session has a live message-queue watermark, including a
 /// session whose receiver has exited. The latter still owns its edge state.
-
 pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> bool {
     vm.trace
         .read()

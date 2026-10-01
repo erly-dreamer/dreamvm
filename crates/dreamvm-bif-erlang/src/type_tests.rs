@@ -25,7 +25,6 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 
 /// Return the process-wide cached atom `true` or `false`.
-
 fn selected_class_test<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -72,7 +71,7 @@ fn selected_class_test_exception<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_integer_1`:
 /// `if (is_integer(BIF_ARG_1)) BIF_RET(am_true);` where `is_integer` macro
 /// covers both `is_small` and `is_big` (bignum header check).
-
+///
 /// Selected lexical `erlang:is_integer/1` implementation.
 ///
 /// The lexical term class distinguishes both immediate and arbitrary-precision
@@ -146,7 +145,7 @@ fn selected_is_integer_exception<'call>(
 /// Never raises. Discriminant-match only.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_atom_1`.
-
+///
 /// Selected lexical `erlang:is_atom/1` implementation.
 ///
 /// The lexical term class distinguishes atoms without projecting or copying
@@ -234,7 +233,7 @@ fn selected_is_atom_exception<'call>(
 /// improper lists, and `false` for every other term.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_list_1`.
-
+///
 /// Selected lexical `erlang:is_list/1` implementation.
 ///
 /// OTP's predicate is shallow: nil and any cons root are lists regardless of
@@ -304,7 +303,7 @@ fn selected_is_list_exception<'call>(
 /// for every other term family, including OTP native records.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_tuple_1`.
-
+///
 /// Selected lexical `erlang:is_tuple/1` implementation.
 ///
 /// The lexical class identifies empty and nonempty tuples without projecting
@@ -374,7 +373,7 @@ fn selected_is_tuple_exception<'call>(
 /// whole number of bytes and `false` for every other term.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_binary_1`.
-
+///
 /// Selected lexical `erlang:is_binary/1` implementation.
 ///
 /// The lexical binary class carries the exact bit length. Byte-aligned values,
@@ -466,7 +465,7 @@ pub fn bif_is_pid_selected<'call>(
 /// resource shell has the same BEAM-visible reference classification.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_reference_1`.
-
+///
 /// Classify a selected lexical reference without materializing an owning term.
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_reference", arity = 1, cost = 1)]
@@ -553,7 +552,7 @@ pub fn bif_is_function_selected<'call>(
 /// `is_small(arg2)` with `signed_val < 0` -> badarg; a positive bignum is
 /// "OK, but can't possibly match" (`arity = -1`); everything else (incl.
 /// negative bignum) -> badarg.
-
+///
 /// Selected lexical `erlang:is_function/2` implementation.
 ///
 /// OTP validates the arity operand before inspecting the candidate function.
@@ -664,7 +663,7 @@ fn selected_is_function_2_exception<'call>(
 /// for every other term.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_map_1`.
-
+///
 /// Classify a selected lexical map without projecting or copying its pairs.
 /// The value-producing BIF and the interpreter's `IsMap` guard test use the
 /// same map class; this predicate never raises a user exception.
@@ -727,7 +726,7 @@ fn selected_is_map_exception<'call>(
 /// for every other term.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_number_1`.
-
+///
 /// Selected lexical `erlang:is_number/1` implementation.
 ///
 /// The lexical class distinguishes both immediate and arbitrary-precision
@@ -862,7 +861,7 @@ fn selected_is_float_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_boolean_1`. Exact
 /// boolean-atom identity check; never raises.
-
+///
 /// Selected lexical `erlang:is_boolean/1` implementation.
 ///
 /// Atom classification alone is insufficient because every ordinary atom is
@@ -964,7 +963,7 @@ pub fn bif_is_bitstring_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::is_integer_3` (OTP 29.0).
 /// OTP spec: `is_integer(Term, LB, UB) -> boolean() when LB, UB :: integer()`.
-
+///
 /// Selected lexical `erlang:is_integer/3` implementation.
 ///
 /// OTP validates the lower and upper bounds in that order before inspecting
@@ -1131,11 +1130,6 @@ fn selected_is_integer_3_exception<'call>(
         .expect("a rejected is_integer/3 terminal leaves the exception terminal available")
 }
 
-/// Compare two integer `Term` values for the is_integer/3 range check.
-///
-/// Both `a` and `b` are guaranteed to be integers (Int or BigInt) by the
-/// caller. The Repr::BigInt path uses `num_bigint::BigInt` ordering.
-
 // ---------------------------------------------------------------------------
 // erlang:is_record/1  (OTP 29.0+)
 // ---------------------------------------------------------------------------
@@ -1189,7 +1183,7 @@ pub fn bif_is_record_1_selected<'call>(
 /// Verified against OTP 29.0.5 via `apply(erlang, is_record, [...])`:
 ///   {foo,1,2}/foo -> true; {foo}/foo -> true; {bar,1}/foo -> false;
 ///   {}/foo -> false; foo/foo -> false; Tag=42 -> badarg.
-
+///
 /// Selected lexical `erlang:is_record/2` implementation.
 ///
 /// OTP validates the tag atom before inspecting the subject. Tuple records
@@ -1243,7 +1237,6 @@ pub fn bif_is_record_2_selected<'call>(
 ///   {foo,1}/foo/some_atom -> false; {foo,1}/foo/-1 -> false;
 ///   {foo,1}/foo/1.0 -> badarg; {foo,1}/foo/<bignum> -> badarg;
 ///   Tag=42 (with valid size) -> badarg.
-
 enum SelectedRecordThirdArgument {
     NativeName(Atom),
     TupleArity(i64),

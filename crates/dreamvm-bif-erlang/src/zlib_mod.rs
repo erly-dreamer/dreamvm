@@ -1041,7 +1041,6 @@ enum SelectedZlibDictionaryKind {
 /// The private dictionary NIFs inspect arbitrary iodata before calling
 /// libz. Retain that lexical graph and copy it in bounded slices, then hold
 /// the one libz result across destination refusal.
-
 fn selected_zlib_dictionary_start<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

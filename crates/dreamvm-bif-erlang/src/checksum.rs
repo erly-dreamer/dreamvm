@@ -107,13 +107,6 @@ impl Md5Context {
         })
     }
 
-    /// Update the context with new data.
-    fn update(&self, data: &[u8]) -> Self {
-        let mut ctx = self.clone();
-        ctx.feed(data);
-        ctx
-    }
-
     /// Feed data into the MD5 state using our own block processing.
     fn feed(&mut self, data: &[u8]) {
         let mut offset = 0;

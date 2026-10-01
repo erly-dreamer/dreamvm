@@ -164,47 +164,12 @@ pub fn connected_node_names() -> Vec<String> {
     names
 }
 
-pub(crate) fn read_visible_peers_bif() -> Vec<String> {
-    connected_peers_snapshot()
-        .visible
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect()
-}
-
-pub(crate) fn read_hidden_peers_bif() -> Vec<String> {
-    connected_peers_snapshot()
-        .hidden
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect()
-}
-
 /// Whether this VM currently retains a connected controller for the name.
 pub(crate) fn is_node_connected_bif(node_name: &str) -> bool {
     let Ok(node) = erly_symbols::Atom::from_utf8(node_name.as_bytes()) else {
         return false;
     };
     current_or_fallback().connected_node_entry(&node).is_some()
-}
-
-/// Resolve the creation published by the connected peer's controller.
-///
-/// OTP text identity parsers require a live distribution channel; an interned
-/// name by itself supplies no creation authority.
-pub(crate) fn connected_peer_creation_bif(node_name: &str) -> Option<u32> {
-    let node = erly_symbols::Atom::from_utf8(node_name.as_bytes()).ok()?;
-    current_or_fallback()
-        .connected_node_entry(&node)
-        .map(|entry| entry.creation)
-}
-
-pub(crate) fn read_visible_peers_with_ids_bif() -> Vec<(String, u64)> {
-    connected_peers_snapshot().visible
-}
-
-pub(crate) fn read_hidden_peers_with_ids_bif() -> Vec<(String, u64)> {
-    connected_peers_snapshot().hidden
 }
 
 /// Current connected peer metadata for native distribution diagnostics.
@@ -330,7 +295,6 @@ pub enum SelectedHaltParseError {
 /// `bif.c::halt_2` accepts `flush_timeout` through `term_to_Uint32`. On
 /// 64-bit OTP that accepts every nonnegative small, truncating to 32 bits,
 /// and rejects bignums and `infinity`.
-
 pub fn parse_selected_halt_options(
     options: RegionSetTermRef<'_>,
 ) -> Result<bool, SelectedHaltParseError> {
@@ -420,7 +384,6 @@ pub fn parse_selected_halt_options(
 }
 
 /// Parse OTP's nonnegative status, `abort`, or bounded Unicode slogan.
-
 pub fn parse_selected_halt_status(
     status: RegionSetTermRef<'_>,
 ) -> Result<HaltAction, SelectedHaltParseError> {
@@ -514,7 +477,6 @@ fn flush_std_io() {
 ///
 /// The interpreter uses the scheduler terminal for the flushing integer path.
 /// These remaining paths are OTP's `_exit`, abort, and crash-dump exits.
-
 pub fn execute_selected_halt_immediate(action: HaltAction, flush: bool) -> ! {
     crate::prim_tty::force_restore_tty();
     match action {
@@ -856,16 +818,6 @@ pub fn enqueue_auto_connect(node_name: &str) {
     if let Ok(admission) = vm.connect_state.prepare_auto_connect(node_name) {
         admission.commit();
     }
-}
-
-/// Whether an admitted connect to `node_name` retains a pending node entry.
-///
-/// Drives `erlang:send/3 [noconnect]`'s buffer-vs-drop decision: a send to a
-/// node whose connection is being set up buffers rather than returning the atom
-/// `noconnect`.
-pub(crate) fn is_connect_pending(node_name: &str) -> bool {
-    erly_symbols::NodeName::parse(node_name)
-        .is_ok_and(|name| current_or_fallback().connect_state.is_pending(&name))
 }
 
 /// Drain connect requests from an explicitly selected VM.
@@ -1755,7 +1707,6 @@ pub fn bif_get_node_flag_1_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/1` ->
 /// `lib/kernel/src/auth.erl` `set_cookie/1`.
-
 fn selected_cookie_atom(
     args: BifArgs<'_>,
     index: usize,

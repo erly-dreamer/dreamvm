@@ -487,7 +487,6 @@ struct SelectedSplitOptions {
 /// OTP checks each scope when it appears, before inspecting later options or
 /// compiling the pattern. An improper tail after a nonempty option spine is
 /// accepted by `parse_split_opts_list` in erl_bif_binary.c.
-
 fn selected_split_options(
     options: TermRef<'_>,
     size: usize,
@@ -565,7 +564,6 @@ fn selected_split_options(
 
 /// A split owns only scalar match offsets while the subject and result list
 /// stay in the process's complete root inventory.
-
 struct SplitSeed {
     size: usize,
     options: SelectedSplitOptions,
@@ -1057,7 +1055,6 @@ fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, 
 /// OTP's AC path charges one reduction for ten examined bytes. A resume
 /// visits at most one exact resident window and keeps the NFA state across
 /// windows, including the candidate that may still grow to a longer match.
-
 const MATCH_BYTES_PER_REDUCTION: usize = 10;
 
 const MATCH_REDUCTIONS_PER_SLICE: usize = 4_000;
@@ -1077,7 +1074,6 @@ enum MatchWindow {
 /// The closure captures `StateID`, whose type is public through the
 /// Automaton trait but not nameable from this crate. It owns only the compiled
 /// NFA, state, and scalar offsets; the subject remains in the process root.
-
 fn selected_match_scanner(
     compiled: Arc<CompiledPattern>,
 ) -> Result<Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>, ExceptionSpec> {
@@ -1266,7 +1262,6 @@ pub fn bif_binary_match_3_selected<'call>(
 
 /// Global search keeps only scalar match offsets outside the process heap.
 /// The subject and the growing result list stay in exact resident root slots.
-
 struct MatchesSeed {
     lo: usize,
     hi: usize,
@@ -1492,7 +1487,6 @@ pub fn bif_binary_matches_3_selected<'call>(
 
 /// Maximum byte work in one selected copy resume. OTP charges one reduction
 /// per cache line copied; the fixed slice bounds work even for a huge result.
-
 const COPY_BYTES_PER_SLICE: usize = 40_000;
 
 const COPY_BYTES_PER_REDUCTION: usize = 64;

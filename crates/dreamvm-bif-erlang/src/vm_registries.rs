@@ -96,7 +96,6 @@ struct SelectedTraceSessionRetirements {
 /// One allocation-free finalizer slot reserved before a selected trace
 /// session becomes visible. Dropping an unpublished handle releases the slot;
 /// dropping an armed handle enqueues its ID for scheduler-owned retirement.
-
 pub struct SelectedTraceSessionRetirementReservation {
     vm: std::sync::Weak<VmRegistries>,
     queued: AtomicBool,
@@ -252,7 +251,6 @@ impl SystemFlagState {
     }
 
     /// Retain the canonical topology for processing outside its owner lock.
-
     pub fn cpu_topology_snapshot(&self) -> dreamvm_term::OwnedTerm {
         self.cpu_topology
             .lock()
@@ -267,7 +265,6 @@ impl SystemFlagState {
     /// Installation must only publish its prepared terminal, without resource
     /// callbacks. Refusal returns the incoming owner for retirement outside
     /// every owner lock; success likewise returns the displaced owner.
-
     pub fn commit_cpu_topology_after<C, R, E>(
         &self,
         next: dreamvm_term::OwnedTerm,
@@ -872,7 +869,6 @@ pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
     /// Assign one global order after a selected profile event is captured.
-
     pub fn capture_selected_system_profile_stamp(
         &self,
         timestamp_flag: u32,
@@ -892,7 +888,6 @@ impl VmRegistries {
     }
 
     /// Whether this source is the next OTP system-message publication.
-
     pub fn selected_system_profile_may_deliver(&self, sequence: u64) -> bool {
         let guard = self
             .system_profile_delivery
@@ -902,7 +897,6 @@ impl VmRegistries {
     }
 
     /// Commit the exact publication or dispatcher-side self-drop.
-
     pub fn commit_selected_system_profile_delivery(&self, sequence: u64) {
         let mut guard = self
             .system_profile_delivery
@@ -928,7 +922,6 @@ impl VmRegistries {
     }
 
     /// Retire a captured event whose sole source owner is being destroyed.
-
     pub fn cancel_selected_system_profile_delivery(&self, sequence: u64) {
         let mut guard = self
             .system_profile_delivery
@@ -967,13 +960,11 @@ impl VmRegistries {
     }
 
     /// Whether a tracer identity is an internal process of this VM.
-
     pub fn accepts_selected_trace_pid(&self, pid: &dreamvm_term::Pid) -> bool {
         pid.local_parts(&self.identity_domain).is_some()
     }
 
     /// Whether a tracer identity is an internal port of this VM.
-
     pub fn accepts_selected_trace_port(&self, port: &dreamvm_term::Port) -> bool {
         port.local_parts(&self.identity_domain).is_some()
     }
@@ -981,7 +972,6 @@ impl VmRegistries {
     /// Reserve the finalizer's queue cell before a session handle is built.
     /// This reserve includes every other live handle whose last drop may race
     /// this admission, so the finalizer itself never allocates.
-
     pub fn reserve_selected_trace_session_retirement(
         self: &Arc<Self>,
     ) -> Result<SelectedTraceSessionRetirementReservation, ()> {
@@ -1011,7 +1001,6 @@ impl VmRegistries {
 
     /// Pop one final-handle retirement. The caller drops this queue lock
     /// before acquiring the trace registry write lock.
-
     pub fn pop_selected_trace_session_retirement(&self) -> Option<u64> {
         self.selected_trace_session_retirements
             .lock()
@@ -1021,7 +1010,6 @@ impl VmRegistries {
     }
 
     /// Whether a later bounded scheduler pass still owes finalizer cleanup.
-
     pub fn has_pending_selected_trace_session_retirement(&self) -> bool {
         !self
             .selected_trace_session_retirements
@@ -1033,7 +1021,6 @@ impl VmRegistries {
 
     /// Wake each scheduler sibling after a final-handle callback enqueues
     /// cleanup. Registration happens at VM startup, outside a destructor.
-
     pub fn register_selected_trace_session_retirement_waker(
         &self,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -1108,7 +1095,6 @@ impl VmRegistries {
 
     /// Bind the scheduler's exact LiveSet before selected BEAM dispatch starts.
     /// The close observer uses that same publication owner.
-
     pub fn bind_system_monitor_receiver_liveness(
         &self,
         check: Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>,
@@ -1121,7 +1107,6 @@ impl VmRegistries {
 
     /// Query receiver liveness without exposing process or LiveSet authority.
     /// `None` means VM activation omitted the required scheduler binding.
-
     #[must_use]
     pub fn system_monitor_receiver_is_alive(&self, pid: &dreamvm_term::Pid) -> Option<bool> {
         self.system_monitor_receiver_liveness
@@ -1131,7 +1116,6 @@ impl VmRegistries {
 
     /// Bind the sole PortTable owner's exact local-port liveness view before
     /// selected BEAM dispatch starts.
-
     pub fn bind_system_profile_port_liveness(
         &self,
         check: Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>,
@@ -1143,7 +1127,6 @@ impl VmRegistries {
     }
 
     /// Observe a local port through the bound PortTable authority.
-
     #[must_use]
     pub fn system_profile_port_is_alive(&self, port: &dreamvm_term::Port) -> Option<bool> {
         self.system_profile_port_liveness

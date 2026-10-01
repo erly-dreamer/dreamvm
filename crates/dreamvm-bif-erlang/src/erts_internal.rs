@@ -119,7 +119,6 @@ enum AtomicsMode {
 /// mode only affects the bounds exposed by `info/1` and how overflow wraps
 /// for unsigned -- both sign modes use the same two's-complement hardware
 /// wrap, so the storage is identical (OTP does the same).
-
 struct AtomicsResource {
     cells: Vec<AtomicI64>,
     mode: AtomicsMode,
@@ -2137,7 +2136,6 @@ pub fn bif_erts_internal_port_info_2_selected<'call>(
 /// signal-order replies. OTP's native code tests the port argument before the
 /// info item, so an absent atom or closed local port returns `undefined` even
 /// when the second argument is malformed.
-
 fn selected_port_info_off_slot<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

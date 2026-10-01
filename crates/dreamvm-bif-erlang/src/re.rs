@@ -335,7 +335,6 @@ impl CompiledRegex {
     /// Run `f` against the program for this `(notbol, noteol)` pair, building
     /// and caching it on first use. Capacity rejection is a resource failure;
     /// a variant outside the backend's subset raises `badarg`.
-
     fn with_variant<R>(
         &self,
         notbol: bool,

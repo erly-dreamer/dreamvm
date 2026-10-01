@@ -3135,7 +3135,6 @@ fn admit_selected_nif_etf_prefix(
 }
 
 /// Decode one Rustler callback ETF value into an immutable selected document.
-
 #[doc(hidden)]
 pub fn decode_nif_external_term_selected(
     data: &[u8],

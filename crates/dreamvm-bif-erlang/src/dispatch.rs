@@ -940,7 +940,6 @@ impl BifTable {
     /// Cookie, counters, and atomics mutations use this authority. Their
     /// validation is pure, but an update after staging its fixed result cannot
     /// be replayed if ordinary result construction later requests a retry.
-
     #[doc(hidden)]
     pub fn selected_nonreplayable_fixed_return_atom(&self, bif: BifRef) -> Option<Atom> {
         let entry = self.entry_view(bif)?;
@@ -971,7 +970,6 @@ impl BifTable {
     /// A term-building row retains a rootless build plan, invalid arguments
     /// retain a value-free exception, and fixed-atom mutations use the
     /// separately prepared word.
-
     #[doc(hidden)]
     pub fn selected_once_only_resource_bif(&self, bif: BifRef) -> bool {
         self.entry_view(bif).is_some_and(|entry| {
@@ -1040,7 +1038,6 @@ impl BifTable {
     ///
     /// Returns a typed boundary fault for a process sentinel, an invalid
     /// handle, or a panicking dynamic-cost callback.
-
     pub fn reduction_cost(
         &self,
         bif: BifRef,
@@ -1065,7 +1062,6 @@ impl BifTable {
     ///
     /// Returns [`StatelessDispatchFault`] for invalid routing, callback/outcome
     /// contract violations, or failed panic-exception installation.
-
     pub fn dispatch<'call>(
         &self,
         bif: BifRef,

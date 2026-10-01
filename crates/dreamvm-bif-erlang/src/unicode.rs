@@ -50,14 +50,12 @@ enum InEnc {
 /// Validate a bare codepoint (a list element). Returns `false` for the
 /// surrogate range and anything above the Unicode max -- those become an
 /// `{error, ...}` value, not a `badarg`.
-
 fn codepoint_in_range(cp: i64) -> bool {
     (0..=0x10FFFF).contains(&cp) && !(0xD800..=0xDFFF).contains(&cp)
 }
 
 /// `utf8_len`: how many bytes the sequence starting with `b` occupies, or 0 if
 /// `b` is not a valid lead byte. (`erl_unicode.c` `utf8_len`.)
-
 fn utf8_len(b: u8) -> usize {
     if b & 0x80 == 0 {
         1
@@ -76,7 +74,6 @@ fn utf8_len(b: u8) -> usize {
 /// is still a *valid prefix* of a longer sequence (`true` -> `incomplete`) or
 /// already malformed (`false` -> `error`). Mirrors `erl_unicode.c`
 /// `check_leftovers` (which returns 0 for "could still complete").
-
 fn leftover_is_incomplete(src: &[u8]) -> bool {
     if src.is_empty() {
         return false;
@@ -96,7 +93,6 @@ fn leftover_is_incomplete(src: &[u8]) -> bool {
 }
 
 /// Result of decoding the single UTF-8 sequence at the head of a byte slice.
-
 enum DecodeOne {
     /// A valid codepoint of `len` bytes.
     Char(i64, usize),
@@ -110,7 +106,6 @@ enum DecodeOne {
 /// Decode the UTF-8 sequence at the start of `src`, applying OTP's exact
 /// validity rules (`erl_unicode.c` `analyze_utf8` / `copy_utf8_bin`):
 /// rejects overlong forms, the surrogate range, and codepoints above U+10FFFF.
-
 fn decode_one(src: &[u8]) -> DecodeOne {
     let b0 = src[0];
     if b0 & 0x80 == 0 {

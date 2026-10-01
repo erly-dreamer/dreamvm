@@ -177,7 +177,6 @@ impl SelectedProfileEvent {
 }
 
 /// Capture one process edge only when that OTP profile class is enabled.
-
 #[must_use]
 pub fn selected_runnable_process_event(
     vm: &VmRegistries,
@@ -196,7 +195,6 @@ pub fn selected_runnable_process_event(
 /// Capture the caller transition around an immediate port driver callback.
 /// OTP emits this pair only when both `runnable_procs` and `exclusive` are set
 /// (`io.c::try_imm_drv_call` / `finalize_imm_drv_call`).
-
 #[must_use]
 pub fn selected_exclusive_process_event(
     vm: &VmRegistries,
@@ -214,7 +212,6 @@ pub fn selected_exclusive_process_event(
 }
 
 /// Capture one scheduler edge only when that OTP profile class is enabled.
-
 #[must_use]
 pub fn selected_scheduler_event(
     vm: &VmRegistries,
@@ -235,7 +232,6 @@ pub fn selected_scheduler_event(
 }
 
 /// Capture one port runnable edge, sourced by the sole PortTable owner.
-
 #[must_use]
 pub fn selected_runnable_port_event(
     vm: &VmRegistries,
@@ -251,7 +247,6 @@ pub fn selected_runnable_port_event(
 }
 
 /// Snapshot one selected port activity edge at the Port worker source.
-
 #[must_use]
 pub fn selected_runnable_port_timestamp(
     vm: &VmRegistries,
