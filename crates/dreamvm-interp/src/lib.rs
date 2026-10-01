@@ -56700,14 +56700,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
                 Some(ResidentEtsStage::RawEnd) => {
-                    let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
+                    let Some((terms, atom_table)) = self
+                        .proc_ctx
+                        .as_deref()
+                        .and_then(|ctx| ctx.term_context.map(|terms| (terms, ctx.atom_table)))
                     else {
                         return Some(Err(InterpError::EtsSettlementFailed(
                             ResidentEtsFailure::StaleRequest,
                         )));
                     };
-                    let end_marker =
-                        AtomIndex::pack(erly_symbols::Atom::known("$end_of_table"), 0, 0);
+                    let end_marker = match atom_table.intern("$end_of_table") {
+                        Ok(atom) => atom,
+                        Err(
+                            dreamvm_atom_table::AtomTableError::CapExceeded { .. }
+                            | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. },
+                        ) => {
+                            self.process
+                                .resident_ets
+                                .as_mut()
+                                .expect("admitted ETS holder")
+                                .stage = ResidentEtsStage::SystemLimit;
+                            continue;
+                        }
+                        Err(dreamvm_atom_table::AtomTableError::NameTooLong { .. }) => {
+                            return Some(Err(InterpError::EtsSettlementFailed(
+                                ResidentEtsFailure::Projection,
+                            )));
+                        }
+                    };
                     let end = match terms.atom_word(&end_marker) {
                         Ok(end) => end,
                         Err(_) => {
@@ -56723,11 +56743,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     let issuing_owner = self.cur_module.owner().dispatch_borrow();
-                    if let Err(failure) = self.process.finish_ets_result_in_dispatch(
-                        &request,
-                        &issuing_owner,
-                        end,
-                    ) {
+                    if let Err(failure) =
+                        self.process
+                            .finish_ets_result_in_dispatch(&request, &issuing_owner, end)
+                    {
                         return Some(Err(InterpError::EtsSettlementFailed(failure)));
                     }
                 }
