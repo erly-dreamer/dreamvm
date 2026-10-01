@@ -9714,6 +9714,33 @@ mod tests {
             socket_test_plan(handle), endpoint], bif_ps_nif_connect_3_selected_shim)
     }
 
+    fn selected_bound_udp(registry: &PrimSocketRegistry, inbox: &Arc<NativeMessageInbox>,
+        owner: &Pid) -> dreamvm_term::Ref
+    {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP socket");
+        udp.set_nonblocking(true).expect("nonblocking UDP");
+        let udp = UdpSocket::from_std(udp).expect("Tokio UDP");
+        let (reference, key) = selected_test_ref(registry);
+        let slot = Arc::new(Slot::new(SocketRegistryEntry::new(reference.clone(),
+            Arc::clone(inbox), false), SockDomain::Inet, SockType::Dgram, libc::IPPROTO_UDP,
+            Some(owner.clone()), SockState::Udp(Arc::new(ModernDatagram::Inet(udp)))));
+        slot.bound.store(true, Ordering::Release);
+        registry.insert(key, slot);
+        reference
+    }
+
+    fn selected_arm_sendto(registry: &PrimSocketRegistry, socket: &dreamvm_term::Ref,
+        handle: &dreamvm_term::Ref, owner: Pid)
+    {
+        let slot = registry.get(&selected_test_key(socket)).expect("live UDP slot");
+        let registration = match admit_operation_ref(&slot.write_queue, &slot.pending_send,
+            selected_test_key(handle), handle.clone(), owner) {
+            QueueAdmission::Active(registration) => registration,
+            _ => panic!("first sendto request must be active"),
+        };
+        arm_queued_sendto_ready_ref(&slot, registration);
+    }
+
     fn selected_accepted(reply: SocketTestReply) -> dreamvm_term::Ref {
         match reply {
             SocketTestReply::Ref(reference) => reference,
@@ -10867,21 +10894,20 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 62);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let socket = bound_udp_for_select_test();
-        let (handle, _) = mint_ref();
-        arm_sendto_select_for_test(&socket, &handle, owner);
+        let socket = selected_bound_udp(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
+        selected_arm_sendto(&registry, &socket, &handle, owner);
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("sendto"), handle.clone())
-                .expect("cancel sendto"),
-            ok()
+            selected_test_cancel_operation(&registry, socket.clone(), "sendto", handle.clone()),
+            SocketTestReply::Atom("ok".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("sendto"), handle).expect("repeat cancel"),
-            atom("not_found")
+            selected_test_cancel_operation(&registry, socket.clone(), "sendto", handle),
+            SocketTestReply::Atom("not_found".into())
         );
 
         runtime.block_on(async { tokio::task::yield_now().await });
@@ -10890,7 +10916,7 @@ mod tests {
             "cancel left a late sendto notification"
         );
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -10908,14 +10934,14 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 63);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let socket = bound_udp_for_select_test();
-        let (handle, key) = mint_ref();
-        arm_sendto_select_for_test(&socket, &handle, owner);
-        let registration = get_slot(&socket)
+        let socket = selected_bound_udp(&registry, &inbox, &owner);
+        let (handle, key) = selected_test_ref(&registry);
+        selected_arm_sendto(&registry, &socket, &handle, owner);
+        let registration = registry.get(&selected_test_key(&socket))
             .expect("slot")
             .pending_send
             .lock()
@@ -10937,16 +10963,15 @@ mod tests {
         });
 
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("sendto"), handle)
-                .expect("cancel queued sendto"),
-            atom("select_sent")
+            selected_test_cancel_operation(&registry, socket.clone(), "sendto", handle),
+            SocketTestReply::Atom("select_sent".into())
         );
         assert!(
             inbox.drain().is_empty(),
             "queued sendto select survived cancellation"
         );
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -10968,21 +10993,21 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let closed = bound_udp_for_select_test();
-        let (close_handle, _) = mint_ref();
-        arm_sendto_select_for_test(&closed, &close_handle, owner.clone());
-        assert_eq!(returned_term(bif_ps_close_1_inner(closed.clone())), ok());
+        let closed = selected_bound_udp(&registry, &inbox, &owner);
+        let (close_handle, _) = selected_test_ref(&registry);
+        selected_arm_sendto(&registry, &closed, &close_handle, owner.clone());
+        assert_eq!(selected_test_close(&registry, closed.clone()), SocketTestReply::Atom("ok".into()));
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
 
-        assert_socket_abort_message(&messages[0], &closed, &close_handle);
+        selected_test_abort_message(&messages[0], &closed, &close_handle);
 
-        let cleaned = bound_udp_for_select_test();
-        let (cleanup_handle, _) = mint_ref();
-        arm_sendto_select_for_test(&cleaned, &cleanup_handle, owner.clone());
+        let cleaned = selected_bound_udp(&registry, &inbox, &owner);
+        let (cleanup_handle, _) = selected_test_ref(&registry);
+        selected_arm_sendto(&registry, &cleaned, &cleanup_handle, owner.clone());
         assert_eq!(registry.close_owned_by(&owner), 1);
-        assert!(get_slot(&cleaned).is_none());
+        assert!(registry.get(&selected_test_key(&cleaned)).is_none());
         runtime.block_on(async { tokio::task::yield_now().await });
         assert!(
             inbox.drain().is_empty(),
