@@ -64,9 +64,10 @@ use dreamvm_nif::{BeamException, ConvError, Decode, Encode, OwnedTerm};
 use dreamvm_nif::{
     OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession,
     SelectedDecodeProgress, SelectedEncodeContext, SelectedEncodeSource, SelectedNodeId,
-    SelectedNodeKind, SelectedSemanticTermDocument, SelectedSemanticTermDocumentSource,
-    SelectedTermDocument,
+    SelectedNodeKind, SelectedTermDocument,
 };
+#[cfg(feature = "beam")]
+use dreamvm_nif::{SelectedSemanticTermDocument, SelectedSemanticTermDocumentSource};
 
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
 
@@ -77,6 +78,7 @@ use dreamvm_node_substrate::{
 use dreamvm_process::CompletionSender;
 pub use dreamvm_process::RegName as RegisteredNameOwner;
 
+#[cfg(feature = "beam")]
 use dreamvm_process::SelectedEvalCompletion;
 use dreamvm_sched::{
     ActiveChildReceipt as ChildReceipt, ChildFactoryPanic, ChildPlan, ChildReadyClaim,
@@ -4719,12 +4721,11 @@ fn seal_selected_call_recipe<T: Encode + SelectedOffVmCallRecipe>(
 }
 
 fn retire_selected_call_recipe_value<T>(value: T) {
-    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
-        if let Err(replacement) =
+    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
+        && let Err(replacement) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-        {
-            std::mem::forget(replacement);
-        }
+    {
+        std::mem::forget(replacement);
     }
 }
 
@@ -5359,6 +5360,7 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
     }
 }
 
+#[cfg(feature = "beam")]
 fn encode_args<A>(args: &[A]) -> Vec<SelectedEncodeSource>
 where
     A: Encode + Clone + Send + 'static,
@@ -5369,6 +5371,7 @@ where
         .collect()
 }
 
+#[cfg(feature = "beam")]
 fn completion_channel() -> (
     CompletionSender,
     tokio::sync::oneshot::Receiver<SelectedEvalCompletion>,
@@ -5380,6 +5383,7 @@ fn completion_channel() -> (
     (sender, rx)
 }
 
+#[cfg(feature = "beam")]
 fn blocking_completion_channel() -> (
     CompletionSender,
     std::sync::mpsc::Receiver<SelectedEvalCompletion>,
@@ -5417,6 +5421,7 @@ fn blocking_monitored_completion_channel() -> (
     (sender, rx)
 }
 
+#[cfg(feature = "beam")]
 fn selected_eval_outcome(completion: SelectedEvalCompletion) -> Result<OwnedTerm, EvalError> {
     match completion {
         SelectedEvalCompletion::Return(value) => Ok(value),
@@ -5433,6 +5438,7 @@ fn selected_eval_outcome(completion: SelectedEvalCompletion) -> Result<OwnedTerm
     }
 }
 
+#[cfg(feature = "beam")]
 fn decode_eval_owned<T: Decode>(source: OwnedTerm) -> Result<T, EvalError> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
