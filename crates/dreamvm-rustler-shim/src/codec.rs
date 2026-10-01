@@ -486,11 +486,7 @@ where
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         let heads = self
             .iter()
-            .map(|value| {
-                std::sync::Arc::clone(
-                    value.encode(env).selected(),
-                )
-            })
+            .map(|value| std::sync::Arc::clone(value.encode(env).selected()))
             .collect();
         root_selected(
             env,
@@ -1070,7 +1066,6 @@ mod tests {
     #[test]
     fn whereis_pid_matches_rustlers_direct_and_registered_name_edges() {
         with_process_env(|env| {
-            let node = erly_symbols::Atom::known("dream@localhost");
             let domain = env.local_pid_domain();
             let live = LocalPid::bound(
                 TEST_PROCESS

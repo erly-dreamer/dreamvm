@@ -468,14 +468,14 @@ mod runtime_proof {
                 _ => Err(rustler::Error::BadArg),
             };
         }
-        if let Ok((action, value)) = input.decode::<(rustler::Atom, i64)>() {
-            if action == new() {
-                return Ok(rustler::ResourceArc::new(DirtyResource {
-                    value: std::sync::atomic::AtomicI64::new(value),
-                    bytes: vec![value as u8; 128],
-                })
-                .encode(env));
-            }
+        if let Ok((action, value)) = input.decode::<(rustler::Atom, i64)>()
+            && action == new()
+        {
+            return Ok(rustler::ResourceArc::new(DirtyResource {
+                value: std::sync::atomic::AtomicI64::new(value),
+                bytes: vec![value as u8; 128],
+            })
+            .encode(env));
         }
         if let Ok((action, resource)) =
             input.decode::<(rustler::Atom, rustler::ResourceArc<DirtyResource>)>()
@@ -536,7 +536,7 @@ mod runtime_proof {
 }
 
 static CALLBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PROOF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PROOF_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct ReleaseBody;
 impl Drop for ReleaseBody {
@@ -720,9 +720,7 @@ async fn initialized() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot() {
-    let _serial = PROOF_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = PROOF_LOCK.lock().await;
     CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
     let (mut scheduler, owner) = initialized().await;
     let pid = spawn(&mut scheduler, &owner, "runtime_outcomes");
@@ -744,9 +742,7 @@ async fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
-    let _serial = PROOF_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = PROOF_LOCK.lock().await;
     DIRTY_RESOURCE_IDENTITY_DROPS.store(0, std::sync::atomic::Ordering::SeqCst);
     let (mut scheduler, owner) = initialized().await;
     let pid = spawn(&mut scheduler, &owner, "runtime_resource");
@@ -778,9 +774,7 @@ async fn admitted_dirty_resources_preserve_codecs_identity_and_final_drop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
-    let _serial = PROOF_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = PROOF_LOCK.lock().await;
     reset_body();
     let _release = ReleaseBody;
     let (primary, owner) = initialized().await;
@@ -920,9 +914,7 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
-    let _serial = PROOF_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = PROOF_LOCK.lock().await;
     reset_body();
     let _release = ReleaseBody;
     DIRTY_RESOURCE_COMPLETION_DROPS.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -973,9 +965,7 @@ async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saturated_tokio_admission_rejects_rustler_dirty_work_before_effects() {
-    let _serial = PROOF_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = PROOF_LOCK.lock().await;
     let (mut scheduler, owner) = initialized().await;
     let pool = scheduler
         .arc_environment()

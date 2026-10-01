@@ -439,7 +439,7 @@ mod tests {
     use std::collections::HashSet;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, Weak};
 
     use dreamvm_resources::{
@@ -941,6 +941,8 @@ mod tests {
     }
 
     #[test]
+    // Resource keys hash their immutable reference identity, not mutable payload state.
+    #[allow(clippy::mutable_key_type)]
     fn resource_terms_keep_stable_reference_identity_and_safe_classification() {
         let domain = Arc::new(NativeResourceDomain::new());
         let call = capability(
@@ -1225,11 +1227,11 @@ mod tests {
         let static_bytes = make_binary(&call, &resource, |_| b"static");
         let empty = make_binary(&call, &resource, |value| &value.suffix[..0]);
 
-        for (term, expected, retained) in [
-            (&field, &[1, 2][..], 2),
-            (&interior, &[20, 30, 40][..], 3),
-            (&static_bytes, &b"static"[..], 6),
-            (&empty, &[][..], 0),
+        for (term, expected) in [
+            (&field, &[1, 2][..]),
+            (&interior, &[20, 30, 40][..]),
+            (&static_bytes, &b"static"[..]),
+            (&empty, &[][..]),
         ] {
             assert_eq!(term.binary_bytes(), Some(expected));
             inspect(&call, term.clone(), |term| {
@@ -1319,13 +1321,11 @@ mod tests {
             source.binary_bytes().unwrap(),
         )));
 
-        for materialized in [copied] {
-            assert_eq!(materialized, source);
-            inspect(&call, materialized, |term| {
-                assert!(term.try_get_resource::<BinaryResource>().is_none());
-                assert!(ResourceArc::<BinaryResource>::decode(term).is_err());
-            });
-        }
+        assert_eq!(copied, source);
+        inspect(&call, copied, |term| {
+            assert!(term.try_get_resource::<BinaryResource>().is_none());
+            assert!(ResourceArc::<BinaryResource>::decode(term).is_err());
+        });
     }
 
     #[test]
