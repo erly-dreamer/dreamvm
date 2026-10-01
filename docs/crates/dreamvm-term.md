@@ -39,8 +39,13 @@ Every result word and record is prepared before mutation; the initialized
 lengths publish last and resident roots keep their coordinates. Identity
 records reuse exact VM admission after every capacity-miss exit and before
 any descriptor clone. Foreign identities and failed external memberships
-refuse without writing the resident owner. A candidate
-replacement preserves any unused record bytes already allocated by the owner,
+refuse without writing the resident owner. Magic-reference payloads remain
+inside their move-only descriptor through every fallible preparation step.
+Checked record placeholders receive those payloads only after all reservations,
+projections and accounting succeed, immediately before the existing writer's
+non-refusing commit. Payload retirement keeps its existing panic containment.
+A candidate replacement preserves any unused record bytes already allocated
+by the owner,
 after charging its new records against that reserve. Record or word capacity
 misses reuse the same complete-root replacement transaction.
 Resident stopped growth, collection and build replacement back their existing

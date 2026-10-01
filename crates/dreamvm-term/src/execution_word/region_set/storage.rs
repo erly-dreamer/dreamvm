@@ -21697,7 +21697,7 @@ struct PreparedTermBuildTail<'plan> {
     starts: &'plan [DirectStartShape],
     records: Vec<(
         DescriptorRecordPlan,
-        ResidentDescriptorInput,
+        Option<ResidentDescriptorInput>,
         ColdDescriptorSlot,
     )>,
 }
@@ -22095,7 +22095,7 @@ impl RegionSetOwner {
     /// completed. Every resident child now names a checked complete-inventory
     /// ordinal. Bounded cons construction first uses the audited nonmoving
     /// writer when vacant capacity suffices. Sealed tuple, immutable binary,
-    /// match-context, fun, pid and reference graphs also append when their checked word and
+    /// match-context, fun, pid and ordinary or magic reference graphs also append when their checked word and
     /// record tails fit. Other construction rewrites the complete root cohort
     /// and result into one replacement candidate,
     /// visible after its single stopped swap. Immediate-only builds retain
@@ -23857,7 +23857,7 @@ impl RegionSetOwner {
         Ok(commit)
     }
 
-    /// Append fitting tuples, binaries, contexts, funs, pids and refs under the same owner.
+    /// Append fitting tuples, binaries, contexts, funs and identities under the same owner.
     fn try_install_prepared_term_tail(
         &mut self,
         lease: &SchedulerTermLease,
@@ -23876,6 +23876,7 @@ impl RegionSetOwner {
                         | TermBuildNode::Fun { .. }
                         | TermBuildNode::Pid { .. }
                         | TermBuildNode::Ref { .. }
+                        | TermBuildNode::MagicRef { .. }
                 )
             })
             || plan.nodes.iter().any(|node| {
@@ -23931,6 +23932,7 @@ impl RegionSetOwner {
                 TermBuildNode::Fun { .. } => Some(DescriptorRecordKind::ResidentFun),
                 TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
+                TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
                 TermBuildNode::Tuple { .. }
                 | TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Inline(_)),
@@ -23977,7 +23979,8 @@ impl RegionSetOwner {
             }
         }
         // No capacity miss can occur after this point. Reuse the candidate's
-        // exact VM admission before cloning any identity into resident records.
+        // exact VM admission before cloning scalar identity records or moving
+        // a magic descriptor into its final resident record.
         retain_term_build_identities(&source, lease, &mut plan.nodes)?;
         let mut words = Vec::new();
         words
@@ -23986,6 +23989,15 @@ impl RegionSetOwner {
         let mut records = Vec::new();
         records
             .try_reserve_exact(plan.cold_descriptors)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let magic_count = plan
+            .nodes
+            .iter()
+            .filter(|node| matches!(node, TermBuildNode::MagicRef { .. }))
+            .count();
+        let mut pending_magic = Vec::new();
+        pending_magic
+            .try_reserve_exact(magic_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let mut work = B5RelocationWork::default();
         for (node_index, node) in plan.nodes.iter().enumerate() {
@@ -24074,6 +24086,22 @@ impl RegionSetOwner {
                             None
                         }
                     }
+                }
+                TermBuildNode::MagicRef { descriptor: magic } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let magic = magic
+                        .as_ref()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    magic
+                        .get()
+                        .validate_marker(source.marker())
+                        .map_err(|_| RegionSetTermBuildRejection::RefIdentity)?;
+                    pending_magic.push((records.len(), node_index));
+                    None
                 }
                 TermBuildNode::Pid { identity } => {
                     if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
@@ -24230,11 +24258,18 @@ impl RegionSetOwner {
                 }
                 _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
             };
-            if let Some(record) = record {
+            let kind = match &record {
+                Some(record) => Some(record.kind()),
+                None if matches!(node, TermBuildNode::MagicRef { .. }) => {
+                    Some(DescriptorRecordKind::ResidentMagicRef)
+                }
+                None => None,
+            };
+            if let Some(kind) = kind {
                 let typed_plan = *record_plans
                     .get(records.len())
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                if typed_plan.kind != record.kind() {
+                if typed_plan.kind != kind {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
                 validate_record_extent(
@@ -24271,6 +24306,24 @@ impl RegionSetOwner {
             .young_binary_words
             .checked_add(plan.young_binary_words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        // Each hole was checked against one distinct Magic node and its exact
+        // ordinal above. All allocations, projections and arithmetic are done.
+        // This move-only fill and the audited commit cannot refuse or replay.
+        for (ordinal, node_index) in pending_magic {
+            let record = records
+                .get_mut(ordinal)
+                .expect("every pending magic record has its checked ordinal");
+            assert!(
+                record.1.is_none(),
+                "only a checked magic record remains unfilled"
+            );
+            let TermBuildNode::MagicRef { descriptor } = &mut plan.nodes[node_index] else {
+                unreachable!("a prepared magic node retains its sealed kind");
+            };
+            record.1 = Some(ResidentDescriptorInput::MagicRef(descriptor.take().expect(
+                "a checked magic node retains its payload until the final handoff",
+            )));
+        }
         let tail = PreparedTermBuildTail {
             base: source.base,
             allocation: source.allocation,
@@ -24430,6 +24483,7 @@ impl RegionSetOwner {
             records,
         } = tail;
         for (ordinal, (plan, record, slot)) in records.into_iter().enumerate() {
+            let record = record.expect("every prepared tail record is filled before publication");
             write_resident_descriptor_record_at(base, allocation, plan, record)
                 .expect("the prepared record kind and extent were checked before mutation");
             write_initialized_descriptor_slot_at(
@@ -24600,8 +24654,16 @@ impl RegionSetOwner {
         // source.allocation below, so this bounds the new destination reserve.
         let reserve_bytes = B5LayoutPlan::resident_record_reserve(source.descriptor, 0)
             .map_err(map_term_build_build_rejection)?;
+        // Magic descriptors stay borrowed until the final handoff. Their
+        // preallocated (record ordinal, node index) scratch is charged here.
+        let magic_scratch = plan
+            .nodes
+            .iter()
+            .filter(|node| matches!(node, TermBuildNode::MagicRef { .. }))
+            .count()
+            .saturating_mul(size_of::<(usize, usize)>());
         let added =
-            reserve_bytes.saturating_add(
+            reserve_bytes.saturating_add(magic_scratch).saturating_add(
                 cons_growth_words
                     .saturating_mul(16)
                     .saturating_add(plan.direct_words.saturating_mul(16))
@@ -72647,6 +72709,17 @@ mod tests {
         let external_pid = Pid::external(erly_symbols::Pid::new(node.clone(), 7, 3, 41));
         let external_ref =
             Ref::external(erly_symbols::Ref::new(node.clone(), 41, &[5, 6, 7]).unwrap());
+        struct AppendPayload(Arc<AtomicUsize>);
+        impl Drop for AppendPayload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+        let program = Arc::new(AppendPayload(Arc::clone(&payload_drops)));
+        let payload_probe = Arc::downgrade(&program);
+        let magic_payload = MagicPayload::new(program);
+        let magic_identity = domain.vm.mint_ref_words(&[179, 0, 7]).unwrap();
         let make_plan = || {
             PreparedTermBuildPlan::build(0, |builder, _roots| {
                 let context = builder.binary_match_context(&source)?;
@@ -72666,8 +72739,17 @@ mod tests {
                 let reference = builder.reference(local_ref.clone())?;
                 let external_pid = builder.pid(external_pid.clone())?;
                 let external_ref = builder.reference(external_ref.clone())?;
-                let result =
-                    builder.tuple(&[context, fun, pid, reference, external_pid, external_ref])?;
+                let magic =
+                    builder.magic_reference(magic_identity.clone(), magic_payload.clone())?;
+                let result = builder.tuple(&[
+                    context,
+                    fun,
+                    pid,
+                    reference,
+                    external_pid,
+                    external_ref,
+                    magic,
+                ])?;
                 builder.select_result(result)
             })
             .unwrap()
@@ -72710,6 +72792,22 @@ mod tests {
             Ok(_) => panic!("the malformed result ordinal must refuse before publication"),
         }
         assert_eq!(owner_projection_state(&owner), before);
+        let borrowed_magic = refused
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                TermBuildNode::MagicRef { descriptor } => descriptor.as_ref(),
+                _ => None,
+            })
+            .expect("the refused plan still owns its unconsumed magic descriptor");
+        assert!(
+            borrowed_magic
+                .get()
+                .payload
+                .downcast_ref::<AppendPayload>()
+                .is_some()
+        );
+        assert_eq!(payload_drops.load(Ordering::Relaxed), 0);
         drop(refused);
         assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
         let appended = owner
@@ -72728,7 +72826,7 @@ mod tests {
         }
         let result = owner
             .with_owner_term_ref(appended.exported_root, |term| {
-                assert_eq!(term.tuple_arity().unwrap(), Some(6));
+                assert_eq!(term.tuple_arity().unwrap(), Some(7));
                 term.with_tuple_element(1, |fun| {
                     let metadata = fun.fun_metadata().unwrap().unwrap();
                     assert_eq!(metadata.creator, Some(creator));
@@ -72756,6 +72854,17 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 }
+                term.with_tuple_element(6, |magic| {
+                    magic
+                        .with_magic_ref(|identity, payload| {
+                            assert_eq!(identity, &magic_identity);
+                            assert!(payload.downcast_ref::<AppendPayload>().is_some());
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap()
+                .unwrap();
                 term.with_tuple_element(0, |context| {
                     assert_eq!(
                         context.copy_aligned_bitstring_bytes().unwrap().unwrap(),
@@ -72773,7 +72882,12 @@ mod tests {
         assert_eq!(descriptor.owner.storage().refc_info().id, backing);
         assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
         assert_eq!(domain.vm.retained_node_identity_count(&node), 2);
+        drop(magic_payload);
+        assert!(payload_probe.upgrade().is_some());
+        assert_eq!(payload_drops.load(Ordering::Relaxed), 0);
         owner.close();
+        assert!(payload_probe.upgrade().is_none());
+        assert_eq!(payload_drops.load(Ordering::Relaxed), 1);
         assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
     }
 
