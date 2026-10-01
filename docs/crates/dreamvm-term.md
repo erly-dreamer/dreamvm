@@ -32,11 +32,14 @@ same complete source cohort. Fields resolve before the audited B5 writer
 publishes length last; existing roots and binary accounting remain unchanged.
 Capacity misses retain the existing stopped candidate path.
 
-Fitting immutable binary windows, match contexts, tuples and resident funs
-append into vacant young words, descriptor slots, and the already reserved
-typed-record tail.
+Fitting immutable binary windows, match contexts, tuples, resident funs, pids
+and ordinary references append into vacant young words, descriptor slots,
+and the already reserved typed-record tail.
 Every result word and record is prepared before mutation; the initialized
-lengths publish last and resident roots keep their coordinates. A candidate
+lengths publish last and resident roots keep their coordinates. Identity
+records reuse exact VM admission after every capacity-miss exit and before
+any descriptor clone. Foreign identities and failed external memberships
+refuse without writing the resident owner. A candidate
 replacement preserves any unused record bytes already allocated by the owner,
 after charging its new records against that reserve. Record or word capacity
 misses reuse the same complete-root replacement transaction.

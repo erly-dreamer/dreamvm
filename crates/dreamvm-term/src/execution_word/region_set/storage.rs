@@ -22095,7 +22095,7 @@ impl RegionSetOwner {
     /// completed. Every resident child now names a checked complete-inventory
     /// ordinal. Bounded cons construction first uses the audited nonmoving
     /// writer when vacant capacity suffices. Sealed tuple, immutable binary,
-    /// match-context and fun graphs also append when their checked word and
+    /// match-context, fun, pid and reference graphs also append when their checked word and
     /// record tails fit. Other construction rewrites the complete root cohort
     /// and result into one replacement candidate,
     /// visible after its single stopped swap. Immediate-only builds retain
@@ -22111,7 +22111,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-        plan: PreparedTermBuild,
+        mut plan: PreparedTermBuild,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
         let identity = self
             .root_scan_identity(lease)
@@ -22147,9 +22147,12 @@ impl RegionSetOwner {
             return Ok(commit);
         }
 
-        if let Some(commit) =
-            self.try_install_prepared_term_tail(&existing_roots, &plan, binary_vheap_base)?
-        {
+        if let Some(commit) = self.try_install_prepared_term_tail(
+            lease,
+            &existing_roots,
+            &mut plan,
+            binary_vheap_base,
+        )? {
             return Ok(commit);
         }
 
@@ -23854,11 +23857,12 @@ impl RegionSetOwner {
         Ok(commit)
     }
 
-    /// Append fitting tuples, binary windows, match contexts and funs under the same owner.
+    /// Append fitting tuples, binaries, contexts, funs, pids and refs under the same owner.
     fn try_install_prepared_term_tail(
         &mut self,
+        lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
-        plan: &PreparedTermBuild,
+        plan: &mut PreparedTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
         if plan.nodes.is_empty()
@@ -23870,6 +23874,8 @@ impl RegionSetOwner {
                         | TermBuildNode::MatchContext { .. }
                         | TermBuildNode::Tuple { .. }
                         | TermBuildNode::Fun { .. }
+                        | TermBuildNode::Pid { .. }
+                        | TermBuildNode::Ref { .. }
                 )
             })
             || plan.nodes.iter().any(|node| {
@@ -23923,6 +23929,8 @@ impl RegionSetOwner {
                     Some(DescriptorRecordKind::ResidentMatchContext)
                 }
                 TermBuildNode::Fun { .. } => Some(DescriptorRecordKind::ResidentFun),
+                TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
+                TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
                 TermBuildNode::Tuple { .. }
                 | TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Inline(_)),
@@ -23948,7 +23956,7 @@ impl RegionSetOwner {
         }
         // PreparedTermBuild seals the complete reachable node graph, binary
         // extents, placements and packed start shapes before root admission.
-        // Restricting this append to binary/context, tuple and fun nodes keeps that
+        // Restricting this append to the admitted nodes keeps that
         // proof intact. The exact starts length checked above and the vacant
         // source extent checked below bound every physical word/start write;
         // each typed record and locator is separately checked before commit.
@@ -23968,6 +23976,9 @@ impl RegionSetOwner {
                 return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
             }
         }
+        // No capacity miss can occur after this point. Reuse the candidate's
+        // exact VM admission before cloning any identity into resident records.
+        retain_term_build_identities(&source, lease, &mut plan.nodes)?;
         let mut words = Vec::new();
         words
             .try_reserve_exact(plan.direct_words)
@@ -24063,6 +24074,26 @@ impl RegionSetOwner {
                             None
                         }
                     }
+                }
+                TermBuildNode::Pid { identity } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    Some(ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+                        identity: identity.clone(),
+                    }))
+                }
+                TermBuildNode::Ref { identity } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                        identity: identity.clone(),
+                    }))
                 }
                 TermBuildNode::Tuple { fields } => {
                     if !matches!(*placement, TermBuildNodePlacement::Direct {
@@ -72486,7 +72517,7 @@ mod tests {
                 B5Growth {
                     young_capacity: 128,
                     old_capacity: 2,
-                    cold_capacity: 8,
+                    cold_capacity: 16,
                 },
                 RelocationFaultSelector::default(),
             )
@@ -72610,6 +72641,12 @@ mod tests {
         // Local fun values carry OTP's normalized creator identity, as in
         // the existing same-VM local-fun build fixtures.
         let creator = domain.vm.mint_pid(0, 0).unwrap();
+        let local_pid = domain.vm.mint_pid(101, 3).unwrap();
+        let local_ref = domain.vm.mint_ref_words(&[173, 0, 7]).unwrap();
+        let node = Atom::known("append-qualified@identity.test");
+        let external_pid = Pid::external(erly_symbols::Pid::new(node.clone(), 7, 3, 41));
+        let external_ref =
+            Ref::external(erly_symbols::Ref::new(node.clone(), 41, &[5, 6, 7]).unwrap());
         let make_plan = || {
             PreparedTermBuildPlan::build(0, |builder, _roots| {
                 let context = builder.binary_match_context(&source)?;
@@ -72625,7 +72662,12 @@ mod tests {
                     None,
                     &[context],
                 )?;
-                let result = builder.tuple(&[context, fun])?;
+                let pid = builder.pid(local_pid.clone())?;
+                let reference = builder.reference(local_ref.clone())?;
+                let external_pid = builder.pid(external_pid.clone())?;
+                let external_ref = builder.reference(external_ref.clone())?;
+                let result =
+                    builder.tuple(&[context, fun, pid, reference, external_pid, external_ref])?;
                 builder.select_result(result)
             })
             .unwrap()
@@ -72638,13 +72680,38 @@ mod tests {
             )
             .unwrap()
         };
+        let foreign = Domain::new();
+        let foreign_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let result = builder.pid(foreign.vm.mint_pid(101, 3).unwrap())?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let refusal = owner
+            .install_prepared_term_build(&domain.lease, roots.clone(), base, foreign_plan)
+            .unwrap_err();
+        assert_eq!(refusal, RegionSetTermBuildRejection::PidIdentity);
+        assert_eq!(owner_projection_state(&owner), before);
+        domain.vm.fail_next_node_identity_admission();
+        let refusal = owner
+            .install_prepared_term_build(&domain.lease, roots.clone(), base, make_plan())
+            .unwrap_err();
+        assert_eq!(refusal, RegionSetTermBuildRejection::Allocation);
+        assert_eq!(owner_projection_state(&owner), before);
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
         let mut refused = make_plan();
         refused.root = usize::MAX;
-        match owner.try_install_prepared_term_tail(&roots, &refused, base) {
+        match owner.try_install_prepared_term_tail(&domain.lease, &roots, &mut refused, base) {
             Err(error) => assert_eq!(error, RegionSetTermBuildRejection::InvalidBuiltTerm),
             Ok(_) => panic!("the malformed result ordinal must refuse before publication"),
         }
         assert_eq!(owner_projection_state(&owner), before);
+        drop(refused);
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
         let appended = owner
             .install_prepared_term_build(&domain.lease, roots.clone(), base, make_plan())
             .unwrap();
@@ -72661,7 +72728,7 @@ mod tests {
         }
         let result = owner
             .with_owner_term_ref(appended.exported_root, |term| {
-                assert_eq!(term.tuple_arity().unwrap(), Some(2));
+                assert_eq!(term.tuple_arity().unwrap(), Some(6));
                 term.with_tuple_element(1, |fun| {
                     let metadata = fun.fun_metadata().unwrap().unwrap();
                     assert_eq!(metadata.creator, Some(creator));
@@ -72670,6 +72737,25 @@ mod tests {
                 })
                 .unwrap()
                 .unwrap();
+                for (index, expected) in [(2, &local_pid), (4, &external_pid)] {
+                    term.with_tuple_element(index, |pid| {
+                        pid.with_pid(|identity| assert_eq!(identity, expected))
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                }
+                for (index, expected) in [(3, &local_ref), (5, &external_ref)] {
+                    term.with_tuple_element(index, |reference| {
+                        reference
+                            .with_ordinary_ref(|identity| assert_eq!(identity, expected))
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                }
                 term.with_tuple_element(0, |context| {
                     assert_eq!(
                         context.copy_aligned_bitstring_bytes().unwrap().unwrap(),
@@ -72686,7 +72772,9 @@ mod tests {
         };
         assert_eq!(descriptor.owner.storage().refc_info().id, backing);
         assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 2);
         owner.close();
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
     }
 
     #[test]
