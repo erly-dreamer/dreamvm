@@ -76,29 +76,42 @@ fn dream_socket_sockaddr_validation_and_ctype_match_otp() {
     let otp_lines = result_lines(&otp);
     let dream_lines = result_lines(&dream);
     assert_eq!(otp_lines.len(), 42, "OTP probe did not complete:\n{otp}");
-    for row in ["sendmsg_udp_delivery|{ok,true}", "sendmsg_control_delivery|{ok,true}"] {
-        assert!(otp_lines.iter().any(|line| line == row),
-            "OTP sendmsg delivery probe changed:\n{otp}");
+    for row in [
+        "sendmsg_udp_delivery|{ok,true}",
+        "sendmsg_control_delivery|{ok,true}",
+    ] {
+        assert!(
+            otp_lines.iter().any(|line| line == row),
+            "OTP sendmsg delivery probe changed:\n{otp}"
+        );
     }
-    assert!(otp_lines.iter().any(|line| line == "sendto_udp_delivery|{ok,true}"),
-        "OTP UDP delivery probe changed:\n{otp}");
+    assert!(
+        otp_lines
+            .iter()
+            .any(|line| line == "sendto_udp_delivery|{ok,true}"),
+        "OTP UDP delivery probe changed:\n{otp}"
+    );
     let native = if cfg!(target_os = "linux") {
         "sendto_native_delivery|{ok,true}"
     } else {
         "sendto_native_delivery|{skip,non_linux}"
     };
-    assert!(otp_lines.iter().any(|line| line == native),
-        "OTP native sockaddr delivery probe changed:\n{otp}");
+    assert!(
+        otp_lines.iter().any(|line| line == native),
+        "OTP native sockaddr delivery probe changed:\n{otp}"
+    );
     let rights = if cfg!(target_os = "linux") {
         "sendmsg_rights_delivery|{ok,true}"
     } else {
         "sendmsg_rights_delivery|{skip,non_linux}"
     };
-    assert!(otp_lines.iter().any(|line| line == rights),
-        "OTP received descriptor delivery probe changed:\n{otp}");
     assert!(
-        otp_lines.iter().any(|line| line ==
-            "ctype_fromfd_nodup|{fromfd,original_survives_close,{error,ebadf},{error,ebadf}}"),
+        otp_lines.iter().any(|line| line == rights),
+        "OTP received descriptor delivery probe changed:\n{otp}"
+    );
+    assert!(
+        otp_lines.iter().any(|line| line
+            == "ctype_fromfd_nodup|{fromfd,original_survives_close,{error,ebadf},{error,ebadf}}"),
         "OTP nodup descriptor lifetime probe changed:\n{otp}"
     );
     assert_result_lines_match(

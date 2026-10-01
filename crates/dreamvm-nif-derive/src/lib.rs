@@ -1052,18 +1052,21 @@ fn expand_decode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
 }
 
 fn rebind_selected_payload_self(tokens: TokenStream2, enclosing: &TokenStream2) -> TokenStream2 {
-    tokens.into_iter().flat_map(|token| match token {
-        proc_macro2::TokenTree::Ident(ident) if ident == "Self" => enclosing.clone(),
-        proc_macro2::TokenTree::Group(group) => {
-            let mut rebound = proc_macro2::Group::new(
-                group.delimiter(),
-                rebind_selected_payload_self(group.stream(), enclosing),
-            );
-            rebound.set_span(group.span());
-            TokenStream2::from(proc_macro2::TokenTree::Group(rebound))
-        }
-        other => TokenStream2::from(other),
-    }).collect()
+    tokens
+        .into_iter()
+        .flat_map(|token| match token {
+            proc_macro2::TokenTree::Ident(ident) if ident == "Self" => enclosing.clone(),
+            proc_macro2::TokenTree::Group(group) => {
+                let mut rebound = proc_macro2::Group::new(
+                    group.delimiter(),
+                    rebind_selected_payload_self(group.stream(), enclosing),
+                );
+                rebound.set_span(group.span());
+                TokenStream2::from(proc_macro2::TokenTree::Group(rebound))
+            }
+            other => TokenStream2::from(other),
+        })
+        .collect()
 }
 
 fn selected_decode_enum_impl(
@@ -1246,10 +1249,15 @@ fn selected_decode_enum_impl(
                         &quote!(#ident #ty_generics),
                     ))?;
                 }
-                let field_names = fields.named.iter()
+                let field_names = fields
+                    .named
+                    .iter()
                     .map(|field| field.ident.as_ref().expect("named enum field"))
                     .collect::<Vec<_>>();
-                let field_types = payload_fields.iter().map(|field| &field.ty).collect::<Vec<_>>();
+                let field_types = payload_fields
+                    .iter()
+                    .map(|field| &field.ty)
+                    .collect::<Vec<_>>();
                 let payload_impl = selected_decode_map_struct_impl(
                     &payload_ident,
                     visibility,
@@ -1267,7 +1275,8 @@ fn selected_decode_enum_impl(
                     }
                     #payload_impl
                 });
-                let tuple_type = quote!((dreamvm_nif::__private::Atom, #payload_ident #ty_generics));
+                let tuple_type =
+                    quote!((dreamvm_nif::__private::Atom, #payload_ident #ty_generics));
                 state_variants.push(quote! {
                     #variant_ident(<#tuple_type as dreamvm_nif::Decode>::State),
                 });

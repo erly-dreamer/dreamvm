@@ -145,14 +145,19 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
         EtfTerm::Tuple(vec![atom_term("put_chars"), atom_term("unicode"), chars]),
     ]);
     let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
-        &request, sched.vm_identity_domain(),
-    ).expect("classify io request in the caller VM");
+        &request,
+        sched.vm_identity_domain(),
+    )
+    .expect("classify io request in the caller VM");
     assert!(
-        sched.host_op_sender().send_selected_host_source(
-            device_pid.clone(),
-            dreamvm_node_substrate::SendDest::LocalPid(device_pid.clone()),
-            source,
-        ).is_ok(),
+        sched
+            .host_op_sender()
+            .send_selected_host_source(
+                device_pid.clone(),
+                dreamvm_node_substrate::SendDest::LocalPid(device_pid.clone()),
+                source,
+            )
+            .is_ok(),
         "io_request must enqueue into the device's mailbox"
     );
 
@@ -174,7 +179,9 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
         els[0]
     );
     match &els[1] {
-        EtfTerm::Reference(r) => assert_eq!(r, &mref.to_erly(), "io_reply tag must be the caller's MRef"),
+        EtfTerm::Reference(r) => {
+            assert_eq!(r, &mref.to_erly(), "io_reply tag must be the caller's MRef")
+        }
         other => panic!("io_reply MRef must be the caller's ref, got {other:?}"),
     }
     assert!(
@@ -197,11 +204,13 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &DreamPid, tries: usize) -> Etf
     for _ in 0..tries {
         let _ = sched.run_one();
         match sched.test_take_mailbox_message(caller) {
-            Ok(Some(message)) => return dreamvm_etf::owned_to_etf(message).expect("project io reply ETF"),
+            Ok(Some(message)) => {
+                return dreamvm_etf::owned_to_etf(message).expect("project io reply ETF");
+            }
             Ok(None)
             | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
                 dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
-            )) => {},
+            )) => {}
             Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));

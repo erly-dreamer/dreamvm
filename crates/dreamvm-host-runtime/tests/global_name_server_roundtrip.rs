@@ -173,7 +173,8 @@ fn global_register_whereis_roundtrip_with_authoritative_liveness() {
     let caller_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // --- Leg 1: {register, my_service, SvcPid} -> yes ---
-    let mref1 = ErlRef::new(caller_pid.node_atom(), caller_pid.creation(), &[1, 0, 0]).expect("ref");
+    let mref1 =
+        ErlRef::new(caller_pid.node_atom(), caller_pid.creation(), &[1, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&caller_pid, |process| {
             process.status = ProcessStatus::Waiting;
@@ -198,7 +199,8 @@ fn global_register_whereis_roundtrip_with_authoritative_liveness() {
     );
 
     // --- Leg 2: {whereis_name, my_service} -> SvcPid ---
-    let mref2 = ErlRef::new(caller_pid.node_atom(), caller_pid.creation(), &[2, 0, 0]).expect("ref");
+    let mref2 =
+        ErlRef::new(caller_pid.node_atom(), caller_pid.creation(), &[2, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&caller_pid, |process| {
             process.status = ProcessStatus::Waiting;
@@ -215,7 +217,8 @@ fn global_register_whereis_roundtrip_with_authoritative_liveness() {
     let reply2 = poll_for_reply(&mut sched, &caller_pid, &mref2, 300);
     match &reply2 {
         EtfTerm::Pid(p) => assert_eq!(
-            p, &svc_pid.to_erly(),
+            p,
+            &svc_pid.to_erly(),
             "whereis_name(my_service) must resolve to the registered pid"
         ),
         other => panic!("whereis_name must return the pid, got {other:?}"),
@@ -229,7 +232,8 @@ fn global_register_whereis_roundtrip_with_authoritative_liveness() {
     //     does NOT use, would mis-answer this, proving the hatch is load
     //     bearing here.) ---
     let other_pid = sched.test_admit_resident(SpawnOpts::default());
-    let mref3 = ErlRef::new(caller_pid.node_atom(), caller_pid.creation(), &[3, 0, 0]).expect("ref");
+    let mref3 =
+        ErlRef::new(caller_pid.node_atom(), caller_pid.creation(), &[3, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&caller_pid, |process| {
             process.status = ProcessStatus::Waiting;

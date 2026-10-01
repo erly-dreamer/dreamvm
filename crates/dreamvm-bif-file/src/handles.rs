@@ -322,17 +322,29 @@ pub fn duplicate_selected_sendfile_resource(
     reference: &ResourceRef,
     caller: &Pid,
 ) -> Result<std::os::fd::OwnedFd, SelectedSendfileSourceFailure> {
-    let handle = selected_handle_from_resource(reference, Some(caller)).map_err(|failure| match failure {
-        SelectedHandleFailure::FunctionClause => SelectedSendfileSourceFailure::InvalidResource,
-        SelectedHandleFailure::NotController => SelectedSendfileSourceFailure::NotController,
-    })?;
-    let file = handle.file_ref().lock().expect("sendfile source mutex poisoned");
+    let handle =
+        selected_handle_from_resource(reference, Some(caller)).map_err(
+            |failure| match failure {
+                SelectedHandleFailure::FunctionClause => {
+                    SelectedSendfileSourceFailure::InvalidResource
+                }
+                SelectedHandleFailure::NotController => {
+                    SelectedSendfileSourceFailure::NotController
+                }
+            },
+        )?;
+    let file = handle
+        .file_ref()
+        .lock()
+        .expect("sendfile source mutex poisoned");
     let Some(file) = file.as_ref() else {
         return Err(SelectedSendfileSourceFailure::Host(std::io::Error::from(
             rustix::io::Errno::INVAL,
         )));
     };
-    file.try_clone().map(std::os::fd::OwnedFd::from).map_err(SelectedSendfileSourceFailure::Host)
+    file.try_clone()
+        .map(std::os::fd::OwnedFd::from)
+        .map_err(SelectedSendfileSourceFailure::Host)
 }
 
 /// Recover one selected raw-file owner from its projected resource identity.
@@ -752,7 +764,8 @@ fn selected_read(
                 };
             }
         } else if let Some(RegionSetNumber::Float(value)) = size.as_ref()
-            && *value <= state.buffer.len() as f64 {
+            && *value <= state.buffer.len() as f64
+        {
             return reply(FileReply::error_named("badarg"));
         }
         // OTP consumes buffered bytes before evaluating the next native size.

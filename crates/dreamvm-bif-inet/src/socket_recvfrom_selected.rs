@@ -744,7 +744,9 @@ fn controls<'build>(
         let header = match header {
             Ok(header) => header,
             Err(()) => {
-                values.try_reserve(1).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                values
+                    .try_reserve(1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                 values.push(builder.atom(Atom::known("bad_data"))?);
                 break;
             }
@@ -802,8 +804,10 @@ fn controls<'build>(
 mod tests {
     use super::*;
     use dreamvm_error::*;
-    use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor,
-        PreparedTermBuildPlan, SchedulerTermLease, VmIdentityRuntimeOwner};
+    use dreamvm_term::{
+        OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, PreparedTermBuildPlan,
+        SchedulerTermLease, VmIdentityRuntimeOwner,
+    };
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
 
@@ -816,61 +820,105 @@ mod tests {
         accepted: usize,
     }
     impl YieldingResumeDestination for Destination<'_> {
-    fn pop_list_root(
-        &mut self,
-        _source: YieldingRootId,
-    ) -> Result<YieldingListCell, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn tuple_arity(
-        &mut self,
-        _tuple: YieldingRootId,
-    ) -> Result<Option<usize>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn retain_tuple_element(
-        &mut self,
-        _tuple: YieldingRootId,
-        _index: usize,
-    ) -> Result<YieldingRootId, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn retain_root(
-        &mut self,
-        _source: YieldingRootId,
-    ) -> Result<YieldingRootId, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn roots_equal(
-        &mut self,
-        _left: YieldingRootId,
-        _right: YieldingRootId,
-        _relation: YieldingEquality,
-    ) -> Result<bool, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn binary_len(&mut self, _root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn copy_binary_window(
-        &mut self,
-        _root: YieldingRootId,
-        _start: usize,
-        _destination: &mut [u8],
-    ) -> Result<bool, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn small_integer(&mut self, _root: YieldingRootId)
-    -> Result<Option<i64>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn install_map_snapshot_step(
-        &mut self,
-        _snapshot: YieldingMapSnapshotId,
-        _accumulator: YieldingRootId,
-    ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn install_return_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-    fn install_length_badarg(
-        &mut self,
-        _original: YieldingRootId,
-    ) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
-        fn install_term_plan(&mut self, plan: PreparedTermBuildPlan,
-            roots: &[YieldingRootId], target: YieldingBuildTarget)
-            -> Result<(), YieldingResumeFailure> {
+        fn pop_list_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingListCell, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn tuple_arity(
+            &mut self,
+            _tuple: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn retain_tuple_element(
+            &mut self,
+            _tuple: YieldingRootId,
+            _index: usize,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn retain_root(
+            &mut self,
+            _source: YieldingRootId,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn roots_equal(
+            &mut self,
+            _left: YieldingRootId,
+            _right: YieldingRootId,
+            _relation: YieldingEquality,
+        ) -> Result<bool, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn binary_len(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn copy_binary_window(
+            &mut self,
+            _root: YieldingRootId,
+            _start: usize,
+            _destination: &mut [u8],
+        ) -> Result<bool, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn small_integer(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<i64>, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn install_map_snapshot_step(
+            &mut self,
+            _snapshot: YieldingMapSnapshotId,
+            _accumulator: YieldingRootId,
+        ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn install_return_root(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn install_length_badarg(
+            &mut self,
+            _original: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            panic!("zero-root receive result requested a retained-root operation")
+        }
+        fn install_term_plan(
+            &mut self,
+            plan: PreparedTermBuildPlan,
+            roots: &[YieldingRootId],
+            target: YieldingBuildTarget,
+        ) -> Result<(), YieldingResumeFailure> {
             assert!(roots.is_empty());
             assert!(matches!(target, YieldingBuildTarget::Return));
-            if self.reject { return Err(YieldingResumeFailure::RootInventory); }
-            let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-                self.lease, plan, |atom| Ok::<_, std::convert::Infallible>(
-                    dreamvm_term::atom_registry::intern_atom(&atom)),
-            ).unwrap_or_else(|_| panic!("received message graph build failed"));
+            if self.reject {
+                return Err(YieldingResumeFailure::RootInventory);
+            }
+            let (value, incident) =
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(self.lease, plan, |atom| {
+                    Ok::<_, std::convert::Infallible>(dreamvm_term::atom_registry::intern_atom(
+                        &atom,
+                    ))
+                })
+                .unwrap_or_else(|_| panic!("received message graph build failed"));
             assert!(!incident);
             assert!(self.result.replace(value).is_none());
             self.accepted += 1;
@@ -901,82 +949,164 @@ mod tests {
             let (source, peer) = UnixDatagram::pair().unwrap();
             let original_fd = source.as_raw_fd();
             let identity = std::fs::read_link(format!("/proc/self/fd/{original_fd}")).unwrap();
-            let control = crate::raw_sockopt::sendmsg_control(&[
-                crate::raw_sockopt::SendControl { level: libc::SOL_SOCKET, kind: libc::SCM_RIGHTS,
-                    data: original_fd.to_ne_bytes().to_vec() },
-            ], 128).unwrap().unwrap();
-            assert_eq!(crate::raw_sockopt::sendmsg_ordinal(sender.as_raw_fd(),
-                &[b"received".to_vec()], 0, None, &control).unwrap(), 8);
+            let control = crate::raw_sockopt::sendmsg_control(
+                &[crate::raw_sockopt::SendControl {
+                    level: libc::SOL_SOCKET,
+                    kind: libc::SCM_RIGHTS,
+                    data: original_fd.to_ne_bytes().to_vec(),
+                }],
+                128,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                crate::raw_sockopt::sendmsg_ordinal(
+                    sender.as_raw_fd(),
+                    &[b"received".to_vec()],
+                    0,
+                    None,
+                    &control
+                )
+                .unwrap(),
+                8
+            );
             let mut bytes = vec![0; 16];
-            let mut message = crate::raw_sockopt::recvmsg_ordinal(receiver.as_raw_fd(),
-                &mut bytes, 128, libc::MSG_CMSG_CLOEXEC).unwrap();
+            let mut message = crate::raw_sockopt::recvmsg_ordinal(
+                receiver.as_raw_fd(),
+                &mut bytes,
+                128,
+                libc::MSG_CMSG_CLOEXEC,
+            )
+            .unwrap();
             assert_eq!(message.count, 8);
             assert_eq!(message.rights.len(), 1);
             let received_fd = message.rights[0].as_raw_fd();
             assert_ne!(received_fd, original_fd);
-            assert_eq!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(), identity);
+            assert_eq!(
+                std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(),
+                identity
+            );
             bytes.truncate(message.count);
             let address = crate::raw_sockopt::ReceivedAddress {
-                family: message.address.family, reported_len: message.address.reported_len,
+                family: message.address.family,
+                reported_len: message.address.reported_len,
                 bytes: std::mem::take(&mut message.address.bytes),
             };
-            let slot = Arc::new(Slot::new(SocketRegistryEntry {
-                socket_ref: registry.identity_domain.mint_ref([910, 0, 0]).unwrap(),
-                registry_inbox: Arc::new(NativeMessageInbox::new()),
-                use_registry: std::sync::atomic::AtomicBool::new(false),
-            }, SockDomain::Local, SockType::Dgram, 0, None, SockState::Raw(receiver.into())));
+            let slot = Arc::new(Slot::new(
+                SocketRegistryEntry {
+                    socket_ref: registry.identity_domain.mint_ref([910, 0, 0]).unwrap(),
+                    registry_inbox: Arc::new(NativeMessageInbox::new()),
+                    use_registry: std::sync::atomic::AtomicBool::new(false),
+                },
+                SockDomain::Local,
+                SockType::Dgram,
+                0,
+                None,
+                SockState::Raw(receiver.into()),
+            ));
             let key = [911, 0, 0];
             let reference = registry.identity_domain.mint_ref(key).unwrap();
             let pid = registry.identity_domain.mint_pid(83, 0).unwrap();
-            let registration = match admit_operation_ref(&slot.read_queue, &slot.pending_recv,
-                key, reference, pid) {
+            let registration = match admit_operation_ref(
+                &slot.read_queue,
+                &slot.pending_recv,
+                key,
+                reference,
+                pid,
+            ) {
                 QueueAdmission::Active(registration) => registration,
                 _ => panic!("first reader was not admitted"),
             };
             let mut seed = ResultSeed {
-                reservation: Reservation { slot: Arc::clone(&slot), registration: Some(registration),
-                    key: Some(key), retained: false },
-                result: ResultFacts::Data { bytes, address, select_read: false,
-                    kind: ReceiveKind::Message, message: Some(message) },
+                reservation: Reservation {
+                    slot: Arc::clone(&slot),
+                    registration: Some(registration),
+                    key: Some(key),
+                    retained: false,
+                },
+                result: ResultFacts::Data {
+                    bytes,
+                    address,
+                    select_read: false,
+                    kind: ReceiveKind::Message,
+                    message: Some(message),
+                },
             };
-            let mut destination = Destination { lease: &lease, reject: true, result: None, accepted: 0 };
-            assert!(matches!(seed.resume(&mut YieldingResumeContext::new(&mut destination)),
-                Err(YieldingResumeFailure::RootInventory)));
+            let mut destination = Destination {
+                lease: &lease,
+                reject: true,
+                result: None,
+                accepted: 0,
+            };
+            assert!(matches!(
+                seed.resume(&mut YieldingResumeContext::new(&mut destination)),
+                Err(YieldingResumeFailure::RootInventory)
+            ));
             assert!(destination.result.is_none());
             assert_eq!(slot.read_queue.lock().unwrap().current, Some(key));
             assert!(slot.pending_recv.lock().unwrap().contains_key(&key));
-            assert_eq!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(), identity);
-            nix::sys::socket::send(received_fd, b"live", nix::sys::socket::MsgFlags::empty()).unwrap();
+            assert_eq!(
+                std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(),
+                identity
+            );
+            nix::sys::socket::send(received_fd, b"live", nix::sys::socket::MsgFlags::empty())
+                .unwrap();
             let mut proof = [0; 4];
             assert_eq!(peer.recv(&mut proof).unwrap(), 4);
             assert_eq!(&proof, b"live");
             if cancel {
                 drop(seed);
-                assert_ne!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).ok(), Some(identity.clone()));
+                assert_ne!(
+                    std::fs::read_link(format!("/proc/self/fd/{received_fd}")).ok(),
+                    Some(identity.clone())
+                );
                 assert_eq!(destination.accepted, 0);
             } else {
                 destination.reject = false;
-                assert!(matches!(seed.resume(&mut YieldingResumeContext::new(&mut destination)),
-                    Ok(YieldingBifStep::Complete { .. })));
+                assert!(matches!(
+                    seed.resume(&mut YieldingResumeContext::new(&mut destination)),
+                    Ok(YieldingBifStep::Complete { .. })
+                ));
                 assert_eq!(destination.accepted, 1);
-                let ResultFacts::Data { message: Some(message), .. } = &seed.result else {
+                let ResultFacts::Data {
+                    message: Some(message),
+                    ..
+                } = &seed.result
+                else {
                     panic!("received message facts disappeared");
                 };
                 assert!(message.rights.is_empty());
                 drop(seed);
-                assert_eq!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(), identity);
+                assert_eq!(
+                    std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(),
+                    identity
+                );
                 let mut binaries = Binaries::default();
-                assert!(destination.result.take().unwrap().visit_consuming(&mut binaries).is_ok());
+                assert!(
+                    destination
+                        .result
+                        .take()
+                        .unwrap()
+                        .visit_consuming(&mut binaries)
+                        .is_ok()
+                );
                 assert!(binaries.0.contains(&received_fd.to_ne_bytes().to_vec()));
                 assert!(binaries.0.contains(&b"received".to_vec()));
-                nix::sys::socket::send(received_fd, b"live", nix::sys::socket::MsgFlags::empty()).unwrap();
+                nix::sys::socket::send(received_fd, b"live", nix::sys::socket::MsgFlags::empty())
+                    .unwrap();
                 assert_eq!(peer.recv(&mut proof).unwrap(), 4);
                 nix::unistd::close(received_fd).unwrap();
-                assert_ne!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).ok(), Some(identity.clone()));
+                assert_ne!(
+                    std::fs::read_link(format!("/proc/self/fd/{received_fd}")).ok(),
+                    Some(identity.clone())
+                );
             }
             assert!(slot.read_queue.lock().unwrap().current.is_none());
             assert!(slot.pending_recv.lock().unwrap().is_empty());
-            assert_eq!(std::fs::read_link(format!("/proc/self/fd/{original_fd}")).unwrap(), identity);
+            assert_eq!(
+                std::fs::read_link(format!("/proc/self/fd/{original_fd}")).unwrap(),
+                identity
+            );
         }
     }
 }

@@ -233,7 +233,10 @@ fn thread_context_reports_remote_exit_capability() {
 fn thread_self_exit_is_terminal_and_monitors_receive_exact_reasons() {
     let cases = [
         ("normal", OwnedTerm::portable_atom(atom("normal"))),
-        ("arbitrary", OwnedTerm::portable_small(77).expect("portable reason")),
+        (
+            "arbitrary",
+            OwnedTerm::portable_small(77).expect("portable reason"),
+        ),
         ("kill", OwnedTerm::portable_atom(atom("killed"))),
     ];
 
@@ -495,7 +498,9 @@ fn thread_context_can_link_to_a_live_process() {
             ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 let _ = cancel_release_rx.recv();
-                Err(SelectedNativeExitSource::shutdown("thread_monitor_done".to_owned()))
+                Err(SelectedNativeExitSource::shutdown(
+                    "thread_monitor_done".to_owned(),
+                ))
             })
             .registered(atom("thread_monitor_target")),
         )
@@ -506,7 +511,9 @@ fn thread_context_can_link_to_a_live_process() {
             ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 let _ = target_release_rx.recv();
-                Err(SelectedNativeExitSource::shutdown("thread_target_done".to_owned()))
+                Err(SelectedNativeExitSource::shutdown(
+                    "thread_target_done".to_owned(),
+                ))
             })
             .registered(atom("thread_link_target")),
         )
@@ -721,11 +728,15 @@ fn thread_body_err_before_ack_is_a_typed_init_failure() {
 
     // The exit contract holds on the thread tier too: an Err before ack is a
     // typed InitFailed (P3), and the permit is returned.
-    let spec = ProcessSpec::thread(|_ctx| Err(SelectedNativeExitSource::stop(InitFailure { code: 42 })))
-        .registered(atom("bad_thread_init"));
+    let spec =
+        ProcessSpec::thread(|_ctx| Err(SelectedNativeExitSource::stop(InitFailure { code: 42 })))
+            .registered(atom("bad_thread_init"));
     match node.spawn_process_blocking(spec) {
         Err(SpawnError::InitFailed { reason }) => {
-            assert_eq!(decode_owned::<InitFailure>(reason), InitFailure { code: 42 })
+            assert_eq!(
+                decode_owned::<InitFailure>(reason),
+                InitFailure { code: 42 }
+            )
         }
         other => panic!("a thread body Err before ack must be InitFailed, got {other:?}"),
     }

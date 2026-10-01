@@ -1562,7 +1562,10 @@ impl SelectedDeferredSocketDataBuilder {
     /// Returns an opaque refusal if the delivery is not raw data or copying its
     /// bytes cannot reserve storage. The supplied delivery remains unchanged for
     /// the caller to retain or retry.
-    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "destination preparation exposes refusal without mutating the retained delivery source"
+    )]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::Data(source) = &delivery.message else {
             return Err(());
@@ -1671,7 +1674,10 @@ impl SelectedDeferredSocketPassiveBuilder {
     ///
     /// Returns an opaque refusal if the delivery is not a passive notice. The
     /// supplied delivery remains unchanged for the caller to retain or retry.
-    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "destination preparation exposes refusal without mutating the retained delivery source"
+    )]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         if !matches!(delivery.message, SocketMessage::Passive) {
             return Err(());
@@ -1760,7 +1766,10 @@ impl SelectedDeferredSocketPortDataBuilder {
     /// Returns an opaque refusal if the delivery is not port data or copying its
     /// bytes cannot reserve storage. The supplied delivery remains unchanged for
     /// the caller to retain or retry.
-    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "destination preparation exposes refusal without mutating the retained delivery source"
+    )]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::PortData {
             data: source,
@@ -1930,7 +1939,10 @@ impl SelectedDeferredSocketDatagramBuilder {
     /// Returns an opaque refusal if the delivery is not a datagram or copying its
     /// address, payload, or ancillary values cannot reserve storage. The supplied
     /// delivery remains unchanged for the caller to retain or retry.
-    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "destination preparation exposes refusal without mutating the retained delivery source"
+    )]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::Datagram {
             from: source_from,
@@ -2335,7 +2347,10 @@ impl SelectedDeferredSocketSctpBuilder {
     /// SCTP socket, or copying its payload, ancillary values, or event fields
     /// cannot reserve storage. The supplied delivery remains unchanged for the
     /// caller to retain or retry.
-    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "destination preparation exposes refusal without mutating the retained delivery source"
+    )]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::Sctp {
             from,
@@ -3048,7 +3063,10 @@ impl SelectedDeferredSocketFramedBuilder {
     /// Returns an opaque refusal if the delivery is not a framed binary message
     /// or copying its bytes cannot reserve storage. The supplied delivery remains
     /// unchanged for the caller to retain or retry.
-    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "destination preparation exposes refusal without mutating the retained delivery source"
+    )]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::Framed {
             data: source,
@@ -3226,7 +3244,10 @@ impl SelectedDeferredSocketListBuilder {
     /// Returns an opaque refusal if the delivery is not a framed list message or
     /// copying its bytes cannot reserve storage. The supplied delivery remains
     /// unchanged for the caller to retain or retry.
-    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "destination preparation exposes refusal without mutating the retained delivery source"
+    )]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::FramedList(source) = &delivery.message else {
             return Err(());

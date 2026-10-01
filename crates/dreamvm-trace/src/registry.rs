@@ -1233,7 +1233,7 @@ impl SessionMap {
                                 .iter()
                                 .take_while(|(r, _)| r.session_id != session_id)
                                 .filter(|(r, _)| {
-                            !self.0[&r.session_id].selected_tracees.contains_key(target)
+                                    !self.0[&r.session_id].selected_tracees.contains_key(target)
                                 })
                                 .count();
                             next_order + u64::try_from(offset).expect("reserved registration space")

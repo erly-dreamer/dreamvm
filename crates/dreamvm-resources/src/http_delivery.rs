@@ -403,7 +403,10 @@ impl SelectedDeferredHttpMessageBuilder {
     ///
     /// Returns the untouched parsed message and socket if builder storage
     /// cannot be reserved. No mailbox placeholder has been published.
-    #[allow(clippy::result_large_err, reason = "storage rejection returns the original parsed message and socket owners without allocating")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "storage rejection returns the original parsed message and socket owners without allocating"
+    )]
     pub fn try_new(
         parsed: HttpParsed,
         socket: ResourceRef,

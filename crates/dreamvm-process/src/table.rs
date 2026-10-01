@@ -2241,7 +2241,6 @@ impl LocalPidMap {
         self.inner.is_empty()
     }
 
-
     /// Retain the provenance-bearing PID stored by every process.
     fn pids(&self) -> impl Iterator<Item = Pid> + '_ {
         self.inner
@@ -5501,12 +5500,12 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         .cloned()
                         .map(SelectedOwnerExitDestination::Link),
                 );
-                destinations.extend(snapshot.monitors_in.iter().map(
-                    |(reference, _, object)| SelectedOwnerExitDestination::Monitor {
+                destinations.extend(snapshot.monitors_in.iter().map(|(reference, _, object)| {
+                    SelectedOwnerExitDestination::Monitor {
                         reference: reference.clone(),
                         object: object.clone(),
-                    },
-                ));
+                    }
+                }));
                 if distributed {
                     destinations.push(SelectedOwnerExitDestination::Distribution);
                 }
@@ -5778,10 +5777,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                         ));
                     }
-                    SelectedOwnerExitDestination::Monitor {
-                        reference,
-                        object,
-                    } => {
+                    SelectedOwnerExitDestination::Monitor { reference, object } => {
                         let recipe =
                             crate::ResidentSignalPublicationRecipe::down(reference, object, cohort)
                                 .expect("a monitor destination retains one reason role");
@@ -10397,7 +10393,6 @@ impl ProcessState {
         #[cfg(feature = "test-observability")]
         self.message_observation.record_receive_timer_cancellation();
     }
-
 
     /// Atomically claim retained cleanup for a late reply.
     pub fn take_dist_spawn_cleanup(

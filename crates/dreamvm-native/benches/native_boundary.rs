@@ -56,16 +56,26 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[reply(BoundaryReply)]
 enum BoundaryCall {
-    Control { sequence: u64 },
+    Control {
+        sequence: u64,
+    },
     #[term(rename = "shared_binary")]
-    CopiedBinary { sequence: u64, payload: Bytes },
+    CopiedBinary {
+        sequence: u64,
+        payload: Bytes,
+    },
 }
 
 #[derive(Clone, Debug, Decode, Encode)]
 enum BoundaryReply {
-    Control { sequence: u64 },
+    Control {
+        sequence: u64,
+    },
     #[term(rename = "shared_binary")]
-    CopiedBinary { sequence: u64, payload: Bytes },
+    CopiedBinary {
+        sequence: u64,
+        payload: Bytes,
+    },
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
@@ -104,14 +114,21 @@ fn encode_owned<T: Encode + Send + 'static>(value: T) -> OwnedTerm {
     use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry};
 
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
-    let (_owner, lease) = runtime.claim_term_domain_owner().expect("benchmark codec owner");
+    let (_owner, lease) = runtime
+        .claim_term_domain_owner()
+        .expect("benchmark codec owner");
     let recipe = SelectedEncodeRecipe::try_from_owned(value)
         .unwrap_or_else(|_| panic!("benchmark value encodes"));
     let (roles, plan) = recipe.into_parts();
-    assert!(roles.is_empty(), "benchmark fixtures have no imported owned roles");
-    let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-        &lease, plan, |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
-    ).expect("benchmark selected recipe publishes");
+    assert!(
+        roles.is_empty(),
+        "benchmark fixtures have no imported owned roles"
+    );
+    let (value, incident) =
+        dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(&lease, plan, |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .expect("benchmark selected recipe publishes");
     assert!(!incident);
     value
 }
@@ -127,11 +144,18 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
                 session: next,
                 request: OwnedDecodeCapacityRequest::CursorWork(required),
                 ..
-            } => session = next.reserve_cursor_capacity(required)
-                .unwrap_or_else(|_| panic!("benchmark decode cursor capacity")),
-            OwnedDecodeProgress::NeedCapacity { .. } => panic!("benchmark decode storage admission"),
+            } => {
+                session = next
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|_| panic!("benchmark decode cursor capacity"))
+            }
+            OwnedDecodeProgress::NeedCapacity { .. } => {
+                panic!("benchmark decode storage admission")
+            }
             OwnedDecodeProgress::Ready { value, .. } => return value,
-            OwnedDecodeProgress::Failed { rejection, .. } => panic!("benchmark decode: {rejection:?}"),
+            OwnedDecodeProgress::Failed { rejection, .. } => {
+                panic!("benchmark decode: {rejection:?}")
+            }
         }
     }
 }
@@ -158,7 +182,10 @@ impl Decode for DrainInput {
         if budget == 0 {
             dreamvm_native::codec::SelectedDecodeProgress::Pending { work_charged: 0 }
         } else {
-            dreamvm_native::codec::SelectedDecodeProgress::Ready { value: Self, work_charged: 1 }
+            dreamvm_native::codec::SelectedDecodeProgress::Ready {
+                value: Self,
+                work_charged: 1,
+            }
         }
     }
 }

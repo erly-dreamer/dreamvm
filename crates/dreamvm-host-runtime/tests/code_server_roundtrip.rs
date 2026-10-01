@@ -172,11 +172,7 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
             &[EtfTerm::SmallInteger(20), EtfTerm::SmallInteger(22)],
         )
         .expect("admit runner arguments");
-    let runner = sched.spawn_activated_module(
-        module,
-        runner_entry,
-        SpawnOpts::default(),
-    );
+    let runner = sched.spawn_activated_module(module, runner_entry, SpawnOpts::default());
     let value = run_for_exit_value(&mut sched, &runner, 200);
     assert!(
         matches!(value, EtfTerm::SmallInteger(42)),

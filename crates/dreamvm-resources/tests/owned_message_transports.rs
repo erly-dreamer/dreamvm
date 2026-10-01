@@ -156,10 +156,7 @@ fn prim_tty_recipe_retains_exact_reader_identity_and_delivery_metadata() {
         std::any::type_name::<TestResource>(),
     );
     let envelope = OwnedMessageEnvelope::from_recipe(
-        OwnedMessageBuildRecipe::PrimTtySelect {
-            tty,
-            reader_token,
-        },
+        OwnedMessageBuildRecipe::PrimTtySelect { tty, reader_token },
         StagedToken::Preserve,
         false,
         SelectedMessageFrom::Atom(Atom::known("system")),

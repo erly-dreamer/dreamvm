@@ -795,7 +795,6 @@ impl ListenerState {
     pub(crate) fn clone_inner(&self) -> ListenerCell {
         Arc::clone(&self.inner)
     }
-
 }
 
 /// The error a closed listener reports to an accept, in flight or not.

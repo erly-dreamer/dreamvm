@@ -3729,7 +3729,6 @@ pub(crate) enum SetoptsEntry {
     /// A recognised-by-OTP but DREAM-unmodelled option entry: accepted (either
     /// kernel-applied in `inet_apply_kernel_opt` or accepted-and-ignored).
     Other,
-
 }
 
 /// A parsed mutation to a socket's soft inet-driver options.
@@ -3784,7 +3783,6 @@ pub(crate) enum SoftOptSet {
     Debug(bool),
     /// `{nopush, Bool}`.
     Nopush(bool),
-
 }
 
 /// Apply one parsed [`SoftOptSet`] mutation to a [`SoftOpts`] store.

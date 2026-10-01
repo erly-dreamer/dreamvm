@@ -358,8 +358,7 @@ pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
             let result = match &elems[3] {
                 Term::Atom(idx) if idx.as_str() == ATOM_OK => PrepareResult::Prepared,
                 Term::Tuple(t) if t.len() == 2 => {
-                    let is_error =
-                        matches!(&t[0], Term::Atom(a) if a.as_str() == ATOM_ERROR);
+                    let is_error = matches!(&t[0], Term::Atom(a) if a.as_str() == ATOM_ERROR);
                     if !is_error {
                         return Err(MsgDecodeError::Malformed {
                             tag: TAG_PREPARED,

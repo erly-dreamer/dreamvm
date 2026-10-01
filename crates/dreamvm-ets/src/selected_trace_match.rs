@@ -483,7 +483,6 @@ impl SelectedTraceMatchProgram {
     fn node(&self, id: SourceNodeId) -> Option<&SourceNode> {
         self.nodes.get(id.0 as usize)
     }
-
 }
 
 /// One root role an upper trace site can re-resolve under each fresh lease.

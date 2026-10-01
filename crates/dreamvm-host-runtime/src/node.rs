@@ -80,8 +80,7 @@ pub use dreamvm_process::RegName as RegisteredNameOwner;
 use dreamvm_process::SelectedEvalCompletion;
 use dreamvm_sched::{
     ActiveChildReceipt as ChildReceipt, ChildFactoryPanic, ChildPlan, ChildReadyClaim,
-    ChildReceipt as PendingChildReceipt, ChildSpawnError,
-    ProcessLinkWitness, SpawnChildRequest,
+    ChildReceipt as PendingChildReceipt, ChildSpawnError, ProcessLinkWitness, SpawnChildRequest,
 };
 
 use dreamvm_term::OwnedTermRolePath;
@@ -5385,17 +5384,22 @@ mod detached_reply_tests {
             let value = builder.small(42)?;
             let tuple = builder.tuple(&[value])?;
             builder.select_result(tuple)
-        }).unwrap();
+        })
+        .unwrap();
         let source = materialize(&foreign, plan);
         assert!(matches!(
-            node.send_owned(Atom::known("receiver"), source.clone()).await,
+            node.send_owned(Atom::known("receiver"), source.clone())
+                .await,
             Err(SendError::Transfer)
         ));
         assert!(matches!(
             node.send_owned_blocking(Atom::known("receiver"), source),
             Err(SendError::Transfer)
         ));
-        assert!(matches!(inbox.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            inbox.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     fn drive<T: Decode>(mut session: SelectedDeliverySession<T>) -> Delivery<T> {

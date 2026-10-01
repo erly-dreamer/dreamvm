@@ -287,7 +287,8 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     let mut pending = Vec::new();
 
     // --- Leg 1: {monitor_nodes, true} -> ok (host-layer subscribe) ---
-    let mref1 = ErlRef::new(subscriber.node_atom(), subscriber.creation(), &[1, 0, 0]).expect("ref");
+    let mref1 =
+        ErlRef::new(subscriber.node_atom(), subscriber.creation(), &[1, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&subscriber, |process| {
             process.status = ProcessStatus::Waiting;
@@ -401,7 +402,8 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     // OTP's remote-shell handoff always synchronizes its local tick interval
     // with the target. The common equal-value case is a real net_kernel
     // operation, not an unsupported mutation.
-    let same_tick_ref = ErlRef::new(caller.node_atom(), caller.creation(), &[10, 0, 0]).expect("ref");
+    let same_tick_ref =
+        ErlRef::new(caller.node_atom(), caller.creation(), &[10, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&caller, |process| {
             process.status = ProcessStatus::Waiting;
@@ -437,7 +439,8 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
 
     // A different value is admitted by the distribution owner and preserves
     // the native host's asynchronous gen-call reply authority.
-    let changed_tick_ref = ErlRef::new(caller.node_atom(), caller.creation(), &[11, 0, 0]).expect("ref");
+    let changed_tick_ref =
+        ErlRef::new(caller.node_atom(), caller.creation(), &[11, 0, 0]).expect("ref");
     sched
         .test_with_resident_mut_rescheduled(&caller, |process| {
             process.status = ProcessStatus::Waiting;
@@ -463,7 +466,8 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         ),
         (30_000, 60_000)
     );
-    let changed_tick_reply = poll_for_reply(&mut sched, &caller, &mut pending, &changed_tick_ref, 300);
+    let changed_tick_reply =
+        poll_for_reply(&mut sched, &caller, &mut pending, &changed_tick_ref, 300);
     assert!(
         matches!(&changed_tick_reply, EtfTerm::Atom(a)
             if a.as_str() == "change_initiated"),

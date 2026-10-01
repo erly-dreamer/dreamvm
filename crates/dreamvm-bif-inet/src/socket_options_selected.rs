@@ -36,8 +36,13 @@ pub(super) fn set<'call>(
     if matches!(&level, SelectedOptionLevel::Otp) && native != 0 {
         return selected_socket_raise(call, ExceptionSpec::Badarg);
     }
-    if matches!(&level, SelectedOptionLevel::Otp) && native == 0 &&
-        !matches!(option, 1001 | 1002 | 1003 | 1004 | 1006 | 1007 | 1009 | 1010 | 1011) {
+    if matches!(&level, SelectedOptionLevel::Otp)
+        && native == 0
+        && !matches!(
+            option,
+            1001 | 1002 | 1003 | 1004 | 1006 | 1007 | 1009 | 1010 | 1011
+        )
+    {
         if registry.get(&key).is_none() && registry.closed_info(&key).is_none() {
             return selected_socket_raise(call, ExceptionSpec::Badarg);
         }
@@ -51,9 +56,13 @@ pub(super) fn set<'call>(
         };
     };
     match level {
-        SelectedOptionLevel::Native(level) => return if native == 0 {
-            selected_plain_set(call, args, &slot, level, option)
-        } else { selected_native_set(call, args, &slot, level, option) },
+        SelectedOptionLevel::Native(level) => {
+            return if native == 0 {
+                selected_plain_set(call, args, &slot, level, option)
+            } else {
+                selected_native_set(call, args, &slot, level, option)
+            };
+        }
         SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),
         SelectedOptionLevel::Otp if native == 0 => {}
         SelectedOptionLevel::Otp => return selected_socket_raise(call, ExceptionSpec::Badarg),
@@ -133,7 +142,6 @@ pub(super) fn set<'call>(
     outcome
 }
 
-
 pub(super) fn get<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -162,15 +170,23 @@ pub(super) fn get<'call>(
     }
     if matches!(&level, SelectedOptionLevel::Otp) && option == 1010 {
         if let Some(slot) = registry.get(&key) {
-            return return_boolean(call, args, slot.registry.use_registry.load(Ordering::Acquire));
+            return return_boolean(
+                call,
+                args,
+                slot.registry.use_registry.load(Ordering::Acquire),
+            );
         }
         if let Some(closed) = registry.closed_info(&key) {
             return return_boolean(call, args, closed.use_registry);
         }
         return selected_socket_raise(call, ExceptionSpec::Badarg);
     }
-    if matches!(&level, SelectedOptionLevel::Otp) &&
-        !matches!(option, 1001 | 1002 | 1003 | 1004 | 1006 | 1007 | 1008 | 1009 | 1011 | 1999) {
+    if matches!(&level, SelectedOptionLevel::Otp)
+        && !matches!(
+            option,
+            1001 | 1002 | 1003 | 1004 | 1006 | 1007 | 1008 | 1009 | 1011 | 1999
+        )
+    {
         if registry.get(&key).is_none() && registry.closed_info(&key).is_none() {
             return selected_socket_raise(call, ExceptionSpec::Badarg);
         }
@@ -184,7 +200,9 @@ pub(super) fn get<'call>(
         };
     };
     match level {
-        SelectedOptionLevel::Native(level) => return selected_plain_get(call, args, &slot, level, option),
+        SelectedOptionLevel::Native(level) => {
+            return selected_plain_get(call, args, &slot, level, option);
+        }
         SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),
         SelectedOptionLevel::Otp => {}
     }
@@ -202,14 +220,16 @@ pub(super) fn get<'call>(
             }
             slot.origin.reported_fd().unwrap_or(slot.primary_fd)
         };
-        return call.return_built(args, &[], move |builder| {
-            let ok = builder.atom(Atom::known("ok"))?;
-            let fd = builder.signed_integer(i64::from(fd))?;
-            let result = builder.tuple(&[ok, fd])?;
-            builder.select(result)
-        }).unwrap_or_else(|failure| {
-            selected_socket_raise(call, selected_socket_install_failure(failure))
-        });
+        return call
+            .return_built(args, &[], move |builder| {
+                let ok = builder.atom(Atom::known("ok"))?;
+                let fd = builder.signed_integer(i64::from(fd))?;
+                let result = builder.tuple(&[ok, fd])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            });
     }
     if option == 1011 {
         let select_read = {
@@ -263,33 +283,52 @@ pub(super) fn get<'call>(
     .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
 }
 
-
-fn return_boolean<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, value: bool)
-    -> dreamvm_bif_traits::NativeOutcome<'call> {
+fn return_boolean<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    value: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.return_built(args, &[], |builder| {
         let ok = builder.atom(Atom::known("ok"))?;
         let value = builder.atom(Atom::known(if value { "true" } else { "false" }))?;
         let result = builder.tuple(&[ok, value])?;
         builder.select(result)
-    }).unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
 }
 
 fn control_size(value: TermRef<'_>, default: usize) -> Result<Option<usize>, ExceptionSpec> {
-    if value.as_atom().map_err(selected_option_projection_failure)?
-        .is_some_and(|atom| atom.as_str() == "default") { return Ok(Some(default)); }
-    match value.integer_sign_magnitude().map_err(selected_option_projection_failure)? {
+    if value
+        .as_atom()
+        .map_err(selected_option_projection_failure)?
+        .is_some_and(|atom| atom.as_str() == "default")
+    {
+        return Ok(Some(default));
+    }
+    match value
+        .integer_sign_magnitude()
+        .map_err(selected_option_projection_failure)?
+    {
         TermIntegerSignMagnitude::Nonnegative(size) if size > 0 => {
-            if libc::c_ulong::try_from(size).is_err() { return Ok(None); }
+            if libc::c_ulong::try_from(size).is_err() {
+                return Ok(None);
+            }
             Ok(usize::try_from(size).ok())
         }
         _ => Ok(None),
     }
 }
 
-fn set_scalar<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, slot: &Slot, option: i32)
-    -> dreamvm_bif_traits::NativeOutcome<'call> {
+fn set_scalar<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    slot: &Slot,
+    option: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let state = slot.state.lock().expect("socket slot poisoned");
-    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
     let value = if matches!(option, 1001 | 1002) {
         match selected_socket_atom_arg(args, 3) {
             Ok(Some(atom)) if atom.as_str() == "true" => 1,
@@ -298,17 +337,26 @@ fn set_scalar<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, slot: &
             Err(exception) => return selected_socket_raise(call, exception),
         }
     } else {
-        let default = if option == 1006 { OTP_RECV_CTRL_BUFFER_SIZE_DEFAULT } else { OTP_SEND_CTRL_BUFFER_SIZE_DEFAULT };
+        let default = if option == 1006 {
+            OTP_RECV_CTRL_BUFFER_SIZE_DEFAULT
+        } else {
+            OTP_SEND_CTRL_BUFFER_SIZE_DEFAULT
+        };
         match args.with_term_ref(3, |value| control_size(value, default)) {
             Ok(Ok(Some(value))) => value,
             Ok(Ok(None)) => return selected_open_result(call, args, "invalid", "value"),
             Ok(Err(exception)) => return selected_socket_raise(call, exception),
-            Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => return selected_socket_raise(call, ExceptionSpec::SystemLimit),
+            Err(BifArgAccessRejection::Projection(
+                RegionSetTermProjectionRejection::Allocation,
+            )) => return selected_socket_raise(call, ExceptionSpec::SystemLimit),
             Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
         }
     };
-    let outcome = call.return_atom(args, Atom::known("ok"))
-        .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)));
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|failure| {
+            selected_socket_raise(call, selected_socket_install_failure(failure))
+        });
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         let mut otp = slot.otp.lock().expect("socket otp options poisoned");
         match option {
@@ -323,23 +371,37 @@ fn set_scalar<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, slot: &
     outcome
 }
 
-fn get_scalar<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, slot: &Slot, option: i32)
-    -> dreamvm_bif_traits::NativeOutcome<'call> {
+fn get_scalar<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    slot: &Slot,
+    option: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let state = slot.state.lock().expect("socket slot poisoned");
-    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
     if option == 1003 {
         let owner = slot.owner.lock().expect("socket owner poisoned");
-        let Some(owner) = owner.as_ref() else { return selected_socket_raise(call, ExceptionSpec::RustPanic); };
-        return call.return_built(args, &[], |builder| {
-            let ok = builder.atom(Atom::known("ok"))?;
-            let owner = builder.pid(owner.clone())?;
-            let result = builder.tuple(&[ok, owner])?;
-            builder.select(result)
-        }).unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)));
+        let Some(owner) = owner.as_ref() else {
+            return selected_socket_raise(call, ExceptionSpec::RustPanic);
+        };
+        return call
+            .return_built(args, &[], |builder| {
+                let ok = builder.atom(Atom::known("ok"))?;
+                let owner = builder.pid(owner.clone())?;
+                let result = builder.tuple(&[ok, owner])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            });
     }
     if option == 1999 {
         let domain = match slot.domain {
-            SockDomain::Inet => "inet", SockDomain::Inet6 => "inet6", SockDomain::Local => "local",
+            SockDomain::Inet => "inet",
+            SockDomain::Inet6 => "inet6",
+            SockDomain::Local => "local",
         };
         return selected_open_result(call, args, "ok", domain);
     }
@@ -348,7 +410,11 @@ fn get_scalar<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, slot: &
         1001 => return_boolean(call, args, otp.debug),
         1002 => return_boolean(call, args, otp.iow),
         1006 | 1007 => {
-            let size = if option == 1006 { otp.rctrlsz } else { otp.wctrlsz };
+            let size = if option == 1006 {
+                otp.rctrlsz
+            } else {
+                otp.wctrlsz
+            };
             call.return_built(args, &[], |builder| {
                 let ok = builder.atom(Atom::known("ok"))?;
                 let size = match i64::try_from(size) {
@@ -357,53 +423,84 @@ fn get_scalar<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, slot: &
                 };
                 let result = builder.tuple(&[ok, size])?;
                 builder.select(result)
-            }).unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
         }
         _ => unreachable!("scalar getter receives one supported OTP option"),
     }
 }
 
-fn set_registry<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, slot: &Slot)
-    -> dreamvm_bif_traits::NativeOutcome<'call> {
+fn set_registry<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    slot: &Slot,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let state = slot.state.lock().expect("socket slot poisoned");
-    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
     match selected_socket_atom_arg(args, 3) {
         Ok(Some(atom)) if atom.as_str() == "true" => {}
         Ok(_) => return selected_open_result(call, args, "invalid", "value"),
         Err(exception) => return selected_socket_raise(call, exception),
     }
-    let outcome = call.return_atom(args, Atom::known("ok"))
-        .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)));
-    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) &&
-        !slot.registry.use_registry.swap(true, Ordering::AcqRel) {
-        notify_socket_registry(&slot.registry.registry_inbox, "add", &slot.registry.socket_ref);
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|failure| {
+            selected_socket_raise(call, selected_socket_install_failure(failure))
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_))
+        && !slot.registry.use_registry.swap(true, Ordering::AcqRel)
+    {
+        notify_socket_registry(
+            &slot.registry.registry_inbox,
+            "add",
+            &slot.registry.socket_ref,
+        );
     }
     drop(state);
     outcome
 }
 
-use dreamvm_error::{YieldingBifContinuation, YieldingBifSeed, YieldingBifStart,
-    YieldingBifStep, YieldingMapSnapshotId, YieldingResumeContext, YieldingResumeFailure,
-    YieldingRootId, YieldingRootSeed};
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingMapSnapshotId, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingRootSeed,
+};
 
 /// The encoded option is a scalar fact, so an exception needs no retained graph.
 fn invalid_option<'call>(option: i32) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(InvalidOption(option)))
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(InvalidOption(
+        option,
+    )))
 }
 
 struct InvalidOption(i32);
 impl YieldingBifSeed for InvalidOption {
-    fn root_seed_count(&self) -> usize { 0 }
-    fn root_seed(&self, _: usize) -> Option<YieldingRootSeed> { None }
-    fn bind(self: Box<Self>, roots: &[YieldingRootId], snapshots: &[YieldingMapSnapshotId])
-        -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        if !roots.is_empty() || !snapshots.is_empty() { return Err(YieldingResumeFailure::BackendInvariant); }
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+    fn root_seed(&self, _: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
         Ok(self)
     }
 }
 impl YieldingBifContinuation for InvalidOption {
-    fn resume(&mut self, context: &mut YieldingResumeContext<'_>)
-        -> Result<YieldingBifStep, YieldingResumeFailure> {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         context.raise_error(&[], |builder, _| {
             let invalid = builder.atom(Atom::known("invalid"))?;
             let option_tag = builder.atom(Atom::known("otp_socket_option"))?;

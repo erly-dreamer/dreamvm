@@ -370,13 +370,7 @@ fn ioctl_ifreq(fd: std::os::fd::RawFd, request: libc::c_ulong, req: &mut IfReq) 
 fn ioctl_int(fd: std::os::fd::RawFd, request: libc::c_ulong) -> io::Result<libc::c_int> {
     let mut value: libc::c_int = 0;
     // SAFETY: `value` is a live, initialised `c_int` the kernel overwrites.
-    let ret = unsafe {
-        libc::ioctl(
-            fd,
-            request as _,
-            &mut value as *mut libc::c_int,
-        )
-    };
+    let ret = unsafe { libc::ioctl(fd, request as _, &mut value as *mut libc::c_int) };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -404,13 +398,7 @@ fn ioctl_ifconf(fd: std::os::fd::RawFd) -> io::Result<Vec<IfReq>> {
             buf: buffer.as_mut_ptr() as *mut libc::c_char,
         };
         // SAFETY: see the contract above.
-        let ret = unsafe {
-            libc::ioctl(
-                fd,
-                libc::SIOCGIFCONF as _,
-                &mut conf as *mut IfConf,
-            )
-        };
+        let ret = unsafe { libc::ioctl(fd, libc::SIOCGIFCONF as _, &mut conf as *mut IfConf) };
         if ret < 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::EINVAL) || filled != 0 {

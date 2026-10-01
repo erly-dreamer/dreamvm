@@ -159,7 +159,6 @@ impl StaticArtifactProvider {
             self.helper_count,
         )
     }
-
 }
 
 /// Early catalog classification of one inert static registration.
@@ -512,12 +511,10 @@ impl StaticArtifactRegistration {
             ArtifactKeyPrefix::Inactive {
                 beam,
                 encoding_version,
-            } => {
-                Ok(StaticArtifactCandidate::Fallback {
-                    beam,
-                    reason: CandidateFallback::InactiveKeyEncoding { encoding_version },
-                })
-            }
+            } => Ok(StaticArtifactCandidate::Fallback {
+                beam,
+                reason: CandidateFallback::InactiveKeyEncoding { encoding_version },
+            }),
             ArtifactKeyPrefix::UnsupportedProduct { beam, discriminant } => {
                 Ok(StaticArtifactCandidate::Fallback {
                     beam,
@@ -942,7 +939,6 @@ mod tests {
                 .into_boxed_slice(),
         )
     }
-
 
     #[test]
     fn classification_leaves_inactive_and_unsupported_products_untouched() {

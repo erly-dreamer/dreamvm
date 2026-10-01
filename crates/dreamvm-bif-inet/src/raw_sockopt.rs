@@ -35,13 +35,27 @@ pub(crate) fn sendto_native_address(family: i32, bytes: &[u8]) -> Option<socket2
         socket2::SockAddr::try_init(|storage, length| {
             let address = storage.cast::<libc::sockaddr>();
             (*address).sa_family = family as libc::sa_family_t;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), storage.cast::<u8>().add(offset), bytes.len());
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                storage.cast::<u8>().add(offset),
+                bytes.len(),
+            );
             *length = (offset + bytes.len()) as libc::socklen_t;
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
-                target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-            { (*address).sa_len = *length as u8; }
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                (*address).sa_len = *length as u8;
+            }
             Ok(())
-        }).ok().map(|(_, address)| address)
+        })
+        .ok()
+        .map(|(_, address)| address)
     }
 }
 
@@ -49,7 +63,11 @@ pub(crate) fn sendto_native_address(family: i32, bytes: &[u8]) -> Option<socket2
 pub(crate) fn sendto_local_address(path: &[u8]) -> Option<socket2::SockAddr> {
     let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
     let capacity = std::mem::size_of::<libc::sockaddr_un>() - offset;
-    let termination = if cfg!(target_os = "linux") && path.first() == Some(&0) { 0 } else { 1 };
+    let termination = if cfg!(target_os = "linux") && path.first() == Some(&0) {
+        0
+    } else {
+        1
+    };
     if path.len().checked_add(termination)? > capacity {
         return None;
     }
@@ -60,26 +78,55 @@ pub(crate) fn sendto_local_address(path: &[u8]) -> Option<socket2::SockAddr> {
         socket2::SockAddr::try_init(|storage, length| {
             let address = storage.cast::<libc::sockaddr_un>();
             (*address).sun_family = libc::AF_UNIX as libc::sa_family_t;
-            std::ptr::copy_nonoverlapping(path.as_ptr(), (*address).sun_path.as_mut_ptr().cast(), path.len());
+            std::ptr::copy_nonoverlapping(
+                path.as_ptr(),
+                (*address).sun_path.as_mut_ptr().cast(),
+                path.len(),
+            );
             *length = (offset + path.len()) as libc::socklen_t;
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
-                target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-            { (*address).sun_len = *length as u8; }
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                (*address).sun_len = *length as u8;
+            }
             Ok(())
-        }).ok().map(|(_, address)| address)
+        })
+        .ok()
+        .map(|(_, address)| address)
     }
 }
 
 /// Send once on a kernel-validated ordinal, without claiming descriptor
 /// ownership or a Rust borrow for an Erlang-supplied integer.
 pub(crate) fn sendto_ordinal(
-    fd: i32, data: &[u8], flags: i32, address: &socket2::SockAddr,
+    fd: i32,
+    data: &[u8],
+    flags: i32,
+    address: &socket2::SockAddr,
 ) -> io::Result<usize> {
     // SAFETY: data and the initialized sockaddr remain readable for this
     // synchronous syscall. The kernel validates fd; no pointer escapes.
-    let written = unsafe { libc::sendto(fd, data.as_ptr().cast(), data.len(), flags,
-        address.as_ptr().cast(), address.len()) };
-    if written < 0 { Err(io::Error::last_os_error()) } else { Ok(written as usize) }
+    let written = unsafe {
+        libc::sendto(
+            fd,
+            data.as_ptr().cast(),
+            data.len(),
+            flags,
+            address.as_ptr().cast(),
+            address.len(),
+        )
+    };
+    if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(written as usize)
+    }
 }
 
 /// Initialized control-message facts, without an Erlang backing owner.
@@ -100,11 +147,14 @@ pub(crate) struct ReceivedAddress {
 /// Address scratch is reserved before consuming data. The returned facts
 /// contain no descriptor or Erlang owner and require no further syscall.
 pub(crate) fn recvfrom_ordinal(
-    fd: i32, data: &mut [u8], flags: i32,
+    fd: i32,
+    data: &mut [u8],
+    flags: i32,
 ) -> io::Result<(usize, ReceivedAddress)> {
     let capacity = std::mem::size_of::<libc::sockaddr_storage>();
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(capacity)
+    bytes
+        .try_reserve_exact(capacity)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     bytes.resize(capacity, 0);
     // Keep the aligned ABI storage as MaybeUninit so reading initialized
@@ -116,22 +166,46 @@ pub(crate) fn recvfrom_ordinal(
     // address allocation is completely initialized, with an exclusive length
     // pointer describing its capacity. The kernel validates fd and retains
     // no pointer after this synchronous call.
-    let received = unsafe { libc::recvfrom(fd, data.as_mut_ptr().cast(), data.len(), flags,
-        address.as_mut_ptr().cast(), &mut length) };
-    if received < 0 { return Err(io::Error::last_os_error()); }
+    let received = unsafe {
+        libc::recvfrom(
+            fd,
+            data.as_mut_ptr().cast(),
+            data.len(),
+            flags,
+            address.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
     let reported_len = length as usize;
     // SAFETY: every source byte was initialized before the syscall, including
     // bytes the kernel left untouched. Both allocations cover capacity bytes.
-    unsafe { std::ptr::copy_nonoverlapping(address.as_ptr().cast::<u8>(),
-        bytes.as_mut_ptr(), capacity); }
+    unsafe {
+        std::ptr::copy_nonoverlapping(address.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), capacity);
+    }
     let family_offset = std::mem::offset_of!(libc::sockaddr, sa_family);
     // SAFETY: the entire address allocation remains initialized. Reading one
     // integer at its ABI field offset is in bounds, even for a zero-length
     // source address, for which the initial family remains AF_UNSPEC.
-    let family = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(family_offset)
-        .cast::<libc::sa_family_t>()) };
+    let family = unsafe {
+        std::ptr::read_unaligned(
+            bytes
+                .as_ptr()
+                .add(family_offset)
+                .cast::<libc::sa_family_t>(),
+        )
+    };
     bytes.truncate(reported_len.min(capacity));
-    Ok((received as usize, ReceivedAddress { family: i32::from(family), reported_len, bytes }))
+    Ok((
+        received as usize,
+        ReceivedAddress {
+            family: i32::from(family),
+            reported_len,
+            bytes,
+        },
+    ))
 }
 
 /// One initialized ancillary header and its platform-qualified byte ranges.
@@ -144,10 +218,14 @@ pub(crate) struct ReceivedControlHeader {
 
 /// Decode only complete headers, using the host CMSG data and padding ABI.
 /// An absent header ends iteration; malformed bounds are an explicit refusal.
-pub(crate) fn received_control_header(bytes: &[u8], offset: usize)
-    -> Option<Result<ReceivedControlHeader, ()>> {
+pub(crate) fn received_control_header(
+    bytes: &[u8],
+    offset: usize,
+) -> Option<Result<ReceivedControlHeader, ()>> {
     let header = bytes.get(offset..)?;
-    if header.len() < std::mem::size_of::<libc::cmsghdr>() { return None; }
+    if header.len() < std::mem::size_of::<libc::cmsghdr>() {
+        return None;
+    }
     // SAFETY: every integer field lies in the complete initialized header.
     // Field pointers create no references and unaligned reads permit byte
     // storage. This also preserves the actual platform cmsg_len field width.
@@ -155,20 +233,33 @@ pub(crate) fn received_control_header(bytes: &[u8], offset: usize)
     #[allow(clippy::unnecessary_cast)]
     let (length, level, kind) = unsafe {
         let pointer = header.as_ptr().cast::<libc::cmsghdr>();
-        (std::ptr::addr_of!((*pointer).cmsg_len).read_unaligned() as usize,
+        (
+            std::ptr::addr_of!((*pointer).cmsg_len).read_unaligned() as usize,
             std::ptr::addr_of!((*pointer).cmsg_level).read_unaligned(),
-            std::ptr::addr_of!((*pointer).cmsg_type).read_unaligned())
+            std::ptr::addr_of!((*pointer).cmsg_type).read_unaligned(),
+        )
     };
     // SAFETY: these macros compute initialized integer layout facts only.
     let data_offset = unsafe { libc::CMSG_LEN(0) } as usize;
-    let Some(end) = offset.checked_add(length) else { return Some(Err(())); };
-    if length < data_offset || end > bytes.len() { return Some(Err(())); }
-    let Ok(payload) = u32::try_from(length - data_offset) else { return Some(Err(())); };
+    let Some(end) = offset.checked_add(length) else {
+        return Some(Err(()));
+    };
+    if length < data_offset || end > bytes.len() {
+        return Some(Err(()));
+    }
+    let Ok(payload) = u32::try_from(length - data_offset) else {
+        return Some(Err(()));
+    };
     let space = unsafe { libc::CMSG_SPACE(payload) } as usize;
     let Some(next) = offset.checked_add(space).filter(|next| *next > offset) else {
         return Some(Err(()));
     };
-    Some(Ok(ReceivedControlHeader { level, kind, data: offset + data_offset..end, next }))
+    Some(Ok(ReceivedControlHeader {
+        level,
+        kind,
+        data: offset + data_offset..end,
+        next,
+    }))
 }
 
 /// A consumed message retains freshly received descriptor ownership until
@@ -184,22 +275,33 @@ pub(crate) struct ReceivedMessage {
 /// Receive initialized message facts once. Every buffer and descriptor slot
 /// is reserved before the syscall, so allocation refusal cannot strand rights.
 pub(crate) fn recvmsg_ordinal(
-    fd: i32, data: &mut [u8], control_capacity: usize, flags: i32,
+    fd: i32,
+    data: &mut [u8],
+    control_capacity: usize,
+    flags: i32,
 ) -> io::Result<ReceivedMessage> {
     use std::os::fd::FromRawFd;
     let allocation = || io::Error::from(io::ErrorKind::OutOfMemory);
     let address_capacity = std::mem::size_of::<libc::sockaddr_storage>();
     let mut address_bytes = Vec::new();
-    address_bytes.try_reserve_exact(address_capacity).map_err(|_| allocation())?;
+    address_bytes
+        .try_reserve_exact(address_capacity)
+        .map_err(|_| allocation())?;
     address_bytes.resize(address_capacity, 0);
     let mut control = Vec::new();
-    control.try_reserve_exact(control_capacity).map_err(|_| allocation())?;
+    control
+        .try_reserve_exact(control_capacity)
+        .map_err(|_| allocation())?;
     control.resize(control_capacity, 0);
     let mut rights = Vec::new();
-    rights.try_reserve_exact(control_capacity / std::mem::size_of::<i32>())
+    rights
+        .try_reserve_exact(control_capacity / std::mem::size_of::<i32>())
         .map_err(|_| allocation())?;
     let mut address = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
-    let mut vector = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+    let mut vector = libc::iovec {
+        iov_base: data.as_mut_ptr().cast(),
+        iov_len: data.len(),
+    };
     // SAFETY: zero is a valid initial msghdr, including all platform padding.
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_name = address.as_mut_ptr().cast();
@@ -209,21 +311,35 @@ pub(crate) fn recvmsg_ordinal(
     message.msg_control = control.as_mut_ptr().cast();
     // BSD msg_controllen is narrower than Linux's size_t.
     #[allow(clippy::useless_conversion)]
-    let control_length = control_capacity.try_into()
+    let control_length = control_capacity
+        .try_into()
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     message.msg_controllen = control_length;
     // SAFETY: all output buffers are exclusive, initialized, and live through
     // this synchronous call. The kernel validates fd and retains no pointers.
     let count = unsafe { libc::recvmsg(fd, &mut message, flags) };
-    if count < 0 { return Err(io::Error::last_os_error()); }
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
     control.truncate((message.msg_controllen as usize).min(control_capacity));
     // SAFETY: initialized ABI storage and destination both cover this copy.
-    unsafe { std::ptr::copy_nonoverlapping(address.as_ptr().cast::<u8>(),
-        address_bytes.as_mut_ptr(), address_capacity); }
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            address.as_ptr().cast::<u8>(),
+            address_bytes.as_mut_ptr(),
+            address_capacity,
+        );
+    }
     let family_offset = std::mem::offset_of!(libc::sockaddr, sa_family);
     // SAFETY: the family field is in the completely initialized allocation.
-    let family = unsafe { std::ptr::read_unaligned(address_bytes.as_ptr()
-        .add(family_offset).cast::<libc::sa_family_t>()) };
+    let family = unsafe {
+        std::ptr::read_unaligned(
+            address_bytes
+                .as_ptr()
+                .add(family_offset)
+                .cast::<libc::sa_family_t>(),
+        )
+    };
     let reported_len = message.msg_namelen as usize;
     address_bytes.truncate(reported_len.min(address_capacity));
     let mut offset = 0usize;
@@ -240,68 +356,123 @@ pub(crate) fn recvmsg_ordinal(
         }
         offset = header.next;
     }
-    Ok(ReceivedMessage { count: count as usize,
-        address: ReceivedAddress { family: i32::from(family), reported_len, bytes: address_bytes },
-        control, flags: message.msg_flags, rights })
+    Ok(ReceivedMessage {
+        count: count as usize,
+        address: ReceivedAddress {
+            family: i32::from(family),
+            reported_len,
+            bytes: address_bytes,
+        },
+        control,
+        flags: message.msg_flags,
+        rights,
+    })
 }
 
 /// Encode the host control ABI inside OTP's configured write-control capacity.
 /// Each header and padding byte is initialized before the synchronous syscall.
 pub(crate) fn sendmsg_control(
-    controls: &[SendControl], capacity: usize,
+    controls: &[SendControl],
+    capacity: usize,
 ) -> io::Result<Option<Vec<u8>>> {
     // SAFETY: CMSG_LEN computes the platform header offset from zero data.
     let header = unsafe { libc::CMSG_LEN(0) } as usize;
     let mut bytes = Vec::new();
     for control in controls {
-        let Ok(data_length) = u32::try_from(control.data.len()) else { return Ok(None); };
-        let Some(length) = header.checked_add(control.data.len()) else { return Ok(None); };
+        let Ok(data_length) = u32::try_from(control.data.len()) else {
+            return Ok(None);
+        };
+        let Some(length) = header.checked_add(control.data.len()) else {
+            return Ok(None);
+        };
         // SAFETY: the length is representable by the host CMSG macro input.
         let space = unsafe { libc::CMSG_SPACE(data_length) } as usize;
-        if space < length { return Ok(None); }
-        let Some(end) = bytes.len().checked_add(space) else { return Ok(None); };
-        if end > capacity { return Ok(None); }
+        if space < length {
+            return Ok(None);
+        }
+        let Some(end) = bytes.len().checked_add(space) else {
+            return Ok(None);
+        };
+        if end > capacity {
+            return Ok(None);
+        }
         let offset = bytes.len();
-        bytes.try_reserve(space).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        bytes
+            .try_reserve(space)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         bytes.resize(end, 0);
         let native_length: libc::size_t = length;
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
         let native_length = libc::socklen_t::try_from(length)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mut copy_field = |field: usize, value: &[u8]| {
             bytes[offset + field..offset + field + value.len()].copy_from_slice(value);
         };
-        copy_field(std::mem::offset_of!(libc::cmsghdr, cmsg_len), &native_length.to_ne_bytes());
-        copy_field(std::mem::offset_of!(libc::cmsghdr, cmsg_level), &control.level.to_ne_bytes());
-        copy_field(std::mem::offset_of!(libc::cmsghdr, cmsg_type), &control.kind.to_ne_bytes());
+        copy_field(
+            std::mem::offset_of!(libc::cmsghdr, cmsg_len),
+            &native_length.to_ne_bytes(),
+        );
+        copy_field(
+            std::mem::offset_of!(libc::cmsghdr, cmsg_level),
+            &control.level.to_ne_bytes(),
+        );
+        copy_field(
+            std::mem::offset_of!(libc::cmsghdr, cmsg_type),
+            &control.kind.to_ne_bytes(),
+        );
         bytes[offset + header..offset + length].copy_from_slice(&control.data);
     }
     Ok(Some(bytes))
 }
 
 /// Encode OTP's signed timestamp fields without copying Rust padding.
-pub(crate) fn sendmsg_time_payload(seconds: i64, fraction: i64, nanoseconds: bool)
-    -> io::Result<Option<Vec<u8>>> {
-    let seconds = match libc::time_t::try_from(seconds) { Ok(value) => value, Err(_) => return Ok(None) };
+pub(crate) fn sendmsg_time_payload(
+    seconds: i64,
+    fraction: i64,
+    nanoseconds: bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let seconds = match libc::time_t::try_from(seconds) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
     let mut bytes = Vec::new();
     if nanoseconds {
-        let fraction = match libc::c_long::try_from(fraction) { Ok(value) => value, Err(_) => return Ok(None) };
-        bytes.try_reserve_exact(std::mem::size_of::<libc::timespec>())
+        let fraction = match libc::c_long::try_from(fraction) {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        bytes
+            .try_reserve_exact(std::mem::size_of::<libc::timespec>())
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         bytes.resize(std::mem::size_of::<libc::timespec>(), 0);
         let offset = std::mem::offset_of!(libc::timespec, tv_sec);
-        bytes[offset..offset + std::mem::size_of_val(&seconds)].copy_from_slice(&seconds.to_ne_bytes());
+        bytes[offset..offset + std::mem::size_of_val(&seconds)]
+            .copy_from_slice(&seconds.to_ne_bytes());
         let offset = std::mem::offset_of!(libc::timespec, tv_nsec);
-        bytes[offset..offset + std::mem::size_of_val(&fraction)].copy_from_slice(&fraction.to_ne_bytes());
+        bytes[offset..offset + std::mem::size_of_val(&fraction)]
+            .copy_from_slice(&fraction.to_ne_bytes());
     } else {
-        let fraction = match libc::suseconds_t::try_from(fraction) { Ok(value) => value, Err(_) => return Ok(None) };
-        bytes.try_reserve_exact(std::mem::size_of::<libc::timeval>())
+        let fraction = match libc::suseconds_t::try_from(fraction) {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        bytes
+            .try_reserve_exact(std::mem::size_of::<libc::timeval>())
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         bytes.resize(std::mem::size_of::<libc::timeval>(), 0);
         let offset = std::mem::offset_of!(libc::timeval, tv_sec);
-        bytes[offset..offset + std::mem::size_of_val(&seconds)].copy_from_slice(&seconds.to_ne_bytes());
+        bytes[offset..offset + std::mem::size_of_val(&seconds)]
+            .copy_from_slice(&seconds.to_ne_bytes());
         let offset = std::mem::offset_of!(libc::timeval, tv_usec);
-        bytes[offset..offset + std::mem::size_of_val(&fraction)].copy_from_slice(&fraction.to_ne_bytes());
+        bytes[offset..offset + std::mem::size_of_val(&fraction)]
+            .copy_from_slice(&fraction.to_ne_bytes());
     }
     Ok(Some(bytes))
 }
@@ -310,15 +481,20 @@ pub(crate) fn sendmsg_time_payload(seconds: i64, fraction: i64, nanoseconds: boo
 /// All borrowed data and the optional initialized address live through this
 /// call. The kernel validates the descriptor; no Rust fd owner is fabricated.
 pub(crate) fn sendmsg_ordinal(
-    fd: i32, chunks: &[Vec<u8>], flags: i32,
-    address: Option<&socket2::SockAddr>, control: &[u8],
+    fd: i32,
+    chunks: &[Vec<u8>],
+    flags: i32,
+    address: Option<&socket2::SockAddr>,
+    control: &[u8],
 ) -> io::Result<usize> {
     let mut vectors = Vec::new();
-    vectors.try_reserve_exact(chunks.len())
+    vectors
+        .try_reserve_exact(chunks.len())
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     for chunk in chunks {
         vectors.push(libc::iovec {
-            iov_base: chunk.as_ptr().cast_mut().cast(), iov_len: chunk.len(),
+            iov_base: chunk.as_ptr().cast_mut().cast(),
+            iov_len: chunk.len(),
         });
     }
     // SAFETY: a zeroed msghdr represents absent optional fields. Every pointer
@@ -332,21 +508,29 @@ pub(crate) fn sendmsg_ordinal(
     message.msg_iov = vectors.as_mut_ptr();
     // BSD msg_iovlen is a signed C integer rather than Linux's size_t.
     #[allow(clippy::useless_conversion)]
-    let vector_count = vectors.len().try_into()
+    let vector_count = vectors
+        .len()
+        .try_into()
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     message.msg_iovlen = vector_count;
     if !control.is_empty() {
         message.msg_control = control.as_ptr().cast_mut().cast();
         // BSD msg_controllen can refuse a length representable by size_t.
         #[allow(clippy::useless_conversion)]
-        let control_length = control.len().try_into()
+        let control_length = control
+            .len()
+            .try_into()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         message.msg_controllen = control_length;
     }
     // SAFETY: all msghdr ranges were initialized and remain alive for this
     // synchronous read-only syscall. Descriptor validation belongs to kernel.
     let written = unsafe { libc::sendmsg(fd, &message, flags) };
-    if written < 0 { Err(io::Error::last_os_error()) } else { Ok(written as usize) }
+    if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(written as usize)
+    }
 }
 
 /// Apply the pinned modern IPv4 membership ABI to the current descriptor
@@ -354,31 +538,54 @@ pub(crate) fn sendmsg_ordinal(
 /// fabricated for a nonowning adopted descriptor.
 #[cfg(target_os = "linux")]
 pub(crate) fn write_ipv4_membership_ordinal(
-    fd: i32, option: i32, multiaddr: [u8; 4], interface: [u8; 4],
+    fd: i32,
+    option: i32,
+    multiaddr: [u8; 4],
+    interface: [u8; 4],
     sourceaddr: Option<[u8; 4]>,
 ) -> io::Result<()> {
-    let address = |bytes| libc::in_addr { s_addr: u32::from_ne_bytes(bytes) };
+    let address = |bytes| libc::in_addr {
+        s_addr: u32::from_ne_bytes(bytes),
+    };
     let result = if let Some(sourceaddr) = sourceaddr {
         let request = libc::ip_mreq_source {
-            imr_multiaddr: address(multiaddr), imr_interface: address(interface),
+            imr_multiaddr: address(multiaddr),
+            imr_interface: address(interface),
             imr_sourceaddr: address(sourceaddr),
         };
         // SAFETY: the initialized C membership structure lives throughout
         // this synchronous syscall. The kernel validates fd and copies the
         // exact structure size; neither pointer nor ownership escapes.
-        unsafe { libc::setsockopt(fd, libc::IPPROTO_IP, option,
-            (&request as *const libc::ip_mreq_source).cast(),
-            std::mem::size_of_val(&request) as libc::socklen_t) }
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                option,
+                (&request as *const libc::ip_mreq_source).cast(),
+                std::mem::size_of_val(&request) as libc::socklen_t,
+            )
+        }
     } else {
         let request = libc::ip_mreq {
-            imr_multiaddr: address(multiaddr), imr_interface: address(interface),
+            imr_multiaddr: address(multiaddr),
+            imr_interface: address(interface),
         };
         // SAFETY: the same initialized-structure syscall contract applies.
-        unsafe { libc::setsockopt(fd, libc::IPPROTO_IP, option,
-            (&request as *const libc::ip_mreq).cast(),
-            std::mem::size_of_val(&request) as libc::socklen_t) }
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                option,
+                (&request as *const libc::ip_mreq).cast(),
+                std::mem::size_of_val(&request) as libc::socklen_t,
+            )
+        }
     };
-    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Preserve OTP's distinct `null` filter as a null pointer and zero length.
@@ -390,9 +597,13 @@ pub(crate) fn write_ipv4_filter_ordinal(fd: i32, payload: Option<&[u8]>) -> io::
     }
     // SAFETY: a null pointer with zero length is OTP's explicit filter reset
     // request. The kernel validates the ordinal and never reads payload bytes.
-    let result = unsafe { libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_MSFILTER,
-        std::ptr::null(), 0) };
-    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    let result =
+        unsafe { libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_MSFILTER, std::ptr::null(), 0) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Dissolve a datagram socket's default peer with `connect(2)` to an
@@ -454,7 +665,12 @@ pub fn raw_setsockopt(fd: impl AsFd, level: i32, optname: i32, val: &[u8]) -> io
 
 /// Apply an option to an Erlang descriptor ordinal without claiming a Rust
 /// borrow or ownership. The kernel validates the ordinal on every call.
-pub(crate) fn raw_setsockopt_ordinal(fd: i32, level: i32, optname: i32, val: &[u8]) -> io::Result<()> {
+pub(crate) fn raw_setsockopt_ordinal(
+    fd: i32,
+    level: i32,
+    optname: i32,
+    val: &[u8],
+) -> io::Result<()> {
     let length = libc::socklen_t::try_from(val.len())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // `val.as_ptr()` is a valid pointer to `val.len()` initialised bytes.
@@ -533,23 +749,51 @@ pub(crate) fn raw_getsockopt_into_ordinal(
 
 /// Read the platform linger structure without inventing a descriptor borrow.
 pub(crate) fn read_linger_ordinal(fd: i32) -> io::Result<(bool, i32)> {
-    let mut value = libc::linger { l_onoff: 0, l_linger: 0 };
+    let mut value = libc::linger {
+        l_onoff: 0,
+        l_linger: 0,
+    };
     let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
     // SAFETY: value and length are initialized writable objects, and the
     // supplied length is exactly the platform linger structure size.
-    let result = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER,
-        (&mut value as *mut libc::linger).cast(), &mut length) };
-    if result < 0 { Err(io::Error::last_os_error()) } else { Ok((value.l_onoff != 0, value.l_linger)) }
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&mut value as *mut libc::linger).cast(),
+            &mut length,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok((value.l_onoff != 0, value.l_linger))
+    }
 }
 
 /// Write the platform linger structure; the kernel validates the ordinal.
 pub(crate) fn write_linger_ordinal(fd: i32, onoff: bool, seconds: i32) -> io::Result<()> {
-    let value = libc::linger { l_onoff: i32::from(onoff), l_linger: seconds };
+    let value = libc::linger {
+        l_onoff: i32::from(onoff),
+        l_linger: seconds,
+    };
     // SAFETY: value is a fully initialized platform linger structure, readable
     // for the syscall duration. Neither pointer nor fd ownership escapes.
-    let result = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER,
-        (&value as *const libc::linger).cast(), std::mem::size_of_val(&value) as libc::socklen_t) };
-    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&value as *const libc::linger).cast(),
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// Result of one sendfile syscall, including progress on an error return.
@@ -572,7 +816,10 @@ pub(crate) fn sendfile_ordinal(
     offset: &mut i64,
     count: usize,
 ) -> SendfileSyscall {
-    let failure = |error| SendfileSyscall { bytes: 0, error: Some(error) };
+    let failure = |error| SendfileSyscall {
+        bytes: 0,
+        error: Some(error),
+    };
     let native_offset = *offset as libc::off_t;
     if native_offset as i64 != *offset {
         return failure(io::Error::from_raw_os_error(libc::EINVAL));
@@ -583,9 +830,14 @@ pub(crate) fn sendfile_ordinal(
         let previous = native_offset;
         // SAFETY: initialized exclusive off_t storage. The kernel validates
         // both integers; no output descriptor owner or borrow is fabricated.
-        let result = unsafe { libc::sendfile(output, input.as_raw_fd(), &mut native_offset, count) };
+        let result =
+            unsafe { libc::sendfile(output, input.as_raw_fd(), &mut native_offset, count) };
         let error = (result < 0).then(io::Error::last_os_error);
-        let Some(bytes) = native_offset.checked_sub(previous).and_then(|bytes| usize::try_from(bytes).ok()).filter(|bytes| *bytes <= count) else {
+        let Some(bytes) = native_offset
+            .checked_sub(previous)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .filter(|bytes| *bytes <= count)
+        else {
             return failure(io::Error::from(io::ErrorKind::InvalidData));
         };
         // off_t can be narrower than the public offset on 32-bit hosts.
@@ -594,7 +846,12 @@ pub(crate) fn sendfile_ordinal(
         *offset = updated_offset;
         SendfileSyscall { bytes, error }
     }
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
     {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let mut sent = match libc::off_t::try_from(count) {
@@ -606,11 +863,30 @@ pub(crate) fn sendfile_ordinal(
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         // SAFETY: initialized exclusive byte-count storage, no optional
         // headers/trailers, and kernel-validated descriptor integers.
-        let result = unsafe { libc::sendfile(input.as_raw_fd(), output, native_offset, &mut sent, std::ptr::null_mut(), 0) };
+        let result = unsafe {
+            libc::sendfile(
+                input.as_raw_fd(),
+                output,
+                native_offset,
+                &mut sent,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
         #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
         // SAFETY: initialized exclusive byte-count storage, no optional
         // headers/trailers, and kernel-validated descriptor integers.
-        let result = unsafe { libc::sendfile(input.as_raw_fd(), output, native_offset, count, std::ptr::null_mut(), &mut sent, 0) };
+        let result = unsafe {
+            libc::sendfile(
+                input.as_raw_fd(),
+                output,
+                native_offset,
+                count,
+                std::ptr::null_mut(),
+                &mut sent,
+                0,
+            )
+        };
         let error = (result < 0).then(io::Error::last_os_error);
         let Some(bytes) = usize::try_from(sent).ok().filter(|bytes| *bytes <= count) else {
             return failure(io::Error::from(io::ErrorKind::InvalidData));
@@ -621,7 +897,14 @@ pub(crate) fn sendfile_ordinal(
         *offset = next_offset;
         SendfileSyscall { bytes, error }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    )))]
     {
         let _ = (output, input, count, native_offset);
         failure(io::Error::from(io::ErrorKind::Unsupported))

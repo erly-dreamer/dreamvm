@@ -121,7 +121,6 @@ mod error;
 pub mod fault_inject;
 #[doc(hidden)]
 pub mod group_leader;
-pub mod sendfile_duplication;
 pub mod http_delivery;
 pub mod inet_control;
 pub mod io_accounting;
@@ -155,6 +154,7 @@ mod resource;
 mod resource_ref;
 pub mod resource_registry;
 pub mod runtime_metrics;
+pub mod sendfile_duplication;
 pub mod socket_delivery;
 pub mod vm_services;
 pub mod vm_settings;

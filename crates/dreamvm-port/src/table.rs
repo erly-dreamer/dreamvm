@@ -4873,8 +4873,7 @@ impl PortTable {
             let Some(down) = self.take_pending_monitor_down(mref)? else {
                 return Ok(false);
             };
-            down
-                .retire()
+            down.retire()
                 .map(|()| true)
                 .map_err(|_| PortIdentityError::Storage)
         }

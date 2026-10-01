@@ -28,7 +28,6 @@ use erly_symbols::{Atom, NodeName};
 /// instead.
 #[doc(hidden)]
 #[derive(Debug)]
-
 #[expect(
     clippy::manual_non_exhaustive,
     reason = "Pending is the actual pre-reserved scheduler result slot, replaced once when a call settles"

@@ -902,9 +902,10 @@ pub(crate) fn selected_sndrcvinfo(term: TermRef<'_>) -> Result<sys::SndRcvInfo, 
     }
     let number = |index| {
         selected_field(term, index, |value| {
-            if value.is_nil() || selected_projection(value.as_atom())?
-                .as_ref()
-                .is_some_and(|name| name.as_str() == "undefined")
+            if value.is_nil()
+                || selected_projection(value.as_atom())?
+                    .as_ref()
+                    .is_some_and(|name| name.as_str() == "undefined")
             {
                 Ok(0)
             } else {
@@ -2606,7 +2607,10 @@ async fn selected_sctp_resolve_connect_target(
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "the host future retains distinct socket ownership, delivery authority, runtime, normalized request, and wait policy across suspension")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the host future retains distinct socket ownership, delivery authority, runtime, normalized request, and wait policy across suspension"
+)]
 async fn selected_sctp_connect_host(
     socket: Resource<UdpSocketState>,
     resource: dreamvm_term::ResourceRef,

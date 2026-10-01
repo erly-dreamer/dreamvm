@@ -821,23 +821,32 @@ mod off_vm_owned_plan_tests {
             let value = builder.small(42)?;
             let tuple = builder.tuple(&[value])?;
             builder.select_result(tuple)
-        }).unwrap();
-        let (source, _) = ProcessHeap::build_off_vm_owned_plan(
-            &source_lease, source_plan,
-            |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
-        ).unwrap();
+        })
+        .unwrap();
+        let (source, _) =
+            ProcessHeap::build_off_vm_owned_plan(&source_lease, source_plan, |atom| {
+                Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
         let (_runtime, _owner, destination_lease) = lease();
         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
             let value = builder.existing(roots.get(0).unwrap())?;
             builder.select_result(value)
-        }).unwrap();
+        })
+        .unwrap();
         let failure = ProcessHeap::build_off_vm_owned_plan_recoverable(
-            &destination_lease, vec![source], plan,
+            &destination_lease,
+            vec![source],
+            plan,
             |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
-        ).expect_err("foreign provenance cannot change on retry");
-        assert!(matches!(failure, OffVmRecoverableOwnedTermBuildFailure::Fatal {
-            retirement_incident: false,
-        }));
+        )
+        .expect_err("foreign provenance cannot change on retry");
+        assert!(matches!(
+            failure,
+            OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                retirement_incident: false,
+            }
+        ));
     }
 
     #[test]
@@ -8044,28 +8053,34 @@ impl ProcessHeap {
                     plan,
                     failure,
                 }) => {
-                    if failure.rejection == dreamvm_term::RegionSetFragmentInstallRejection::SourceVmMismatch {
+                    if failure.rejection
+                        == dreamvm_term::RegionSetFragmentInstallRejection::SourceVmMismatch
+                    {
                         // Retrying the unchanged foreign source cannot change its
                         // VM provenance. Retire the original roles only at this
                         // consuming terminal, with destructor panic containment.
                         let mut retirement_incident = failure.retirement_incident;
                         for owner in owned {
-                            if let Err(incident) = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| drop(owner)),
-                            ) {
+                            if let Err(incident) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(owner)
+                                }))
+                            {
                                 core::mem::forget(incident);
                                 retirement_incident = true;
                             }
                         }
-                        if let Err(incident) = std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| drop(plan)),
-                        ) {
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan)))
+                        {
                             core::mem::forget(incident);
                             retirement_incident = true;
                         }
                         Err(OffVmQualifiedOwnedTermBuildFailure {
                             preparation: None,
-                            outcome: OffVmRecoverableOwnedTermBuildFailure::Fatal { retirement_incident },
+                            outcome: OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                                retirement_incident,
+                            },
                         })
                     } else {
                         Err(OffVmQualifiedOwnedTermBuildFailure {

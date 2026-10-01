@@ -606,7 +606,8 @@ impl PersistentRoot {
     }
 
     pub(super) fn borrow_joined_persistent_map_for_lexical(
-        &self, resolved: ResolvedFragmentRoot,
+        &self,
+        resolved: ResolvedFragmentRoot,
     ) -> Result<Option<&PersistentMapStore>, FragmentBuildRejection> {
         match &self.repr {
             PersistentRootRepr::Fragment(root) => root.borrow_persistent_map_for_lexical(resolved),

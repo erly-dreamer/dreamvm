@@ -40,7 +40,10 @@ impl SelectedPgRequestProducer {
     ///
     /// Returns an opaque refusal if the producer is absent or its caller-side
     /// receiver has closed. The rejected group owner is retired exactly once.
-    #[allow(clippy::result_unit_err, reason = "the completion protocol exposes only publication or caller cancellation")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the completion protocol exposes only publication or caller cancellation"
+    )]
     pub fn publish(mut self, group: Option<dreamvm_term::OwnedTerm>) -> Result<(), ()> {
         self.sender.take().ok_or(())?.send(group).map_err(drop)
     }

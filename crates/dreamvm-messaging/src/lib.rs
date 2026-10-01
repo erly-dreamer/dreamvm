@@ -151,7 +151,10 @@ pub mod runtime {
     };
 
     /// Seal one unscoped selected reply for resident scheduler settlement.
-    #[allow(clippy::result_large_err, reason = "the delegated failure preserves the exact reply source and roles without allocating an error wrapper")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the delegated failure preserves the exact reply source and roles without allocating an error wrapper"
+    )]
     pub fn into_unscoped_reply_recipe<T: Encode>(
         reply_to: ReplyTo,
         value: T,
@@ -177,7 +180,10 @@ pub mod runtime {
     }
 
     /// Verify one selected capability and seal its destination-owned reply.
-    #[allow(clippy::result_large_err, reason = "the delegated failure preserves the exact reply source and roles without allocating an error wrapper")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the delegated failure preserves the exact reply source and roles without allocating an error wrapper"
+    )]
     pub fn into_scoped_reply_parts<T: Encode>(
         reply_to: ReplyTo,
         scope: &ReplyScope,

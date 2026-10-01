@@ -482,7 +482,6 @@ pub fn get_opt<T: Pod>(fd: impl AsFd, name: i32, request: &T) -> io::Result<T> {
     from_bytes::<T>(&buf[..read]).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-
 /// Write a `c_int`-valued SCTP option.
 ///
 /// # Errors
@@ -723,7 +722,6 @@ pub fn send_message(
         Ok(sent as usize)
     }
 }
-
 
 /// The raw descriptor behind any `AsFd`, for the `msghdr` calls above.
 pub fn raw_fd(fd: impl AsFd) -> RawFd {

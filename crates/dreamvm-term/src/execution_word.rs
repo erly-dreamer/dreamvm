@@ -23,8 +23,9 @@ mod persistent_map;
 )]
 mod persistent_map_store;
 pub use persistent_map_store::{
-    LexicalBoundedMapField,
-    LexicalSocketField, LexicalSocketAddress, LexicalSocketScalar, LexicalSocketControlData, LexicalSocketControlValue, LexicalSocketControlMessage, OwnedTermContainerShape, OwnedTermContainerShapeProgress,
+    LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlData,
+    LexicalSocketControlMessage, LexicalSocketControlValue, LexicalSocketField,
+    LexicalSocketScalar, OwnedTermContainerShape, OwnedTermContainerShapeProgress,
     OwnedTermExactCompareFailure, OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
     OwnedTermMapLookupFinishFailure, OwnedTermValueProjectionProgress,
 };

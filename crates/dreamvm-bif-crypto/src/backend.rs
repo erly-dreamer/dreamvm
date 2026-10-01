@@ -113,7 +113,6 @@ pub(crate) fn ecdsa_verify(
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // RSA X9.31 signatures.
 // ---------------------------------------------------------------------------
@@ -529,7 +528,6 @@ mod imp {
         };
         Ok(Some(sig.verify(prehash, &eckey).unwrap_or(false)))
     }
-
 
     pub(super) fn rsa_x931_sign(
         digest: &str,

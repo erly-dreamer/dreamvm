@@ -1366,13 +1366,13 @@ pub struct ResidentSendTraceRecipe {
 }
 
 type ResidentSendTracePreparedParts = (
-            Vec<OwnedTerm>,
-            PreparedTermBuildPlan,
-            dreamvm_term::Pid,
-            Option<ResidentSendTraceTarget>,
-            ResidentSendTraceOperation,
-            dreamvm_trace::message::TraceTimestampSnapshot,
-        );
+    Vec<OwnedTerm>,
+    PreparedTermBuildPlan,
+    dreamvm_term::Pid,
+    Option<ResidentSendTraceTarget>,
+    ResidentSendTraceOperation,
+    dreamvm_trace::message::TraceTimestampSnapshot,
+);
 
 impl ResidentSendTraceRecipe {
     /// The exact source process used for built-in tracer self suppression.
@@ -1668,10 +1668,7 @@ impl ResidentSendTraceRecipe {
     )]
     fn into_prepared_parts(
         self,
-    ) -> Result<
-        ResidentSendTracePreparedParts,
-        ResidentSendTracePlanPreparationFailure,
-    > {
+    ) -> Result<ResidentSendTracePreparedParts, ResidentSendTracePlanPreparationFailure> {
         use dreamvm_trace::message::TraceTimestampSnapshot;
 
         let tracee = self.tracee.clone();
@@ -1846,14 +1843,14 @@ impl ResidentSendTraceRecipe {
 }
 
 type ResidentSeqTraceSendPreparedParts = (
-            Vec<OwnedTerm>,
-            PreparedTermBuildPlan,
-            i64,
-            i64,
-            dreamvm_term::Pid,
-            ResidentSeqTraceSendReceiver,
-            dreamvm_trace::message::TraceTimestampSnapshot,
-        );
+    Vec<OwnedTerm>,
+    PreparedTermBuildPlan,
+    i64,
+    i64,
+    dreamvm_term::Pid,
+    ResidentSeqTraceSendReceiver,
+    dreamvm_trace::message::TraceTimestampSnapshot,
+);
 
 impl ResidentSeqTraceSendRecipe {
     /// Keep the token's immutable reset stamp through event retries.
@@ -1892,10 +1889,7 @@ impl ResidentSeqTraceSendRecipe {
     )]
     fn into_prepared_parts(
         self,
-    ) -> Result<
-        ResidentSeqTraceSendPreparedParts,
-        ResidentSeqTraceSendPlanPreparationFailure,
-    > {
+    ) -> Result<ResidentSeqTraceSendPreparedParts, ResidentSeqTraceSendPlanPreparationFailure> {
         use dreamvm_trace::message::TraceTimestampSnapshot;
 
         let sender = self.sender.clone();
@@ -2085,14 +2079,14 @@ impl ResidentSeqTraceReceiveRecipeFailure {
 }
 
 type ResidentSeqTraceReceivePreparedParts = (
-            Vec<OwnedTerm>,
-            PreparedTermBuildPlan,
-            i64,
-            i64,
-            Option<dreamvm_term::Pid>,
-            ResidentSeqTraceEventTarget,
-            dreamvm_trace::message::TraceTimestampSnapshot,
-        );
+    Vec<OwnedTerm>,
+    PreparedTermBuildPlan,
+    i64,
+    i64,
+    Option<dreamvm_term::Pid>,
+    ResidentSeqTraceEventTarget,
+    dreamvm_trace::message::TraceTimestampSnapshot,
+);
 
 impl ResidentSeqTraceReceiveRecipe {
     /// Keep the token's immutable reset stamp through event retries.
@@ -2153,10 +2147,8 @@ impl ResidentSeqTraceReceiveRecipe {
     )]
     fn into_prepared_parts(
         self,
-    ) -> Result<
-        ResidentSeqTraceReceivePreparedParts,
-        ResidentSeqTraceReceivePlanPreparationFailure,
-    > {
+    ) -> Result<ResidentSeqTraceReceivePreparedParts, ResidentSeqTraceReceivePlanPreparationFailure>
+    {
         use dreamvm_trace::message::TraceTimestampSnapshot;
 
         let last_count = self.last_count;
@@ -4115,7 +4107,6 @@ impl ResidentSignalPublicationRecipe {
         Self::port_exit(from, None, ResidentSignalExitKind::Normal)
     }
 
-
     /// Prepare one abnormal port-exit reason.
     #[allow(
         clippy::result_large_err,
@@ -4251,7 +4242,6 @@ impl ResidentSignalPublicationRecipe {
             },
         )
     }
-
 
     /// Validate that this recipe owns one destination reason selected by the
     /// enclosing owner-exit transaction.
@@ -4644,9 +4634,15 @@ impl ResidentSignalPublicationRecipe {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct ResidentSignalPublicationDraft {
-    #[allow(dead_code, reason = "the unconsumed rejection draft owns root retirement")]
+    #[allow(
+        dead_code,
+        reason = "the unconsumed rejection draft owns root retirement"
+    )]
     roots: Option<ResidentSignalOwnedRoots>,
-    #[allow(dead_code, reason = "the rejection retains the complete original purpose metadata")]
+    #[allow(
+        dead_code,
+        reason = "the rejection retains the complete original purpose metadata"
+    )]
     kind: ResidentSignalRecipeKind,
 }
 
@@ -7077,7 +7073,6 @@ impl InboxMessageCounts {
         usize::try_from(self.0 >> Self::ROOT_SHIFT).expect("the packed inbox root count fits usize")
     }
 
-
     fn checked_add(&self, messages: usize, gc_roots: usize) -> Option<Self> {
         let messages = self.message_len().checked_add(messages)?;
         let gc_roots = self.gc_root_count().checked_add(gc_roots)?;
@@ -7177,7 +7172,10 @@ impl InboxFragmentRootAuthority {
 /// The overwhelming common case (`stage_message`, an ordinary cross-scheduler
 /// send) sets `priority: false`; only an `erlang:send(PrioAlias, Msg,
 /// [priority])` that resolves to a sibling scheduler stages `priority: true`.
-#[allow(clippy::large_enum_variant, reason = "the move-only staged protocol retains its complete admitted owner inline")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the move-only staged protocol retains its complete admitted owner inline"
+)]
 pub enum StagedEntry {
     /// One opaque migration message plan. Payload, optional label, token
     /// metadata, and priority intent have one move-only owner.
@@ -7616,7 +7614,10 @@ pub struct StagedSignal(StagedSignalKind);
 /// Selected receiving-owner disposition for one staged signal.
 #[derive(Debug)]
 #[doc(hidden)]
-#[allow(clippy::large_enum_variant, reason = "the move-only staged protocol retains its complete admitted owner inline")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the move-only staged protocol retains its complete admitted owner inline"
+)]
 pub enum ResidentStagedSignal {
     /// A term-bearing purpose requiring the complete heap transaction.
     Recipe(ResidentSignalPublicationRecipe),
@@ -7625,7 +7626,10 @@ pub enum ResidentStagedSignal {
 }
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant, reason = "the move-only staged protocol retains its complete admitted owner inline")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the move-only staged protocol retains its complete admitted owner inline"
+)]
 enum StagedSignalKind {
     Monitor {
         ref_id: Ref,
@@ -8194,7 +8198,10 @@ pub struct RoutedArrivalOwnerClaim {
 /// directly in the resident instead, so local delivery installs neither a
 /// shared route nor an `Arc<Mutex<_>>` producer.
 #[doc(hidden)]
-#[allow(clippy::large_enum_variant, reason = "the staged publication transfers its complete admitted owner without allocation")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the staged publication transfers its complete admitted owner without allocation"
+)]
 enum ArrivalOwnerClaimKind {
     Routed(RoutedArrivalOwnerClaim),
     OwnerLocal {
@@ -9300,7 +9307,6 @@ pub(crate) struct PreparedResidentSignalCommit<'producer> {
 }
 
 impl PreparedResidentSignalCommit<'_> {
-
     /// Publish the signal before consuming its wake claim into the notice.
     pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
         let batch = self.batch.take()?;
@@ -9473,7 +9479,10 @@ pub struct GuardedResidentStagedPublication<'drain> {
 
 /// Result of prevalidating one rooted arrival front.
 #[doc(hidden)]
-#[allow(clippy::large_enum_variant, reason = "the move-only staged protocol retains its complete admitted owner inline")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the move-only staged protocol retains its complete admitted owner inline"
+)]
 pub enum ResidentStagedFrontPreparation<'drain> {
     Prepared(GuardedResidentStagedPublication<'drain>),
     Retry(GuardedResidentStagedFront<'drain>),
@@ -9886,8 +9895,6 @@ impl GuardedResidentRootlessStagedPublication<'_> {
         );
         front.seal_admission_and_retire()
     }
-
-
 }
 
 impl GuardedResidentStagedPublication<'_> {
@@ -11237,7 +11244,10 @@ impl Inbox {
 
     /// Publish already installed scheduler message roots without allocation.
     #[doc(hidden)]
-    #[allow(clippy::boxed_local, reason = "this preallocated exact source slot transfers into inbox storage without resizing")]
+    #[allow(
+        clippy::boxed_local,
+        reason = "this preallocated exact source slot transfers into inbox storage without resizing"
+    )]
     pub fn publish_reserved_messages(
         &mut self,
         reservation: InboxMessageInsertionReservation,
@@ -12608,7 +12618,6 @@ impl Inbox {
     fn first_message_index_from(&self, start: usize) -> Option<usize> {
         (start..self.entries.len()).find(|&i| matches!(self.entries[i], InboxEntry::Message { .. }))
     }
-
 
     #[inline]
     fn remove_message_counts(&mut self, count: usize, gc_roots: usize) {
@@ -14014,7 +14023,6 @@ impl Inbox {
     pub fn pending_signal_len(&self) -> usize {
         self.signal_count
     }
-
 
     /// O(n) ground-truth signal count over both queues -- the definition
     /// `signal_count` mirrors. Retained as the debug-build reconciliation oracle

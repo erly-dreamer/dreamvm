@@ -2526,7 +2526,6 @@ impl ResidentStore {
         !self.limited_residents.is_empty()
     }
 
-
     pub(crate) fn pending_work_limited_pids(&self) -> Result<Vec<Pid>, ResidentSeatError> {
         self.limited_residents
             .iter()
@@ -3167,7 +3166,10 @@ impl ResidentStore {
     }
 
     /// Reserve the pre-sized scheduler action index for one exact route.
-    #[allow(clippy::result_large_err, reason = "refusal retains the exact move-only retry owner without allocating on failure")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact move-only retry owner without allocating on failure"
+    )]
     pub(crate) fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,
@@ -3618,7 +3620,6 @@ impl ResidentStore {
         self.prevalidate_address(address)?;
         Ok(self.pending_action.members.contains(&address.slot))
     }
-
 
     /// Whether one exact live resident owns a receive-removal cutoff.
     pub(crate) fn resident_has_pending_receive_removal_service(
@@ -7194,7 +7195,10 @@ impl ActiveBeamResidentScope<'_> {
         })
     }
 
-    #[allow(clippy::result_large_err, reason = "refusal retains the exact move-only retry owner without allocating on failure")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact move-only retry owner without allocating on failure"
+    )]
     pub(crate) fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,

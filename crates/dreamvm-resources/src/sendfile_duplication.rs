@@ -22,8 +22,7 @@ pub enum SelectedSendfileDuplicationFailure {
 }
 
 /// Plain worker result, without a resident word or socket authority.
-pub type SelectedSendfileDuplicationResult =
-    Result<OwnedFd, SelectedSendfileDuplicationFailure>;
+pub type SelectedSendfileDuplicationResult = Result<OwnedFd, SelectedSendfileDuplicationFailure>;
 
 type Submission = Result<BlockingTask<SelectedSendfileDuplicationResult>, BlockingSubmitError>;
 
@@ -45,14 +44,34 @@ impl SelectedSendfileDuplicationRequest {
         let cancel = CancelToken::new();
         let guard = CancelOnDrop::new(cancel.clone());
         (
-            Self { source, caller, cancel, completion },
-            SelectedSendfileDuplicationWait { receiver, _guard: guard },
+            Self {
+                source,
+                caller,
+                cancel,
+                completion,
+            },
+            SelectedSendfileDuplicationWait {
+                receiver,
+                _guard: guard,
+            },
         )
     }
 
     /// Separate the worker inputs from the unique completion producer.
-    pub fn into_parts(self) -> (ResourceRef, Pid, CancelToken, SelectedSendfileDuplicationAck) {
-        (self.source, self.caller, self.cancel, SelectedSendfileDuplicationAck(self.completion))
+    pub fn into_parts(
+        self,
+    ) -> (
+        ResourceRef,
+        Pid,
+        CancelToken,
+        SelectedSendfileDuplicationAck,
+    ) {
+        (
+            self.source,
+            self.caller,
+            self.cancel,
+            SelectedSendfileDuplicationAck(self.completion),
+        )
     }
 }
 
@@ -81,7 +100,9 @@ impl SelectedSendfileDuplicationWait {
     /// # Errors
     ///
     /// Returns the existing bounded-worker admission failure.
-    pub async fn wait(self) -> Result<Option<SelectedSendfileDuplicationResult>, BlockingSubmitError> {
+    pub async fn wait(
+        self,
+    ) -> Result<Option<SelectedSendfileDuplicationResult>, BlockingSubmitError> {
         let Ok(submission) = self.receiver.await else {
             return Ok(None);
         };

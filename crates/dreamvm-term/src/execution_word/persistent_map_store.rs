@@ -2768,17 +2768,31 @@ pub(super) fn lexical_visit_projected_list<'source, Source: ExactMapKeySemanticS
     let mut elements = 0usize;
     loop {
         let object = match value {
-            SemanticValue::Scalar(SemanticScalar::Nil) =>
-                return Ok(super::region_set::RegionSetListVisit::Proper { elements }),
-            SemanticValue::Object(object) if matches!(source.object_header(object)?, SemanticObjectHeader::Cons) => object,
+            SemanticValue::Scalar(SemanticScalar::Nil) => {
+                return Ok(super::region_set::RegionSetListVisit::Proper { elements });
+            }
+            SemanticValue::Object(object)
+                if matches!(source.object_header(object)?, SemanticObjectHeader::Cons) =>
+            {
+                object
+            }
             _ => return Ok(super::region_set::RegionSetListVisit::Improper { elements }),
         };
-        seen.try_reserve(1).map_err(|_| PersistentMapRejection::Storage { stage: "lexical map list visit" })?;
-        if !seen.insert(object) { return Ok(super::region_set::RegionSetListVisit::Cycle { elements }); }
+        seen.try_reserve(1)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "lexical map list visit",
+            })?;
+        if !seen.insert(object) {
+            return Ok(super::region_set::RegionSetListVisit::Cycle { elements });
+        }
         let head = source.object_field_value(object, 0)?;
         let projected = lexical_bounded_map_field(source, head, tuple_limit)?;
-        if !visit(projected) { return Ok(super::region_set::RegionSetListVisit::Stopped { elements }); }
-        elements = elements.checked_add(1).ok_or(PersistentMapRejection::CounterOverflow)?;
+        if !visit(projected) {
+            return Ok(super::region_set::RegionSetListVisit::Stopped { elements });
+        }
+        elements = elements
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
         value = source.object_field_value(object, 1)?;
     }
 }
@@ -2805,30 +2819,43 @@ pub(super) fn lexical_project_iodata<'source, Source: ExactMapKeySemanticSource>
     let mut stack = Vec::new();
     let mut active = std::collections::HashSet::new();
     let mut bytes = Vec::new();
-    let allocation = || PersistentMapRejection::Storage { stage: "lexical map iodata" };
+    let allocation = || PersistentMapRejection::Storage {
+        stage: "lexical map iodata",
+    };
     stack.try_reserve(1).map_err(|_| allocation())?;
     stack.push(Frame::Value(value, false));
     while let Some(frame) = stack.pop() {
         let (value, allow_byte) = match frame {
-            Frame::Leave(object) => { active.remove(&object); continue; }
+            Frame::Leave(object) => {
+                active.remove(&object);
+                continue;
+            }
             Frame::Value(value, allow_byte) => (value, allow_byte),
         };
         match value {
             SemanticValue::Scalar(SemanticScalar::Nil) => {}
             SemanticValue::Scalar(SemanticScalar::Small(value)) if allow_byte => {
-                let Ok(byte) = u8::try_from(value.value()) else { return Ok(None); };
+                let Ok(byte) = u8::try_from(value.value()) else {
+                    return Ok(None);
+                };
                 bytes.try_reserve(1).map_err(|_| allocation())?;
                 bytes.push(byte);
             }
             SemanticValue::Scalar(SemanticScalar::Binary(binary)) => {
-                if binary.bit_len() % 8 != 0 { return Ok(None); }
+                if binary.bit_len() % 8 != 0 {
+                    return Ok(None);
+                }
                 let (part, _) = copy_semantic_binary(binary)?;
                 bytes.try_reserve(part.len()).map_err(|_| allocation())?;
                 bytes.extend_from_slice(&part);
             }
-            SemanticValue::Object(object) if matches!(source.object_header(object)?, SemanticObjectHeader::Cons) => {
+            SemanticValue::Object(object)
+                if matches!(source.object_header(object)?, SemanticObjectHeader::Cons) =>
+            {
                 active.try_reserve(1).map_err(|_| allocation())?;
-                if !active.insert(object) { return Ok(None); }
+                if !active.insert(object) {
+                    return Ok(None);
+                }
                 let head = source.object_field_value(object, 0)?;
                 let tail = source.object_field_value(object, 1)?;
                 stack.try_reserve(3).map_err(|_| allocation())?;
@@ -2845,7 +2872,9 @@ pub(super) fn lexical_project_iodata<'source, Source: ExactMapKeySemanticSource>
 pub(super) fn lexical_project_persistent_iodata(
     root: &PersistentRoot,
 ) -> Result<Option<Vec<u8>>, PersistentMapRejection> {
-    if matches!(root.project(), Ok(PersistentRootProjection::NestedMap)) { return Ok(None); }
+    if matches!(root.project(), Ok(PersistentRootProjection::NestedMap)) {
+        return Ok(None);
+    }
     let source = PersistentRootSemanticSource::new(root)?;
     lexical_project_iodata(&source, source.root_value()?)
 }
@@ -2915,86 +2944,176 @@ pub struct LexicalSocketControlMessage {
 }
 
 pub(super) fn socket_map_field<'source, Source: ExactMapKeySemanticSource>(
-    source: &'source Source, map: Source::Object, key: &str,
+    source: &'source Source,
+    map: Source::Object,
+    key: &str,
 ) -> Result<Option<SemanticValue<'source, Source::Object>>, PersistentMapRejection> {
-    let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)? else { return Ok(None); };
+    let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)? else {
+        return Ok(None);
+    };
     for index in 0..pair_count {
-        if matches!(source.object_field_value(map, index)?, SemanticValue::Scalar(SemanticScalar::Atom(name)) if name == key) {
+        if matches!(source.object_field_value(map, index)?, SemanticValue::Scalar(SemanticScalar::Atom(name)) if name == key)
+        {
             return source.object_field_value(map, pair_count + index).map(Some);
         }
     }
     Ok(None)
 }
 
-fn socket_scalar<Object>(value: SemanticValue<'_, Object>) -> Result<LexicalSocketScalar, PersistentMapRejection> {
+fn socket_scalar<Object>(
+    value: SemanticValue<'_, Object>,
+) -> Result<LexicalSocketScalar, PersistentMapRejection> {
     Ok(match value {
-        SemanticValue::Scalar(SemanticScalar::Atom(name)) => LexicalSocketScalar::Atom(Atom::from_utf8(name.as_bytes()).map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?),
-        SemanticValue::Scalar(SemanticScalar::Small(value)) => LexicalSocketScalar::Integer(value.value()),
+        SemanticValue::Scalar(SemanticScalar::Atom(name)) => LexicalSocketScalar::Atom(
+            Atom::from_utf8(name.as_bytes())
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+        ),
+        SemanticValue::Scalar(SemanticScalar::Small(value)) => {
+            LexicalSocketScalar::Integer(value.value())
+        }
         SemanticValue::Scalar(SemanticScalar::BigInt(value)) if value.limb_count() == 1 => {
-            let magnitude = i128::from(value.limb(0).ok_or(PersistentMapRejection::InvalidFragmentProjection)?);
-            let signed = if value.negative() { -magnitude } else { magnitude };
+            let magnitude = i128::from(
+                value
+                    .limb(0)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+            );
+            let signed = if value.negative() {
+                -magnitude
+            } else {
+                magnitude
+            };
             i64::try_from(signed).map_or(LexicalSocketScalar::Other, LexicalSocketScalar::Integer)
         }
         _ => LexicalSocketScalar::Other,
     })
 }
 
-pub(super) fn lexical_socket_address<Source: ExactMapKeySemanticSource>(source: &Source)
-    -> Result<LexicalSocketField<LexicalSocketAddress>, PersistentMapRejection> {
-    let SemanticValue::Object(message) = source.root_value()? else { return Ok(LexicalSocketField::Invalid); };
-    let Some(address) = socket_map_field(source, message, "addr")? else { return Ok(LexicalSocketField::Absent); };
-    let SemanticValue::Object(map) = address else { return Ok(LexicalSocketField::Invalid); };
-    if !matches!(source.object_header(map)?, SemanticObjectHeader::Map { .. }) { return Ok(LexicalSocketField::Invalid); }
+pub(super) fn lexical_socket_address<Source: ExactMapKeySemanticSource>(
+    source: &Source,
+) -> Result<LexicalSocketField<LexicalSocketAddress>, PersistentMapRejection> {
+    let SemanticValue::Object(message) = source.root_value()? else {
+        return Ok(LexicalSocketField::Invalid);
+    };
+    let Some(address) = socket_map_field(source, message, "addr")? else {
+        return Ok(LexicalSocketField::Absent);
+    };
+    let SemanticValue::Object(map) = address else {
+        return Ok(LexicalSocketField::Invalid);
+    };
+    if !matches!(source.object_header(map)?, SemanticObjectHeader::Map { .. }) {
+        return Ok(LexicalSocketField::Invalid);
+    }
     let mut fields = Vec::new();
     for key in ["family", "addr", "port", "flowinfo", "scope_id", "path"] {
         if let Some(value) = socket_map_field(source, map, key)? {
             let field = lexical_bounded_map_field(source, value, 8)?;
-            fields.try_reserve(1).map_err(|_| PersistentMapRejection::Storage { stage: "socket address projection" })?;
-            fields.push((Atom::from_utf8(key.as_bytes()).map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?, field));
+            fields
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "socket address projection",
+                })?;
+            fields.push((
+                Atom::from_utf8(key.as_bytes())
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+                field,
+            ));
         }
     }
-    let native_data = match socket_map_field(source, map, "addr")? { Some(value) => lexical_project_iodata(source, value)?, None => None };
-    let local_path = match socket_map_field(source, map, "path")? { Some(value) => lexical_project_iodata(source, value)?, None => None };
-    Ok(LexicalSocketField::Value(LexicalSocketAddress { fields, native_data, local_path }))
+    let native_data = match socket_map_field(source, map, "addr")? {
+        Some(value) => lexical_project_iodata(source, value)?,
+        None => None,
+    };
+    let local_path = match socket_map_field(source, map, "path")? {
+        Some(value) => lexical_project_iodata(source, value)?,
+        None => None,
+    };
+    Ok(LexicalSocketField::Value(LexicalSocketAddress {
+        fields,
+        native_data,
+        local_path,
+    }))
 }
 
-pub(super) fn lexical_socket_controls<Source: ExactMapKeySemanticSource>(source: &Source)
-    -> Result<LexicalSocketField<Vec<LexicalSocketControlMessage>>, PersistentMapRejection> {
-    let SemanticValue::Object(message) = source.root_value()? else { return Ok(LexicalSocketField::Invalid); };
-    let Some(mut list) = socket_map_field(source, message, "ctrl")? else { return Ok(LexicalSocketField::Absent); };
+pub(super) fn lexical_socket_controls<Source: ExactMapKeySemanticSource>(
+    source: &Source,
+) -> Result<LexicalSocketField<Vec<LexicalSocketControlMessage>>, PersistentMapRejection> {
+    let SemanticValue::Object(message) = source.root_value()? else {
+        return Ok(LexicalSocketField::Invalid);
+    };
+    let Some(mut list) = socket_map_field(source, message, "ctrl")? else {
+        return Ok(LexicalSocketField::Absent);
+    };
     let mut controls = Vec::new();
     let mut active = HashSet::new();
     loop {
         let cell = match list {
-            SemanticValue::Scalar(SemanticScalar::Nil) => return Ok(LexicalSocketField::Value(controls)),
-            SemanticValue::Object(cell) if matches!(source.object_header(cell)?, SemanticObjectHeader::Cons) => cell,
+            SemanticValue::Scalar(SemanticScalar::Nil) => {
+                return Ok(LexicalSocketField::Value(controls));
+            }
+            SemanticValue::Object(cell)
+                if matches!(source.object_header(cell)?, SemanticObjectHeader::Cons) =>
+            {
+                cell
+            }
             _ => return Ok(LexicalSocketField::Invalid),
         };
-        active.try_reserve(1).map_err(|_| PersistentMapRejection::Storage { stage: "socket control list projection" })?;
-        if !active.insert(cell) { return Ok(LexicalSocketField::Invalid); }
-        let SemanticValue::Object(map) = source.object_field_value(cell, 0)? else { return Ok(LexicalSocketField::Invalid); };
-        if !matches!(source.object_header(map)?, SemanticObjectHeader::Map { .. }) { return Ok(LexicalSocketField::Invalid); }
-        let Some(level) = socket_map_field(source, map, "level")? else { return Ok(LexicalSocketField::Invalid); };
-        let Some(kind) = socket_map_field(source, map, "type")? else { return Ok(LexicalSocketField::Invalid); };
+        active
+            .try_reserve(1)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "socket control list projection",
+            })?;
+        if !active.insert(cell) {
+            return Ok(LexicalSocketField::Invalid);
+        }
+        let SemanticValue::Object(map) = source.object_field_value(cell, 0)? else {
+            return Ok(LexicalSocketField::Invalid);
+        };
+        if !matches!(source.object_header(map)?, SemanticObjectHeader::Map { .. }) {
+            return Ok(LexicalSocketField::Invalid);
+        }
+        let Some(level) = socket_map_field(source, map, "level")? else {
+            return Ok(LexicalSocketField::Invalid);
+        };
+        let Some(kind) = socket_map_field(source, map, "type")? else {
+            return Ok(LexicalSocketField::Invalid);
+        };
         let level = socket_scalar(level)?;
         let kind = socket_scalar(kind)?;
         let data = socket_map_field(source, map, "data")?;
         let value = socket_map_field(source, map, "value")?;
-        if data.is_some() == value.is_some() { return Ok(LexicalSocketField::Invalid); }
+        if data.is_some() == value.is_some() {
+            return Ok(LexicalSocketField::Invalid);
+        }
         let data = match data {
             Some(data) => Some(match lexical_project_iodata(source, data)? {
                 Some(bytes) => LexicalSocketControlData::Bytes(bytes),
-                None => LexicalSocketControlData::Scalar(socket_scalar(socket_map_field(source, map, "data")?.ok_or(PersistentMapRejection::InvalidFragmentProjection)?)?),
+                None => LexicalSocketControlData::Scalar(socket_scalar(
+                    socket_map_field(source, map, "data")?
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                )?),
             }),
             None => None,
         };
         let value = match value {
-            Some(SemanticValue::Object(value)) if matches!(source.object_header(value)?, SemanticObjectHeader::Map { .. }) => {
+            Some(SemanticValue::Object(value))
+                if matches!(
+                    source.object_header(value)?,
+                    SemanticObjectHeader::Map { .. }
+                ) =>
+            {
                 let mut fields = Vec::new();
                 for key in ["sec", "usec", "nsec", "precedence", "tos"] {
                     if let Some(field) = socket_map_field(source, value, key)? {
-                        fields.try_reserve(1).map_err(|_| PersistentMapRejection::Storage { stage: "socket control value projection" })?;
-                        fields.push((Atom::from_utf8(key.as_bytes()).map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?, socket_scalar(field)?));
+                        fields
+                            .try_reserve(1)
+                            .map_err(|_| PersistentMapRejection::Storage {
+                                stage: "socket control value projection",
+                            })?;
+                        fields.push((
+                            Atom::from_utf8(key.as_bytes())
+                                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+                            socket_scalar(field)?,
+                        ));
                     }
                 }
                 Some(LexicalSocketControlValue::Fields(fields))
@@ -3002,22 +3121,43 @@ pub(super) fn lexical_socket_controls<Source: ExactMapKeySemanticSource>(source:
             Some(value) => Some(LexicalSocketControlValue::Scalar(socket_scalar(value)?)),
             None => None,
         };
-        controls.try_reserve(1).map_err(|_| PersistentMapRejection::Storage { stage: "socket control list projection" })?;
-        controls.push(LexicalSocketControlMessage { level, kind, data, value });
+        controls
+            .try_reserve(1)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "socket control list projection",
+            })?;
+        controls.push(LexicalSocketControlMessage {
+            level,
+            kind,
+            data,
+            value,
+        });
         list = source.object_field_value(cell, 1)?;
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum SocketPersistentObject<'root> {
-    Fragment { root: &'root PersistentRoot, resolved: ResolvedFragmentRoot },
+    Fragment {
+        root: &'root PersistentRoot,
+        resolved: ResolvedFragmentRoot,
+    },
     Map(&'root PersistentMapStore),
 }
 
 impl PartialEq for SocketPersistentObject<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (*self, *other) {
-            (Self::Fragment { root: left, resolved: a }, Self::Fragment { root: right, resolved: b }) => std::ptr::eq(left, right) && a == b,
+            (
+                Self::Fragment {
+                    root: left,
+                    resolved: a,
+                },
+                Self::Fragment {
+                    root: right,
+                    resolved: b,
+                },
+            ) => std::ptr::eq(left, right) && a == b,
             (Self::Map(left), Self::Map(right)) => std::ptr::eq(left, right),
             _ => false,
         }
@@ -3027,78 +3167,154 @@ impl Eq for SocketPersistentObject<'_> {}
 impl Hash for SocketPersistentObject<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match *self {
-            Self::Fragment { root, resolved } => { 0u8.hash(state); std::ptr::from_ref(root).hash(state); resolved.hash(state); }
-            Self::Map(store) => { 1u8.hash(state); std::ptr::from_ref(store).hash(state); }
+            Self::Fragment { root, resolved } => {
+                0u8.hash(state);
+                std::ptr::from_ref(root).hash(state);
+                resolved.hash(state);
+            }
+            Self::Map(store) => {
+                1u8.hash(state);
+                std::ptr::from_ref(store).hash(state);
+            }
         }
     }
 }
 
-pub(super) fn socket_persistent_root_value(root: &PersistentRoot)
-    -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
+pub(super) fn socket_persistent_root_value(
+    root: &PersistentRoot,
+) -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
     match root.project()? {
         PersistentRootProjection::Inline(immediate) => Ok(immediate_value(immediate)),
-        PersistentRootProjection::NestedMap => Ok(SemanticValue::Object(SocketPersistentObject::Map(
-            root.nested_store_edge().ok_or(PersistentMapRejection::InvalidFragmentProjection)?.store()))),
-        PersistentRootProjection::Fragment { resolved, .. } => socket_persistent_fragment_value(root, resolved),
+        PersistentRootProjection::NestedMap => {
+            Ok(SemanticValue::Object(SocketPersistentObject::Map(
+                root.nested_store_edge()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .store(),
+            )))
+        }
+        PersistentRootProjection::Fragment { resolved, .. } => {
+            socket_persistent_fragment_value(root, resolved)
+        }
     }
 }
 
-fn socket_persistent_fragment_value(root: &PersistentRoot, resolved: ResolvedFragmentRoot)
-    -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
+fn socket_persistent_fragment_value(
+    root: &PersistentRoot,
+    resolved: ResolvedFragmentRoot,
+) -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
     if resolved.shape() == FragmentObjectShape::HamtMap
-        && let Some(store) = root.borrow_joined_persistent_map_for_lexical(resolved)
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)? {
+        && let Some(store) = root
+            .borrow_joined_persistent_map_for_lexical(resolved)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+    {
         return Ok(SemanticValue::Object(SocketPersistentObject::Map(store)));
     }
-    if matches!(resolved.shape(), FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap) {
-        return Ok(SemanticValue::Object(SocketPersistentObject::Fragment { root, resolved }));
+    if matches!(
+        resolved.shape(),
+        FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+    ) {
+        return Ok(SemanticValue::Object(SocketPersistentObject::Fragment {
+            root,
+            resolved,
+        }));
     }
-    Ok(match PersistentRootSemanticSource::new(root)?.fragment_value(resolved)? {
-        SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-        SemanticValue::Object(resolved) => SemanticValue::Object(SocketPersistentObject::Fragment { root, resolved }),
-    })
+    Ok(
+        match PersistentRootSemanticSource::new(root)?.fragment_value(resolved)? {
+            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+            SemanticValue::Object(resolved) => {
+                SemanticValue::Object(SocketPersistentObject::Fragment { root, resolved })
+            }
+        },
+    )
 }
 
-pub(super) fn socket_persistent_header(object: SocketPersistentObject<'_>)
-    -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+pub(super) fn socket_persistent_header(
+    object: SocketPersistentObject<'_>,
+) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
     match object {
         SocketPersistentObject::Map(store) => {
             let pair_count = store.len();
-            Ok(SemanticObjectHeader::Map { pair_count, field_count: pair_count.checked_mul(2).ok_or(PersistentMapRejection::CounterOverflow)? })
+            Ok(SemanticObjectHeader::Map {
+                pair_count,
+                field_count: pair_count
+                    .checked_mul(2)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            })
         }
         SocketPersistentObject::Fragment { root, resolved } => {
             let source = PersistentRootSemanticSource::new(root)?;
-            if matches!(resolved.shape(), FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap) {
+            if matches!(
+                resolved.shape(),
+                FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+            ) {
                 let map = source.backing()?.structural_map_projection(resolved)?;
                 let pair_count = map.pair_count();
-                Ok(SemanticObjectHeader::Map { pair_count, field_count: pair_count.checked_mul(2).ok_or(PersistentMapRejection::CounterOverflow)? })
-            } else { source.fragment_header(resolved) }
+                Ok(SemanticObjectHeader::Map {
+                    pair_count,
+                    field_count: pair_count
+                        .checked_mul(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                })
+            } else {
+                source.fragment_header(resolved)
+            }
         }
     }
 }
 
-pub(super) fn socket_persistent_native_field(object: SocketPersistentObject<'_>, index: usize)
-    -> Result<&str, PersistentMapRejection> {
-    let SocketPersistentObject::Fragment { root, resolved } = object else { return Err(PersistentMapRejection::InvalidFragmentProjection); };
-    PersistentRootSemanticSource::new(root)?.backing()?.native_record_projection(resolved)?.field_name_str(index)
+pub(super) fn socket_persistent_native_field(
+    object: SocketPersistentObject<'_>,
+    index: usize,
+) -> Result<&str, PersistentMapRejection> {
+    let SocketPersistentObject::Fragment { root, resolved } = object else {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    };
+    PersistentRootSemanticSource::new(root)?
+        .backing()?
+        .native_record_projection(resolved)?
+        .field_name_str(index)
         .ok_or(PersistentMapRejection::InvalidFragmentProjection)
 }
 
-pub(super) fn socket_persistent_field(object: SocketPersistentObject<'_>, index: usize)
-    -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
+pub(super) fn socket_persistent_field(
+    object: SocketPersistentObject<'_>,
+    index: usize,
+) -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
     match object {
         SocketPersistentObject::Map(store) => {
             let count = store.len();
-            if index >= count.checked_mul(2).ok_or(PersistentMapRejection::CounterOverflow)? { return Err(PersistentMapRejection::InvalidFragmentProjection); }
+            if index
+                >= count
+                    .checked_mul(2)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?
+            {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
             let pair = index % count;
             let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
             for selected_pair in 0..=pair {
-                match store.representation_snapshot_borrowed_entry(checkpoint, PersistentMapSnapshotDirection::Forward)? {
-                    PersistentMapSnapshotBorrowedSelection::Selected { key, value, next_checkpoint, .. } => {
-                        if selected_pair == pair { return socket_persistent_root_value(if index < count { key } else { value }); }
+                match store.representation_snapshot_borrowed_entry(
+                    checkpoint,
+                    PersistentMapSnapshotDirection::Forward,
+                )? {
+                    PersistentMapSnapshotBorrowedSelection::Selected {
+                        key,
+                        value,
+                        next_checkpoint,
+                        ..
+                    } => {
+                        if selected_pair == pair {
+                            return socket_persistent_root_value(if index < count {
+                                key
+                            } else {
+                                value
+                            });
+                        }
                         checkpoint = next_checkpoint;
                     }
-                    PersistentMapSnapshotBorrowedSelection::End { .. } => return Err(PersistentMapRejection::InvalidFragmentProjection),
+                    PersistentMapSnapshotBorrowedSelection::End { .. } => {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
                 }
             }
             Err(PersistentMapRejection::InvalidFragmentProjection)
@@ -3106,21 +3322,41 @@ pub(super) fn socket_persistent_field(object: SocketPersistentObject<'_>, index:
         SocketPersistentObject::Fragment { root, resolved } => {
             let source = PersistentRootSemanticSource::new(root)?;
             let backing = source.backing()?;
-            let field = if matches!(resolved.shape(), FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap) {
+            let field = if matches!(
+                resolved.shape(),
+                FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+            ) {
                 let map = backing.structural_map_projection(resolved)?;
                 let count = map.pair_count();
-                let pair = map.pair(if index < count { index } else { index - count }).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let pair = map
+                    .pair(if index < count { index } else { index - count })
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 if index < count { pair.0 } else { pair.1 }
             } else if resolved.shape() == FragmentObjectShape::NativeRecord {
-                backing.native_record_projection(resolved)?.value(index).ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-            } else { *backing.object_fields(resolved)?.get(index).ok_or(PersistentMapRejection::InvalidFragmentProjection)? };
+                backing
+                    .native_record_projection(resolved)?
+                    .value(index)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            } else {
+                *backing
+                    .object_fields(resolved)?
+                    .get(index)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            };
             match field.decode()? {
-                DecodedFragmentStorageWord::Small(value) => Ok(SemanticValue::Scalar(SemanticScalar::Small(CanonicalSmall::new(value)?))),
-                DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index).map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
+                DecodedFragmentStorageWord::Small(value) => Ok(SemanticValue::Scalar(
+                    SemanticScalar::Small(CanonicalSmall::new(value)?),
+                )),
+                DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
+                    .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
                     .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
                 DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
-                DecodedFragmentStorageWord::Local(reference) => socket_persistent_fragment_value(root, backing.resolve_reference(reference)?),
-                DecodedFragmentStorageWord::Header(_) => Err(PersistentMapRejection::InvalidFragmentWord),
+                DecodedFragmentStorageWord::Local(reference) => {
+                    socket_persistent_fragment_value(root, backing.resolve_reference(reference)?)
+                }
+                DecodedFragmentStorageWord::Header(_) => {
+                    Err(PersistentMapRejection::InvalidFragmentWord)
+                }
             }
         }
     }
@@ -5473,7 +5709,8 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
     }
 
     fn object_header(
-        &self, object: Self::Object,
+        &self,
+        object: Self::Object,
     ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
         self.fragment_header(object)
     }
@@ -5490,7 +5727,9 @@ impl ExactMapKeySemanticSource for PersistentRootSemanticSource<'_> {
     }
 
     fn object_field_value(
-        &self, object: Self::Object, index: usize,
+        &self,
+        object: Self::Object,
+        index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         self.fragment_field_value(object, index)
     }

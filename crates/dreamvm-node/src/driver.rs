@@ -2298,7 +2298,6 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         }
 
         let Ok(target_node) = NodeName::parse(pending_monitor.target.node_atom().as_str()) else {
-
             scheduler
                 .dist_outbox()
                 .complete_channel_alias_server_down_owned(

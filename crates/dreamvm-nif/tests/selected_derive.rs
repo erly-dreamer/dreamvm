@@ -19,7 +19,9 @@ enum NamedProtocol<T> {
         #[term(default)]
         count: u64,
     },
-    Other { enabled: bool },
+    Other {
+        enabled: bool,
+    },
 }
 
 #[derive(dreamvm_nif::Encode)]
@@ -38,18 +40,27 @@ fn selected_named_enum_maps_retain_bounded_field_semantics() {
     let (_owner, lease) = runtime.claim_term_domain_owner().expect("one test owner");
     let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
         dreamvm_nif::__private::Atom::known("data"),
-        NamedWirePayload { payload: 42, ignored: true },
-    )).unwrap_or_else(|_| panic!("named-map source encodes"));
+        NamedWirePayload {
+            payload: 42,
+            ignored: true,
+        },
+    ))
+    .unwrap_or_else(|_| panic!("named-map source encodes"));
     let (roles, plan) = recipe.into_parts();
     assert!(roles.is_empty());
-    let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-        &lease, plan, |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
-    ).expect("canonical named-map tuple builds");
+    let (source, incident) =
+        dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(&lease, plan, |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .expect("canonical named-map tuple builds");
     assert!(!incident);
     let mut session = OwnedDecodeSession::<NamedProtocol<u64>>::new(source);
     loop {
         match session.resume(1) {
-            OwnedDecodeProgress::Pending { session: next, work_charged } => {
+            OwnedDecodeProgress::Pending {
+                session: next,
+                work_charged,
+            } => {
                 assert!(work_charged <= 1);
                 session = next;
             }
@@ -57,14 +68,26 @@ fn selected_named_enum_maps_retain_bounded_field_semantics() {
                 session: next,
                 request: OwnedDecodeCapacityRequest::CursorWork(required),
                 ..
-            } => session = next.reserve_cursor_capacity(required)
-                .unwrap_or_else(|_| panic!("named-map cursor capacity")),
+            } => {
+                session = next
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|_| panic!("named-map cursor capacity"))
+            }
             OwnedDecodeProgress::Ready { value, .. } => {
-                assert_eq!(value, NamedProtocol::Data { value: 42, optional: None, count: 0 });
+                assert_eq!(
+                    value,
+                    NamedProtocol::Data {
+                        value: 42,
+                        optional: None,
+                        count: 0
+                    }
+                );
                 break;
             }
             OwnedDecodeProgress::NeedCapacity { .. } => panic!("named-map scalar output capacity"),
-            OwnedDecodeProgress::Failed { rejection, .. } => panic!("named-map decode: {rejection:?}"),
+            OwnedDecodeProgress::Failed { rejection, .. } => {
+                panic!("named-map decode: {rejection:?}")
+            }
         }
     }
 }

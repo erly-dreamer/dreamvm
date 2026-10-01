@@ -458,7 +458,9 @@ impl<'view> TermRef<'view> {
     /// Returns a projection rejection for malformed storage or allocation
     /// failure. Missing keys and non-map inputs return `None`.
     pub fn visit_atom_map_list(
-        self, key: &Atom, tuple_limit: usize,
+        self,
+        key: &Atom,
+        tuple_limit: usize,
         visit: impl FnMut(LexicalBoundedMapField) -> bool,
     ) -> Result<Option<RegionSetListVisit>, RegionSetTermProjectionRejection> {
         self.joined.visit_atom_map_list(key, tuple_limit, visit)
@@ -474,7 +476,8 @@ impl<'view> TermRef<'view> {
     /// Returns a projection rejection for malformed owner storage or failure
     /// to allocate traversal scratch or output bytes.
     pub fn atom_map_iodata(
-        self, key: &Atom,
+        self,
+        key: &Atom,
     ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
         self.joined.atom_map_iodata(key)
     }
@@ -487,8 +490,12 @@ impl<'view> TermRef<'view> {
     ///
     /// Returns a projection rejection for malformed storage or manifest
     /// joins, or failure to allocate output and traversal scratch.
-    pub fn socket_message_address(self)
-        -> Result<dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>, RegionSetTermProjectionRejection> {
+    pub fn socket_message_address(
+        self,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>,
+        RegionSetTermProjectionRejection,
+    > {
         self.joined.socket_message_address()
     }
 
@@ -501,8 +508,12 @@ impl<'view> TermRef<'view> {
     ///
     /// Returns a projection rejection for malformed storage or manifest
     /// joins, or failure to allocate output and traversal scratch.
-    pub fn socket_message_controls(self)
-        -> Result<dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>, RegionSetTermProjectionRejection> {
+    pub fn socket_message_controls(
+        self,
+    ) -> Result<
+        dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>,
+        RegionSetTermProjectionRejection,
+    > {
         self.joined.socket_message_controls()
     }
 

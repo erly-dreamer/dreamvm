@@ -484,7 +484,10 @@ impl<'a> NifCallBuildSource<'a> {
                 }
                 dreamvm_bif_traits::NifCallTermDocument::Cons(_, _) => return Some(2),
                 dreamvm_bif_traits::NifCallTermDocument::FlatList(list)
-                    if !list.remaining_heads().is_empty() => return Some(2),
+                    if !list.remaining_heads().is_empty() =>
+                {
+                    return Some(2);
+                }
                 dreamvm_bif_traits::NifCallTermDocument::Map(pairs) => {
                     return pairs.len().checked_mul(2);
                 }
@@ -3247,7 +3250,10 @@ impl<T: Decode> OwnedDecodeSession<T> {
     ///
     /// Returns the unchanged session if cursor storage cannot be reserved or
     /// source visitation has already finished.
-    #[allow(clippy::result_large_err, reason = "capacity refusal returns the exact move-only decode session without allocating")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "capacity refusal returns the exact move-only decode session without allocating"
+    )]
     pub fn reserve_cursor_capacity(
         self,
         required: usize,

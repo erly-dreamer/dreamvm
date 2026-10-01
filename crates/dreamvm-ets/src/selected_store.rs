@@ -11,10 +11,9 @@ use dreamvm_term::{
     OwnedTerm, ResidentEtsHashCandidate, ResidentEtsHashMutationFailure,
     ResidentEtsHashPreparedMutation, ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute,
     ResidentEtsHashRemovalFailure, ResidentEtsHashSelectedRoute, ResidentEtsHashSnapshot,
-    ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
-    ResidentEtsObjectCursor, ResidentEtsSetLookupFailure, ResidentEtsSetMutationFailure,
-    ResidentEtsSetMutationOutcome, ResidentEtsSetSnapshot, ResidentEtsSetStoreVersion,
-    VmIdentityDomain,
+    ResidentEtsHashStatistics, ResidentEtsHashStoreVersion, ResidentEtsObjectCursor,
+    ResidentEtsSetLookupFailure, ResidentEtsSetMutationFailure, ResidentEtsSetMutationOutcome,
+    ResidentEtsSetSnapshot, ResidentEtsSetStoreVersion, VmIdentityDomain,
 };
 
 use crate::TableId;

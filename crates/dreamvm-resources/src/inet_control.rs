@@ -92,7 +92,10 @@ pub trait SelectedInetControlSource: Send {
     /// The delivery registry deliberately remains active during this wait, so
     /// the scheduler can drain every message the reader published before the
     /// quiescence acknowledgement into the old owner's mailbox.
-    #[allow(clippy::type_complexity, reason = "the future returns the exact quiesced provider or its terminal control result")]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the future returns the exact quiesced provider or its terminal control result"
+    )]
     fn begin_quiesce(
         self: Box<Self>,
     ) -> Pin<
