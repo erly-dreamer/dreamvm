@@ -9759,7 +9759,7 @@ mod suspended_signal_service_tests {
 
         let slot = sched.run_one();
         assert!(
-            matches!(slot, RunResult::Exited(ref p, crate::beam::SchedulerExitReason::Normal, _) if p == &target),
+            matches!(slot, RunResult::Exited(ref p, crate::SchedulerExitReason::Normal, _) if p == &target),
             "the resumed receive consumes the retained message: {slot:?}"
         );
         assert!(!sched.has_runnable_work(), "the single resume leaves no duplicate runnable task");

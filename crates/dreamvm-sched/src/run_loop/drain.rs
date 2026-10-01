@@ -12266,32 +12266,38 @@ mod selected_apply_route_fail_close_tests {
         ));
     }
 
-    fn assert_device_apply_message(message: &Term, token: u64, result_atom: &str, raised: bool) {
-        let ReprView::Tuple(fields) = message.view() else {
+    fn take_mailbox_messages(scheduler: &mut Scheduler, pid: &DreamPid) -> Vec<erly_etf::Term> {
+        std::iter::from_fn(|| scheduler.test_take_mailbox_message(pid).unwrap())
+            .map(|message| dreamvm_etf::owned_to_etf(message).unwrap())
+            .collect()
+    }
+
+    fn assert_device_apply_message(message: &erly_etf::Term, token: u64, result_atom: &str, raised: bool) {
+        let erly_etf::Term::Tuple(fields) = message else {
             panic!("device apply-result publication must be one tuple")
         };
         assert_eq!(fields.len(), 3);
         assert!(matches!(
-            fields[0].view(),
-            ReprView::Atom(atom) if atom.atom().as_str() == "$file_io_apply_result"
+            &fields[0],
+            erly_etf::Term::Atom(atom) if atom.as_str() == "$file_io_apply_result"
         ));
-        assert_eq!(fields[1], Term::int(token as i64));
+        assert_eq!(fields[1], erly_etf::Term::SmallInteger(u8::try_from(token).unwrap()));
         let result = if raised {
-            let ReprView::Tuple(exit) = fields[2].view() else {
+            let erly_etf::Term::Tuple(exit) = &fields[2] else {
                 panic!("a raised tokenizer result must retain the catch tuple")
             };
             assert_eq!(exit.len(), 2);
             assert!(matches!(
-                exit[0].view(),
-                ReprView::Atom(atom) if atom.atom().as_str() == "EXIT"
+                &exit[0],
+                erly_etf::Term::Atom(atom) if atom.as_str() == "EXIT"
             ));
             &exit[1]
         } else {
             &fields[2]
         };
         assert!(matches!(
-            result.view(),
-            ReprView::Atom(atom) if atom.atom().as_str() == result_atom
+            result,
+            erly_etf::Term::Atom(atom) if atom.as_str() == result_atom
         ));
     }
 
@@ -12334,9 +12340,7 @@ mod selected_apply_route_fail_close_tests {
                 !scheduler.io.apply_result_routes.contains_key(&key),
                 "a published device result consumes its retained route once"
             );
-            let messages = scheduler
-                .test_with_resident(&device, |process| process.inbox.peek_all())
-                .expect("the file device remains resident");
+            let messages = take_mailbox_messages(&mut scheduler, &device);
             assert_eq!(messages.len(), 1);
             assert_device_apply_message(
                 &messages[0],
@@ -12364,7 +12368,7 @@ mod selected_apply_route_fail_close_tests {
                 scheduler
                     .test_with_resident(&device, |process| process.inbox.message_len())
                     .expect("the file device remains resident"),
-                1,
+                0,
                 "a duplicate completion cannot publish a second result"
             );
         }
@@ -12400,9 +12404,7 @@ mod selected_apply_route_fail_close_tests {
             Some(SelectedDeviceApplySettlement::Settled)
         ));
         assert!(scheduler.io.pending_selected_device_apply_head.is_none());
-        let messages = scheduler
-            .test_with_resident(&device, |process| process.inbox.peek_all())
-            .expect("device remains resident");
+        let messages = take_mailbox_messages(&mut scheduler, &device);
         assert_eq!(messages.len(), 1);
         assert_device_apply_message(&messages[0], 77, "undef", true);
     }
@@ -12582,9 +12584,7 @@ mod selected_apply_route_fail_close_tests {
         );
         assert!(!scheduler.io.apply_result_routes.contains_key(&first_key));
         assert!(!scheduler.io.apply_result_routes.contains_key(&second_key));
-        let messages = scheduler
-            .test_with_resident(&device, |process| process.inbox.peek_all())
-            .expect("the file device remains resident");
+        let messages = take_mailbox_messages(&mut scheduler, &device);
         assert_eq!(messages.len(), 2);
         assert_device_apply_message(&messages[0], 91, "first_retained", false);
         assert_device_apply_message(&messages[1], 92, "second_ready", false);
@@ -12695,9 +12695,7 @@ mod selected_apply_route_fail_close_tests {
                 .drive_one_pending_selected_device_apply_result()
                 .is_none()
         );
-        let messages = scheduler
-            .test_with_resident(&device, |process| process.inbox.peek_all())
-            .expect("the file device remains resident");
+        let messages = take_mailbox_messages(&mut scheduler, &device);
         assert_eq!(messages.len(), 1);
         assert_device_apply_message(&messages[0], 95, "committed_result", false);
     }
@@ -12743,19 +12741,17 @@ mod selected_apply_route_fail_close_tests {
                 .expect("the live destination accepts the restored source")
                 .is_none()
         );
-        let messages = scheduler
-            .test_with_resident(&observer, |process| process.inbox.peek_all())
-            .expect("the observer remains resident");
+        let messages = take_mailbox_messages(&mut scheduler, &observer);
         assert_eq!(messages.len(), 1);
-        let ReprView::Tuple(fields) = messages[0].view() else {
+        let erly_etf::Term::Tuple(fields) = &messages[0] else {
             panic!("port DOWN publication must produce one tuple")
         };
         assert_eq!(fields.len(), 5);
-        assert!(matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN"));
-        assert_eq!(fields[1], Term::reference(mref));
-        assert!(matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "port"));
-        assert_eq!(fields[3], Term::port(port));
-        assert!(matches!(fields[4].view(), ReprView::Atom(atom) if atom.atom() == &reason_atom));
+        assert!(matches!(&fields[0], erly_etf::Term::Atom(atom) if atom.as_str() == "DOWN"));
+        assert_eq!(fields[1], erly_etf::Term::Reference(mref.to_erly()));
+        assert!(matches!(&fields[2], erly_etf::Term::Atom(atom) if atom.as_str() == "port"));
+        assert_eq!(fields[3], erly_etf::Term::Port(port));
+        assert!(matches!(&fields[4], erly_etf::Term::Atom(atom) if atom == &reason_atom));
     }
 
     #[test]
@@ -13493,10 +13489,10 @@ mod resident_locality_tests {
                 .unwrap_or(false),
             "a stale send cannot reach the replacement generation"
         );
-        assert_eq!(
+        assert!(matches!(
             link_result.blocking_recv().expect("stale link completes"),
             Err(ProcessEffectError::ProcessGone)
-        );
+        ));
         assert!(
             scheduler
                 .test_with_resident(&replacement, |process| {
@@ -13727,7 +13723,7 @@ mod resident_locality_tests {
         assert!(scheduler.has_task(&child));
         let result = scheduler.run_one();
         assert!(
-            matches!(result, crate::RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &child),
+            matches!(result, crate::RunResult::Exited(ref pid, crate::SchedulerExitReason::Normal, _) if pid == &child),
             "the installed child must run normally; got {result:?}"
         );
         scheduler.drain_resident_signal_wakeups();
@@ -13836,10 +13832,10 @@ mod resident_locality_tests {
             deferred: false,
             ack: Some(ack),
         });
-        assert_eq!(
+        assert!(matches!(
             ack_rx.blocking_recv().expect("monitor acknowledgement"),
             Err(ProcessEffectError::RemoteUnsupported)
-        );
+        ));
         assert!(
             scheduler
                 .test_with_resident(&watcher, |process| process.inbox.message_is_empty())
