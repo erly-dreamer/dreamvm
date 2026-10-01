@@ -1566,3 +1566,14 @@ read-count setting. Host bytes and initialized address facts survive
 destination-build retries in a yielding result holder, so a consumed message
 is never read again. Poll requests cannot overtake another reader; selected
 requests and `select_read` retain only the canonical readiness reference.
+
+The private `nif_recvmsg/5` leaf and message-oriented `nif_recv/4` use that
+same receive engine, read reservation, and consumed-result holder. Message
+results retain initialized ancillary bytes and returned flags, omit `addr`
+when the kernel reports no source address, and build a singleton binary IOV.
+The Linux ancillary value codec is shared with packet-option replies.
+Received SCM_RIGHTS descriptors remain move-only host owners while a result
+is retried or canceled. They transfer as the descriptors encoded in control
+DATA only after the destination result is accepted; abandoning the holder
+closes them. All receive scratch and descriptor tracking capacity is reserved
+before the consuming syscall.

@@ -5344,9 +5344,75 @@ fn selected_pktoption_name(level: i32, kind: i32) -> Option<&'static str> {
     } else { None }
 }
 
+// The same ancillary semantic codec serves immediate option replies and
+// retained receive results. This interface builds facts only, with no source
+// projection or ownership callback authority.
 #[cfg(target_os = "linux")]
-fn selected_pktoption_ipv4<'build>(builder: &mut NativeBuild<'_, 'build>, bytes: &[u8])
-    -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+trait AncillaryBuilder<'build> {
+    type Value;
+    fn atom(&mut self, atom: Atom) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn small(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn signed_integer(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn tuple(&mut self, values: &[Self::Value]) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn ordered_atom_map(&mut self, values: &[(Atom, Self::Value)]) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn binary(&mut self, bytes: Vec<u8>) -> Result<Self::Value, RegionSetTermBuildRejection>;
+    fn endpoint(&mut self, endpoint: SocketEndpoint) -> Result<Self::Value, RegionSetTermBuildRejection>;
+}
+#[cfg(target_os = "linux")]
+impl<'build> AncillaryBuilder<'build> for NativeBuild<'_, 'build> {
+    type Value = NativeBuilt<'build>;
+    fn atom(&mut self, value: Atom) -> Result<Self::Value, RegionSetTermBuildRejection> { self.atom(value) }
+    fn small(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection> { self.small(value) }
+    fn signed_integer(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection> { self.signed_integer(value) }
+    fn tuple(&mut self, values: &[Self::Value]) -> Result<Self::Value, RegionSetTermBuildRejection> { self.tuple(values) }
+    fn ordered_atom_map(&mut self, values: &[(Atom, Self::Value)]) -> Result<Self::Value, RegionSetTermBuildRejection> { self.ordered_atom_map(values) }
+    fn binary(&mut self, bytes: Vec<u8>) -> Result<Self::Value, RegionSetTermBuildRejection> { self.binary(bytes) }
+    fn endpoint(&mut self, value: SocketEndpoint) -> Result<Self::Value, RegionSetTermBuildRejection> { selected_endpoint_map(self, value) }
+}
+#[cfg(target_os = "linux")]
+impl<'build> AncillaryBuilder<'build> for dreamvm_term::TermBuilder<'build> {
+    type Value = dreamvm_term::BuiltTerm<'build>;
+    fn atom(&mut self, value: Atom) -> Result<Self::Value, RegionSetTermBuildRejection> { self.atom(value) }
+    fn small(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection> { self.small(value) }
+    fn signed_integer(&mut self, value: i64) -> Result<Self::Value, RegionSetTermBuildRejection> { self.signed_integer(value) }
+    fn tuple(&mut self, values: &[Self::Value]) -> Result<Self::Value, RegionSetTermBuildRejection> { self.tuple(values) }
+    fn ordered_atom_map(&mut self, values: &[(Atom, Self::Value)]) -> Result<Self::Value, RegionSetTermBuildRejection> { self.ordered_atom_map(values) }
+    fn binary(&mut self, bytes: Vec<u8>) -> Result<Self::Value, RegionSetTermBuildRejection> { self.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes)) }
+    fn endpoint(&mut self, value: SocketEndpoint) -> Result<Self::Value, RegionSetTermBuildRejection> {
+        match value {
+            SocketEndpoint::Inet(SocketAddr::V4(value)) => {
+                let octets = value.ip().octets();
+                let parts = [self.small(i64::from(octets[0]))?, self.small(i64::from(octets[1]))?,
+                    self.small(i64::from(octets[2]))?, self.small(i64::from(octets[3]))?];
+                let address = self.tuple(&parts)?;
+                let family = self.atom(Atom::known("inet"))?;
+                let port = self.small(i64::from(value.port()))?;
+                self.ordered_atom_map(&[(Atom::known("addr"), address), (Atom::known("family"), family), (Atom::known("port"), port)])
+            }
+            SocketEndpoint::Inet(SocketAddr::V6(value)) => {
+                let mut parts = Vec::new();
+                parts.try_reserve_exact(8).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for segment in value.ip().segments() { parts.push(self.small(i64::from(segment))?); }
+                let address = self.tuple(&parts)?;
+                let family = self.atom(Atom::known("inet6"))?;
+                let port = self.small(i64::from(value.port()))?;
+                let flow = self.small(i64::from(value.flowinfo()))?;
+                let scope = self.small(i64::from(value.scope_id()))?;
+                self.ordered_atom_map(&[(Atom::known("addr"), address), (Atom::known("family"), family),
+                    (Atom::known("flowinfo"), flow), (Atom::known("port"), port), (Atom::known("scope_id"), scope)])
+            }
+            SocketEndpoint::Local(path) => {
+                let family = self.atom(Atom::known("local"))?;
+                let path = self.binary(dreamvm_term::OwnedBinaryBytes::from_vec(path))?;
+                self.ordered_atom_map(&[(Atom::known("family"), family), (Atom::known("path"), path)])
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn selected_pktoption_ipv4<'build, B: AncillaryBuilder<'build>>(builder: &mut B, bytes: &[u8])
+    -> Result<B::Value, RegionSetTermBuildRejection> {
     let a = builder.small(i64::from(bytes[0]))?;
     let b = builder.small(i64::from(bytes[1]))?;
     let c = builder.small(i64::from(bytes[2]))?;
@@ -5355,9 +5421,9 @@ fn selected_pktoption_ipv4<'build>(builder: &mut NativeBuild<'_, 'build>, bytes:
 }
 
 #[cfg(target_os = "linux")]
-fn selected_pktoption_value<'build>(builder: &mut NativeBuild<'_, 'build>, level: i32,
+fn selected_pktoption_value<'build, B: AncillaryBuilder<'build>>(builder: &mut B, level: i32,
     name: Option<&str>, data: &[u8],
-) -> Result<Option<NativeBuilt<'build>>, RegionSetTermBuildRejection> {
+) -> Result<Option<B::Value>, RegionSetTermBuildRejection> {
     let value = match (level, name) {
         (libc::IPPROTO_IP, Some("tos" | "recvtos")) if !data.is_empty() => {
             let value = i32::from(data[0]);
@@ -5417,8 +5483,8 @@ fn selected_pktoption_value<'build>(builder: &mut NativeBuild<'_, 'build>, level
 }
 
 #[cfg(target_os = "linux")]
-fn selected_pktoption_binary<'build>(builder: &mut NativeBuild<'_, 'build>, bytes: &[u8])
-    -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+fn selected_pktoption_binary<'build, B: AncillaryBuilder<'build>>(builder: &mut B, bytes: &[u8])
+    -> Result<B::Value, RegionSetTermBuildRejection> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(bytes.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     copy.extend_from_slice(bytes);
@@ -5426,22 +5492,22 @@ fn selected_pktoption_binary<'build>(builder: &mut NativeBuild<'_, 'build>, byte
 }
 
 #[cfg(target_os = "linux")]
-fn selected_pktoption_sockaddr<'build>(builder: &mut NativeBuild<'_, 'build>, bytes: &[u8])
-    -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+fn selected_pktoption_sockaddr<'build, B: AncillaryBuilder<'build>>(builder: &mut B, bytes: &[u8])
+    -> Result<B::Value, RegionSetTermBuildRejection> {
     if bytes.len() < 2 { return selected_pktoption_binary(builder, bytes); }
     let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
     match i32::from(family) {
         libc::AF_INET if bytes.len() >= 16 => {
             let port = u16::from_be_bytes([bytes[2], bytes[3]]);
             let address = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
-            selected_endpoint_map(builder, SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(address, port))))
+            builder.endpoint(SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(address, port))))
         }
         libc::AF_INET6 if bytes.len() >= 28 => {
             let port = u16::from_be_bytes([bytes[2], bytes[3]]);
             let flowinfo = u32::from_ne_bytes(bytes[4..8].try_into().expect("checked sockaddr"));
             let address = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).expect("checked sockaddr"));
             let scope = u32::from_ne_bytes(bytes[24..28].try_into().expect("checked sockaddr"));
-            selected_endpoint_map(builder, SocketEndpoint::Inet(SocketAddr::V6(SocketAddrV6::new(address, port, flowinfo, scope))))
+            builder.endpoint(SocketEndpoint::Inet(SocketAddr::V6(SocketAddrV6::new(address, port, flowinfo, scope))))
         }
         libc::AF_INET | libc::AF_INET6 => {
             let family = builder.atom(Atom::known(if i32::from(family) == libc::AF_INET { "inet" } else { "inet6" }))?;
@@ -5465,8 +5531,8 @@ fn selected_pktoption_sockaddr<'build>(builder: &mut NativeBuild<'_, 'build>, by
 }
 
 #[cfg(target_os = "linux")]
-fn selected_pktoption_recverr<'build>(builder: &mut NativeBuild<'_, 'build>, data: &[u8])
-    -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+fn selected_pktoption_recverr<'build, B: AncillaryBuilder<'build>>(builder: &mut B, data: &[u8])
+    -> Result<B::Value, RegionSetTermBuildRejection> {
     let errno = u32::from_ne_bytes(data[..4].try_into().expect("checked extended error"));
     let error = builder.atom(Atom::known(io_reason(&io::Error::from_raw_os_error(errno as i32))))?;
     let origin_number = data[4];
@@ -7408,10 +7474,15 @@ fn selected_recv_handle_arg(
     args: BifArgs<'_>,
     registry: &PrimSocketRegistry,
 ) -> Result<SelectedRecvHandle, ExceptionSpec> {
-    if selected_socket_atom_arg(args, 3)?.is_some_and(|atom| atom.as_str() == "zero") {
+    selected_recv_handle_arg_at(args, registry, 3)
+}
+
+fn selected_recv_handle_arg_at(args: BifArgs<'_>, registry: &PrimSocketRegistry, ordinal: usize)
+    -> Result<SelectedRecvHandle, ExceptionSpec> {
+    if selected_socket_atom_arg(args, ordinal)?.is_some_and(|atom| atom.as_str() == "zero") {
         return Ok(SelectedRecvHandle::Poll);
     }
-    let reference = selected_select_handle_arg(args, 3)?.ok_or(ExceptionSpec::Badarg)?;
+    let reference = selected_select_handle_arg(args, ordinal)?.ok_or(ExceptionSpec::Badarg)?;
     let key = selected_socket_select_ref_key(&reference, registry)?;
     Ok(SelectedRecvHandle::Select { reference, key })
 }
@@ -7444,6 +7515,9 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
             selected_socket_raise(call, ExceptionSpec::Badarg)
         };
     };
+    if matches!(slot.typ, SockType::Dgram | SockType::Raw | SockType::SeqPacket) {
+        return socket_recvfrom_selected::receive_binary(call, args);
+    }
     let handle = match selected_recv_handle_arg(args, &registry) {
         Ok(handle) => handle,
         Err(exception) => return selected_socket_raise(call, exception),
@@ -7672,7 +7746,7 @@ pub fn bif_ps_nif_cancel_3_selected<'call>(
             owner.as_ref(),
         ),
         "connect" => take_owned_select(&slot.pending_connect, &handle_key, owner.as_ref()),
-        "recv" | "recvfrom" => take_owned_queued_select(
+        "recv" | "recvfrom" | "recvmsg" => take_owned_queued_select(
             &slot.read_queue,
             &slot.pending_recv,
             &handle_key,
