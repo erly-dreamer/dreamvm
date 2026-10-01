@@ -100,7 +100,7 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usi
         match sched.test_take_mailbox_message(caller) {
             Ok(Some(message)) => {
                 let message = dreamvm_etf::owned_to_etf(message).expect("project reply ETF");
-                let EtfTerm::Tuple(pair) = message else {
+                let EtfTerm::Tuple(pair) = &message else {
                     panic!("reply must be a 2-tuple {{Mref, Reply}}, got {message:?}");
                 };
                 assert_eq!(pair.len(), 2, "reply tuple arity");

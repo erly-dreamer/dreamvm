@@ -201,10 +201,10 @@ fn poll_for_reply(
         matches!(term, EtfTerm::Tuple(pair) if pair.len() == 2
             && matches!(&pair[0], EtfTerm::Reference(reference) if reference == mref))
     });
-    let EtfTerm::Tuple(mut pair) = message else {
+    let EtfTerm::Tuple(pair) = &message else {
         unreachable!("matched a reply tuple")
     };
-    pair.remove(1)
+    pair[1].clone()
 }
 
 /// Poll for `{Tag, Node}`, retaining other messages in mailbox order.
@@ -219,7 +219,7 @@ fn poll_for_node_message(
         matches!(term, EtfTerm::Tuple(pair) if pair.len() == 2
             && matches!(&pair[0], EtfTerm::Atom(tag) if tag.as_str() == expect_tag))
     });
-    let EtfTerm::Tuple(pair) = message else {
+    let EtfTerm::Tuple(pair) = &message else {
         unreachable!("matched a node tuple")
     };
     match &pair[1] {
