@@ -8416,7 +8416,7 @@ mod tests {
         assert_eq!(scheduler.migration_override().get(&abandoned), None);
 
         let admitted = scheduler
-            .try_spawn(
+            .try_spawn_activated_module(
                 module,
                 EntryPoint {
                     function,
