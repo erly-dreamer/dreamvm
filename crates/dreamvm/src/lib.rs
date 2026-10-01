@@ -2359,9 +2359,9 @@ mod tests {
                 .entry_view(bif_ref)
                 .expect("persistent_term:get/1 entry view")
                 .cost_metadata,
-            dreamvm_error::BifCostMetadata::explicit(
-                dreamvm_error::ReductionChargeOwner::RuntimeIntercept,
-                dreamvm_error::BifSchedule::Normal,
+            dreamvm_bif_traits::BifCostMetadata::explicit(
+                dreamvm_bif_traits::ReductionChargeOwner::RuntimeIntercept,
+                dreamvm_bif_traits::BifSchedule::Normal,
             ),
             "structured aggregation must preserve runtime-intercept metadata",
         );
