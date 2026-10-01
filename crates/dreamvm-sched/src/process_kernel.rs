@@ -69096,7 +69096,7 @@ mod tests {
         kill: bool,
     ) -> Result<ResidentTerminalSelection, ResidentTerminalPrepareError> {
         let is_normal = reason.as_portable_atom().is_some_and(|atom| atom.as_str() == "normal");
-        if !lease.select_owned_startup_terminal(
+        if lease.body().startup_cleanup.is_some() && !lease.select_owned_startup_terminal(
             dreamvm_process::SelectedStartupCloseReason::from_owned(
                 reason.clone(),
             ),
@@ -69517,7 +69517,7 @@ mod tests {
         };
         assert!(host.is_deferred());
         assert!(matches!(lease.process().status, ProcessStatus::Exiting(_)));
-        assert!(lease.select_ready_startup_terminal());
+        assert!(lease.retire_completed_startup_terminal());
         prepared.startup_selected = true;
         let reason = probe.reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop()
             .expect("one callback retains its detached reason");
@@ -69645,8 +69645,8 @@ mod tests {
                 &ticket,
             )
             .expect("the exact startup close prevalidates");
-        let ResidentTerminalStart::Ready(selected) = selected else {
-            panic!("the exact startup close selects one ready terminal");
+        let ResidentTerminalStart::Prepared(selected) = selected else {
+            panic!("the exact startup close prepares its owned terminal fanout");
         };
 
         assert!(!ticket.is_completed());
@@ -69674,7 +69674,7 @@ mod tests {
         ]));
         drop(reasons);
 
-        kernel.finish_selected_resident_terminal(selected);
+        kernel.finish_prepared_selected_resident_terminal(selected);
 
         assert!(ticket.is_completed());
         assert_eq!(kernel.state().whereis_name(&name), None);
@@ -69743,7 +69743,7 @@ mod tests {
                 .expect("the halted host resident is seated");
             let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
                 .expect("the halted host terminal prevalidates");
-            assert!(lease.select_owned_startup_terminal(
+            assert!(lease.retire_completed_startup_terminal() || lease.select_owned_startup_terminal(
                 dreamvm_process::SelectedStartupCloseReason::from_owned(
                     OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
                 ),

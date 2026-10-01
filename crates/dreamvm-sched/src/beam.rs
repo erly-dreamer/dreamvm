@@ -8492,8 +8492,17 @@ mod tests {
         let _ = sched.run();
 
         // The target's mailbox must now hold {timeout, Ref, 99}.
-        let message = sched.test_take_mailbox_message(&target_pid).unwrap()
-            .expect("the parked target receives the timer message");
+        let mut received = None;
+        for _ in 0..64 {
+            match sched.test_take_mailbox_message(&target_pid) {
+                Ok(message) => { received = message; break; }
+                Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) => {}
+                Err(failure) => panic!("timer mailbox detach failed: {failure:?}"),
+            }
+        }
+        let message = received.expect("the parked target receives the complete timer message");
         assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
             erly_etf::Term::Tuple(vec![
                 erly_etf::Term::Atom(erly_symbols::Atom::known("timeout")),
@@ -13090,6 +13099,8 @@ mod tests {
         // park_for_io yields to tokio so the reader task can deliver its byte.
         // After it returns, selected delivery must publish the data mailbox.
         let got_data = tokio::task::spawn_blocking(move || {
+            sched.kernel.claim_resident_home()
+                .expect("the I/O worker claims the moved scheduler before delivery");
             // One park is enough: the echo reader fires immediately.
             // Give it a 50 ms cap in case the system is slow.
             for _ in 0..10 {
@@ -13097,7 +13108,14 @@ mod tests {
                 for _ in 0..64 {
                     sched.deliver_async_io_messages();
                     sched.drain_taskless_process_work(&owner);
-                    if let Some(message) = sched.test_take_mailbox_message(&owner).unwrap() {
+                    let message = match sched.test_take_mailbox_message(&owner) {
+                        Ok(message) => message,
+                        Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                        )) => continue,
+                        Err(failure) => panic!("port mailbox detach failed: {failure:?}"),
+                    };
+                    if let Some(message) = message {
                         let message = dreamvm_etf::owned_to_etf(message).unwrap();
                         if let erly_etf::Term::Tuple(fields) = &message
                             && fields.len() == 2
