@@ -53796,7 +53796,7 @@ impl ProcessKernel {
     }
 
     /// Clone the VM identity carried by reply capabilities and fibers.
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn reply_scope(&self) -> ReplyScope {
         self.reply_scope.clone()
     }
@@ -64403,6 +64403,11 @@ impl ProcessKernel {
         self.state.set_max_processes(limit);
     }
 
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn vm_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
+        self.services.identity_domain()
+    }
+
     /// Read one resident held by this owner.
     pub(crate) fn with_resident<R>(
         &self,
@@ -64769,7 +64774,7 @@ impl ProcessKernel {
     }
 
     /// This VM's local node name.
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn local_node(&self) -> erly_symbols::Atom {
         self.state().local_node().clone()
     }
@@ -67687,6 +67692,10 @@ mod tests {
 
     use dreamvm_fiber::selected_normal_completion;
     use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild};
+    #[cfg(not(feature = "beam"))]
+    use dreamvm_fiber::{CallError, Timeout};
+    #[cfg(not(feature = "beam"))]
+    use dreamvm_bif_traits::Sig;
     use dreamvm_messaging::ProcessEffectError;
     #[cfg(not(feature = "beam"))]
     use dreamvm_messaging::Request;
@@ -72292,12 +72301,12 @@ mod tests {
             deferred: false,
             ack: Some(original_ack),
         });
-        assert_eq!(
+        assert!(matches!(
             original_rx
                 .blocking_recv()
                 .expect("monitor acknowledgement"),
             Ok(ProcessEffectOutcome::Done)
-        );
+        ));
         let original_target = dreamvm_process::OutgoingMonitorTarget::Name {
             name: name.clone(),
             node: node.clone(),
@@ -72328,12 +72337,12 @@ mod tests {
             deferred: false,
             ack: Some(replacement_ack),
         });
-        assert_eq!(
+        assert!(matches!(
             replacement_rx
                 .blocking_recv()
                 .expect("replacement monitor acknowledgement"),
             Ok(ProcessEffectOutcome::Done)
-        );
+        ));
         let replacement_target = dreamvm_process::OutgoingMonitorTarget::Name {
             name,
             node,
@@ -72346,12 +72355,12 @@ mod tests {
             ref_: original_ref.clone(),
             ack: Some(demonitor_ack),
         });
-        assert_eq!(
+        assert!(matches!(
             demonitor_rx
                 .blocking_recv()
                 .expect("demonitor acknowledgement"),
             Ok(ProcessEffectOutcome::Demonitored(true))
-        );
+        ));
         kernel
             .with_resident(&observer, |process| {
                 let rare = process
@@ -72403,10 +72412,10 @@ mod tests {
             deferred: true,
             ack: Some(ack),
         });
-        assert_eq!(
+        assert!(matches!(
             ack_rx.blocking_recv().expect("monitor prepare ack"),
             Ok(ProcessEffectOutcome::Done)
-        );
+        ));
         kernel
             .with_resident(&observer, |observer_process| {
                 assert!(observer_process.inbox.message_is_empty());
@@ -73380,15 +73389,18 @@ mod tests {
         kernel
             .with_resident_ops(|residents| residents.register_name(name.clone(), pid.clone()))
             .expect("the summary fixture name is available");
-        let heap_words = kernel
+        kernel
             .with_rescheduled_resident_mut(&pid, |process| {
                 process.status = ProcessStatus::Waiting;
                 process.reductions = 41;
                 process.initial_call = Some((module.clone(), function.clone(), 2));
                 process.flags.trap_exit = true;
-                process.heap.young_len() + process.heap.old_len()
             })
             .expect("live summary target");
+        let heap_words = kernel.residents.process_heap_observation(&pid)
+            .expect("the summary target belongs to this resident owner")
+            .expect("the summary target remains parked")
+            .live_words;
         let stale_pid = kernel
             .state()
             .identity_domain()
