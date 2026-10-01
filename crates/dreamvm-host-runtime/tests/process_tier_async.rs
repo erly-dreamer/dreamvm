@@ -794,15 +794,21 @@ fn async_context_links_monitors_and_demonitors_live_processes() {
 fn async_context_reports_dead_link_and_delivers_dead_monitor_down() {
     let vm = booted_vm();
     let node = vm.node().clone();
-    let absent = node
-        .try_assume_pid_scope(erly_symbols::Pid::new(atom(NODE), (1 << 28) - 1 - 7, 0, 0))
-        .expect("the absent PID is valid in this VM's local identity range")
-        .pid()
-        .clone();
-    let absent_for_body = absent.clone();
+    let node_for_body = node.clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
 
     let observer = ProcessSpec::async_task(move |mut ctx| async move {
+        let own = ctx.self_pid();
+        let absent_for_body = node_for_body
+            .try_assume_pid_scope(erly_symbols::Pid::new(
+                own.node_atom(),
+                (1 << 28) - 1 - 7,
+                0,
+                own.creation(),
+            ))
+            .expect("the absent PID belongs to the active local incarnation")
+            .pid()
+            .clone();
         assert_eq!(
             ctx.link(absent_for_body.clone()).await,
             Err(ProcessEffectError::NoProcess),
