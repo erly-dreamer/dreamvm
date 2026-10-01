@@ -1198,19 +1198,7 @@ mod tests {
         assert!(aliases.is_empty());
     }
 
-    /// A channel alias is not a *process* alias: pid resolution (the BEAM send /
-    /// liveness path) skips it, so no BEAM code can observe or route to it -- yet
-    /// it is still a live alias entry.
-    #[test]
-
-    /// (b) A reply sent to a channel alias reaches the channel, and taking the
-    /// sender unregisters the alias in the same step.
-    #[test]
-
-    /// (c) A late second reply to a spent channel alias finds nothing and drops.
-    #[test]
-
-    /// `take_channel` leaves a live *process* alias untouched -- the hot BEAM
+    /// `take_channel` leaves a live *process* alias untouched. The hot BEAM
     /// send path never disturbs a pid alias through the channel arm.
     #[test]
     fn take_channel_leaves_pid_alias_untouched() {
@@ -1229,14 +1217,8 @@ mod tests {
         );
     }
 
-    /// Process exit sweeps only pid aliases; a channel alias has no owning
-    /// process and survives `remove_owned_by`.
+    /// An owned channel reply consumes the alias and invokes its sender once.
     #[test]
-    #[test]
-    #[test]
-    #[test]
-    #[test]
-
     fn selected_channel_alias_delivers_owned_reply_once() {
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let domain = VmIdentityDomain::new();

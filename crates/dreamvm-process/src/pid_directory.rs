@@ -1804,7 +1804,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn prepared_activation_revalidates_every_exact_movement_field() {
         let directory = directory(2);
         let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);

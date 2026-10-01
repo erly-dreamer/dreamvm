@@ -484,6 +484,7 @@ pub enum DistSendTarget {
 }
 
 impl DistSendTarget {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         match self {
             Self::Pid { pid, priority } => {
@@ -687,6 +688,7 @@ impl PendingDistDemonitor {
     /// `..`) means adding a `Term` field here fails to compile until the author
     /// roots it, so a Term-free `Pending*` can never silently grow an unrooted
     /// term.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             watcher,
@@ -738,6 +740,7 @@ pub enum DistMonitorTarget {
 }
 
 impl DistMonitorTarget {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         match self {
             Self::Pid(pid) => {
@@ -808,6 +811,7 @@ pub enum OffVmRemoteChannelTarget {
 }
 
 impl OffVmRemoteChannelTarget {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         match self {
             Self::Pid(pid) => {
@@ -847,6 +851,7 @@ pub enum OffVmRemoteAction {
 }
 
 impl OffVmRemoteAction {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         match self {
             Self::MonitorOnly => {}
@@ -878,6 +883,7 @@ pub struct PendingOffVmRemoteChannelMonitor {
 
 impl PendingOffVmRemoteChannelMonitor {
     /// This record owns detached request data and has no process-GC roots.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             ref_,
@@ -911,6 +917,7 @@ pub struct PendingOffVmRemoteChannelDemonitor {
 
 impl PendingOffVmRemoteChannelDemonitor {
     /// This record carries no process-arena terms.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self { target_node, ref_ } = self;
         let _: &NodeName = target_node;
@@ -926,6 +933,7 @@ struct EstablishedOffVmRemoteChannelMonitor {
 }
 
 impl EstablishedOffVmRemoteChannelMonitor {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self { ref_, target } = self;
         let _: &DreamRef = ref_;
@@ -946,6 +954,7 @@ impl EstablishedOffVmRemoteChannelMonitor {
 impl PendingDistMonitor {
     /// No collectable `Term`: node-strings, pids, refs, name atoms only.
     /// Exhaustive destructure matches the other pending-record proofs.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             watcher,
@@ -978,6 +987,7 @@ pub struct PendingDistNameMonitorBind {
 }
 
 impl PendingDistNameMonitorBind {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
@@ -1025,6 +1035,7 @@ pub struct PendingDistLink {
 impl PendingDistLink {
     /// No collectable `Term`: node-string + two pids. Exhaustive destructure --
     /// matching the other pending-record proofs.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             target_node,
@@ -1055,6 +1066,7 @@ pub enum DistExitTarget {
 }
 
 impl DistExitTarget {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         match self {
             Self::Pid(pid) => {
@@ -1110,6 +1122,7 @@ impl PendingDistExit {
     /// This pending exit owns a detached reason and has no process-GC roots.
     /// Exhaustive destructure matches the pending-send proof and preserves the
     /// rootset safety property (a new field fails to compile until rooted).
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             target_node,
@@ -1236,6 +1249,7 @@ impl PendingDistLinkExit {
     /// no process-GC roots.
     /// Exhaustive destructure matches the pending-send proof and preserves the
     /// rootset safety property (a new field fails to compile until rooted).
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             pid,
@@ -1290,6 +1304,7 @@ pub enum PendingDistRelationshipNoproc {
 }
 
 impl PendingDistRelationshipNoproc {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         match self {
             Self::Link { local, remote } => {
@@ -1346,6 +1361,7 @@ pub struct PendingDistUnlink {
 impl PendingDistUnlink {
     /// No collectable `Term`: node-string, an id, two pids. Exhaustive
     /// destructure matching the other pending-record proofs.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             target_node,
@@ -1398,6 +1414,7 @@ impl PendingDistSpawnReply {
     /// default-runtime reason `String` or selected canonical reason `Atom`, and
     /// two bools. Exhaustive destructure follows the other pending-record
     /// proofs.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
@@ -1492,6 +1509,7 @@ impl PendingDistSpawnRequest {
     /// Exhaustive destructure matches the pending-send proof and preserves the
     /// rootset safety property. Every field is bound explicitly so adding a raw
     /// term forces this boundary to be reviewed.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             target_node,
@@ -1567,6 +1585,7 @@ impl PendingDistSpawnMonitor {
     ///
     /// Exhaustive destructure anyway, matching the pending-send proof, for the
     /// rootset safety property.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
@@ -1597,6 +1616,7 @@ pub enum DistSpawnLinkOutcome {
 }
 
 impl DistSpawnLinkOutcome {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         match self {
             Self::Bind => {}
@@ -1657,6 +1677,7 @@ pub struct DistSpawnReplyOutcome {
 impl PendingDistSpawnLink {
     /// This transport intent contains identities and a detached exit reason,
     /// so it has no process-GC roots.
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
@@ -1691,6 +1712,7 @@ pub struct DistSpawnCleanupState {
 }
 
 impl DistSpawnCleanupState {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
@@ -1771,6 +1793,7 @@ struct DistSpawnCleanupRegistryState {
 }
 
 impl DistSpawnCleanupRegistryState {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             entries,
@@ -1811,6 +1834,7 @@ pub struct DistSpawnCleanupRegistry {
 }
 
 impl DistSpawnCleanupRegistry {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self { limit, inner } = self;
         let _: &DistributedSpawnCleanupLimit = limit;
@@ -1920,6 +1944,7 @@ pub struct DistSpawnReplyState {
 }
 
 impl DistSpawnReplyState {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     pub(crate) fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
@@ -11501,6 +11526,7 @@ impl std::fmt::Debug for CrossSchedOutbox {
 }
 
 impl CrossSchedOutbox {
+    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
     fn assert_detached_root_contract(&self) {
         let Self {
             home,
