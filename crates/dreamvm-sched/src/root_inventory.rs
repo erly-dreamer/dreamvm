@@ -2728,7 +2728,7 @@ impl<'roots> RustHostRootInventory<'roots> {
                 let inventory = self.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
-                Ok(roots)
+                Ok::<_, RootInventoryAdmissionError>(roots)
             },
         );
         let installer = match installer {
