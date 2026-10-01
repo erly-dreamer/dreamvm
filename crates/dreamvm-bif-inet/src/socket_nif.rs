@@ -72,6 +72,9 @@ use std::time::Duration;
 
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
+#[path = "socket_descriptor.rs"]
+mod socket_descriptor;
+
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalBoundedMapField, NativeBuild,
     NativeBuilt, NativeCall, NativeCallInstallRejection, RegionSetBoundedMapProjection,
@@ -2946,12 +2949,21 @@ fn selected_socket_integer_range<'call>(
 }
 
 fn selected_open_use_registry(args: BifArgs<'_>, default: bool) -> Result<bool, ExceptionSpec> {
-    let option = args.with_term_ref(3, |value| {
+    selected_open_bool_option(args, 3, "use_registry", default)
+}
+
+fn selected_open_bool_option(
+    args: BifArgs<'_>,
+    ordinal: usize,
+    name: &'static str,
+    default: bool,
+) -> Result<bool, ExceptionSpec> {
+    let option = args.with_term_ref(ordinal, |value| {
         if !matches!(value.class()?, dreamvm_term::LexicalTermClass::Map { .. }) {
             return Ok(None);
         }
         value
-            .atom_map_scalar(&Atom::known("use_registry"), usize::MAX)
+            .atom_map_scalar(&Atom::known(name), usize::MAX)
             .map(Some)
     });
     match option {
@@ -3092,6 +3104,149 @@ pub fn bif_ps_nif_open_4_selected<'call>(
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         registry.insert(words, slot);
+        if use_registry {
+            notify_socket_registry(&inbox, "add", &reference);
+        }
+    }
+    outcome
+}
+
+/// Adopt a caller descriptor through a fresh owned duplicate. The result must
+/// install before the descriptor becomes visible in the VM registry.
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_open",
+    arity = 2,
+    cost = 30,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_open_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let fd = match selected_socket_option_number(args, 0) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return selected_socket_integer_range(call, args, 0),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let duplicate = match selected_open_bool_option(args, 1, "dup", true) {
+        Ok(value) => value,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let use_registry = match selected_open_bool_option(
+        args, 1, "use_registry", registry.default_use_registry.load(Ordering::Acquire),
+    ) {
+        Ok(value) => value,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    if !duplicate {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    }
+    let descriptor = socket_descriptor::duplicate(fd);
+    let live = descriptor.as_ref().ok();
+    let option = |name| match args.with_term_ref(1, |value| {
+        value.atom_map_scalar(&Atom::known(name), usize::MAX)
+    }) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) =>
+            Err(ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    };
+    let domain_option = match option("domain") {
+        Ok(value) => value,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let type_option = match option("type") {
+        Ok(value) => value,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let protocol_option = match option("protocol") {
+        Ok(value) => value.and_then(|(_, value)| value).and_then(|value| i32::try_from(value).ok()),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let domain = match live.and_then(|fd| adopted_socket_int(fd, libc::SO_DOMAIN)) {
+        Some(libc::AF_INET) => Some(SockDomain::Inet),
+        Some(libc::AF_INET6) => Some(SockDomain::Inet6),
+        Some(libc::AF_UNIX) => Some(SockDomain::Local),
+        _ => match domain_option {
+            Some((Some(atom), _)) => match atom.as_str() {
+                "inet" => Some(SockDomain::Inet),
+                "inet6" => Some(SockDomain::Inet6),
+                "local" => Some(SockDomain::Local),
+                _ => None,
+            },
+            _ => None,
+        },
+    };
+    let Some(domain) = domain else {
+        return selected_open_result(call, args, "invalid", "domain");
+    };
+    let typ = match live.and_then(|fd| adopted_socket_int(fd, libc::SO_TYPE)) {
+        Some(libc::SOCK_STREAM) => Some(SockType::Stream),
+        Some(libc::SOCK_DGRAM) => Some(SockType::Dgram),
+        Some(libc::SOCK_SEQPACKET) => Some(SockType::SeqPacket),
+        Some(libc::SOCK_RAW) => Some(SockType::Raw),
+        _ => match type_option {
+            Some((Some(atom), _)) => match atom.as_str() {
+                "stream" => Some(SockType::Stream),
+                "dgram" => Some(SockType::Dgram),
+                "seqpacket" => Some(SockType::SeqPacket),
+                "raw" => Some(SockType::Raw),
+                _ => None,
+            },
+            _ => None,
+        },
+    };
+    let Some(typ) = typ else {
+        return selected_open_result(call, args, "invalid", "type");
+    };
+    let descriptor = match descriptor {
+        Ok(descriptor) => descriptor,
+        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+    };
+    let protocol = adopted_socket_int(&descriptor, libc::SO_PROTOCOL)
+        .or(protocol_option).unwrap_or(0);
+    let listening = adopted_socket_int(&descriptor, libc::SO_ACCEPTCONN)
+        .is_some_and(|value| value != 0);
+    let socket = socket2::Socket::from(descriptor);
+    if let Err(error) = socket.set_nonblocking(true) {
+        return selected_open_result(call, args, "error", io_reason(&error));
+    }
+    let bound = socket.local_addr().ok()
+        .and_then(|address| endpoint_from_sockaddr(&address)).is_some();
+    let state = match adopted_socket_state(socket, domain, typ, listening) {
+        Ok(state) => state,
+        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+    };
+    let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+    let reference = registry.identity_domain.mint_ref(words)
+        .expect("socket reference words satisfy OTP bounds");
+    let owner = async_bif::owning_pid_attribution()
+        .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
+    let inbox = native_message_inbox::current_or_fallback();
+    let mut slot = Slot::new(
+        SocketRegistryEntry::new(reference.clone(), Arc::clone(&inbox), use_registry),
+        domain, typ, protocol, owner, state,
+    );
+    slot.origin = SocketOrigin::Duplicated(fd);
+    slot.bound.store(bound, Ordering::Release);
+    slot.listening.store(listening, Ordering::Release);
+    let returned = reference.clone();
+    let outcome = match call.return_built(args, &[], move |builder| {
+        let ok = builder.atom(Atom::known("ok"))?;
+        let reference = builder.reference(returned)?;
+        let result = builder.tuple(&[ok, reference])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_socket_raise(call, selected_socket_install_failure(failure)),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        registry.insert(words, Arc::new(slot));
         if use_registry {
             notify_socket_registry(&inbox, "add", &reference);
         }
@@ -4656,6 +4811,30 @@ pub fn bif_ps_nif_getopt_3_selected<'call>(
     };
     if level.as_ref().is_none_or(|level| level.as_str() != "otp") {
         return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    if option == 1008 {
+        let fd = {
+            use std::os::fd::AsRawFd;
+            let state = slot.state.lock().expect("socket slot poisoned");
+            if matches!(&*state, SockState::Closed) {
+                return selected_open_result(call, args, "error", "closed");
+            }
+            slot.origin.reported_fd().map(Ok).unwrap_or_else(|| {
+                with_host_socket(&state, |socket| Ok(socket.as_fd().as_raw_fd()))
+            })
+        };
+        let fd = match fd {
+            Ok(fd) => fd,
+            Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+        };
+        return call.return_built(args, &[], move |builder| {
+            let ok = builder.atom(Atom::known("ok"))?;
+            let fd = builder.signed_integer(i64::from(fd))?;
+            let result = builder.tuple(&[ok, fd])?;
+            builder.select(result)
+        }).unwrap_or_else(|failure| {
+            selected_socket_raise(call, selected_socket_install_failure(failure))
+        });
     }
     if option == 1011 {
         let select_read = {

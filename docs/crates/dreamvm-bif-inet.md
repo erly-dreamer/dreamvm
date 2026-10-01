@@ -1383,6 +1383,10 @@ The workspace denies unsafe code by default. This crate grants
 module-scoped exceptions in these files:
 
 - `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`;
+- `socket_descriptor.rs` for validating an Erlang descriptor ordinal with
+  `dup(2)` and acquiring only the fresh duplicate as an `OwnedFd`; safe Rust
+  descriptor wrappers require a valid ownership or borrow lifetime that an
+  Erlang integer does not provide;
 - `getifaddrs.rs` for walking the host `getifaddrs(3)` list;
 - `net_nif.rs` for the POSIX resolver, service, and interface APIs required by
   `prim_net`;
