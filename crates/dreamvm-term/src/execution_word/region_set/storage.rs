@@ -19654,6 +19654,35 @@ impl B5LayoutPlan {
         Self::prepare_descriptor_with_record_reserve(descriptor, kinds, 0)
     }
 
+    /// Back already selected resident directory capacity with typed record
+    /// bytes. This does not choose a new slot capacity or affect fresh owners.
+    fn resident_record_reserve(
+        descriptor: CanonicalDescriptor,
+        existing_reserve: usize,
+    ) -> Result<usize, B5BuildRejection> {
+        let spare = descriptor
+            .cold_capacity
+            .checked_sub(descriptor.cold_len)
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+        // All admitted records have at most the B5 header alignment. Their
+        // padded maximum therefore covers each aligned append independently.
+        if DescriptorRecordKind::ALL
+            .iter()
+            .any(|kind| kind.layout().align() > Layout::new::<B5Header>().align())
+        {
+            return Err(B5BuildRejection::InvalidAllocationLayout);
+        }
+        let record_extent = DescriptorRecordKind::ALL
+            .iter()
+            .map(|kind| kind.layout().pad_to_align().size())
+            .max()
+            .unwrap_or(0);
+        let reserve = spare
+            .checked_mul(record_extent)
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+        Ok(existing_reserve.max(reserve))
+    }
+
     /// Reserve uninitialized bytes after the dense record prefix in the same
     /// B5 allocation. Only a stopped owner transaction may later initialize
     /// that tail and extend `cold_len`; the published record directory still
@@ -20078,6 +20107,22 @@ impl<'owner> LiveB5Source<'owner> {
                 .cast::<ColdDescriptorSlot>()
                 .read()
         })
+    }
+
+    fn unused_record_reserve(&self) -> Result<usize, B5RelocationRejection> {
+        let end = if self.descriptor.cold_len == 0 {
+            self.direct.through_cold_slots.size()
+        } else {
+            let record = self.record_pointer(self.descriptor.cold_len - 1)?.1;
+            record
+                .offset
+                .checked_add(record.kind.layout().size())
+                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?
+        };
+        self.allocation
+            .size()
+            .checked_sub(end)
+            .ok_or_else(|| B5ProjectionRejection::AllocationExtentMismatch.into())
     }
 
     fn record_pointer(
@@ -24321,7 +24366,11 @@ impl RegionSetOwner {
             .saturating_add(descriptor.cold_capacity)
             .saturating_add(existing_root_count)
             .saturating_add(plan.nodes.len());
-        charge(fixed.saturating_mul(8));
+        let reserve = B5LayoutPlan::resident_record_reserve(descriptor, 0)
+            .map_err(map_term_build_build_rejection)?;
+        // The fixed count bounds repeated word/slot work. The uninitialized
+        // record reserve adds physical bytes without a copy or record walk.
+        charge(fixed.saturating_mul(8).saturating_add(reserve));
         Self::charge_term_build_source_payload(&source, &mut charge)
     }
 
@@ -24375,16 +24424,24 @@ impl RegionSetOwner {
         } else {
             0
         };
-        let added = cons_growth_words
-            .saturating_mul(16)
-            .saturating_add(plan.direct_words.saturating_mul(16))
-            .saturating_add(
-                plan.cold_descriptors
-                    .saturating_mul(record_bytes.saturating_add(size_of::<ColdDescriptorSlot>())),
-            )
-            .saturating_add(existing_root_count.saturating_mul(8))
-            .saturating_add(plan.nodes.len().saturating_mul(8))
-            .saturating_add(plan.values.len().saturating_mul(8));
+        // Candidate cold capacity is max(source capacity, source length +
+        // this plan's records). Its vacant slot count cannot exceed the source
+        // vacancies. Existing excess record bytes are already included in
+        // source.allocation below, so this bounds the new destination reserve.
+        let reserve_bytes = B5LayoutPlan::resident_record_reserve(source.descriptor, 0)
+            .map_err(map_term_build_build_rejection)?;
+        let added =
+            reserve_bytes.saturating_add(
+                cons_growth_words
+                    .saturating_mul(16)
+                    .saturating_add(plan.direct_words.saturating_mul(16))
+                    .saturating_add(plan.cold_descriptors.saturating_mul(
+                        record_bytes.saturating_add(size_of::<ColdDescriptorSlot>()),
+                    ))
+                    .saturating_add(existing_root_count.saturating_mul(8))
+                    .saturating_add(plan.nodes.len().saturating_mul(8))
+                    .saturating_add(plan.values.len().saturating_mul(8)),
+            );
         charge(
             source
                 .allocation
@@ -34031,7 +34088,15 @@ impl RegionSetOwner {
             .try_reserve_exact(source.descriptor.cold_len)
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
         record_kinds.extend(source.record_kinds());
-        let plan = B5LayoutPlan::prepare_descriptor(Some(replacement_descriptor), &record_kinds)?;
+        let reserve = B5LayoutPlan::resident_record_reserve(
+            replacement_descriptor,
+            source.unused_record_reserve()?,
+        )?;
+        let plan = B5LayoutPlan::prepare_descriptor_with_record_reserve(
+            Some(replacement_descriptor),
+            &record_kinds,
+            reserve,
+        )?;
 
         let (mut draft, destination) =
             begin_stopped_replacement(lease, &source, Some(replacement_descriptor), plan, faults)?;
@@ -34231,6 +34296,8 @@ impl RegionSetOwner {
             .allocation
             .size()
             .saturating_sub(consumed_layout.size());
+        let record_reserve = B5LayoutPlan::resident_record_reserve(descriptor, record_reserve)
+            .map_err(map_term_build_build_rejection)?;
         let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
             Some(descriptor),
             &record_kinds,
@@ -36383,8 +36450,19 @@ impl RegionSetOwner {
         let replacement_descriptor = collection.replacement_descriptor(&source)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
             .then_some(replacement_descriptor);
-        let plan =
-            B5LayoutPlan::prepare_descriptor(descriptor_for_layout, &collection.cold.record_kinds)?;
+        let reserve = if mode == B5CollectionMode::Hibernate || descriptor_for_layout.is_none() {
+            0
+        } else {
+            B5LayoutPlan::resident_record_reserve(
+                replacement_descriptor,
+                source.unused_record_reserve()?,
+            )?
+        };
+        let plan = B5LayoutPlan::prepare_descriptor_with_record_reserve(
+            descriptor_for_layout,
+            &collection.cold.record_kinds,
+            reserve,
+        )?;
 
         let (mut draft, destination) =
             begin_stopped_replacement(lease, &source, descriptor_for_layout, plan, faults)?;
@@ -72253,29 +72331,37 @@ mod tests {
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 8,
         };
-        input.validate_external_domains(&domain.lease).unwrap();
-        let layout = B5LayoutPlan::prepare(&input).unwrap();
-        let descriptor = layout.canonical_descriptor(&input);
-        let kinds = layout
-            .records
-            .iter()
-            .map(|record| record.kind)
-            .collect::<Vec<_>>();
-        let layout =
-            B5LayoutPlan::prepare_descriptor_with_record_reserve(descriptor, &kinds, 512).unwrap();
-        let mut owner = RegionSetOwner::build_fresh_with_plan(
-            &domain.lease,
-            input,
-            layout,
-            FaultSelector::default(),
-        )
-        .unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
         let tuple = owner
             .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Boxed)
             .unwrap();
+        // A real stopped resident growth backs the already selected spare
+        // directory slots. Fresh owner density remains unchanged.
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([binary, tuple]),
+                B5Growth {
+                    young_capacity: 128,
+                    old_capacity: 2,
+                    cold_capacity: 8,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap();
+        owner = grown.owner;
+        let binary = grown.roots[0];
+        let tuple = grown.roots[1];
+        let resident_bytes = owner.requested_bytes().unwrap();
+        let source = LiveB5Source::open(&owner).unwrap();
+        assert!(
+            source.unused_record_reserve().unwrap()
+                >= B5LayoutPlan::resident_record_reserve(source.descriptor, 0).unwrap()
+        );
+        drop(source);
         let base = RegionSetFragmentInstallVHeapBase {
             young_binary_words: bytes.len() / BEAM_WORD_BYTES,
             old_binary_words: 0,
@@ -72298,6 +72384,7 @@ mod tests {
         let roots = fallback.rewritten_existing_roots.unwrap();
         let before = owner_projection_state(&owner);
         let before_base = owner.live_base_and_layout().unwrap().0;
+        let before_bytes = owner.requested_bytes().unwrap();
         let source = owner
             .with_owner_term_ref(roots[0], |term| {
                 term.prepare_binary_match_source().unwrap().unwrap()
@@ -72331,6 +72418,8 @@ mod tests {
             .unwrap();
         assert!(appended.rewritten_existing_roots.is_none());
         assert_eq!(owner.live_base_and_layout().unwrap().0, before_base);
+        assert_eq!(owner.requested_bytes().unwrap(), before_bytes);
+        assert!(owner.requested_bytes().unwrap() >= resident_bytes);
         assert_eq!(
             appended.replacement_young_binary_words,
             base.young_binary_words * 2

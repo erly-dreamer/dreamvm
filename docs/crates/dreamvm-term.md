@@ -39,6 +39,12 @@ lengths publish last and resident roots keep their coordinates. A candidate
 replacement preserves any unused record bytes already allocated by the owner,
 after charging its new records against that reserve. Record or word capacity
 misses reuse the same complete-root replacement transaction.
+Resident stopped growth, collection and build replacement back their existing
+vacant descriptor slots with a checked tail sized for the largest admitted
+record. This leaves the chosen word and slot capacities unchanged. Native
+allocation and scheduler precharge include those bytes; logical BEAM heap and
+binary limits do not. Fresh and detached owners retain their exact layout,
+and hibernate keeps only its initialized records.
 
 Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
