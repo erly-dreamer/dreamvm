@@ -50503,7 +50503,7 @@ impl ProcessKernel {
             .claim_current_thread()
             .map_err(ResidentTerminalPrepareError::Resident)?;
 
-        // A physically retired startup target has no pending-index seat.
+        // An absent startup target has no pending-index seat.
         // Return Missing so the caller completes only its claimed stale ticket.
         if !matches!(mode, ResidentExitMode::Ordinary)
             && residents.observe(pid)

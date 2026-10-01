@@ -1,66 +1,17 @@
-error[E0432]: unresolved import `rustler::__private::bif_traits::LocalPidDomain`
- --> tests/ui/surface/private_runtime_crates.rs:1:5
+error[E0432]: unresolved import `rustler::__private::bif_erlang`
+ --> tests/ui/surface/private_runtime_crates.rs:1:25
   |
-1 | use rustler::__private::bif_traits::LocalPidDomain;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `LocalPidDomain` in `__private::bif_traits`
-
-error[E0432]: unresolved imports `rustler::__private::bif_erlang::BifTable`, `rustler::__private::bif_erlang::ExportRegistry`
- --> tests/ui/surface/private_runtime_crates.rs:2:38
-  |
-2 | use rustler::__private::bif_erlang::{BifTable, ExportRegistry};
-  |                                      ^^^^^^^^  ^^^^^^^^^^^^^^ no `ExportRegistry` in `__private::bif_erlang`
-  |                                      |
-  |                                      no `BifTable` in `__private::bif_erlang`
-
-error[E0432]: unresolved import `rustler::__private::bif_erlang::dirty_rustler_vm::bind`
- --> tests/ui/surface/private_runtime_crates.rs:3:5
-  |
-3 | use rustler::__private::bif_erlang::dirty_rustler_vm::bind;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `bind` in `__private::bif_erlang::dirty_rustler_vm`
+1 | use rustler::__private::bif_erlang::BifTable;
+  |                         ^^^^^^^^^^ could not find `bif_erlang` in `__private`
 
 error[E0432]: unresolved import `rustler::__private::code_server::CodeServer`
- --> tests/ui/surface/private_runtime_crates.rs:4:5
+ --> tests/ui/surface/private_runtime_crates.rs:2:5
   |
-4 | use rustler::__private::code_server::CodeServer;
+2 | use rustler::__private::code_server::CodeServer;
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `CodeServer` in `__private::code_server`
 
-error[E0432]: unresolved imports `rustler::__private::nif::DecodeRef`, `rustler::__private::nif::TermBuilder`
- --> tests/ui/surface/private_runtime_crates.rs:5:31
-  |
-5 | use rustler::__private::nif::{DecodeRef, TermBuilder};
-  |                               ^^^^^^^^^  ^^^^^^^^^^^ no `TermBuilder` in `__private::nif`
-  |                               |
-  |                               no `DecodeRef` in `__private::nif`
-  |
-help: a similar name exists in the module
-  |
-5 - use rustler::__private::nif::{DecodeRef, TermBuilder};
-5 + use rustler::__private::nif::{Decode, TermBuilder};
-  |
-
-error[E0432]: unresolved imports `rustler::__private::resources::NativeResourceArc`, `rustler::__private::resources::NativeResourceRegistration`, `rustler::__private::resources::with_loaded_resource_call`
- --> tests/ui/surface/private_runtime_crates.rs:7:5
-  |
-7 |     NativeResourceArc, NativeResourceRegistration, with_loaded_resource_call,
-  |     ^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^ no `with_loaded_resource_call` in `__private::resources`
-  |     |                  |
-  |     |                  no `NativeResourceRegistration` in `__private::resources`
-  |     no `NativeResourceArc` in `__private::resources`
-  |
-help: a similar name exists in the module
-  |
-7 -     NativeResourceArc, NativeResourceRegistration, with_loaded_resource_call,
-7 +     NativeResourceArc, NativeResourceDeclaration, with_loaded_resource_call,
-  |
-
 error[E0432]: unresolved import `rustler::__private::term::ResourceRef`
- --> tests/ui/surface/private_runtime_crates.rs:9:5
+ --> tests/ui/surface/private_runtime_crates.rs:3:5
   |
-9 | use rustler::__private::term::ResourceRef;
+3 | use rustler::__private::term::ResourceRef;
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `ResourceRef` in `__private::term`
-
-error[E0432]: unresolved import `rustler::__private::with_process_env`
-  --> tests/ui/surface/private_runtime_crates.rs:10:5
-   |
-10 | use rustler::__private::with_process_env;
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `with_process_env` in `__private`
