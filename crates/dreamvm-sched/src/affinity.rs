@@ -40,9 +40,7 @@
 #[cfg(test)]
 use std::collections::HashSet;
 
-use dreamvm_interp::cpu_topology;
-#[cfg(test)]
-use dreamvm_interp::cpu_topology::CpuTopology;
+use dreamvm_interp::cpu_topology::{self, CpuTopology};
 
 /// Logical CPU ids available to this VM (after the cpuset / CPU-affinity mask),
 /// in ascending order. `None` when the platform exposes no affinity info (an

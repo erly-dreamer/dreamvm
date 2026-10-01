@@ -658,7 +658,7 @@ impl Scheduler {
         let completion = match phase {
             dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
                 match self.publish_pending_on_load(module.clone()) {
-                    Ok(result) if { { crate::code_service::code_value_is_true(&result) } } => {
+                    Ok(result) if crate::code_service::code_value_is_true(&result) => {
                         AutoloadCompletion::Loaded
                     }
                     Ok(result) => AutoloadCompletion::Failed(format!(

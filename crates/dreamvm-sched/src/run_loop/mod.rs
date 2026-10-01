@@ -860,7 +860,7 @@ impl BeamSlotDriver<'_> {
 fn settle_running_pending_send<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
     task: &mut Task<LatencyPolicy>,
-    mut heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
     slot: &mut BeamSlotDriver<'_>,
     pending: crate::task::PendingResidentSend,
 ) -> PendingResidentMaterializationAttempt {
@@ -916,7 +916,7 @@ fn settle_running_pending_send<'scope>(
 fn settle_running_non_send_materialization<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
     task: &mut Task<LatencyPolicy>,
-    mut heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
     slot: &mut BeamSlotDriver<'_>,
     pending: PendingResidentMaterialization,
 ) -> PendingResidentMaterializationAttempt {
