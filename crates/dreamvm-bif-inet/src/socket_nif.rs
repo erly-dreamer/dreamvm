@@ -7515,12 +7515,16 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq)]
-    enum SocketTestReply { Atom(String), Data(Vec<u8>) }
+    enum SocketTestReply {
+        Atom(String),
+        Data(Vec<u8>),
+        Error(String, Option<Vec<u8>>),
+    }
 
     fn selected_socket_test_call(
         registry: &PrimSocketRegistry,
         plans: Vec<PreparedTermBuildPlan>,
-        body: for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
+        body: impl for<'call> FnOnce(&mut NativeCall<'call>, BifArgs<'call>)
             -> dreamvm_bif_traits::NativeOutcome<'call>,
     ) -> SocketTestReply {
         let runtime = VmIdentityRuntimeOwner::new(registry.identity_domain.clone());
@@ -7588,8 +7592,22 @@ mod tests {
                 return SocketTestReply::Atom(atom.as_str().to_owned());
             }
             assert_eq!(value.tuple_arity().expect("result tuple"), Some(2));
-            value.with_tuple_element(0, |tag| assert_eq!(
-                tag.as_atom().unwrap().unwrap().as_str(), "ok")).unwrap().unwrap();
+            let tag = value.with_tuple_element(0, |tag|
+                tag.as_atom().unwrap().unwrap()).unwrap().unwrap();
+            if tag.as_str() == "error" {
+                return value.with_tuple_element(1, |reason| {
+                    if let Some(atom) = reason.as_atom().unwrap() {
+                        return SocketTestReply::Error(atom.as_str().to_owned(), None);
+                    }
+                    assert_eq!(reason.tuple_arity().unwrap(), Some(2));
+                    let atom = reason.with_tuple_element(0, |reason|
+                        reason.as_atom().unwrap().unwrap()).unwrap().unwrap();
+                    let bytes = reason.with_tuple_element(1, |data|
+                        data.as_binary_bytes().unwrap().unwrap()).unwrap().unwrap();
+                    SocketTestReply::Error(atom.as_str().to_owned(), Some(bytes))
+                }).unwrap().unwrap();
+            }
+            assert_eq!(tag.as_str(), "ok");
             value.with_tuple_element(1, |data|
                 SocketTestReply::Data(data.as_binary_bytes().unwrap().expect("result binary")))
                 .unwrap().unwrap()
@@ -7623,21 +7641,21 @@ mod tests {
         }).unwrap();
         selected_socket_test_call(registry, vec![socket_test_plan(socket), length, flags,
             handle.map_or_else(|| socket_test_atom("zero"), socket_test_plan)],
-            bif_ps_nif_recv_4_selected)
+            bif_ps_nif_recv_4_selected_shim)
     }
 
     fn selected_test_cancel(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
         handle: dreamvm_term::Ref) -> SocketTestReply
     {
         selected_socket_test_call(registry, vec![socket_test_plan(socket),
-            socket_test_atom("recv"), socket_test_plan(handle)], bif_ps_nif_cancel_3_selected)
+            socket_test_atom("recv"), socket_test_plan(handle)], bif_ps_nif_cancel_3_selected_shim)
     }
 
     fn selected_test_close(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref)
         -> SocketTestReply
     {
         selected_socket_test_call(registry, vec![socket_test_plan(socket)],
-            bif_ps_nif_close_1_selected)
+            bif_ps_nif_close_1_selected_shim)
     }
 
     fn selected_test_ref(registry: &PrimSocketRegistry) -> (dreamvm_term::Ref, RefKey) {
@@ -8236,22 +8254,26 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
-    /// `recv_terminal` mirrors `socket.erl` `recv_error/2`: the bare
+    /// The selected receive terminal mirrors `socket.erl` `recv_error/2`: the bare
     /// `{error, Reason}` when nothing arrived, and the partial-data shape
     /// `{error, {Reason, Data}}` when bytes preceded the terminal condition.
     #[test]
     fn recv_terminal_shapes_match_socket_erl() {
+        let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
         assert_eq!(
-            recv_terminal("econnreset", Vec::new()),
-            err_atom("econnreset")
+            selected_socket_test_call(&registry, Vec::new(), |call, args|
+                selected_recv_error(call, args, "econnreset", Vec::new())),
+            SocketTestReply::Error("econnreset".into(), None)
         );
-        assert_eq!(recv_terminal("closed", Vec::new()), err_atom("closed"));
         assert_eq!(
-            recv_terminal("closed", b"ab".to_vec()),
-            Term::tuple(vec![
-                atom("error"),
-                Term::tuple(vec![atom("closed"), Term::binary(b"ab".to_vec())]),
-            ])
+            selected_socket_test_call(&registry, Vec::new(), |call, args|
+                selected_recv_error(call, args, "closed", Vec::new())),
+            SocketTestReply::Error("closed".into(), None)
+        );
+        assert_eq!(
+            selected_socket_test_call(&registry, Vec::new(), |call, args|
+                selected_recv_error(call, args, "closed", b"ab".to_vec())),
+            SocketTestReply::Error("closed".into(), Some(b"ab".to_vec()))
         );
     }
 
