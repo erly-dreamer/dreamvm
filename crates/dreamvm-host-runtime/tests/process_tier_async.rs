@@ -1213,3 +1213,76 @@ fn a_tier_name_collision_fails_the_spawn_loudly() {
     }
     drop(vm);
 }
+
+#[cfg(not(feature = "beam"))]
+mod native_terminal_reply {
+    use super::*;
+    use dreamvm_host_runtime::ServiceSpec;
+    use dreamvm_host_runtime::raw_gen_server::{
+        Call, CallReply, CastReply, Context, GenServer, InfoReply,
+    };
+    use erly_etf::Term;
+
+    struct PanickingTerminate;
+
+    impl GenServer for PanickingTerminate {
+        type State = ();
+
+        fn init(_: Term) -> Result<Self::State, Term> {
+            Ok(())
+        }
+
+        fn handle_call(
+            state: Self::State,
+            call: Call,
+            _: &mut Context<'_>,
+        ) -> CallReply<Self::State> {
+            call.stop(Term::Integer(42), Term::Atom(atom("requested_stop")), state)
+        }
+
+        fn handle_cast(state: Self::State, _: Term, _: &mut Context<'_>) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _: Term, _: &mut Context<'_>) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+
+        fn terminate(_: Term, _: Self::State, _: &mut Context<'_>) {
+            panic!("termination callback failed");
+        }
+    }
+
+    #[derive(Encode, Request)]
+    #[term(tuple)]
+    #[reply(i64)]
+    struct StopRequest {
+        value: i64,
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_stop_reply_survives_a_terminate_panic() {
+        let vm = booted_vm();
+        let service = vm
+            .node()
+            .spawn_service(
+                ServiceSpec::gen_server::<PanickingTerminate>(Term::Nil)
+                    .registered(atom("native_panicking_terminate")),
+            )
+            .await
+            .expect("raw service starts");
+        let waiter = service.clone();
+        let (reason, reply) = tokio::join!(
+            biased;
+            waiter.wait(),
+            service.call(StopRequest { value: 42 }, Duration::from_secs(2)),
+        );
+        assert_eq!(reply.expect("the stop reply precedes DOWN"), 42);
+        let (tag, message) = decode_owned::<(Atom, String)>(
+            reason.expect("the registered monitor observes service exit"),
+        )
+        .expect("native panic reason");
+        assert_eq!(tag.as_str(), "rust_panic");
+        assert_eq!(message, "termination callback failed");
+    }
+}
