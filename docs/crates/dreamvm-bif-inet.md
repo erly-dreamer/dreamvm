@@ -1406,6 +1406,17 @@ claims that the behavior is permanently out of scope.
   the messages that fit. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
   ioctl, the libsctp helper entry points, modern Unix-domain datagram
   sockets, and opening an existing host descriptor are not implemented.
+  The selected `prim_socket:nif_sendmsg/5` producer checks the exact socket
+  resource, reference, message-map shape, and C-integer flags before the
+  descriptor state and writer FIFO. Address, binary IOV prefix, and control
+  messages are projected only for the active writer. Control DATA accepts
+  iodata, C integers, and booleans; typed VALUE follows the linked OTP send
+  decoders rather than reversing receive-only ancillary codecs. Initialized
+  control storage is checked against the socket's configured write capacity.
+  Stream IOV tails return `{iov, Written}` to OTP for immediate continuation;
+  partial writes and backpressure retain only the existing readiness reference.
+  Payload, message maps, and retry data remain with the OTP wrapper. Numeric
+  ancillary identities reach the kernel without a fabricated symbolic codec.
   Selected stream `socket:sendv` reaches OTP's private `nif_sendv/3` leaf.
   Each invocation inspects at most the host IOV limit, writes that prefix
   through `writev(2)`, and returns OTP's `ok`, `select`, `{select, Written}`,

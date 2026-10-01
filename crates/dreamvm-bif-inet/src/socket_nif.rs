@@ -3983,6 +3983,10 @@ fn selected_endpoint_ref_with_pair_limit(
         RegionSetBoundedMapProjection::NotMap => return Ok(None),
         RegionSetBoundedMapProjection::Limit { .. } => return Err(ExceptionSpec::SystemLimit),
     };
+    selected_endpoint_pairs(&pairs)
+}
+
+fn selected_endpoint_pairs(pairs: &[(LexicalBoundedMapField, LexicalBoundedMapField)]) -> Result<Option<SocketEndpoint>, ExceptionSpec> {
     let field = |name| selected_ioctl_map_value(&pairs, name);
     let Some(LexicalBoundedMapField::Atom(family)) = field("family") else {
         return Ok(None);
@@ -7001,6 +7005,472 @@ pub fn bif_ps_nif_sendto_5_selected<'call>(
             selected_open_result(call, args, "error", io_reason(&error))
         }
     }
+}
+
+
+/// Send an inspected binary IOV prefix and encoded control messages.
+/// The OTP wrapper retains the original message and unsent IOV across select;
+/// readiness only notifies the caller and never owns or retries its payload.
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_sendmsg",
+    arity = 5,
+    cost = 15,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_sendmsg_5_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let slot = registry.get(&key);
+    if slot.is_none() && registry.closed_info(&key).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    let handle = match selected_select_handle_arg(args, 3) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let handle_key = match selected_socket_select_ref_key(&handle, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let is_map = match args.with_term_ref(1, |value| value.class()) {
+        Ok(Ok(dreamvm_term::LexicalTermClass::Map { .. })) => true,
+        Ok(Ok(_)) => false,
+        Ok(Err(error)) => return selected_socket_raise(call, selected_option_projection_failure(error)),
+        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    if !is_map { return selected_socket_raise(call, ExceptionSpec::Badarg); }
+    let flags = match selected_socket_option_number(args, 2) {
+        Ok(Some(flags)) => flags,
+        Ok(None) => return selected_socket_integer_range(call, args, 2),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = slot else {
+        return selected_open_result(call, args, "error", "closed");
+    };
+    {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        match &*state {
+            SockState::Closed => return selected_open_result(call, args, "error", "closed"),
+            SockState::Connecting(_) | SockState::Nonowning { connecting: true, .. } => {
+                return selected_sendto_invalid_error(call, args, "state");
+            }
+            _ => {}
+        }
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    let Some(owner) = async_bif::owning_pid_attribution() else {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    };
+    if owner.local_parts(&registry.identity_domain).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    {
+        let queue = slot.write_queue.lock().expect("write queue poisoned");
+        let pending = slot.pending_send.lock().expect("pending send poisoned");
+        if queue.current.is_some_and(|current| pending.get(&current).is_some_and(|registration| registration.owner != owner))
+            && queue.waiting.iter().any(|key| pending.get(key).is_some_and(|registration| registration.owner == owner))
+        {
+            return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
+        }
+    }
+    let already_current = slot.write_queue.lock().expect("write queue poisoned").current.is_some();
+    let registration = match admit_operation_ref(
+        &slot.write_queue,
+        &slot.pending_send,
+        handle_key,
+        handle,
+        owner.clone(),
+    ) {
+        QueueAdmission::Waiting(registration) => {
+            let outcome = match call.return_atom(args, Atom::known("select")) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    if let Some(registration) = take_owned_queued_select(
+                        &slot.write_queue,
+                        &slot.pending_send,
+                        &handle_key,
+                        Some(&owner),
+                    ) {
+                        cancel_select_registration(&registration);
+                    }
+                    return selected_socket_raise(call, selected_socket_install_failure(failure));
+                }
+            };
+            slot.write_selected.store(true, Ordering::Release);
+            arm_queued_sendto_ready_ref(&slot, registration);
+            return outcome;
+        }
+        QueueAdmission::SystemLimit => {
+            return selected_open_result(call, args, "error", "system_limit");
+        }
+        QueueAdmission::Active(registration) => registration,
+    };
+    // OTP checks competing writers before projecting the payload. A newly
+    // admitted position is removed if projection rejects before any syscall;
+    // an existing current writer retains its position, as send_check_writer does.
+    let mut admission = SelectedSendmsgAdmission { slot: &slot, owner: &owner,
+        release: !already_current };
+    let projected_address = match args.with_term_ref(1, |value| value.socket_message_address()) {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => return selected_socket_raise(call, selected_option_projection_failure(error)),
+        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let address = match projected_address {
+        dreamvm_term::LexicalSocketField::Absent => None,
+        dreamvm_term::LexicalSocketField::Invalid => return selected_open_result(call, args, "invalid", "addr"),
+        dreamvm_term::LexicalSocketField::Value(value) => match selected_sendmsg_address(value) {
+            Ok(Some(value)) => Some(value),
+            Ok(None) => return selected_open_result(call, args, "invalid", "addr"),
+            Err(exception) => return selected_socket_raise(call, exception),
+        },
+    };
+    let vector = match selected_sendmsg_vector(args) {
+        Ok(vector) if !vector.has_tail || matches!(slot.typ, SockType::Stream) => vector,
+        Ok(_) | Err(SelectedSendVectorRejection::Invalid) => return selected_open_result(call, args, "invalid", "iov"),
+        Err(SelectedSendVectorRejection::Exception(exception)) => return selected_socket_raise(call, exception),
+    };
+    let projected_controls = match args.with_term_ref(1, |value| value.socket_message_controls()) {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => return selected_socket_raise(call, selected_option_projection_failure(error)),
+        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let controls = match projected_controls {
+        dreamvm_term::LexicalSocketField::Absent => Vec::new(),
+        dreamvm_term::LexicalSocketField::Invalid => return selected_open_result(call, args, "invalid", "ctrl"),
+        dreamvm_term::LexicalSocketField::Value(value) => {
+            let capacity = slot.otp.lock().expect("socket options poisoned").wctrlsz;
+            match selected_sendmsg_controls(value, capacity) {
+                Ok(Some(value)) => value,
+                Ok(None) => return selected_open_result(call, args, "invalid", "ctrl"),
+                Err(exception) => return selected_socket_raise(call, exception),
+            }
+        }
+    };
+    admission.release = false;
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+    let attempt = match selected_try_sendmsg_now(&slot, &vector, flags, address.as_ref(), &controls) {
+        Ok(attempt) => attempt,
+        Err(reason) => {
+            complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            return if reason == "closed" {
+                selected_open_result(call, args, "error", "closed")
+            } else {
+                selected_sendto_invalid_error(call, args, "state")
+            };
+        }
+    };
+    match attempt {
+        WriteNow::Complete(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            if vector.has_tail {
+                call.return_built(args, &[], |builder| {
+                    let iov = builder.atom(Atom::known("iov"))?;
+                    let written = builder.signed_integer(i64::try_from(written)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?)?;
+                    let result = builder.tuple(&[iov, written])?;
+                    builder.select(result)
+                }).unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+            } else {
+                call.return_atom(args, Atom::known("ok"))
+                    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+            }
+        }
+        WriteNow::Partial(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_byte += written as u64;
+            let outcome = selected_send_partial(call, args, written);
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                slot.write_selected.store(true, Ordering::Release);
+                arm_queued_sendto_ready_ref(&slot, registration);
+            } else {
+                complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            }
+            outcome
+        }
+        WriteNow::WouldBlock => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_waits += 1;
+            let outcome = call
+                .return_atom(args, Atom::known("select"))
+                .unwrap_or_else(|failure| {
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                });
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                slot.write_selected.store(true, Ordering::Release);
+                arm_queued_sendto_ready_ref(&slot, registration);
+            } else {
+                complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            }
+            outcome
+        }
+        WriteNow::Error(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_fails += 1;
+            selected_abort_sendto_queue(&slot, io_reason(&error));
+            selected_open_result(call, args, "error", io_reason(&error))
+        }
+    }
+}
+
+
+struct SelectedSendmsgAdmission<'source> {
+    slot: &'source Slot,
+    owner: &'source Pid,
+    release: bool,
+}
+
+impl Drop for SelectedSendmsgAdmission<'_> {
+    fn drop(&mut self) {
+        if self.release {
+            complete_operation(&self.slot.write_queue, &self.slot.pending_send, Some(self.owner));
+        }
+    }
+}
+
+fn selected_sendmsg_address(
+    address: dreamvm_term::LexicalSocketAddress,
+) -> Result<Option<socket2::SockAddr>, ExceptionSpec> {
+    let field = |name: &str| address.fields.iter().find_map(|(key, value)|
+        (key.as_str() == name).then_some(value));
+    let native = match field("family") {
+        Some(LexicalBoundedMapField::Small(family)) => match i32::try_from(*family) {
+            Ok(family) => Some(family), Err(_) => return Ok(None),
+        },
+        Some(LexicalBoundedMapField::Atom(atom)) if atom.as_str() == "unspec" => Some(libc::AF_UNSPEC),
+        _ => None,
+    };
+    if let Some(family) = native {
+        return Ok(address.native_data.as_deref().and_then(|bytes|
+            crate::raw_sockopt::sendto_native_address(family, bytes)));
+    }
+    if matches!(field("family"), Some(LexicalBoundedMapField::Atom(atom)) if atom.as_str() == "local") {
+        return Ok(address.local_path.as_deref().and_then(crate::raw_sockopt::sendto_local_address));
+    }
+    let mut pairs = Vec::new();
+    pairs.try_reserve_exact(address.fields.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
+    for (key, value) in address.fields { pairs.push((LexicalBoundedMapField::Atom(key), value)); }
+    Ok(match selected_endpoint_pairs(&pairs)? {
+        Some(SocketEndpoint::Inet(address)) => Some(address.into()), _ => None,
+    })
+}
+
+/// Inspect the prefix that the current syscall can consume. Beyond that
+/// prefix OTP skips empty binaries and leaves remaining data to its wrapper.
+fn selected_sendmsg_vector(args: BifArgs<'_>) -> Result<SelectedSendVector, SelectedSendVectorRejection> {
+    let limit = usize::try_from(host_iov_max().max(16)).unwrap_or(16);
+    let result = args.with_term_ref(4, |value| {
+        let mut vector = SelectedSendVector { chunks: Vec::new(), byte_len: 0, has_tail: false };
+        let mut count = 0usize;
+        let mut failure = None;
+        let visited = value.visit_list(usize::MAX, |item| {
+            let TermRefListItem::Element(item) = item else {
+                if count >= limit { vector.has_tail = true; }
+                else { failure = Some(SelectedSendVectorRejection::Invalid); }
+                return false;
+            };
+            let bytes = match item.as_binary_bytes() {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    if count >= limit { vector.has_tail = true; }
+                    else { failure = Some(SelectedSendVectorRejection::Invalid); }
+                    return false;
+                }
+                Err(error) => { failure = Some(SelectedSendVectorRejection::Exception(selected_option_projection_failure(error))); return false; }
+            };
+            if count >= limit {
+                if bytes.is_empty() { return true; }
+                vector.has_tail = true;
+                return false;
+            }
+            count += 1;
+            let Some(length) = vector.byte_len.checked_add(bytes.len()).filter(|length| *length <= isize::MAX as usize) else {
+                failure = Some(SelectedSendVectorRejection::Invalid); return false;
+            };
+            vector.byte_len = length;
+            if !bytes.is_empty() {
+                if vector.chunks.try_reserve(1).is_err() {
+                    failure = Some(SelectedSendVectorRejection::Exception(ExceptionSpec::SystemLimit)); return false;
+                }
+                vector.chunks.push(bytes);
+            }
+            true
+        });
+        if let Some(failure) = failure { return Err(failure); }
+        match visited {
+            Ok(TermRefListVisit::Proper { .. }) => Ok(vector),
+            Ok(TermRefListVisit::Stopped { .. }) if vector.has_tail => Ok(vector),
+            Ok(TermRefListVisit::Improper { .. } | TermRefListVisit::Cycle { .. }) if count >= limit => {
+                vector.has_tail = true; Ok(vector)
+            }
+            Err(error) => Err(SelectedSendVectorRejection::Exception(selected_option_projection_failure(error))),
+            _ => Err(SelectedSendVectorRejection::Invalid),
+        }
+    });
+    result.unwrap_or_else(|error| Err(SelectedSendVectorRejection::Exception(match error {
+        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    })))
+}
+
+fn selected_sendmsg_scalar_int(value: &dreamvm_term::LexicalSocketScalar) -> Option<i32> {
+    match value {
+        dreamvm_term::LexicalSocketScalar::Integer(value) => i32::try_from(*value).ok(), _ => None,
+    }
+}
+
+fn selected_sendmsg_level(value: &dreamvm_term::LexicalSocketScalar) -> Option<i32> {
+    match value {
+        dreamvm_term::LexicalSocketScalar::Atom(atom) => match atom.as_str() {
+            "socket" => Some(libc::SOL_SOCKET), "ip" => Some(libc::IPPROTO_IP),
+            "ipv6" => Some(libc::IPPROTO_IPV6), _ => None,
+        },
+        _ => selected_sendmsg_scalar_int(value),
+    }
+}
+
+fn selected_sendmsg_type(level: i32, value: &dreamvm_term::LexicalSocketScalar) -> Option<i32> {
+    if let Some(number) = selected_sendmsg_scalar_int(value) { return Some(number); }
+    let dreamvm_term::LexicalSocketScalar::Atom(atom) = value else { return None; };
+    #[cfg(target_os = "linux")]
+    {
+        let kinds: &[i32] = if level == libc::SOL_SOCKET {
+            &[libc::SCM_CREDENTIALS, libc::SCM_RIGHTS, libc::SCM_TIMESTAMP, libc::SCM_TIMESTAMPNS]
+        } else if level == libc::IPPROTO_IP {
+            &[libc::IP_TOS, libc::IP_TTL, libc::IP_RECVTTL, libc::IP_PKTINFO,
+              libc::IP_ORIGDSTADDR, libc::IP_RECVTOS, libc::IP_RECVERR]
+        } else if level == libc::IPPROTO_IPV6 {
+            &[libc::IPV6_PKTINFO, libc::IPV6_HOPLIMIT, libc::IPV6_TCLASS,
+              libc::IPV6_RECVTCLASS, libc::IPV6_RECVERR, 11]
+        } else { &[] };
+        return kinds.iter().copied().find(|kind| selected_pktoption_name(level, *kind) == Some(atom.as_str()));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (level, atom);
+        None
+    }
+}
+
+fn selected_sendmsg_controls(
+    controls: Vec<dreamvm_term::LexicalSocketControlMessage>, capacity: usize,
+) -> Result<Option<Vec<u8>>, ExceptionSpec> {
+    use dreamvm_term::{LexicalSocketControlData as Data, LexicalSocketControlValue as Value,
+        LexicalSocketScalar as Scalar};
+    let mut encoded = Vec::new();
+    encoded.try_reserve_exact(controls.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
+    for control in controls {
+        let Some(level) = selected_sendmsg_level(&control.level) else { return Ok(None); };
+        let Some(kind) = selected_sendmsg_type(level, &control.kind) else { return Ok(None); };
+        let mut bytes = Vec::new();
+        match (control.data, control.value) {
+            (Some(Data::Bytes(data)), None) => bytes = data,
+            (Some(Data::Scalar(value)), None) => {
+                let number = match value {
+                    Scalar::Atom(atom) if atom.as_str() == "true" => Some(1),
+                    Scalar::Atom(atom) if atom.as_str() == "false" => Some(0),
+                    _ => selected_sendmsg_scalar_int(&value),
+                };
+                let Some(number) = number else { return Ok(None); };
+                bytes.try_reserve_exact(4).map_err(|_| ExceptionSpec::SystemLimit)?;
+                bytes.extend_from_slice(&number.to_ne_bytes());
+            }
+            (None, Some(value)) => {
+                let Scalar::Atom(atom) = &control.kind else { return Ok(None); };
+                let name = atom.as_str();
+                if (level == libc::IPPROTO_IP && name == "ttl") ||
+                    (level == libc::IPPROTO_IPV6 && matches!(name, "hoplimit" | "tclass")) {
+                    let Value::Scalar(value) = value else { return Ok(None); };
+                    let Some(number) = selected_sendmsg_scalar_int(&value) else { return Ok(None); };
+                    bytes.try_reserve_exact(4).map_err(|_| ExceptionSpec::SystemLimit)?;
+                    bytes.extend_from_slice(&number.to_ne_bytes());
+                } else if level == libc::IPPROTO_IP && name == "tos" {
+                    let Some(number) = selected_sendmsg_tos(&value) else { return Ok(None); };
+                    bytes.try_reserve_exact(4).map_err(|_| ExceptionSpec::SystemLimit)?;
+                    bytes.extend_from_slice(&number.to_ne_bytes());
+                } else if level == libc::SOL_SOCKET && matches!(name, "timestamp" | "timestampns") {
+                    let Value::Fields(fields) = value else { return Ok(None); };
+                    let integer = |name| fields.iter().find_map(|(key, value)| match value {
+                        Scalar::Integer(value) if key.as_str() == name => Some(*value), _ => None,
+                    });
+                    let (Some(seconds), Some(fraction)) = (integer("sec"), integer(if name == "timestamp" { "usec" } else { "nsec" })) else { return Ok(None); };
+                    bytes = match crate::raw_sockopt::sendmsg_time_payload(seconds, fraction, name == "timestampns") {
+                        Ok(Some(bytes)) => bytes, Ok(None) => return Ok(None), Err(_) => return Err(ExceptionSpec::SystemLimit),
+                    };
+                } else { return Ok(None); }
+            }
+            _ => return Ok(None),
+        }
+        encoded.push(crate::raw_sockopt::SendControl { level, kind, data: bytes });
+    }
+    crate::raw_sockopt::sendmsg_control(&encoded, capacity).map_err(|_| ExceptionSpec::SystemLimit)
+}
+
+fn selected_sendmsg_tos(value: &dreamvm_term::LexicalSocketControlValue) -> Option<i32> {
+    use dreamvm_term::{LexicalSocketControlValue as Value, LexicalSocketScalar as Scalar};
+    match value {
+        Value::Scalar(Scalar::Integer(value)) => i32::try_from(*value).ok(),
+        Value::Scalar(Scalar::Atom(atom)) => ip_tos_code(IP_TOS_LEGACY_CODES, atom.as_str())
+            .filter(|_| atom.as_str() != "default").map(|value| value << 1)
+            .or_else(|| ip_tos_code(IP_TOS_DSCP_CODES, atom.as_str()).map(|value| value << 2)),
+        Value::Fields(fields) => {
+            let field = |name| fields.iter().find_map(|(key,value)| (key.as_str() == name).then_some(value));
+            let decode = |value, codes, scale| match value {
+                Some(Scalar::Atom(atom)) => ip_tos_code(codes, atom.as_str()),
+                Some(Scalar::Integer(value)) => u32::try_from(*value).ok().map(|value| i32::from(value as u8) * scale),
+                _ => None,
+            };
+            let precedence = decode(field("precedence"), IP_TOS_PRECEDENCE_CODES, 8)?;
+            let tos = decode(field("tos"), IP_TOS_LEGACY_CODES, 1)?;
+            Some(((precedence << 2) & 0xe0) | ((tos << 1) & 0x1e))
+        }
+        _ => None,
+    }
+}
+
+fn selected_try_sendmsg_now(slot: &Slot, vector: &SelectedSendVector, flags: i32,
+    address: Option<&socket2::SockAddr>, control: &[u8]) -> Result<WriteNow, &'static str> {
+    use std::os::fd::AsRawFd;
+    let state = slot.state.lock().expect("socket slot poisoned");
+    let fd = match &*state {
+        SockState::Closed => return Err("closed"),
+        SockState::Connecting(_) | SockState::Nonowning { connecting: true, .. } => return Err("state"),
+        SockState::Raw(socket) => socket.as_raw_fd(),
+        SockState::Udp(socket) => socket.as_fd().as_raw_fd(),
+        SockState::Listener(listener) => listener.as_fd().as_raw_fd(),
+        SockState::Nonowning { descriptor, .. } => descriptor.0,
+        SockState::Stream(stream) => {
+            let write = stream.wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(write) = write.as_ref() else { return Err("closed"); };
+            return Ok(selected_sendto_attempt(crate::raw_sockopt::sendmsg_ordinal(write.as_fd().as_raw_fd(),
+                &vector.chunks, flags, address, control), vector.byte_len));
+        }
+    };
+    Ok(selected_sendto_attempt(crate::raw_sockopt::sendmsg_ordinal(fd, &vector.chunks, flags, address, control), vector.byte_len))
 }
 
 fn selected_recv_bytes_result<'call>(

@@ -123,6 +123,33 @@ pub(crate) fn sendmsg_control(
     Ok(Some(bytes))
 }
 
+/// Encode OTP's signed timestamp fields without copying Rust padding.
+pub(crate) fn sendmsg_time_payload(seconds: i64, fraction: i64, nanoseconds: bool)
+    -> io::Result<Option<Vec<u8>>> {
+    let Ok(seconds) = libc::time_t::try_from(seconds) else { return Ok(None); };
+    let mut bytes = Vec::new();
+    if nanoseconds {
+        let Ok(fraction) = libc::c_long::try_from(fraction) else { return Ok(None); };
+        bytes.try_reserve_exact(std::mem::size_of::<libc::timespec>())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        bytes.resize(std::mem::size_of::<libc::timespec>(), 0);
+        let offset = std::mem::offset_of!(libc::timespec, tv_sec);
+        bytes[offset..offset + std::mem::size_of_val(&seconds)].copy_from_slice(&seconds.to_ne_bytes());
+        let offset = std::mem::offset_of!(libc::timespec, tv_nsec);
+        bytes[offset..offset + std::mem::size_of_val(&fraction)].copy_from_slice(&fraction.to_ne_bytes());
+    } else {
+        let Ok(fraction) = libc::suseconds_t::try_from(fraction) else { return Ok(None); };
+        bytes.try_reserve_exact(std::mem::size_of::<libc::timeval>())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        bytes.resize(std::mem::size_of::<libc::timeval>(), 0);
+        let offset = std::mem::offset_of!(libc::timeval, tv_sec);
+        bytes[offset..offset + std::mem::size_of_val(&seconds)].copy_from_slice(&seconds.to_ne_bytes());
+        let offset = std::mem::offset_of!(libc::timeval, tv_usec);
+        bytes[offset..offset + std::mem::size_of_val(&fraction)].copy_from_slice(&fraction.to_ne_bytes());
+    }
+    Ok(Some(bytes))
+}
+
 /// Send one inspected IOV prefix through the exact descriptor ordinal.
 /// All borrowed data and the optional initialized address live through this
 /// call. The kernel validates the descriptor; no Rust fd owner is fabricated.
