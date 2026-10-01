@@ -7506,9 +7506,9 @@ mod tests {
             Ok(())
         }
         fn install_exception(&mut self, exception: ExceptionSpec,
-            _value: Option<RegionSetPinnedTerm>) -> bool
+            value: Option<RegionSetPinnedTerm>) -> bool
         {
-            if self.build.is_some() || self.exception.is_some() { return false; }
+            if value.is_some() || self.build.is_some() || self.exception.is_some() { return false; }
             self.exception = Some(exception);
             true
         }
@@ -7519,6 +7519,7 @@ mod tests {
         Atom(String),
         Data(Vec<u8>),
         Error(String, Option<Vec<u8>>),
+        Exception(ExceptionSpec),
     }
 
     fn selected_socket_test_call(
@@ -7557,10 +7558,15 @@ mod tests {
                 scope: std::cell::RefCell::new(&mut scope) };
             let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
             let mut call = NativeCall::from_backend(&brand, &mut terminal);
-            assert!(matches!(body(&mut call, args), dreamvm_bif_traits::NativeOutcome::Return(_)),
-                "selected socket operation did not return");
+            assert!(matches!(body(&mut call, args),
+                dreamvm_bif_traits::NativeOutcome::Return(_)
+                | dreamvm_bif_traits::NativeOutcome::Except(_)),
+                "selected socket operation did not install a terminal");
         });
-        assert!(terminal.exception.is_none(), "selected socket exception: {:?}", terminal.exception);
+        if let Some(exception) = terminal.exception {
+            assert!(terminal.build.is_none());
+            return SocketTestReply::Exception(exception);
+        }
         let plan = terminal.build.expect("selected return build");
         let built = heap.with_term_scope(|mut scope| {
             scope.prepare_term_build(&lease, plan,
@@ -8187,8 +8193,8 @@ mod tests {
     #[test]
     fn ref_key_roundtrips_through_mint() {
         let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
-        let (t, key) = mint_ref_in(&registry);
-        assert_eq!(ref_key_in(&registry, &t), Some(key));
+        let (reference, key) = selected_test_ref(&registry);
+        assert_eq!(selected_socket_select_ref_key(&reference, &registry), Ok(key));
     }
 
     #[test]
@@ -8197,17 +8203,18 @@ mod tests {
         let uninstalled = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
         let before_attempts = HOST_SOCKET_OPEN_ATTEMPTS.with(std::cell::Cell::get);
 
-        let error = ps_open_4(
-            atom("inet"),
-            atom("stream"),
-            atom("tcp"),
-            Term::map_from_pairs(Vec::new()),
-        )
-        .expect_err("contextless prim_socket open must fail closed");
-
-        assert!(
-            matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "system_limit")
-        );
+        let protocol = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(i64::from(libc::IPPROTO_TCP))?;
+            builder.select_result(value)
+        }).expect("TCP protocol plan");
+        let options = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.ordered_atom_map(&[])?;
+            builder.select_result(value)
+        }).expect("empty options plan");
+        assert_eq!(selected_socket_test_call(&uninstalled,
+            vec![socket_test_atom("inet"), socket_test_atom("stream"), protocol, options],
+            bif_ps_nif_open_4_selected_shim),
+            SocketTestReply::Exception(ExceptionSpec::SystemLimit));
         assert_eq!(
             HOST_SOCKET_OPEN_ATTEMPTS.with(std::cell::Cell::get),
             before_attempts,
