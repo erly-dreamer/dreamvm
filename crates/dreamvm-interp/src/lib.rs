@@ -4760,6 +4760,11 @@ impl ResidentExceptionRootSelection {
     }
 
     /// Prepare an exact activated source, if this request carries one.
+    ///
+    /// # Errors
+    ///
+    /// Reports storage refusal or rejected activated-image coordinates under
+    /// the supplied term-domain lease. A request without literals returns `None`.
     pub fn prepare_activated_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -4864,6 +4869,11 @@ impl ResidentExceptionMaterializationRequest {
     }
 
     /// Move the complete lower inputs into the scheduler terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the root selection, build plan, or metadata was already
+    /// extracted from this materialization request.
     #[must_use]
     pub fn into_term_build_parts(
         mut self,
@@ -5019,6 +5029,11 @@ impl ResidentExceptionUncaughtTerminal {
     }
 
     /// Consume the terminal into its exact named semantic roles.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the validated terminal does not retain its reason, stacktrace,
+    /// and exit reason cohort, violating its constructor invariant.
     #[must_use]
     pub fn into_parts(
         self,
@@ -5189,6 +5204,10 @@ impl core::fmt::Debug for ResidentExceptionUnwindRequest {
 
 impl ResidentExceptionUnwindRequest {
     /// Move the complete lower inputs into the scheduler terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this request's unwind build plan was already extracted.
     #[must_use]
     pub fn into_term_build_parts(mut self) -> (Self, usize, PreparedTermBuildPlan) {
         let root_count = self.exception_root_count;
@@ -5293,6 +5312,11 @@ impl core::fmt::Debug for ModuleInfoMaterializationRequest {
 
 impl ModuleInfoMaterializationRequest {
     /// Prepare the exact generation's selected literal batch under the run lease.
+    ///
+    /// # Errors
+    ///
+    /// Reports storage refusal or rejected activated-image coordinates under
+    /// the supplied term-domain lease.
     #[must_use]
     pub fn prepare_literal_batch(
         &self,
@@ -5302,6 +5326,11 @@ impl ModuleInfoMaterializationRequest {
     }
 
     /// Rebuild the semantic answer plan without consuming this retry carrier.
+    ///
+    /// # Errors
+    ///
+    /// Reports answer-plan construction or activated-literal preparation
+    /// failure while leaving this request available for retry.
     pub fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, ModuleInfoMaterializationFailure> {
         prepare_module_info_term_build_plan(
             &self.owner,
@@ -5889,6 +5918,11 @@ impl ResidentStatelessBifRequest {
     }
 
     /// Prepare the exact literal coordinate cohort under the run lease.
+    ///
+    /// # Errors
+    ///
+    /// Reports storage refusal or rejected activated-image coordinates under
+    /// the supplied term-domain lease.
     #[must_use]
     pub fn prepare_literal_batch(
         &self,
@@ -43964,14 +43998,6 @@ impl DispatchSite {
         }
     }
 
-    /// `true` for the dynamic-apply family (`Apply` / `ApplyLast` / `CallFun` /
-    /// `apply/{2,3}`): a BIF/process-BIF exception is wrapped with the
-    /// `{M, F, Args}` synthetic top frame. The direct `CallExt*` pair raises
-    /// verbatim.
-    fn wraps_apply_top_frame(self) -> bool {
-        !matches!(self, DispatchSite::CallExt | DispatchSite::CallExtOnly)
-    }
-
     fn is_direct(self) -> bool {
         matches!(self, DispatchSite::CallExt | DispatchSite::CallExtOnly)
     }
@@ -46102,15 +46128,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
-    fn selected_semantic_hash(
-        &mut self,
-        operand: &Operand,
-        ip: usize,
-        fcalls: &mut i32,
-    ) -> Result<u64, InterpError> {
-        self.selected_semantic_hash_with_resident(operand, None, ip, fcalls)
-    }
-
     fn selected_semantic_hash_with_resident(
         &mut self,
         operand: &Operand,
@@ -46485,26 +46502,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<PreparedLexicalSemanticResult, InterpError> {
         self.selected_semantic_pair_with_resident_operands(
             left, None, right, None, ip, fcalls, purpose,
-        )
-    }
-
-    fn selected_semantic_pair_with_resident_left(
-        &mut self,
-        left_coordinate: &Operand,
-        resident_left: Option<ProcessWord>,
-        right: &Operand,
-        ip: usize,
-        fcalls: &mut i32,
-        purpose: PreparedLexicalSemanticPurpose,
-    ) -> Result<PreparedLexicalSemanticResult, InterpError> {
-        self.selected_semantic_pair_with_resident_operands(
-            left_coordinate,
-            resident_left,
-            right,
-            None,
-            ip,
-            fcalls,
-            purpose,
         )
     }
 
@@ -48857,12 +48854,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    fn scale_bif_cost(raw: u32) -> u32 {
-        raw.saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0)
-    }
-
     fn op_nif_start_bif_intercept(
         &mut self,
         bif: BifRef,
@@ -48951,52 +48942,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
-    }
-
-    /// OTP `return_to` collapse gate for a stacked chain of locally-traced tail
-    /// calls.
-    ///
-    /// A chain of stacked locally-traced tail calls (`f` tail-calls `g`
-    /// tail-calls `h`, all `[local]`-breakpointed) unwinds to a SINGLE
-    /// `return_to` for the shared caller, NOT one per stacked frame. OTP
-    /// enforces this at PUSH time: `do_call_trace` (`beam_bp.c`) grows the
-    /// stack with a `beam_return_to_trace` continuation for a locally-traced
-    /// call ONLY when the contiguous run of trace frames already on top of the
-    /// stack does not already carry one -- the `!return_to_trace` guard, where
-    /// `return_to_trace` was set by `fixup_cp_before_trace` walking past
-    /// `return_trace` / `return_to_trace` frames to the first real CP. When
-    /// the chain unwinds, `i_return_to_trace` (`emu/trace_instrs.tab`) walks
-    /// that same continuation chain and reads the single real CP once.
-    ///
-    /// DREAM folds the `return_to` carrier onto the frame that also carries
-    /// `return_from`: the [`TAIL_TRACE_RETURN_SENTINEL`] frame for a tail call,
-    /// or the real return frame for a non-tail call. This predicate replays
-    /// OTP's fixup walk: scan the top-of-stack run, and if any frame already
-    /// carries an armed `return_to`, this new tail call must NOT arm another.
-    /// The walk stops at the first REAL caller frame -- the collapse boundary
-    /// (OTP's first real CP), which in DREAM's folded model is itself a
-    /// `return_to` carrier, so it is inspected before the walk terminates. This
-    /// is the exact boundary [`Self::emit_tail_trace_return_to`] resolves the
-    /// reported MFA against, so the surviving emission targets the same caller.
-    ///
-    /// Takes the call stack by slice (not `&self`) so a caller holding a
-    /// `&mut self.proc_ctx` borrow can still consult it -- the disjoint-field
-    /// rule lets `&self.process.call_stack` coexist with that mutable borrow.
-    fn tail_chain_has_return_to(call_stack: &[ReturnFrame]) -> bool {
-        for f in call_stack.iter().rev() {
-            if f.return_trace.as_ref().is_some_and(|m| m.return_to) {
-                return true;
-            }
-            let is_sentinel = f.return_ip == TAIL_TRACE_RETURN_SENTINEL
-                || f.return_ip == APPLY_FUN_RETURN_SENTINEL;
-            if !is_sentinel {
-                // First real caller frame = collapse boundary. Its folded
-                // `return_to` (checked above) is the only carrier that matters;
-                // nothing below it belongs to this contiguous trace run.
-                return false;
-            }
-        }
-        false
     }
 
     /// OTP collapses return-to frames only for the same trace session.
@@ -50550,17 +50495,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
-    fn has_pending_system_code_checks(&self) -> bool {
-        let Some(ctx) = self.proc_ctx.as_deref() else {
-            return false;
-        };
-        if let Some(running) = ctx.running_slot {
-            return running.pending_system_code_checks;
-        }
-        ctx.resident_ops
-            .has_pending_system_code_checks(&self.process.pid)
-    }
-
     fn has_pending_purge_scan(&self) -> bool {
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return false;
@@ -50569,16 +50503,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return running.pending_purge_scan;
         }
         ctx.resident_ops.has_pending_purge_scan(&self.process.pid)
-    }
-
-    fn has_pending_hard_purge(&self) -> bool {
-        let Some(ctx) = self.proc_ctx.as_deref() else {
-            return false;
-        };
-        if let Some(running) = ctx.running_slot {
-            return running.pending_hard_purge;
-        }
-        ctx.resident_ops.has_pending_hard_purge(&self.process.pid)
     }
 
     fn op_call(
@@ -55828,11 +55752,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// OTP's `CONTEXT_REDS / 100` cost for command, control, close, and info.
-    const PORT_OPERATION_REDUCTIONS: u32 = 40;
-    /// OTP's `CONTEXT_REDS / 200` cost for connect and `badsig`.
-    const PORT_CONNECT_REDUCTIONS: u32 = 20;
-
     fn try_intercept_port(
         &mut self,
         module_name: &str,
@@ -57285,46 +57204,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .process
                 .request_persistent_term_settlement(owner, operation)))
         }
-    }
-
-    /// Fire the per-MFA call-count / call-time / call-memory breakpoint hooks
-    /// for a function being ENTERED through a DYNAMIC dispatch: an
-    /// `erlang:apply/{2,3}` intercept, or a fun invocation (`call_fun` /
-    /// `call_fun2` and their tail forms, plus the synchronous `apply_fun` a
-    /// native higher-order BIF drives).
-    ///
-    /// The static `CallExt` path counts every user-module call at its dispatch
-    /// site (see `op_call_ext`), but these paths jump straight into the target
-    /// module by swapping `cur_module`/`ip` without routing through that site
-    /// -- so a dynamically-entered call was silently UNcounted. OTP counts it:
-    /// its code-pointer breakpoint fires on the callee's entry regardless of
-    /// how control reached it (`beam_emu.c` `apply` expands the args and jumps
-    /// to the same labelled entry the breakpoint guards; `i_call_fun` lands on
-    /// the lambda's own labelled entry), so `tprof:profile(M, F, A, ...)` --
-    /// which runs the workload via `catch erlang:apply(M, F, A)` -- counts that
-    /// first frame. Without this hook DREAM's call_count/call_time were short
-    /// by exactly that one entry (e.g. `tprof_driver:go/1` reported 20 calls vs
-    /// OTP's 21), and every function reached only through a fun -- the whole of
-    /// `Enum.each(List, &Mod.f/1)` and every anonymous lambda body -- was
-    /// missing from `cprof` / `eprof` / `tprof` output entirely.
-    ///
-    /// The helper is itself fast-path gated and returns immediately when no
-    /// trace session is active, so a non-profiled `apply` or fun call pays only
-    /// one slot-scoped registry borrow. Mirrors the call-profile entry hook at
-    /// the static `CallExt` user-module dispatch site.
-    ///
-    /// OTP source: `erts/emulator/beam/beam_bp.c` (the breakpoint fires on
-    /// callee entry); `erts/emulator/beam/erl_bif_trace.c` (the call_count /
-    /// call_time / call_memory breakpoint share the same entry trap).
-    fn count_dynamic_call_entry(&self, module_name: &str, func_name: &str, arity: u32) {
-        dreamvm_bif_erlang::trace::call_profile_enter(
-            &self.process.pid,
-            self.process.trace_flags,
-            self.process.alloc_words,
-            module_name,
-            func_name,
-            arity,
-        );
     }
 
     /// Root one outer dynamic-apply input frame before target dispatch may
@@ -60656,24 +60535,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.cur_module.owner().dispatch_borrow(),
             0,
         )
-    }
-
-    /// Non-mutating "is this a pdict BIF?" check.
-    ///
-    /// Pdict BIFs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
-    /// `get_keys/{0,1}`) need `&mut Process` access that the BifTable
-    /// stubs can't carry; the `op_bif{0,1,2}` paths route them through
-    /// `self.process.pdict_*` via `try_pdict_bif_{0,1,2}`. This
-    /// classifier exists to debug_assert that `op_gc_bif{1,2}` NEVER
-    /// see one: OTP's `bif.tab` classifies no pdict op as `gcbif`, so
-    /// the compiler should not emit `gc_bif{1,2}` for them; an
-    /// assertion catches any future OTP bump or IR-lowering bug that
-    /// silently misroutes a pdict call to the stub. Defensive.
-    ///
-    /// The predicate is a single `HashSet::contains` against the set
-    /// pre-computed at `BifTable::new` time; no per-call string comparison.
-    fn is_pdict_bif(&self, bif: BifRef) -> bool {
-        self.bif_table.is_pdict_bif(bif)
     }
 
     /// Float-arithmetic family (v0.5 A3).
@@ -65501,13 +65362,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
 // eval_operand
 // ---------------------------------------------------------------------------
 
-/// Private execution-owner projection used only by the temporary common
-/// operand helpers while their selected callers move to lexical reads and
-/// resident build transactions.
-trait ActivatedOperandAuthority {
-    fn activated_operand_owner(&self) -> &ActivatedExecutionModule;
-}
-
 /// One selected nonescaping operand view from either the current process owner
 /// or the exact activated module generation.
 enum LexicalOperandRef<'term> {
@@ -65995,18 +65849,6 @@ fn with_lexical_operand<P: SchedulingPolicy, R>(
     }
 }
 
-impl ActivatedOperandAuthority for ActivatedExecutionModule {
-    fn activated_operand_owner(&self) -> &ActivatedExecutionModule {
-        self
-    }
-}
-
-impl ActivatedOperandAuthority for ActiveExecutionModule {
-    fn activated_operand_owner(&self) -> &ActivatedExecutionModule {
-        self.activated_module()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // peek_operand -- inspect a source operand with exact atom authority
 // ---------------------------------------------------------------------------
@@ -66014,52 +65856,6 @@ impl ActivatedOperandAuthority for ActiveExecutionModule {
 // ---------------------------------------------------------------------------
 // peek_int_operand -- borrow an operand and extract a small integer, no clone
 // ---------------------------------------------------------------------------
-
-/// Read a source operand and return its `i64` value iff it is a small integer
-/// (`Repr::Int`), without cloning the `Term`.
-///
-/// This is the gate for the `gc_bif` small-integer fast path (A2): the common
-/// `Int op Int` case avoids `eval_operand`'s clone entirely. Returns `None`
-/// for any non-`Int` operand (float, bignum, atom, ...) and for an
-/// out-of-range register -- callers fall back to the generic
-/// `eval_operand`-then-`dispatch` path, which surfaces the bounds error and
-/// type semantics exactly as before.
-#[inline]
-fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>) -> Option<i64> {
-    let resident = match op {
-        Operand::Literal(value) => {
-            return match value.as_ref() {
-                dreamvm_ir::ModuleValue::Small(value) => Some(*value),
-                dreamvm_ir::ModuleValue::Atom(_)
-                | dreamvm_ir::ModuleValue::Nil
-                | dreamvm_ir::ModuleValue::Image(_) => None,
-            };
-        }
-        Operand::Register(Register::X(idx)) => process.x_regs.get(*idx as usize)?,
-        Operand::Register(Register::Y(idx)) => {
-            let y_top = process.y_top;
-            let idx = *idx as usize;
-            if idx < y_top {
-                &process.y_stack[y_top - 1 - idx]
-            } else {
-                return None;
-            }
-        }
-    };
-
-    match dreamvm_term::execution_word_proof()
-        .classify(*resident)
-        .expect("a resident execution word remains structurally valid")
-    {
-        dreamvm_term::DecodedExecutionWord::Small(value) => Some(value),
-        _ => None,
-    }
-
-    // `as_int()` routes through the dedicated `tagged::small_int` tag probe
-    // (inlines to one tag compare), NOT the full `view()` -- the gc_bif
-    // int-fast path probes both operands per arithmetic opcode, so skipping
-    // the ReprView build / boxed re-classification is the hot win here.
-}
 
 // ---------------------------------------------------------------------------
 // store_register
@@ -66170,35 +65966,6 @@ fn breakpoint_func_atom_index() -> dreamvm_term::AtomIndex {
     static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
     IDX.get_or_init(|| {
         let atom = erly_symbols::Atom::from_utf8(b"breakpoint").expect("static atom");
-        dreamvm_term::AtomIndex::pack(atom, 0, 0)
-    })
-    .clone()
-}
-
-/// The synthetic function name of the `erl_debugger` breakpoint-resume marker
-/// closure. A `FunClosure { module: "erl_debugger", function: this, arity: 0,
-/// env: [WorkerPid] }` is minted at a breakpoint hit and handed to the debugger
-/// as the `Resume` fun; applying it (`dispatch_call_fun_term`) wakes the parked
-/// worker. The `$` prefix keeps it out of any real module's function namespace.
-const BP_RESUME_MARKER: &str = "$erl_debugger_bp_resume";
-
-/// AtomIndex for the resume-marker's synthetic module (`erl_debugger`).
-fn bp_resume_marker_module() -> dreamvm_term::AtomIndex {
-    use std::sync::OnceLock;
-    static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-    IDX.get_or_init(|| {
-        let atom = erly_symbols::Atom::from_utf8(b"erl_debugger").expect("static atom");
-        dreamvm_term::AtomIndex::pack(atom, 0, 0)
-    })
-    .clone()
-}
-
-/// AtomIndex for the resume-marker's synthetic function name.
-fn bp_resume_marker_func() -> dreamvm_term::AtomIndex {
-    use std::sync::OnceLock;
-    static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-    IDX.get_or_init(|| {
-        let atom = erly_symbols::Atom::from_utf8(BP_RESUME_MARKER.as_bytes()).expect("static atom");
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     })
     .clone()
