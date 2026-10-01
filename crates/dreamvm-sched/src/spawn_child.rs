@@ -4467,6 +4467,17 @@ mod tests {
     use erly_symbols::Atom;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    fn test_scheduler(atom_table: dreamvm_atom_table::AtomTable) -> crate::Scheduler {
+        #[cfg(feature = "beam")]
+        {
+            crate::Scheduler::new(atom_table, dreamvm_bif_erlang::BifTable::new())
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            crate::ProcessKernel::with_atom_table(atom_table)
+        }
+    }
+
     struct IdleProcess;
 
     impl dreamvm_rust_process::RustProcess for IdleProcess {
@@ -4555,10 +4566,7 @@ mod tests {
         ChildCleanupRequest,
         std::sync::mpsc::Receiver<SpawnChildRequest>,
     ) {
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let pid = scheduler.test_admit_resident(SpawnOpts::default());
         let generation = scheduler
             .test_resident_generation(&pid)
@@ -4681,13 +4689,7 @@ mod tests {
     fn pending_receipt_with_config(
         config: ChildConfig,
     ) -> (crate::Scheduler, ChildReceipt, ResidentRuntimeReceiver) {
-        #[cfg(feature = "beam")]
-        let mut kernel = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
-        #[cfg(not(feature = "beam"))]
-        let mut kernel = crate::ProcessKernel::new();
+        let mut kernel = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let request_sender = kernel.spawn_child_sender();
         let (runtime_sender, runtime_receiver) = std::sync::mpsc::channel();
         let plan = ChildPlan::new(
@@ -4723,10 +4725,7 @@ mod tests {
     fn scheduler_set_native_child_publishes_and_rolls_back_its_static_home() {
         const N: usize = 2;
 
-        let primary = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let primary = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let domain = primary.vm_identity_domain().clone();
         let mut schedulers = crate::SchedulerSet::build(primary, N).into_schedulers();
         let mut owner = schedulers.remove(1);
@@ -4878,10 +4877,7 @@ mod tests {
     #[test]
     fn atom_admission_failure_drops_body_and_releases_process_slot() {
         const CAP: u32 = 5_000;
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::new(CAP),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::new(CAP));
         scheduler
             .atom_table()
             .intern("killed")
@@ -4936,10 +4932,7 @@ mod tests {
     #[test]
     fn post_seat_registration_failure_contains_host_drop_and_releases_process_slot() {
         const CAP: u32 = 5_000;
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::new(CAP),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::new(CAP));
         scheduler
             .atom_table()
             .intern("killed")
@@ -4992,10 +4985,7 @@ mod tests {
 
     #[test]
     fn builder_failure_after_registration_reaps_name_body_and_process_slot() {
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let baseline = u32::try_from(scheduler.test_resident_count())
             .expect("the test resident count fits +P");
         scheduler.set_max_processes(baseline + 1);
@@ -5049,10 +5039,7 @@ mod tests {
     #[test]
     fn prebind_receiver_loss_closes_after_late_cleanup_binding() {
         for receiver_lost_after_seat in [false, true] {
-            let mut scheduler = crate::Scheduler::new(
-                dreamvm_atom_table::AtomTable::default(),
-                dreamvm_bif_erlang::BifTable::new(),
-            );
+            let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
             let baseline = u32::try_from(scheduler.test_resident_count())
                 .expect("the test resident count fits +P");
             scheduler.set_max_processes(baseline + 1);
@@ -5162,10 +5149,7 @@ mod tests {
 
     #[test]
     fn prebind_receiver_and_result_loss_close_in_the_accepting_drain() {
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let baseline = u32::try_from(scheduler.test_resident_count())
             .expect("the test resident count fits +P");
         scheduler.set_max_processes(baseline + 1);
@@ -5482,10 +5466,7 @@ mod tests {
 
     #[test]
     fn sealed_child_lane_returns_a_late_ready_request_without_publication() {
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let pid = scheduler.test_admit_resident(SpawnOpts::default());
         let generation = scheduler
             .test_resident_generation(&pid)
@@ -5678,10 +5659,7 @@ mod tests {
 
     #[test]
     fn dropping_a_buffered_ready_claim_closes_the_exact_child() {
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let (plan, runtime_receiver) = child_plan();
         let (request, reply) = SpawnChildRequest::new_blocking(plan);
         scheduler
@@ -5713,10 +5691,7 @@ mod tests {
 
     #[test]
     fn receiver_loss_after_ready_retires_an_untaken_runtime() {
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let baseline = u32::try_from(scheduler.test_resident_count())
             .expect("the test resident count fits +P");
         scheduler.set_max_processes(baseline + 1);
@@ -5838,10 +5813,7 @@ mod tests {
 
     #[test]
     fn single_scheduler_exact_local_request_links_before_ready() {
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let parent = scheduler.test_admit_resident(SpawnOpts::default());
         let spawner = local_resident_spawner(&mut scheduler, &parent);
         assert!(matches!(
@@ -5873,10 +5845,7 @@ mod tests {
 
     #[test]
     fn stale_link_witness_is_rejected_before_child_reservation() {
-        let mut scheduler = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let parent = scheduler.test_admit_resident(SpawnOpts::default());
         let generation = scheduler
             .test_resident_generation(&parent)
@@ -5917,10 +5886,7 @@ mod tests {
 
     #[test]
     fn foreign_vm_link_witness_is_rejected_before_child_reservation() {
-        let mut source = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut source = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let parent = source.test_admit_resident(SpawnOpts::default());
         let witness = ProcessLinkWitness {
             pid: parent.clone(),
@@ -5929,10 +5895,7 @@ mod tests {
                 .expect("the source parent has one current generation"),
         };
 
-        let mut destination = crate::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut destination = test_scheduler(dreamvm_atom_table::AtomTable::default());
         let resident_count = destination.test_resident_count();
         let built = Arc::new(AtomicBool::new(false));
         let built_by_child = Arc::clone(&built);
