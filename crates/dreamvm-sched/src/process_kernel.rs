@@ -103,10 +103,12 @@ use dreamvm_node_substrate::{
     ProcessListQueryAggregation, SystemInfoQueryAggregation, SystemInfoShared,
 };
 use dreamvm_node_substrate::{
-    EvalHandle, EvalPending, HostMonitorTarget, HostOp, LiveNodeIdentity, ProcessEffectError,
+    EvalHandle, EvalPending, HostOp, LiveNodeIdentity, ProcessEffectError,
     ProcessEffectOutcome, ReplyScope, SendDest, SubstrateQuery, SupervisedHostTaskOutcome,
     SupervisedHostTaskRole,
 };
+#[cfg(any(not(feature = "beam"), test))]
+use dreamvm_node_substrate::HostMonitorTarget;
 
 use dreamvm_node_substrate::{OffVmCallSource, SelectedOffVmCallSealFailure};
 
@@ -122,8 +124,6 @@ use dreamvm_process::ProcessStateRootAuthorities;
 use dreamvm_process::ProcessTable;
 #[cfg(feature = "beam")]
 use dreamvm_process::ResidentCallbackBackend;
-#[cfg(feature = "beam")]
-use dreamvm_process::ResidentRootlessStagedFrontPreparation;
 
 use dreamvm_process::StagedEntry;
 use dreamvm_process::signal_queue::Signal;
@@ -8486,7 +8486,7 @@ fn assemble_selected_owner_exit_post_close(
         exit_port_batch: None,
     });
     drop(reason);
-    drop(retry);
+    let _ = retry;
 }
 
 impl PendingSelectedOwnerExitClaim<'_> {
@@ -8581,11 +8581,9 @@ impl PendingSelectedOwnerExitClaim<'_> {
         let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
         lease.clear_pending_service();
         lease.body_mut().deferred_owner_exit = Some(prepared);
-        drop(
-            self.retry
-                .take()
-                .expect("deferred work retains its reserved retry index"),
-        );
+        let _ = self.retry
+            .take()
+            .expect("deferred work retains its reserved retry index");
         lease.finish_parked_closing(closing);
     }
 
@@ -8738,7 +8736,7 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
             }
             drop(self.work.take());
             drop(reason);
-            drop(selected_retry);
+            let _ = selected_retry;
             drop(self.pending.take());
             drop(self.reason.take());
             lease.finish_parked_closing(closing);
@@ -12506,7 +12504,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .process_mut()
                 .restore_selected_receive_trace_holder(holder);
         }
-        let mut holder = resident
+        let holder = resident
             .process_mut()
             .take_selected_receive_trace_holder()
             .expect("one observed receive trace remains installed");
@@ -13695,7 +13693,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> RunningResidentFiberRelationshipSettlement {
         use crate::task::PendingResidentFiberRelationship as Pending;
         use dreamvm_process::{
-            DistMonitorTarget, FiberDeliver, MonitorRef, OutgoingMonitorTarget,
+            DistMonitorTarget, FiberDeliver, OutgoingMonitorTarget,
             PendingDistDemonitor, PendingDistLink, PendingDistMonitor, PendingDistUnlink,
         };
 
@@ -14972,7 +14970,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::{
             PendingNativeResidentSendSource, PendingResidentFiberGenCall,
             PendingResidentFiberGenCallSource, PendingResidentFiberGenCallTarget,
-            PendingResidentFiberReceive,
         };
         use dreamvm_process::FiberDeliver;
 
@@ -17482,7 +17479,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSeqTraceSend,
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
-        use dreamvm_process::{ResidentSendTraceOperation, ResidentSendTraceTarget};
+        use dreamvm_process::ResidentSendTraceOperation;
 
         let vm_registries = match self.vm_registries.clone() {
             Some(vm) => vm,
@@ -18211,7 +18208,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let pending = match pending {
             PendingResidentSend::SourcesPrepared {
-                mut preflight,
+                preflight,
                 sources,
                 retirement_incident,
             } => {
@@ -19517,7 +19514,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: dreamvm_interp::SelectedSendRequest,
         result: dreamvm_interp::ProcessWord,
-        mut containment: PreparedRunningProcessBifContainment,
+        containment: PreparedRunningProcessBifContainment,
     ) -> RunningResidentSendSettlement {
         task.interp.complete_selected_send(request, result);
         if containment.terminal.holder_drop_panic.is_some() {
@@ -20230,8 +20227,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         payload: crate::task::PendingResidentSendPayload,
     ) -> RunningResidentSendSettlement {
         use crate::task::{
-            PendingResidentOrdinarySendTrace, PendingResidentSendPayload,
-            PendingResidentSeqTraceSend,
+            PendingResidentSendPayload,
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
 
@@ -21904,7 +21900,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 residents.cancel_receive_timer_ref(&timer);
                             });
                         }
-                        let mut cleanup_incident = match &mut purpose {
+                        let cleanup_incident = match &mut purpose {
                             PendingResidentFiberReceivePurpose::GenCall {
                                 reply_ref,
                                 server,
@@ -26732,7 +26728,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_gc::{
-            ProcessRegionModuleLiteralTermBuildPreparationFailure as LiteralPreparationFailure,
             ProcessRegionTermBuildPreparationFailure as PreparationFailure,
         };
         use dreamvm_interp::ResidentStatelessBifFailure;
@@ -32230,7 +32225,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // scalar result, without replaying the native call or its effect.
         // Only the exact word publication and baseline commit hold the lock.
         let lane = std::cell::RefCell::new((self, task, heap_scope));
-        let mut prepare = |observation: Option<(u64, u64)>| {
+        let prepare = |observation: Option<(u64, u64)>| {
             let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
                 if !roots.is_empty() {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -44388,7 +44383,7 @@ impl ProcessKernel {
     fn service_selected_receive_trace(
         &mut self,
         target: &DreamPid,
-        mut port_table: Option<&mut dreamvm_port::PortTable>,
+        port_table: Option<&mut dreamvm_port::PortTable>,
     ) -> SelectedReceiveTraceService {
         if !self.pending_selected_receive_traces.contains_key(target) {
             if !self
@@ -50726,7 +50721,7 @@ impl ProcessKernel {
         preclose_panic: Option<crate::host_attachment::HostPanic>,
         pending_work_overflow: Option<PendingWorkOverflowReason>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        let mut reason = reason;
+        let reason = reason;
 
         let mut preclose_panic = preclose_panic;
         let Self {
@@ -50791,7 +50786,7 @@ impl ProcessKernel {
             }
             drop(reason);
             lease.finish_parked();
-            drop(retry);
+            let _ = retry;
             return Ok(ResidentTerminalStart::Deferred);
         }
 
@@ -53277,7 +53272,7 @@ impl ProcessKernel {
             retry_attempt: _,
             ..
         } = selected;
-        drop(retry);
+        let _ = retry;
         let pid = prepared.pid.clone();
         #[cfg(feature = "beam")]
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
@@ -53370,7 +53365,7 @@ impl ProcessKernel {
             retry_attempt: _,
             ..
         } = selected;
-        drop(retry);
+        let _ = retry;
         let pid = prepared.pid.clone();
         #[cfg(feature = "beam")]
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
@@ -59500,7 +59495,7 @@ impl ProcessKernel {
                 let outcome = match kind {
                     ResidentExecutionKind::Beam => lease
                         .with_active_beam(|scope| {
-                            let (task, mut heap_scope, mut store_roots, mut resident) =
+                            let (task, heap_scope, mut store_roots, mut resident) =
                                 scope.into_parts();
                             let Some((index, id)) =
                                 resident.process().inbox.next_deferred_message_signal()
@@ -61422,7 +61417,7 @@ impl ProcessKernel {
         pid: &DreamPid,
     ) -> SelectedSystemTaskService {
         let gc_accounting = Arc::clone(&self.gc_accounting);
-        let Ok((state, residents, mut absence)) = self.split_resident_gc_owner(pid) else {
+        let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
             return SelectedSystemTaskService::Retry;
         };
         let Some(mut lease) = residents
@@ -61658,7 +61653,7 @@ impl ProcessKernel {
         };
 
         let trace_vm = self.vm_registries.clone();
-        let Ok((state, residents, mut absence)) = self.split_resident_gc_owner(pid) else {
+        let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
             return Err(SelectedIntrospectTargetBuildFailure::Retry);
         };
         let Some(mut lease) = residents
@@ -61955,7 +61950,7 @@ impl ProcessKernel {
         };
 
         let trace_vm = self.vm_registries.clone();
-        let Ok((state, residents, mut absence)) = self.split_resident_gc_owner(pid) else {
+        let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
             return Err(SelectedIntrospectTargetBuildFailure::Retry);
         };
         let Some(mut lease) = residents
