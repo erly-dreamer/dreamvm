@@ -56,38 +56,9 @@ pub enum AccessMode {
     Private,
 }
 
-impl AccessMode {
-    /// Encode as a `u8` for storage in an `AtomicU8` (the live, lock-free-
-    /// readable copy on `Table`). The mapping is stable and arbitrary.
-    #[inline]
-    pub(crate) fn to_u8(self) -> u8 {
-        match self {
-            AccessMode::Public => 0,
-            AccessMode::Protected => 1,
-            AccessMode::Private => 2,
-        }
-    }
-
-    /// Decode an `AccessMode` encoded by [`AccessMode::to_u8`]. Any unknown
-    /// value falls back to `Private` (the most restrictive mode), so a corrupt
-    /// atomic never widens access.
-    #[inline]
-    pub(crate) fn from_u8(n: u8) -> Self {
-        match n {
-            0 => AccessMode::Public,
-            1 => AccessMode::Protected,
-            _ => AccessMode::Private,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // WriteConcurrency
 // ---------------------------------------------------------------------------
-
-/// OTP `erl_db_hash.c::NLOCKS_WITH_ITEM_COUNTERS` (line 98): the minimum, and
-/// the floor, for an explicit-granularity hash table's lock count.
-pub(crate) const NLOCKS_WITH_ITEM_COUNTERS: u32 = 64;
 
 /// The `write_concurrency` table option in the tri-state (plus lock count)
 /// shape needed to reproduce `ets:info(T, write_concurrency)`.
@@ -120,28 +91,6 @@ pub enum WriteConcurrency {
     /// count is the reduced lock count (see the type doc), so `ets:info/2`
     /// reports `{debug_hash_fixed_number_of_locks, nlocks}`.
     ExplicitLocks(u32),
-}
-
-impl WriteConcurrency {
-    /// Reduce a requested `debug_hash_fixed_number_of_locks` count to the
-    /// `nlocks` a hash table actually allocates: round the request down to the
-    /// nearest power of two, then clamp up to the 64-lock floor.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_db_hash.c` table init, lines
-    /// 1044-1049 -- `tb->nlocks = 1 << (erts_fit_in_bits_uint(tb->nlocks) - 1)`
-    /// (highest power of two `<=` request) then the `NLOCKS_WITH_ITEM_COUNTERS`
-    /// = 64 floor. The caller has already rejected out-of-range requests
-    /// (`N < 1` / `N > 32768`) per `erl_db.c::ets_new_2` lines 2645-2646, so
-    /// `requested >= 1` here.
-    pub(crate) fn explicit_nlocks(requested: u32) -> u32 {
-        debug_assert!(
-            requested >= 1,
-            "lock-count bounds are enforced before reduction"
-        );
-        // Highest power of two <= requested (i.e. `1 << floor(log2(requested))`).
-        let pow2_down = 1u32 << (u32::BITS - 1 - requested.leading_zeros());
-        pow2_down.max(NLOCKS_WITH_ITEM_COUNTERS)
-    }
 }
 
 /// Compute the `ets:info(T, write_concurrency)` value from the table's type,

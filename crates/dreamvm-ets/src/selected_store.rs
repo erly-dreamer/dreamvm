@@ -11,7 +11,7 @@ use dreamvm_term::{
     OwnedTerm, ResidentEtsHashCandidate, ResidentEtsHashMutationFailure,
     ResidentEtsHashPreparedMutation, ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute,
     ResidentEtsHashRemovalFailure, ResidentEtsHashSelectedRoute, ResidentEtsHashSnapshot,
-    ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
+    ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
     ResidentEtsObjectCursor, ResidentEtsSetLookupFailure, ResidentEtsSetMutationFailure,
     ResidentEtsSetMutationOutcome, ResidentEtsSetSnapshot, ResidentEtsSetStoreVersion,
     VmIdentityDomain,

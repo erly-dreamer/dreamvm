@@ -98,6 +98,9 @@ impl ResidentEtsOrderedQueryRoute {
     }
 
     /// Apply one upper-proven arithmetic comparison result.
+    ///
+    /// # Errors
+    /// Returns the intact route on allocation refusal or an absent candidate.
     pub fn advance(
         mut self,
         query_to_candidate: Ordering,
@@ -167,7 +170,6 @@ pub struct ResidentEtsOrderedRouteFailure {
 
 impl ResidentEtsOrderedRouteFailure {
     /// Consume the failure into its route and reason.
-    #[must_use]
     pub fn into_parts(self) -> (ResidentEtsOrderedQueryRoute, ResidentEtsOrderedRejection) {
         (self.route, self.rejection)
     }
@@ -184,6 +186,11 @@ pub struct ResidentEtsOrderedMissingRoute {
 
 impl ResidentEtsOrderedMissingRoute {
     /// Prepare one callback-free AVL insertion at this exact position.
+    ///
+    /// # Errors
+    /// Retains the route, key, and objects if counts overflow or objects are empty.
+    // A refusal must move existing owners without allocating to report failure.
+    #[allow(clippy::result_large_err)]
     pub fn prepare_insert(
         self,
         key: OwnedTerm,
@@ -249,7 +256,6 @@ pub struct ResidentEtsOrderedSelectedRoute {
 
 impl ResidentEtsOrderedSelectedRoute {
     /// Clone a bounded cursor over the selected object vector.
-    #[must_use]
     pub fn objects(&self) -> ResidentEtsOrderedObjectCursor {
         ResidentEtsOrderedObjectCursor {
             objects: Arc::clone(&self.node.objects),
@@ -258,6 +264,11 @@ impl ResidentEtsOrderedSelectedRoute {
     }
 
     /// Prepare a callback-free replacement, including the retained key form.
+    ///
+    /// # Errors
+    /// Retains all inputs on count overflow, inconsistent counts, or empty objects.
+    // Reporting refusal must not require another allocation for retained owners.
+    #[allow(clippy::result_large_err)]
     pub fn prepare_replace(
         self,
         key: OwnedTerm,
@@ -309,6 +320,9 @@ impl ResidentEtsOrderedSelectedRoute {
     }
 
     /// Prepare callback-free removal of this exact arithmetic key.
+    ///
+    /// # Panics
+    /// Panics if a selected key or its objects are absent from version counts.
     pub fn prepare_remove(self) -> ResidentEtsOrderedPreparedVersion {
         let removed_objects = self.node.objects.len();
         let replacement = remove_selected_node(&self.node);
@@ -379,6 +393,11 @@ impl ResidentEtsOrderedSnapshotCursor {
     }
 
     /// Clone at most one independently owned object and advance.
+    ///
+    /// # Errors
+    /// Rejects an inconsistent retained AVL traversal or object-position overflow.
+    // This fallible cursor retains its state for retry instead of yielding errors.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsOrderedRejection> {
         loop {
             if let Some(objects) = self.objects.as_ref() {
@@ -425,8 +444,17 @@ impl ResidentEtsOrderedObjectCursor {
         self.objects.len()
     }
 
-    /// Clone and advance by at most one object.
-    pub fn next(&mut self) -> Option<OwnedTerm> {
+    /// Whether the retained object vector is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+}
+
+impl Iterator for ResidentEtsOrderedObjectCursor {
+    type Item = OwnedTerm;
+
+    fn next(&mut self) -> Option<Self::Item> {
         let object = self.objects.get(self.next)?.clone();
         self.next += 1;
         Some(object)
@@ -455,7 +483,6 @@ impl Clone for ResidentEtsOrderedStoreVersion {
 
 impl ResidentEtsOrderedStoreVersion {
     /// Create one empty ordered-set owner in an exact VM domain.
-    #[must_use]
     pub fn new(vm: VmIdentityDomain) -> Self {
         Self {
             vm,
@@ -552,6 +579,11 @@ impl ResidentEtsOrderedPrepareFailure {
     }
 
     /// Retry using the exact retained route and input owners.
+    ///
+    /// # Errors
+    /// Preserves the inputs on preparation refusal or a nonterminal route.
+    // The existing refused owners remain inline without a failure allocation.
+    #[allow(clippy::result_large_err)]
     pub fn retry(
         self,
     ) -> Result<ResidentEtsOrderedPreparedVersion, ResidentEtsOrderedPrepareFailure> {
@@ -591,6 +623,9 @@ impl ResidentEtsOrderedTableSnapshot {
     /// Retain an unpublished successor from this exact table generation.
     /// Successive preparations preserve the original generation for one atomic
     /// list publication; no intermediate version becomes visible.
+    ///
+    /// # Errors
+    /// Rejects a different table or base generation without changing the snapshot.
     pub fn stage_mutation(
         &mut self,
         mutation: &ResidentEtsOrderedTableMutation,
@@ -621,6 +656,9 @@ impl ResidentEtsOrderedTableSnapshot {
     }
 
     /// Begin one allocation-complete forward or reverse traversal.
+    ///
+    /// # Errors
+    /// Rejects traversal storage allocation or inconsistent retained AVL height.
     pub fn begin_objects(
         &self,
         reverse: bool,
@@ -684,6 +722,9 @@ pub enum ResidentEtsOrderedTableQueryStep {
 
 impl ResidentEtsOrderedTableQueryStep {
     /// Apply one upper-proven comparison while retaining publication identity.
+    ///
+    /// # Errors
+    /// Returns the intact route and publication on allocation or candidate refusal.
     pub fn advance(self, relation: Ordering) -> Result<Self, ResidentEtsOrderedTableRouteFailure> {
         let Self::Next {
             table,
@@ -730,6 +771,11 @@ impl ResidentEtsOrderedTableQueryStep {
     }
 
     /// Prepare insertion or replacement from this terminal route.
+    ///
+    /// # Errors
+    /// Retains exact inputs on count overflow, empty objects, or a nonterminal route.
+    // A refusal transfers existing owners without adding a reporting allocation.
+    #[allow(clippy::result_large_err)]
     pub fn prepare_put(
         self,
         key: OwnedTerm,
@@ -785,7 +831,6 @@ impl ResidentEtsOrderedTableQueryStep {
     }
 
     /// Clone a cursor over the exactly selected objects.
-    #[must_use]
     pub fn objects(&self) -> Option<ResidentEtsOrderedObjectCursor> {
         match self {
             Self::Selected { route, .. } => Some(route.objects()),
@@ -822,7 +867,6 @@ pub struct ResidentEtsOrderedTableRouteFailure {
 
 impl ResidentEtsOrderedTableRouteFailure {
     /// Consume the failure into the unchanged table route and reason.
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (
@@ -865,6 +909,11 @@ impl ResidentEtsOrderedTablePrepareFailure {
     }
 
     /// Retry with the exact retained route and owners.
+    ///
+    /// # Errors
+    /// Returns the intact inputs when the retained preparation is still refused.
+    // Retry refusal must not allocate a box merely to transfer its owners.
+    #[allow(clippy::result_large_err)]
     pub fn retry(
         self,
     ) -> Result<ResidentEtsOrderedTableMutation, ResidentEtsOrderedTablePrepareFailure> {
@@ -896,7 +945,6 @@ pub struct ResidentEtsOrderedTable {
 
 impl ResidentEtsOrderedTable {
     /// Create one empty ordered table in an exact VM domain.
-    #[must_use]
     pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {
         Self {
             table,
@@ -908,7 +956,9 @@ impl ResidentEtsOrderedTable {
     }
 
     /// Retain one immutable publication snapshot.
-    #[must_use]
+    ///
+    /// # Panics
+    /// Panics if the table publication lock is poisoned.
     pub fn snapshot(&self) -> ResidentEtsOrderedTableSnapshot {
         let publication = self
             .publication
@@ -936,6 +986,13 @@ impl ResidentEtsOrderedTable {
     }
 
     /// Publish one allocation-complete ordered mutation.
+    ///
+    /// # Errors
+    /// Returns the intact mutation for a foreign table, stale base generation,
+    /// or exhausted generation counter, leaving the publication unchanged.
+    ///
+    /// # Panics
+    /// Panics if the table publication lock is poisoned.
     pub fn commit(
         &self,
         mutation: ResidentEtsOrderedTableMutation,
@@ -990,7 +1047,6 @@ pub struct ResidentEtsOrderedCommitFailure {
 
 impl ResidentEtsOrderedCommitFailure {
     /// Consume the failure into the exact mutation and reason.
-    #[must_use]
     pub fn into_parts(self) -> (ResidentEtsOrderedTableMutation, ResidentEtsOrderedRejection) {
         (self.mutation, self.rejection)
     }
