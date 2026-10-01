@@ -9741,6 +9741,18 @@ mod tests {
         arm_queued_sendto_ready_ref(&slot, registration);
     }
 
+    fn selected_udp_local_addr(registry: &PrimSocketRegistry,
+        socket: &dreamvm_term::Ref) -> SocketAddr
+    {
+        let slot = registry.get(&selected_test_key(socket)).expect("live UDP slot");
+        let state = slot.state.lock().expect("UDP state");
+        let SockState::Udp(udp) = &*state else { panic!("bound UDP fixture"); };
+        match udp.local_endpoint() {
+            Some(SocketEndpoint::Inet(address)) => address,
+            _ => panic!("bound IPv4 UDP fixture"),
+        }
+    }
+
     fn selected_accepted(reply: SocketTestReply) -> dreamvm_term::Ref {
         match reply {
             SocketTestReply::Ref(reference) => reference,
@@ -10876,7 +10888,7 @@ mod tests {
     }
 
     #[test]
-    fn recvfrom_cancel_stops_armed_readiness_without_consuming_datagram() {
+    fn datagram_recv_cancel_stops_armed_readiness_without_consuming_datagram() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _enter = runtime.enter();
         let registry = Arc::new(PrimSocketRegistry::new(
@@ -10884,29 +10896,28 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 41);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
-        async_bif::set_current_pid(owner);
+        async_bif::set_current_pid(owner.clone());
 
-        let socket = bound_udp_for_select_test();
-        let (handle, _) = mint_ref();
+        let socket = selected_bound_udp(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            recvfrom_return(socket.clone(), handle.clone()),
-            atom("select")
+            selected_test_recv(&registry, socket.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("recvfrom"), handle.clone())
-                .expect("cancel recvfrom"),
-            ok()
+            selected_test_cancel(&registry, socket.clone(), handle.clone()),
+            SocketTestReply::Atom("ok".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("recvfrom"), handle).expect("repeat cancel"),
-            atom("not_found")
+            selected_test_cancel(&registry, socket.clone(), handle),
+            SocketTestReply::Atom("not_found".into())
         );
 
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
         sender
-            .send_to(b"data", udp_local_addr(&socket))
+            .send_to(b"data", selected_udp_local_addr(&registry, &socket))
             .expect("send datagram");
         runtime.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(20)).await });
         assert!(
@@ -10914,23 +10925,18 @@ mod tests {
             "cancel left a select notification"
         );
 
-        let received = recvfrom_return(socket.clone(), atom("zero"));
-        assert!(
-            matches!(received.view(), ReprView::Tuple(elements)
-                if atom_name(&elements[0]) == Some("ok")
-                    && matches!(elements[1].view(), ReprView::Tuple(source_data)
-                        if matches!(source_data[1].view(), ReprView::Binary(data) if data == b"data"))),
-            "canceled readiness consumed the next datagram: {received:?}"
-        );
+        assert_eq!(selected_test_recv(&registry, socket.clone(), None),
+            SocketTestReply::Data(b"data".to_vec()),
+            "canceled readiness consumed the next datagram");
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
     }
 
     #[test]
-    fn recvfrom_cancel_removes_select_already_queued_in_native_ingress() {
+    fn datagram_recv_cancel_removes_select_already_queued_in_native_ingress() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _enter = runtime.enter();
         let registry = Arc::new(PrimSocketRegistry::new(
@@ -10938,19 +10944,19 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 42);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
-        async_bif::set_current_pid(owner);
+        async_bif::set_current_pid(owner.clone());
 
-        let socket = bound_udp_for_select_test();
-        let (handle, key) = mint_ref();
+        let socket = selected_bound_udp(&registry, &inbox, &owner);
+        let (handle, key) = selected_test_ref(&registry);
         assert_eq!(
-            recvfrom_return(socket.clone(), handle.clone()),
-            atom("select")
+            selected_test_recv(&registry, socket.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
-        let registration = get_slot(&socket)
+        let registration = registry.get(&selected_test_key(&socket))
             .expect("slot")
-            .pending_recvfrom
+            .pending_recv
             .lock()
             .expect("pending")
             .get(&key)
@@ -10958,7 +10964,7 @@ mod tests {
             .expect("registration");
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
         sender
-            .send_to(b"ping", udp_local_addr(&socket))
+            .send_to(b"ping", selected_udp_local_addr(&registry, &socket))
             .expect("send datagram");
         runtime.block_on(async {
             for _ in 0..100 {
@@ -10974,29 +10980,25 @@ mod tests {
         });
 
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("recvfrom"), handle)
-                .expect("cancel queued recvfrom"),
-            atom("select_sent")
+            selected_test_cancel(&registry, socket.clone(), handle),
+            SocketTestReply::Atom("select_sent".into())
         );
         assert!(
             inbox.drain().is_empty(),
             "queued select survived cancellation"
         );
-        let received = recvfrom_return(socket.clone(), atom("zero"));
-        assert!(
-            matches!(received.view(), ReprView::Tuple(elements)
-                if atom_name(&elements[0]) == Some("ok")),
-            "readiness notification consumed the datagram: {received:?}"
-        );
+        assert_eq!(selected_test_recv(&registry, socket.clone(), None),
+            SocketTestReply::Data(b"ping".to_vec()),
+            "readiness notification consumed the datagram");
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
     }
 
     #[test]
-    fn closing_socket_aborts_pending_recvfrom_and_stops_readiness() {
+    fn closing_socket_aborts_pending_datagram_recv_and_stops_readiness() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _enter = runtime.enter();
         let registry = Arc::new(PrimSocketRegistry::new(
@@ -11004,23 +11006,23 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 43);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let socket = bound_udp_for_select_test();
-        let (handle, _) = mint_ref();
+        let socket = selected_bound_udp(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            recvfrom_return(socket.clone(), handle.clone()),
-            atom("select")
+            selected_test_recv(&registry, socket.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
-        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+        assert_eq!(selected_test_close(&registry, socket.clone()), SocketTestReply::Atom("ok".into()));
 
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
 
-        assert_socket_abort_message(&messages[0], &socket, &handle);
+        selected_test_abort_message(&messages[0], &socket, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
