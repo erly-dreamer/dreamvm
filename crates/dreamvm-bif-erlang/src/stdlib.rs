@@ -6813,7 +6813,6 @@ impl YieldingBifContinuation for BumpReductionsContinuation {
 // OTP's binary:list_to_bin/1, erlang:list_to_binary/1, and the list arm of
 // erlang:iolist_to_binary/1 enter list_to_bitstring_bif with Unit=8. Keep one
 // selected traversal and one destination terminal for these registrations.
-
 pub(crate) fn start_list_to_binary_selected() -> YieldingBifStart {
     YieldingBifStart::new(ListToBinarySeed {
         top_form: IolistTopForm::ListOnly,

@@ -79,27 +79,11 @@ fn int_to_f64(n: &NumBigInt) -> f64 {
     })
 }
 
-// ---------------------------------------------------------------------------
-// erlang:+/2
-// ---------------------------------------------------------------------------
-
-/// `erlang:+/2` -- addition.
-///
-/// - Both integers: `i64` fast path with overflow -> BigInt promotion.
-/// - Mixed float + integer: convert integer to `f64`, return Float.
-/// - Any Float operand: Float result.
-/// - Non-number operand: `error:badarith`.
-///
-/// OTP source: `erl_arith.c` line 70 (`splus_2` calls `erts_mixed_plus`).
-/// SMALL+SMALL path (line 336): `IS_SSMALL(ires)` gates demotion.
-/// BigInt+anything path: `big_plus` (line 394); result demoted if small.
-/// Float path (line 439): `do_float` label, `f1.fd + f2.fd`.
 /// `erlang:+/1` -- unary plus. Identity on numbers; `badarith` otherwise.
 ///
 /// OTP source: `bif.c::erts_unary_plus` -- numeric identity.
-
+///
 /// Selected `erlang:+/1` keeps the exact numeric argument and its identity.
-
 #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 1, cost = 1)]
 pub fn bif_unary_plus_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -653,7 +637,6 @@ mod selected_test_support {
 /// finite `f64` values before the operation, matching OTP's `big_to_double`
 /// failure path for out-of-range bignums. Division by zero and non-finite
 /// results raise `badarith`.
-
 fn selected_division_operand(number: Option<TermNumber>) -> Result<f64, ExceptionSpec> {
     match number {
         Some(TermNumber::Integer(value)) => {

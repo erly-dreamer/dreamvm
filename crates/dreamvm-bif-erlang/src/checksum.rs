@@ -1159,13 +1159,6 @@ fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
 // Argument parsing helpers
 // ---------------------------------------------------------------------------
 
-/// Every `crc32*` / `adler32*` integer argument -- both checksums and the
-/// `Len2` of the `*_combine/3` pair -- is read as an unsigned value that must
-/// fit in 32 bits.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_chksum.c`, which spells the bound
-/// `if (!term_to_Uint(BIF_ARG_N, &u) || ((u >> 16) >> 16) != 0)
-/// BIF_ERROR(BIF_P, BADARG);` at every one of those argument positions.
 // ---------------------------------------------------------------------------
 // Sanity check: verify DREAM's MD5 matches md-5 crate
 // ---------------------------------------------------------------------------

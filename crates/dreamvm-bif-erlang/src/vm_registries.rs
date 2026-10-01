@@ -103,6 +103,10 @@ pub struct SelectedTraceSessionRetirementReservation {
 
 impl SelectedTraceSessionRetirementReservation {
     /// Enqueue one final-handle retirement without acquiring the trace lock.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the reserved finalizer slot is absent or its queue is full.
     pub fn enqueue(&self, id: u64) {
         let Some(vm) = self.vm.upgrade() else {
             return;
@@ -202,6 +206,14 @@ impl SystemFlagState {
     /// Render and install the prior value before publishing `next`.
     /// A rejected result leaves the flag unchanged, and the lock orders
     /// concurrent setters by their exact previous values.
+    ///
+    /// # Errors
+    ///
+    /// Returns the render callback's error without changing the destination.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system-logger lock is poisoned.
     pub fn commit_system_logger_after<R, E>(
         &self,
         next: SystemLoggerDestination,
@@ -217,6 +229,10 @@ impl SystemFlagState {
     }
 
     /// Atomically replace the destination for the emulator's dead-PID reset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system-logger lock is poisoned.
     pub fn swap_system_logger_destination(
         &self,
         next: SystemLoggerDestination,
@@ -231,6 +247,10 @@ impl SystemFlagState {
     }
 
     /// Capture the exact rootless destination selected for a report or BIF.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system-logger lock is poisoned.
     #[must_use]
     pub fn system_logger_destination(&self) -> SystemLoggerDestination {
         self.system_logger
@@ -244,6 +264,10 @@ impl SystemFlagState {
     /// Snapshot under this guard, prepare heap results after releasing it,
     /// then recheck the revision before terminal installation and mutation.
     /// Successful scalar writers advance the revision while holding the guard.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system-flag setter lock is poisoned.
     pub fn lock_selected_setter(&self) -> std::sync::MutexGuard<'_, u64> {
         self.selected_setter
             .lock()
@@ -251,6 +275,10 @@ impl SystemFlagState {
     }
 
     /// Retain the canonical topology for processing outside its owner lock.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the CPU-topology lock is poisoned.
     pub fn cpu_topology_snapshot(&self) -> dreamvm_term::OwnedTerm {
         self.cpu_topology
             .lock()
@@ -265,6 +293,14 @@ impl SystemFlagState {
     /// Installation must only publish its prepared terminal, without resource
     /// callbacks. Refusal returns the incoming owner for retirement outside
     /// every owner lock; success likewise returns the displaced owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the preparation or installation error with the unchanged incoming owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the CPU-topology lock is poisoned.
     pub fn commit_cpu_topology_after<C, R, E>(
         &self,
         next: dreamvm_term::OwnedTerm,
@@ -306,6 +342,10 @@ impl SystemFlagState {
         }
     }
     /// Read this VM's trace control word (`db_get_trace_control_word` in OTP).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the trace-control-word lock is poisoned.
     #[must_use]
     pub fn trace_control_word(&self) -> u32 {
         *self
@@ -321,6 +361,14 @@ impl SystemFlagState {
     /// result; it must not allocate, run callbacks, or reenter this owner.
     /// A refusal preserves the word. Both system flags and match-spec setters
     /// use this same VM-local transaction, as OTP's `db_set_trace_control_word`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the preparation or installation error without changing the word.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the trace-control-word lock is poisoned.
     pub fn commit_trace_control_word_after<C, R, E>(
         &self,
         value: u32,
@@ -869,6 +917,10 @@ pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
     /// Assign one global order after a selected profile event is captured.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the capture sequence exhausts `u64`.
     pub fn capture_selected_system_profile_stamp(
         &self,
         timestamp_flag: u32,
@@ -897,6 +949,10 @@ impl VmRegistries {
     }
 
     /// Commit the exact publication or dispatcher-side self-drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if publication is out of order or the delivery sequence exhausts `u64`.
     pub fn commit_selected_system_profile_delivery(&self, sequence: u64) {
         let mut guard = self
             .system_profile_delivery
@@ -922,6 +978,10 @@ impl VmRegistries {
     }
 
     /// Retire a captured event whose sole source owner is being destroyed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if advancing the delivery sequence exhausts `u64`.
     pub fn cancel_selected_system_profile_delivery(&self, sequence: u64) {
         let mut guard = self
             .system_profile_delivery
@@ -972,6 +1032,11 @@ impl VmRegistries {
     /// Reserve the finalizer's queue cell before a session handle is built.
     /// This reserve includes every other live handle whose last drop may race
     /// this admission, so the finalizer itself never allocates.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(())` if queue geometry overflows or storage cannot be reserved.
+    #[allow(clippy::result_unit_err, reason = "the existing admission contract exposes only capacity refusal")]
     pub fn reserve_selected_trace_session_retirement(
         self: &Arc<Self>,
     ) -> Result<SelectedTraceSessionRetirementReservation, ()> {
@@ -1021,6 +1086,11 @@ impl VmRegistries {
 
     /// Wake each scheduler sibling after a final-handle callback enqueues
     /// cleanup. Registration happens at VM startup, outside a destructor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(())` if the waker lock is poisoned or storage cannot be reserved.
+    #[allow(clippy::result_unit_err, reason = "the existing startup contract exposes only registration refusal")]
     pub fn register_selected_trace_session_retirement_waker(
         &self,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -1079,6 +1149,10 @@ impl VmRegistries {
     /// Mint one magic reference in this VM's canonical identity domain.
     /// The shared reference counter keeps it distinct from monitor and timer
     /// references minted elsewhere in the runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fresh reference words violate the identity-domain invariant.
     #[must_use]
     pub fn mint_magic_ref(&self) -> dreamvm_term::Ref {
         self.identity_domain
@@ -1095,6 +1169,10 @@ impl VmRegistries {
 
     /// Bind the scheduler's exact LiveSet before selected BEAM dispatch starts.
     /// The close observer uses that same publication owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this VM already has a system-monitor liveness binding.
     pub fn bind_system_monitor_receiver_liveness(
         &self,
         check: Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>,
@@ -1116,6 +1194,10 @@ impl VmRegistries {
 
     /// Bind the sole PortTable owner's exact local-port liveness view before
     /// selected BEAM dispatch starts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this VM already has a system-profile port-liveness binding.
     pub fn bind_system_profile_port_liveness(
         &self,
         check: Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>,

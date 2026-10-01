@@ -123,6 +123,10 @@ impl PreparedCodeBatchClaim {
 
     /// Consume the prepared handles after the exact batch reaches a durable
     /// success or pending-on-load terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a selected loader claim contains an untyped capability payload.
     pub fn commit(mut self) {
         for payload in &self.selected_payloads {
             payload
@@ -185,6 +189,10 @@ impl PreparedCodeRegistry {
     /// # Errors
     ///
     /// Returns an allocation error before publishing the registry entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prepared-code registry lock is poisoned.
     pub fn prepare_selected(
         self: &Arc<Self>,
         reference: Ref,

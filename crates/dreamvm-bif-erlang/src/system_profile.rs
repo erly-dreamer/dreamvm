@@ -130,6 +130,11 @@ impl SelectedProfileEvent {
 
     /// Build the fixed profile tuple under the eventual receiving process.
     /// Rebuilding this immutable plan after refusal cannot replay an effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if destination plan storage or term geometry
+    /// cannot be admitted.
     pub fn destination_plan(
         &self,
     ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
@@ -331,6 +336,10 @@ pub enum SelectedProfilePortEncodeError {
 impl SelectedProfileEvent {
     /// Prepare one exact OTP profile tuple for `write_sys_msg_to_port` routing.
     /// No driver output is visible until the scheduler's port-batch terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed ETF encoding or output-storage failure.
     pub fn port_etf_bytes(&self) -> Result<Vec<u8>, SelectedProfilePortEncodeError> {
         use dreamvm_etf::{
             SelectedEtfEncodeEvent as Event, SelectedEtfEncodeFinishProgress as Finish,
