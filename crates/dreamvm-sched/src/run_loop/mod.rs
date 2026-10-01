@@ -9503,16 +9503,6 @@ mod suspended_signal_service_tests {
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Hibernated));
     }
 
-    fn tuple_tag(term: &Term) -> Option<String> {
-        match term.view() {
-            ReprView::Tuple(elems) => match elems.first().map(Term::view) {
-                Some(ReprView::Atom(a)) => Some(a.atom().as_str().to_owned()),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// The production `erts_internal:request_system_task` route against a
     /// suspended parked target: the owner serves the GC off-slot, replies to
     /// the requester, consumes the armed one-shot, charges the parked process
@@ -9670,41 +9660,45 @@ mod suspended_signal_service_tests {
             1
         );
 
-        let die = Term::atom_indexed(sched.atom_table().intern("die").expect("intern"));
-        let bye = Term::atom_indexed(sched.atom_table().intern("bye").expect("intern"));
-        sched
-            .test_with_resident_mut_preserving_membership(&target, |proc| {
-                proc.push_signal(Signal::Exit {
-                    from: peer.clone(),
-                    reason: ExitReason::Abnormal(die.clone()),
-                    link_exit: false,
-                    normal_kills: false,
-                    trace_token: None,
-                    priority: false,
-                });
-                proc.push_with_token(Term::from(7_i64), None);
-                proc.push_signal(Signal::Down {
-                    ref_id: mref,
-                    object: MonitorObject::Pid(peer.clone()),
-                    reason: bye,
-                });
-            })
-            .expect("target is live");
-        sched.wake_for_signal(target.clone());
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
+            peer.clone(), dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+            vec![dreamvm_term::OwnedTerm::portable_atom(Atom::known("die"))], None, false,
+        ).expect("the direct exit retains its selected reason");
+        let delivery = sched.kernel.state().prepare_resident_delivery_route(&target)
+            .unwrap().unwrap().prepare_signal_recipe(recipe)
+            .unwrap_or_else(|_| panic!("the actual target route binds its exit"));
+        assert!(sched.kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).unwrap());
+        let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+            dreamvm_term::OwnedTerm::portable_small(7).unwrap(),
+        ).into_local_message(false, dreamvm_resources::SelectedMessageFrom::Process(peer.clone()));
+        let delivery = sched.kernel.state().prepare_resident_delivery_route(&target)
+            .unwrap().unwrap().prepare_user_message(message)
+            .unwrap_or_else(|_| panic!("the actual target route binds its user message"));
+        assert!(sched.kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).unwrap());
+        sched.kernel.exit_process_owned(&peer,
+            Some(dreamvm_term::OwnedTerm::portable_atom(Atom::known("bye"))));
         sched.drain_resident_signal_wakeups();
 
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
+            !sched.has_runnable_work(),
             "converting signals for a held process publishes no wake"
         );
-        let mailbox = sched
-            .test_with_resident(&target, |target| target.inbox.peek_all())
-            .expect("target is live");
+        let mailbox: Vec<_> = std::iter::from_fn(|| sched.test_take_mailbox_message(&target).unwrap())
+            .map(|message| dreamvm_etf::owned_to_etf(message).unwrap()).collect();
         assert_eq!(mailbox.len(), 3, "all three arrivals are mailbox entries");
-        assert_eq!(tuple_tag(&mailbox[0]).as_deref(), Some("EXIT"));
-        assert_eq!(mailbox[1], Term::from(7_i64));
-        assert_eq!(tuple_tag(&mailbox[2]).as_deref(), Some("DOWN"));
+        assert_eq!(mailbox, vec![
+            erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(Atom::known("EXIT")),
+                erly_etf::Term::Pid(peer.to_erly()), erly_etf::Term::Atom(Atom::known("die"))]),
+            erly_etf::Term::Integer(7),
+            erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(Atom::known("DOWN")),
+                erly_etf::Term::Reference(mref.to_erly()), erly_etf::Term::Atom(Atom::known("process")),
+                erly_etf::Term::Pid(peer.to_erly()), erly_etf::Term::Atom(Atom::known("bye"))]),
+        ]);
     }
 
     /// A message delivered under the hold cannot wake the target; the last
