@@ -1742,6 +1742,7 @@ fn arm_ordinal_ready(
     registration: Arc<SelectRegistration>,
     descriptor: socket_descriptor::Nonowning,
     write: bool,
+    connect_slot: Option<Arc<Slot>>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else { return; };
     let readiness = socket_descriptor::Readiness::new(descriptor, write)
@@ -1749,6 +1750,7 @@ fn arm_ordinal_ready(
     let readiness = match readiness {
         Ok(readiness) => readiness,
         Err(error) => {
+            if let Some(slot) = &connect_slot { reset_cancelled_connect(slot); }
             queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
             return;
         }
@@ -1767,6 +1769,9 @@ fn arm_ordinal_ready(
                 Err(error) => break select_abort_reason(&error),
             }
         };
+        if matches!(&notification, SelectNotification::Abort(_)) {
+            if let Some(slot) = &connect_slot { reset_cancelled_connect(slot); }
+        }
         queue_select_notification(&registration_task, socket_ref, notification);
     });
     install_select_abort(&registration, task.abort_handle());
@@ -1786,7 +1791,7 @@ fn arm_queued_accept_ready_ref(
     let listener = match listener {
         SelectedListener::Owned(listener) => listener,
         SelectedListener::Nonowning(descriptor, _) => {
-            arm_ordinal_ready(socket_ref, registration, descriptor, false);
+            arm_ordinal_ready(socket_ref, registration, descriptor, false, None);
             return;
         }
     };
@@ -1883,7 +1888,7 @@ fn arm_selected_recv_ready(slot: &Arc<Slot>, registration: Arc<SelectRegistratio
         }
     };
     if let Some(descriptor) = ordinal {
-        arm_ordinal_ready(slot.registry.socket_ref.clone(), registration, descriptor, false);
+        arm_ordinal_ready(slot.registry.socket_ref.clone(), registration, descriptor, false, None);
         return;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -1957,7 +1962,7 @@ fn arm_queued_send_ready_ref(
     let wr = match wr {
         SelectedWriter::Owned(wr) => wr,
         SelectedWriter::Nonowning(descriptor) => {
-            arm_ordinal_ready(socket_ref, registration, descriptor, true);
+            arm_ordinal_ready(socket_ref, registration, descriptor, true, None);
             return;
         }
     };
@@ -2186,6 +2191,10 @@ fn close_slot_state(slot: &Slot) {
 /// retaining the same host socket for close or a same-address retry.
 fn reset_cancelled_connect(slot: &Slot) {
     let mut state = slot.state.lock().expect("slot");
+    if let SockState::Nonowning { connecting, .. } = &mut *state {
+        *connecting = false;
+        return;
+    }
     match std::mem::replace(&mut *state, SockState::Closed) {
         SockState::Connecting(stream) => match stream.into_socket() {
             Ok(stream) => *state = SockState::Raw(stream),
@@ -4155,6 +4164,25 @@ fn selected_connect_finalize<'call>(
         return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
     }
     let mut state = slot.state.lock().expect("socket slot poisoned");
+    if let SockState::Nonowning { descriptor, connected, connecting } = &mut *state {
+        if !*connecting {
+            return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
+        }
+        let status = socket_descriptor::integer_option(descriptor.0, libc::SO_ERROR)
+            .and_then(|error| if error == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(error)) });
+        let outcome = match &status {
+            Ok(()) => call.return_atom(args, Atom::known("ok"))
+                .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure))),
+            Err(error) => selected_open_result(call, args, "error", io_reason(error)),
+        };
+        if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+            *connecting = false;
+            *connected = status.is_ok();
+            drop(state);
+            retire_owner_select(&slot.pending_connect, Some(owner));
+        }
+        return outcome;
+    }
     let SockState::Connecting(stream) = &*state else {
         return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
     };
@@ -4260,7 +4288,8 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
     }
 
     let mut state = slot.state.lock().expect("socket slot poisoned");
-    if matches!(&*state, SockState::Connecting(_)) {
+    if matches!(&*state, SockState::Connecting(_)
+        | SockState::Nonowning { connecting: true, .. }) {
         drop(state);
         let owns_connector = slot
             .pending_connect
@@ -4276,6 +4305,49 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
     }
     if matches!(&*state, SockState::Closed) {
         return selected_open_result(call, args, "error", "closed");
+    }
+    if let SockState::Nonowning { descriptor, connected, connecting } = &mut *state {
+        let descriptor = *descriptor;
+        if slot.pending_connect.lock().expect("pending connect poisoned").try_reserve(1).is_err() {
+            return selected_open_result(call, args, "error", "system_limit");
+        }
+        let address = match ordinal_endpoint(&endpoint) {
+            Ok(address) => address,
+            Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+        };
+        let in_progress = match descriptor.connect(&address) {
+            Ok(()) => false,
+            Err(error) if connect_in_progress(&error) && !slot.typ.is_message_oriented() => true,
+            Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+        };
+        if !in_progress {
+            *connected = true;
+            return call.return_atom(args, Atom::known("ok"))
+                .unwrap_or_else(|failure| {
+                    drop(state);
+                    close_slot_state(&slot);
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                });
+        }
+        *connecting = true;
+        let registration = new_select_registration_ref(handle, owner.clone(), true);
+        if let Some(previous) = slot.pending_connect.lock().expect("pending connect poisoned")
+            .insert(handle_key, Arc::clone(&registration)) {
+            cancel_select_registration(&previous);
+        }
+        drop(state);
+        let outcome = match call.return_atom(args, Atom::known("select")) {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                if let Some(registration) = take_owned_select(&slot.pending_connect, &handle_key, Some(&owner)) {
+                    cancel_select_registration(&registration);
+                }
+                reset_cancelled_connect(&slot);
+                return selected_socket_raise(call, selected_socket_install_failure(failure));
+            }
+        };
+        arm_ordinal_ready(slot.registry.socket_ref.clone(), registration, descriptor, true, Some(Arc::clone(&slot)));
+        return outcome;
     }
     if slot.typ.is_message_oriented() {
         let host_result = match &mut *state {
@@ -6193,10 +6265,14 @@ fn selected_ioctl_interface_name(value: TermRef<'_>) -> Result<Vec<u8>, Exceptio
 fn selected_ioctl_fd<T>(
     slot: &Arc<Slot>,
     operation: impl FnOnce(BorrowedFd<'_>) -> io::Result<T>,
+    ordinal_operation: impl FnOnce(i32) -> io::Result<T>,
 ) -> Result<T, &'static str> {
     let state = slot.state.lock().expect("slot");
     if matches!(&*state, SockState::Closed) {
         return Err("closed");
+    }
+    if let SockState::Nonowning { descriptor, .. } = &*state {
+        return ordinal_operation(descriptor.0).map_err(|error| io_reason(&error));
     }
     with_host_socket(&state, |socket| operation(socket.as_fd())).map_err(|error| io_reason(&error))
 }
@@ -6431,6 +6507,8 @@ pub fn bif_ps_nif_ioctl_2_selected<'call>(
     };
     let result = selected_ioctl_fd(&slot, |fd| {
         socket_ioctl::selected_ioctl_nullary(fd, name, code)
+    }, |fd| {
+        socket_ioctl::selected_ioctl_nullary_ordinal(fd, name, code)
     });
     selected_ioctl_read_terminal(call, args, result)
 }
@@ -6466,6 +6544,8 @@ pub fn bif_ps_nif_ioctl_3_selected<'call>(
         };
         selected_ioctl_fd(&slot, |fd| {
             socket_ioctl::selected_ioctl_by_index(fd, code, index)
+        }, |fd| {
+            socket_ioctl::selected_ioctl_by_index_ordinal(fd, code, index)
         })
     } else {
         let interface = match args.with_term_ref(2, selected_ioctl_interface_name) {
@@ -6475,6 +6555,8 @@ pub fn bif_ps_nif_ioctl_3_selected<'call>(
         };
         selected_ioctl_fd(&slot, |fd| {
             socket_ioctl::selected_ioctl_by_name(fd, name, code, &interface)
+        }, |fd| {
+            socket_ioctl::selected_ioctl_by_name_ordinal(fd, name, code, &interface)
         })
     };
     selected_ioctl_read_terminal(call, args, result)
@@ -6523,6 +6605,10 @@ pub fn bif_ps_nif_ioctl_4_selected<'call>(
         // The slot lock spans both syscalls and the lexical owner borrow.
         let result = selected_ioctl_fd(&slot, |fd| {
             socket_ioctl::selected_ioctl_set_flags(fd, code, &interface, || {
+                selected_ioctl_flag_changes(args)
+            })
+        }, |fd| {
+            socket_ioctl::selected_ioctl_set_flags_ordinal(fd, code, &interface, || {
                 selected_ioctl_flag_changes(args)
             })
         });
@@ -6576,6 +6662,8 @@ pub fn bif_ps_nif_ioctl_4_selected<'call>(
     };
     let result = selected_ioctl_fd(&slot, |fd| {
         socket_ioctl::selected_ioctl_set(fd, code, &interface, value)
+    }, |fd| {
+        socket_ioctl::selected_ioctl_set_ordinal(fd, code, &interface, value)
     });
     selected_ioctl_write_terminal(
         call,

@@ -303,18 +303,58 @@ struct IfConf {
     buf: *mut libc::c_char,
 }
 
-/// Issue one `ioctl(2)` against `fd` with an `ifreq` argument.
-///
-/// # Safety contract (isolated here)
-///
-/// `libc::ioctl` is variadic; the third argument is the request-specific
-/// pointer. `IfReq` is `repr(C)` with the same size and alignment as
-/// `struct ifreq`, and the pointer is a live mutable borrow for the call. The
-/// kernel writes at most `sizeof(struct ifreq)` bytes into it. The fd comes
-/// from `AsFd`, so it is open for the call's duration.
-fn ioctl_ifreq(fd: impl AsFd, request: libc::c_ulong, req: &mut IfReq) -> io::Result<()> {
-    // SAFETY: see the contract above: matching layout, live borrow, live fd.
-    let ret = unsafe { libc::ioctl(fd.as_fd().as_raw_fd(), request as _, req as *mut IfReq) };
+/// Read a nullary ioctl through a live borrowed descriptor.
+pub(crate) fn selected_ioctl_nullary(
+    fd: impl AsFd,
+    name: &str,
+    request: libc::c_ulong,
+) -> io::Result<SelectedIoctlRead> {
+    selected_ioctl_nullary_ordinal(fd.as_fd().as_raw_fd(), name, request)
+}
+
+pub(crate) fn selected_ioctl_by_index(
+    fd: impl AsFd,
+    request: libc::c_ulong,
+    index: i32,
+) -> io::Result<SelectedIoctlRead> {
+    selected_ioctl_by_index_ordinal(fd.as_fd().as_raw_fd(), request, index)
+}
+
+pub(crate) fn selected_ioctl_by_name(
+    fd: impl AsFd,
+    name: &str,
+    request: libc::c_ulong,
+    interface: &[u8],
+) -> io::Result<SelectedIoctlRead> {
+    selected_ioctl_by_name_ordinal(fd.as_fd().as_raw_fd(), name, request, interface)
+}
+
+pub(crate) fn selected_ioctl_set(
+    fd: impl AsFd,
+    request: libc::c_ulong,
+    interface: &[u8],
+    value: SelectedIoctlWrite,
+) -> io::Result<()> {
+    selected_ioctl_set_ordinal(fd.as_fd().as_raw_fd(), request, interface, value)
+}
+
+pub(crate) fn selected_ioctl_set_flags<E>(
+    fd: impl AsFd,
+    request: libc::c_ulong,
+    interface: &[u8],
+    decode: impl FnOnce() -> Result<Vec<(i32, bool)>, E>,
+) -> io::Result<Result<(), E>> {
+    selected_ioctl_set_flags_ordinal(fd.as_fd().as_raw_fd(), request, interface, decode)
+}
+
+/// `IfReq` has the platform ifreq layout; its mutable borrow spans the syscall.
+/// The kernel validates the descriptor ordinal and bounds writes by the
+/// request-specific initialized structure, whether the caller owns the fd or
+/// supplies a nonowning ordinal.
+fn ioctl_ifreq(fd: std::os::fd::RawFd, request: libc::c_ulong, req: &mut IfReq) -> io::Result<()> {
+    // SAFETY: matching initialized layout and live output pointer. The kernel
+    // validates the descriptor ordinal, without a fabricated fd borrow.
+    let ret = unsafe { libc::ioctl(fd, request as _, req as *mut IfReq) };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -327,12 +367,12 @@ fn ioctl_ifreq(fd: impl AsFd, request: libc::c_ulong, req: &mut IfReq) -> io::Re
 ///
 /// Same as [`ioctl_ifreq`], with a `c_int` out-parameter in place of the
 /// `ifreq`.
-fn ioctl_int(fd: impl AsFd, request: libc::c_ulong) -> io::Result<libc::c_int> {
+fn ioctl_int(fd: std::os::fd::RawFd, request: libc::c_ulong) -> io::Result<libc::c_int> {
     let mut value: libc::c_int = 0;
     // SAFETY: `value` is a live, initialised `c_int` the kernel overwrites.
     let ret = unsafe {
         libc::ioctl(
-            fd.as_fd().as_raw_fd(),
+            fd,
             request as _,
             &mut value as *mut libc::c_int,
         )
@@ -352,7 +392,7 @@ fn ioctl_int(fd: impl AsFd, request: libc::c_ulong) -> io::Result<libc::c_int> {
 /// `Vec` that outlives the call and is at least `len` bytes long; the kernel
 /// writes whole `struct ifreq` records into it and reports how many bytes it
 /// used.
-fn ioctl_ifconf(fd: impl AsFd) -> io::Result<Vec<IfReq>> {
+fn ioctl_ifconf(fd: std::os::fd::RawFd) -> io::Result<Vec<IfReq>> {
     let record = size_of::<IfReq>();
     let mut buflen = 100 * record;
     let mut filled = 0usize;
@@ -366,7 +406,7 @@ fn ioctl_ifconf(fd: impl AsFd) -> io::Result<Vec<IfReq>> {
         // SAFETY: see the contract above.
         let ret = unsafe {
             libc::ioctl(
-                fd.as_fd().as_raw_fd(),
+                fd,
                 libc::SIOCGIFCONF as _,
                 &mut conf as *mut IfConf,
             )
@@ -400,8 +440,8 @@ fn ioctl_ifconf(fd: impl AsFd) -> io::Result<Vec<IfReq>> {
     Ok(out)
 }
 
-pub(crate) fn selected_ioctl_nullary(
-    fd: impl AsFd,
+pub(crate) fn selected_ioctl_nullary_ordinal(
+    fd: std::os::fd::RawFd,
     name: &str,
     request: libc::c_ulong,
 ) -> io::Result<SelectedIoctlRead> {
@@ -424,8 +464,8 @@ pub(crate) fn selected_ioctl_nullary(
     }
 }
 
-pub(crate) fn selected_ioctl_by_index(
-    fd: impl AsFd,
+pub(crate) fn selected_ioctl_by_index_ordinal(
+    fd: std::os::fd::RawFd,
     request: libc::c_ulong,
     index: i32,
 ) -> io::Result<SelectedIoctlRead> {
@@ -434,8 +474,8 @@ pub(crate) fn selected_ioctl_by_index(
     Ok(SelectedIoctlRead::InterfaceName(req.name_string()))
 }
 
-pub(crate) fn selected_ioctl_by_name(
-    fd: impl AsFd,
+pub(crate) fn selected_ioctl_by_name_ordinal(
+    fd: std::os::fd::RawFd,
     name: &str,
     request: libc::c_ulong,
     interface: &[u8],
@@ -451,13 +491,14 @@ pub(crate) fn selected_ioctl_by_name(
     })
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum SelectedIoctlWrite {
     Integer(i32),
     Sockaddr([u8; 16]),
 }
 
-pub(crate) fn selected_ioctl_set(
-    fd: impl AsFd,
+pub(crate) fn selected_ioctl_set_ordinal(
+    fd: std::os::fd::RawFd,
     request: libc::c_ulong,
     interface: &[u8],
     value: SelectedIoctlWrite,
@@ -473,14 +514,14 @@ pub(crate) fn selected_ioctl_set(
 /// Keep OTP's GET-before-flag-map-validation order within one descriptor lock.
 /// The caller's decoder borrows the lexical process argument only after the
 /// host has returned the current flags, and no process term enters this owner.
-pub(crate) fn selected_ioctl_set_flags<E>(
-    fd: impl AsFd,
+pub(crate) fn selected_ioctl_set_flags_ordinal<E>(
+    fd: std::os::fd::RawFd,
     request: libc::c_ulong,
     interface: &[u8],
     decode: impl FnOnce() -> Result<Vec<(i32, bool)>, E>,
 ) -> io::Result<Result<(), E>> {
     let mut req = IfReq::named(interface);
-    ioctl_ifreq(fd.as_fd(), libc::SIOCGIFFLAGS as libc::c_ulong, &mut req)?;
+    ioctl_ifreq(fd, libc::SIOCGIFFLAGS as libc::c_ulong, &mut req)?;
     let changes = match decode() {
         Ok(changes) => changes,
         Err(error) => return Ok(Err(error)),

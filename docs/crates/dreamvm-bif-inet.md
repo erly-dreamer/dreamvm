@@ -1000,12 +1000,15 @@ type, and protocol come from the descriptor itself, with the options map as the
 fallback for a host that cannot report one; a domain or type neither source
 supplies is `{error, {invalid, {options, domain | type, Opts}}}`, reported
 before the descriptor is touched so a bad fd whose options name neither is
-still an options error rather than `ebadf`. The descriptor is duplicated, so
-closing the adopted socket never closes the caller's, and the adopted socket is
-classified by what the kernel says it is: a listening descriptor accepts, a
-connected stream sends and receives, a datagram descriptor round-trips.
-`#{dup => false}` keeps OTP's contract that `{otp, fd}` then reports the
-caller's own descriptor number. `{socket, domain}` and `{socket, acceptconn}`
+still an options error rather than `ebadf`. The default duplicates the descriptor
+and owns only that duplicate. `#{dup => false}` retains a nonowning descriptor
+ordinal in the same Slot authority. Retirement cancels its registrations without
+closing the caller's descriptor. Each host syscall validates that ordinal;
+closing the original makes subsequent I/O report `ebadf` rather than continuing
+through a hidden duplicate. `{otp, fd}` reports the primary I/O descriptor,
+including across owned stream state transitions, rather than a control-plane
+duplicate. Closed metadata retains the adoption origin.
+`{socket, domain}` and `{socket, acceptconn}`
 complete the metadata triple alongside `{socket, type}` and
 `{socket, protocol}`; both are read-only, and a write to `acceptconn` reaches
 `setsockopt(2)` and reports its `enoprotoopt` exactly as OTP does.
@@ -1383,15 +1386,17 @@ The workspace denies unsafe code by default. This crate grants
 module-scoped exceptions in these files:
 
 - `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`;
-- `socket_descriptor.rs` for validating an Erlang descriptor ordinal with
-  `dup(2)` and acquiring only the fresh duplicate as an `OwnedFd`; safe Rust
-  descriptor wrappers require a valid ownership or borrow lifetime that an
-  Erlang integer does not provide;
+- `socket_descriptor.rs` for descriptor adoption, original-ordinal metadata,
+  nonowning descriptor syscalls, and owned epoll/kqueue readiness registrations.
+  Safe descriptor wrappers require an ownership or borrow lifetime that an
+  Erlang integer does not provide. Only fresh duplicate, accepted, and event
+  queue descriptors become Rust owners; a nodup Slot never owns the caller fd;
 - `getifaddrs.rs` for walking the host `getifaddrs(3)` list;
 - `net_nif.rs` for the POSIX resolver, service, and interface APIs required by
   `prim_net`;
 - `socket_ioctl.rs` for `ioctl(2)` device control and the `struct ifreq` /
-  `struct ifconf` layouts `socket:ioctl/2,3,4` reads and writes;
+  `struct ifconf` layouts `socket:ioctl/2,3,4` reads and writes. Borrowed and
+  nonowning ordinal entry points share the same audited syscall implementation;
 - `sctp_sys.rs` for the `sendmsg(2)` / `recvmsg(2)` control-message traffic and
   the `IPPROTO_SCTP` option structures `gen_sctp` runs on, which neither
   `socket2` nor `nix` models.
