@@ -30,6 +30,30 @@ fn fixture_bif_table() -> BifTable {
     table
 }
 
+fn fixture_scheduler() -> Scheduler {
+    let table = fixture_bif_table();
+    let bytes = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+        .expect("the pinned OTP erlang wrapper module is present");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse OTP erlang support module");
+    let module = lower(&repr, &table).expect("lower OTP erlang support module");
+    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate actual OTP halt and spawn-monitor wrappers");
+    scheduler
+}
+
+fn exception_description(error: dreamvm_interp::InterpError) -> String {
+    match error {
+        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
+            "class={:?}, reason_atom={:?}, exception={exception:?}",
+            exception.class(),
+            exception.reason().as_portable_atom().map(|atom| atom.as_str().to_owned()),
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -90,7 +114,7 @@ fn runnable_processes_drain_before_halt_surfaces() {
              child_done.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("halt_drain_caller.beam")).expect("read caller .beam");
@@ -187,7 +211,7 @@ fn erlang_halt_stops_scheduling_processes_at_the_halt_site() {
              child_done.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("erl_halt_caller.beam")).expect("read caller .beam");
@@ -262,7 +286,7 @@ fn erlang_halt_integer_status_surfaces_code() {
              unreachable.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("erl_halt_code.beam")).expect("read .beam");
@@ -337,7 +361,7 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
          run() -> run().\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("spinner_loop.beam")).expect("read .beam");
@@ -428,7 +452,7 @@ fn shared_halt_cell_immediate_kind_surfaces_without_burning_the_backstop() {
          run() -> run().\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("spinner_now.beam")).expect("read .beam");
@@ -527,7 +551,7 @@ fn erlang_halt_via_dynamic_apply_also_stops_scheduling_processes() {
              child_done.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("erl_halt_apply.beam")).expect("read .beam");
@@ -624,7 +648,7 @@ fn erlang_halt_terminates_caller_at_halt_site() {
              child_done.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("halt_caller_stop.beam")).expect("read .beam");
@@ -709,7 +733,7 @@ fn erlang_halt_no_badmatch_ok_from_caller_continuation() {
              other = erlang:halt(0).\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("halt_badmatch.beam")).expect("read .beam");
@@ -791,7 +815,7 @@ fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
              child_done.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("ho_halt_caller.beam")).expect("read .beam");
@@ -911,7 +935,7 @@ fn halt_caller_must_not_deliver_down_to_monitor_observer() {
              erlang:halt(0).\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("halt_no_down.beam")).expect("read .beam");
@@ -1011,7 +1035,7 @@ fn normal_exit_must_still_deliver_down_to_monitor_observer() {
              done.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let mut sched = fixture_scheduler();
     sched.code_path_mut().add_pathz(dir.clone());
 
     let bytes = std::fs::read(dir.join("normal_exit_down.beam")).expect("read .beam");
@@ -1047,7 +1071,7 @@ fn normal_exit_must_still_deliver_down_to_monitor_observer() {
                 break;
             }
             RunResult::Exception(pid, err) if pid == _observer_pid => {
-                panic!("observer raised: {err:?}")
+                panic!("observer raised: {}", exception_description(err))
             }
             RunResult::HaltRequested(_) => break,
             _ => {}
