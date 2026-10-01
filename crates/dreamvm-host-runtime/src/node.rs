@@ -80,11 +80,9 @@ pub use dreamvm_process::RegName as RegisteredNameOwner;
 use dreamvm_process::SelectedEvalCompletion;
 use dreamvm_sched::{
     ActiveChildReceipt as ChildReceipt, ChildFactoryPanic, ChildPlan, ChildReadyClaim,
-    ChildReceipt as PendingChildReceipt, ChildRequestSendError, ChildSpawnError,
+    ChildReceipt as PendingChildReceipt, ChildSpawnError,
     ProcessLinkWitness, SpawnChildRequest,
 };
-#[cfg(feature = "beam")]
-use dreamvm_sched::{ResidentChildSpawner, ResidentRuntime};
 
 use dreamvm_term::OwnedTermRolePath;
 
@@ -350,29 +348,10 @@ pub enum CompileError {
 pub struct Node {
     eval: EvalHandle,
     query: QueryHandle,
-    spawn_child: Arc<ChildSpawnLane>,
+    spawn_child: Arc<dreamvm_sched::ChildRequestSender>,
     atom_table: Arc<dreamvm_atom_table::AtomTable>,
     thread_pool: Arc<ThreadTierPool>,
     runtime: Option<tokio::runtime::Handle>,
-}
-
-#[derive(Clone)]
-enum ChildSpawnLane {
-    External(dreamvm_sched::ChildRequestSender),
-    #[cfg(feature = "beam")]
-    Resident(ResidentChildSpawner),
-}
-
-impl ChildSpawnLane {
-    fn send(&self, request: SpawnChildRequest) -> Result<(), ChildRequestSendError> {
-        match self {
-            Self::External(sender) => sender
-                .send(request)
-                .map_err(|_| ChildRequestSendError::SchedulerGone),
-            #[cfg(feature = "beam")]
-            Self::Resident(sender) => sender.send(request),
-        }
-    }
 }
 
 /// Why [`Node::intern_atom`] could not create or find a dynamic atom.
@@ -1598,25 +1577,10 @@ impl Node {
         Self {
             eval,
             query,
-            spawn_child: Arc::new(ChildSpawnLane::External(spawn_child)),
+            spawn_child: Arc::new(spawn_child),
             atom_table,
             thread_pool,
             runtime,
-        }
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn assemble_resident(
-        runtime: &ResidentRuntime,
-        thread_pool: Arc<ThreadTierPool>,
-    ) -> Self {
-        Self {
-            eval: runtime.eval_handle(),
-            query: runtime.query_handle(),
-            spawn_child: Arc::new(ChildSpawnLane::Resident(runtime.child_spawner())),
-            atom_table: runtime.atom_table(),
-            thread_pool,
-            runtime: runtime.runtime_handle(),
         }
     }
 
