@@ -26,6 +26,8 @@ pub fn set_warning_map(mode: WarningMapMode) {
 /// this native entry never borrows resident map storage or reconstructs an
 /// owning term. An undecodable or malformed private payload is ignored, as
 /// malformed event maps were in the previous bridge.
+///
+/// stability: internal
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_internal",
     name = "emit_log_event",
