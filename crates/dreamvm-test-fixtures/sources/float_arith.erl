@@ -67,7 +67,8 @@
     bignum_fconv_roundtrip/1,
     bignum_fconv_arith/1,
     fconv_bits/1,
-    select_float/1
+    select_float/1,
+    select_dense/1
 ]).
 
 %% 1.5 + 2.5 = 4.0
@@ -226,5 +227,28 @@ select_float(X) ->
     case X of
         1.5 -> one_point_five;
         2.5 -> two_point_five;
+        _ -> other
+    end.
+
+%% Distinct results retain a dense integer select_val table rather than a
+%% merged range guard. Floats with the same numeric value must miss it.
+select_dense(X) ->
+    case X of
+        0 -> zero;
+        1 -> one;
+        2 -> two;
+        3 -> three;
+        4 -> four;
+        5 -> five;
+        6 -> six;
+        7 -> seven;
+        8 -> eight;
+        9 -> nine;
+        10 -> ten;
+        11 -> eleven;
+        12 -> twelve;
+        13 -> thirteen;
+        14 -> fourteen;
+        15 -> fifteen;
         _ -> other
     end.

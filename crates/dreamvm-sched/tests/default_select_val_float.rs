@@ -55,3 +55,68 @@ fn real_float_select_val_matches_the_pinned_otp_table() {
         assert_eq!(visitor.0.as_deref(), Some(expected));
     }
 }
+
+#[test]
+fn real_dense_select_val_matches_pinned_otp_hits_misses_and_float() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP installation");
+    let fixture = dreamvm_test_fixtures::fixture_path("float_arith");
+    let eval = format!(
+        "{{module,float_arith}}=code:load_abs(\"{}\"), \
+         io:format(\"~0p~n\", [[float_arith:select_dense(X) || X <- [0,15,16,1.0]]]), halt().",
+        fixture.with_extension("").display()
+    );
+    let oracle = std::process::Command::new("timeout")
+        .arg("30")
+        .arg(otp.root().join("bin/erl"))
+        .args(["-noshell", "-eval", &eval])
+        .output()
+        .expect("run pinned OTP dense selector");
+    assert!(oracle.status.success(), "OTP selector failed: {oracle:?}");
+
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("float_arith"))
+        .expect("parse float_arith fixture");
+    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower float_arith fixture");
+    assert!(
+        module
+            .instructions
+            .iter()
+            .enumerate()
+            .any(|(ip, instruction)| {
+                matches!(instruction, dreamvm_ir::Instruction::SelectVal { .. })
+                    && module
+                        .select_val_index_lookup(ip, 0)
+                        .is_some_and(|label| label.is_some())
+                    && module.select_val_index_lookup(ip, 16) == Some(None)
+            }),
+        "the real fixture must retain a dense indexed select_val"
+    );
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let owner = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate dense selector fixture");
+    let function = scheduler
+        .atom_table()
+        .intern("select_dense")
+        .expect("fixture function");
+    let inputs = [
+        erly_etf::Term::SmallInteger(0),
+        erly_etf::Term::SmallInteger(15),
+        erly_etf::Term::SmallInteger(16),
+        erly_etf::Term::Float(erly_etf::EtfFloat::try_from(1.0).unwrap()),
+    ];
+    let mut results = Vec::new();
+    for input in inputs {
+        let entry = scheduler
+            .prepare_selected_direct_entry(function.clone(), &[input])
+            .expect("canonical selector input");
+        let pid = scheduler.spawn_activated_module(Arc::clone(&owner), entry, SpawnOpts::default());
+        let result = scheduler.run_entry(&pid).expect("dense selector runs");
+        let mut visitor = AtomResult::default();
+        assert!(result.visit_consuming(&mut visitor).is_ok());
+        results.push(visitor.0.expect("selector returns an atom"));
+    }
+    assert_eq!(
+        format!("[{}]\n", results.join(",")),
+        String::from_utf8(oracle.stdout).expect("OTP result is UTF-8")
+    );
+}

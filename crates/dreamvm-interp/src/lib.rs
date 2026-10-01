@@ -60819,6 +60819,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         {
+            if self.process.resident_select_val.is_none()
+                && cases.len() >= DreamModule::SELECT_VAL_INDEX_MIN_CASES
+                && module
+                    .module()
+                    .select_val_index_lookup(self.process.ip, 0)
+                    .is_some()
+            {
+                let terms = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|context| context.term_context)
+                    .ok_or(InterpError::MissingLexicalTermLender)?;
+                let small = with_lexical_operand(
+                    src,
+                    self.process,
+                    self.cur_module.activated_module(),
+                    terms,
+                    |term| {
+                        term.as_small()
+                            .map_err(|_| InterpError::MalformedLexicalOperand)
+                    },
+                )?;
+                if let Some(target) = small.and_then(|value| {
+                    module
+                        .module()
+                        .select_val_index_lookup(self.process.ip, value)
+                }) {
+                    self.process.ip = resolve_label(&self.cur_module, target.unwrap_or(*fail))?;
+                    return Ok(DispatchStep::Continue);
+                }
+            }
             let target = self.process.prepare_select_val(
                 src,
                 *fail,
