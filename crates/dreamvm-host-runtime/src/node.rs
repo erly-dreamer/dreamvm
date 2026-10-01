@@ -2483,12 +2483,12 @@ impl Node {
                 Ok(Ok(reply)) => {
                     cancellation.disarm();
 
-                    { decode_selected_call_reply::<R::Reply>(reply) }
+                    decode_selected_call_reply::<R::Reply>(reply)
                 }
                 Ok(Err(reason)) => {
                     cancellation.disarm();
 
-                    { Err(CallError::ServerDown(reason)) }
+                    Err(CallError::ServerDown(reason))
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     cancellation.cancel();

@@ -932,7 +932,7 @@ fn serve_device_message(
 /// the immutable semantic graph directly and never reconstruct a raw DREAM
 /// term before the file callback consumes it.
 fn file_mailbox_to_etf(term: FileMailboxTerm) -> Result<erly_etf::Term, dreamvm_etf::EtfError> {
-    { owned_to_etf(term) }
+    owned_to_etf(term)
 }
 
 #[cfg(test)]

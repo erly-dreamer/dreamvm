@@ -1382,7 +1382,7 @@ async fn terminate_surviving_children(
 fn supervisor_mailbox_to_etf(
     term: SupervisorMailboxTerm,
 ) -> Result<EtfTerm, dreamvm_etf::EtfError> {
-    { owned_to_etf(term) }
+    owned_to_etf(term)
 }
 
 /// Decode one inbound mailbox term into the [`SubstrateEvent`] the supervisor
