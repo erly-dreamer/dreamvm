@@ -2622,47 +2622,7 @@ impl<'roots> RustHostRootInventory<'roots> {
         RootInventory::admit(self.scope, self.plan, admission)
     }
 
-    /// Build one deferred-message slice under this host's complete inventory.
-    pub(crate) fn build_deferred_message_slice(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        atom_table: &dreamvm_atom_table::AtomTable,
-        plan: dreamvm_term::PreparedTermBuildPlan,
-        root_map: dreamvm_term::TermBuildRootMap,
-    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
-        build_deferred_message_slice(
-            heap_scope,
-            term_lease,
-            atom_table,
-            plan,
-            root_map,
-            |admission| self.admit(admission),
-        )
-    }
 
-    /// Build one selected signal-fold message from its process-owned roots.
-    pub(crate) fn build_resident_signal_fold(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        atom_table: &dreamvm_atom_table::AtomTable,
-        plan: dreamvm_term::PreparedTermBuildPlan,
-        root_count: usize,
-    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
-        let root_map = self
-            .plan
-            .resident_signal_fold_term_build_root_map(root_count)
-            .map_err(|_| ())?;
-        build_deferred_message_slice(
-            heap_scope,
-            term_lease,
-            atom_table,
-            plan,
-            root_map,
-            |admission| self.admit(admission),
-        )
-    }
 
     /// Drive one retained host-owned deferred-message placeholder.
     pub(crate) fn drive_deferred_message_slice(
@@ -3580,48 +3540,7 @@ impl<'roots> RunningRootInventory<'roots> {
         Ok(commit)
     }
 
-    /// Build one deferred-message slice under the complete running or
-    /// taskless inventory.
-    pub(crate) fn build_deferred_message_slice(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        atom_table: &dreamvm_atom_table::AtomTable,
-        plan: dreamvm_term::PreparedTermBuildPlan,
-        root_map: dreamvm_term::TermBuildRootMap,
-    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
-        build_deferred_message_slice(
-            heap_scope,
-            term_lease,
-            atom_table,
-            plan,
-            root_map,
-            |admission| self.admit(admission),
-        )
-    }
 
-    /// Build one selected signal-fold message from its process-owned roots.
-    pub(crate) fn build_resident_signal_fold(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        atom_table: &dreamvm_atom_table::AtomTable,
-        plan: dreamvm_term::PreparedTermBuildPlan,
-        root_count: usize,
-    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
-        let root_map = self
-            .plan
-            .resident_signal_fold_term_build_root_map(root_count)
-            .map_err(|_| ())?;
-        build_deferred_message_slice(
-            heap_scope,
-            term_lease,
-            atom_table,
-            plan,
-            root_map,
-            |admission| self.admit(admission),
-        )
-    }
 
     /// Drive one retained running or taskless deferred-message placeholder.
     pub(crate) fn drive_deferred_message_slice(
@@ -4078,50 +3997,6 @@ impl<'roots> RunningRootInventory<'roots> {
         result
     }
 
-    /// Detach one BEAM send source through the complete running inventory.
-    ///
-    /// The interpreter re-resolves the unchanged X1 root only inside this
-    /// purpose terminal. The process context repeats all payload, ordinary
-    /// trace, and sequential trace roles in one exact immutable cohort before
-    /// the token clock may commit.
-    pub(crate) fn prepare_exact_resident_send_sources(
-        self,
-        term_context: &dreamvm_process::ProcessTermContext<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        request: &dreamvm_interp::SelectedSendRequest,
-        ordinary_trace_count: usize,
-    ) -> Result<dreamvm_process::ResidentSendSources, RunningResidentSendPreparationFailure> {
-        let Self { scope, plan } = self;
-        let RootScope {
-            process,
-            execution,
-            table,
-        } = scope;
-        let ProcessRootScope { process } = process;
-        let ExecutionRoots::Running {
-            interp,
-            x_extent,
-            y_extent,
-            zero,
-        } = execution
-        else {
-            unreachable!("a selected send terminal requires a running inventory")
-        };
-        assert_eq!(
-            plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
-            "a selected send terminal retains its complete running root plan"
-        );
-        let message = interp
-            .selected_send_message_word(request)
-            .map_err(RunningResidentSendPreparationFailure::Request)?;
-        let result = term_context
-            .prepare_exact_resident_send_sources(process, term_lease, message, ordinary_trace_count)
-            .map_err(RunningResidentSendPreparationFailure::Source);
-        // Consume the lexical proofs before resuming access to their owners.
-        let _ = (zero, table);
-        result
-    }
 
     /// Advance one bounded BEAM-send source transaction without opcode replay.
     pub(crate) fn advance_exact_resident_send_source_detach(

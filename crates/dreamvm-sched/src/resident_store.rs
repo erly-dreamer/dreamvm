@@ -2526,22 +2526,6 @@ impl ResidentStore {
         !self.limited_residents.is_empty()
     }
 
-    /// Hand a drained wake buffer back so the steady state reuses one
-    /// allocation.
-    ///
-    /// [`Self::drain_pending_wakeups`] restores its own buffer, but that drain
-    /// is the membership half only and the run loop owns the eligibility
-    /// translation, so the run loop drains through
-    /// [`Self::take_pending_wakeups`] and returns the buffer here.
-    #[cfg(feature = "beam")]
-    pub(crate) fn restore_wakeups_buffer(&mut self, buffer: Vec<Pid>) {
-        debug_assert!(
-            buffer.is_empty(),
-            "a restored wake buffer is already drained"
-        );
-
-        drop(buffer);
-    }
 
     pub(crate) fn pending_work_limited_pids(&self) -> Result<Vec<Pid>, ResidentSeatError> {
         self.limited_residents
@@ -3635,20 +3619,6 @@ impl ResidentStore {
         Ok(self.pending_action.members.contains(&address.slot))
     }
 
-    /// Whether one exact live resident owns a semantic Service barrier.
-    pub(crate) fn resident_has_pending_lexical_semantic_service(
-        &self,
-        pid: &Pid,
-    ) -> Result<bool, ResidentSeatError> {
-        let Some(address) = self.observe(pid)? else {
-            return Ok(false);
-        };
-        self.prevalidate_address(address)?;
-        Ok(self
-            .resident_body(address)
-            .pending_service
-            .is_some_and(|pending| pending.kind == PendingResidentServiceKind::LexicalSemantic))
-    }
 
     /// Whether one exact live resident owns a receive-removal cutoff.
     pub(crate) fn resident_has_pending_receive_removal_service(
@@ -5889,6 +5859,7 @@ impl<'store> RunLease<'store> {
     /// No exit reason is consumed because the ready runtime has no pending
     /// close terminal. A non-ready owner remains installed for the selected
     /// supplemental owned-reason fanout.
+    #[cfg(test)]
     pub(crate) fn select_ready_startup_terminal(&mut self) -> bool {
         let selected = {
             let Some(cleanup) = self.body_mut().startup_cleanup.as_mut() else {
