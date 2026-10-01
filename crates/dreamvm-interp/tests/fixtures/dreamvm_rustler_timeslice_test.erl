@@ -17,6 +17,7 @@
     runtime_load/0,
     runtime_admission/0,
     runtime_outcomes/0,
+    runtime_codec/0,
     runtime_sends/0,
     runtime_resource/0,
     runtime_cross_home/1,
@@ -47,6 +48,60 @@ rustler_fallible_consume_timeslice(_Percent) ->
 %% Ordinary generated callbacks are entered through the same real local stubs.
 %% The stock ported-NIF corpus supplies the return and exception precedents.
 runtime_load() -> erlang:load_nif("rustler-smoke", ok).
+
+%% Compare actual generated callbacks with the executing BEAM primitives.
+%% The stock Rustler oracle also checks the same 64-byte retention threshold.
+runtime_codec() ->
+    %% Hash words and the tuple ETF below come from pinned OTP 29.0.5.
+    codec_terms([{42, 30328728}, {1 bsl 80, 82350342}, {1.5, 10380315},
+                 {ready, 7911353}, {[], 113427502}, {[1, 2], 13006701},
+                 {[1 | tail], 94562418}, {{ready, <<1, 2, 3>>}, 22987757},
+                 {#{z => 1, a => 2}, 104667715}, {<<5:3>>, 133543196},
+                 {fun erlang:length/1, 123604480}]),
+    {<<131,104,2,119,5,114,101,97,100,121,109,0,0,0,3,1,2,3>>, _} =
+        rustler_consume_timeslice({codec, {ready, <<1, 2, 3>>}}),
+    codec_result(self(), rustler_consume_timeslice({codec, self()})),
+    Ref = make_ref(),
+    codec_result(Ref, rustler_fallible_consume_timeslice({codec, Ref})),
+    Fun = fun(X) -> {X, 42} end,
+    codec_result(Fun, rustler_fallible_consume_timeslice({codec, Fun})),
+    {true, true, 77} = rustler_consume_timeslice({resource_roundtrip, 77}),
+    {true, true, 78} = rustler_fallible_consume_timeslice({resource_roundtrip, 78}),
+    Parent = binary:copy(<<7>>, 1024),
+    subbinary_lengths(Parent, [0, 1, 64, 65, 128]),
+    Outer = rustler_consume_timeslice({subbinary, Parent, 123, 128}),
+    Nested = rustler_fallible_consume_timeslice({subbinary, Outer, 10, 65}),
+    65 = byte_size(Nested),
+    1024 = binary:referenced_byte_size(Nested),
+    true = Nested =:= binary:copy(<<7>>, 65),
+    ok.
+
+codec_terms([]) -> ok;
+codec_terms([{Term, ExpectedHash} | Rest]) ->
+    {_, ExpectedHash} = Normal = rustler_consume_timeslice({codec, Term}),
+    {_, ExpectedHash} = Dirty = rustler_fallible_consume_timeslice({codec, Term}),
+    codec_result(Term, Normal),
+    codec_result(Term, Dirty),
+    codec_terms(Rest).
+
+codec_result(Term, {External, Hash}) ->
+    true = Hash =:= erlang:phash2(Term),
+    true = binary_to_term(External) =:= Term,
+    case is_map(Term) of
+        true -> ok;
+        false -> true = External =:= term_to_binary(Term)
+    end.
+
+subbinary_lengths(_, []) -> ok;
+subbinary_lengths(Parent, [Length | Rest]) ->
+    Normal = rustler_consume_timeslice({subbinary, Parent, 123, Length}),
+    Dirty = rustler_fallible_consume_timeslice({subbinary, Parent, 123, Length}),
+    true = Normal =:= binary:part(Parent, 123, Length),
+    true = Dirty =:= Normal,
+    Referenced = case Length =< 64 of true -> Length; false -> 1024 end,
+    Referenced = binary:referenced_byte_size(Normal),
+    Referenced = binary:referenced_byte_size(Dirty),
+    subbinary_lengths(Parent, Rest).
 
 runtime_outcomes() ->
     {ok, {kept, [1, 2], 41}} = normal_case(0),

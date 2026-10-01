@@ -446,7 +446,7 @@ mod runtime_proof {
     use super::*;
     use rustler::Encoder;
 
-    rustler::atoms! { kept, raised, new, read, echo, binary, hold }
+    rustler::atoms! { kept, raised, new, read, echo, binary, hold, codec, subbinary, resource_roundtrip }
 
     pub(super) fn load(env: rustler::Env<'_>, _info: rustler::Term<'_>) -> bool {
         env.register::<DirtyResource>().is_ok()
@@ -457,6 +457,37 @@ mod runtime_proof {
         input: rustler::Term<'a>,
     ) -> rustler::NifResult<rustler::Term<'a>> {
         CALLBACKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok((action, value)) = input.decode::<(rustler::Atom, rustler::Term<'_>)>()
+            && action == codec()
+        {
+            return Ok((value.to_binary().release(env), value.hash_phash2()).encode(env));
+        }
+        if let Ok((action, source, offset, length)) =
+            input.decode::<(rustler::Atom, rustler::Binary<'_>, usize, usize)>()
+            && action == subbinary()
+        {
+            return Ok(source.make_subbinary(offset, length)?.encode(env));
+        }
+        if let Ok((action, value)) = input.decode::<(rustler::Atom, i64)>()
+            && action == resource_roundtrip()
+        {
+            let original = rustler::ResourceArc::new(DirtyResource {
+                value: std::sync::atomic::AtomicI64::new(value),
+                bytes: vec![value as u8; 128],
+            })
+            .encode(env);
+            let bytes = original.to_binary();
+            let (decoded, used) = env
+                .binary_to_term(bytes.as_slice())
+                .ok_or(rustler::Error::BadArg)?;
+            let resource = decoded.decode::<rustler::ResourceArc<DirtyResource>>()?;
+            return Ok((
+                original == decoded,
+                used == bytes.as_slice().len(),
+                resource.value.load(std::sync::atomic::Ordering::SeqCst),
+            )
+                .encode(env));
+        }
         if let Ok(mode) = input.decode::<i64>() {
             return match mode {
                 0 => Ok((kept(), vec![1_i64, 2], 41_i64).encode(env)),
@@ -737,6 +768,23 @@ async fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot
     assert_eq!(
         run(&mut scheduler, &pid).await,
         vec![Token::Atom("ok".into())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_rustler_wire_hash_and_subbinary_match_live_beam_contracts() {
+    let _serial = PROOF_LOCK.lock().await;
+    let (mut scheduler, owner) = initialized().await;
+    CALLBACKS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let pid = spawn(&mut scheduler, &owner, "runtime_codec");
+    assert_eq!(
+        run(&mut scheduler, &pid).await,
+        vec![Token::Atom("ok".into())]
+    );
+    assert_eq!(
+        CALLBACKS.load(std::sync::atomic::Ordering::SeqCst),
+        40,
+        "each normal and dirty callback runs once across codec preparation"
     );
 }
 
