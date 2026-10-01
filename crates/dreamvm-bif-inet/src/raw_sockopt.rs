@@ -134,6 +134,41 @@ pub(crate) fn recvfrom_ordinal(
     Ok((received as usize, ReceivedAddress { family: i32::from(family), reported_len, bytes }))
 }
 
+/// One initialized ancillary header and its platform-qualified byte ranges.
+pub(crate) struct ReceivedControlHeader {
+    pub level: i32,
+    pub kind: i32,
+    pub data: std::ops::Range<usize>,
+    pub next: usize,
+}
+
+/// Decode only complete headers, using the host CMSG data and padding ABI.
+/// An absent header ends iteration; malformed bounds are an explicit refusal.
+pub(crate) fn received_control_header(bytes: &[u8], offset: usize)
+    -> Option<Result<ReceivedControlHeader, ()>> {
+    let header = bytes.get(offset..)?;
+    if header.len() < std::mem::size_of::<libc::cmsghdr>() { return None; }
+    // SAFETY: every integer field lies in the complete initialized header.
+    // Field pointers create no references and unaligned reads permit byte
+    // storage. This also preserves the actual platform cmsg_len field width.
+    let (length, level, kind) = unsafe {
+        let pointer = header.as_ptr().cast::<libc::cmsghdr>();
+        (std::ptr::addr_of!((*pointer).cmsg_len).read_unaligned() as usize,
+            std::ptr::addr_of!((*pointer).cmsg_level).read_unaligned(),
+            std::ptr::addr_of!((*pointer).cmsg_type).read_unaligned())
+    };
+    // SAFETY: these macros compute initialized integer layout facts only.
+    let data_offset = unsafe { libc::CMSG_LEN(0) } as usize;
+    let Some(end) = offset.checked_add(length) else { return Some(Err(())); };
+    if length < data_offset || end > bytes.len() { return Some(Err(())); }
+    let Ok(payload) = u32::try_from(length - data_offset) else { return Some(Err(())); };
+    let space = unsafe { libc::CMSG_SPACE(payload) } as usize;
+    let Some(next) = offset.checked_add(space).filter(|next| *next > offset) else {
+        return Some(Err(()));
+    };
+    Some(Ok(ReceivedControlHeader { level, kind, data: offset + data_offset..end, next }))
+}
+
 /// A consumed message retains freshly received descriptor ownership until
 /// its destination result is accepted. Dropping it closes untransferred rights.
 pub(crate) struct ReceivedMessage {
@@ -186,20 +221,10 @@ pub(crate) fn recvmsg_ordinal(
         .add(family_offset).cast::<libc::sa_family_t>()) };
     let reported_len = message.msg_namelen as usize;
     address_bytes.truncate(reported_len.min(address_capacity));
-    // CMSG macros operate on aligned cmsghdr storage. Decode header fields
-    // with unaligned reads instead, since the byte vector promises no alignment.
-    let header = unsafe { libc::CMSG_LEN(0) } as usize;
     let mut offset = 0usize;
-    while control.len().saturating_sub(offset) >= std::mem::size_of::<libc::cmsghdr>() {
-        // SAFETY: the complete header is in bounds; unaligned access permits
-        // byte storage. These integer fields have no invalid representations.
-        let current = unsafe { std::ptr::read_unaligned(control.as_ptr().add(offset)
-            .cast::<libc::cmsghdr>()) };
-        let length = current.cmsg_len as usize;
-        let Some(end) = offset.checked_add(length) else { break; };
-        if length < header || end > control.len() { break; }
-        if current.cmsg_level == libc::SOL_SOCKET && current.cmsg_type == libc::SCM_RIGHTS {
-            for bytes in control[offset + header..end].chunks_exact(std::mem::size_of::<i32>()) {
+    while let Some(Ok(header)) = received_control_header(&control, offset) {
+        if header.level == libc::SOL_SOCKET && header.kind == libc::SCM_RIGHTS {
+            for bytes in control[header.data].chunks_exact(std::mem::size_of::<i32>()) {
                 let ordinal = i32::from_ne_bytes(bytes.try_into().expect("descriptor width"));
                 if ordinal >= 0 {
                     // SAFETY: SCM_RIGHTS contains new descriptors installed by
@@ -208,11 +233,7 @@ pub(crate) fn recvmsg_ordinal(
                 }
             }
         }
-        let Ok(payload) = u32::try_from(length - header) else { break; };
-        let space = unsafe { libc::CMSG_SPACE(payload) } as usize;
-        let Some(next) = offset.checked_add(space) else { break; };
-        if next <= offset { break; }
-        offset = next;
+        offset = header.next;
     }
     Ok(ReceivedMessage { count: count as usize,
         address: ReceivedAddress { family: i32::from(family), reported_len, bytes: address_bytes },

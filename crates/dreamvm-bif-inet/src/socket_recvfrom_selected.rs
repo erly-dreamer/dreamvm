@@ -739,51 +739,19 @@ fn controls<'build>(
     bytes: &[u8],
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     let mut values = Vec::new();
-    let alignment = std::mem::size_of::<usize>();
-    let header_size = std::mem::size_of::<libc::cmsghdr>();
-    let data_offset = (header_size + alignment - 1) & !(alignment - 1);
     let mut offset = 0usize;
-    while let Some(header) = bytes
-        .get(offset..)
-        .filter(|header| header.len() >= header_size)
-    {
-        // ABI field widths differ on BSD; each integer is read from its actual
-        // offset and width without interpreting aligned byte storage as a struct.
-        let length_offset = std::mem::offset_of!(libc::cmsghdr, cmsg_len);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let length = usize::from_ne_bytes(
-            header[length_offset..length_offset + std::mem::size_of::<usize>()]
-                .try_into()
-                .expect("complete cmsg length"),
-        );
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let length = u32::from_ne_bytes(
-            header[length_offset..length_offset + 4]
-                .try_into()
-                .expect("complete cmsg length"),
-        ) as usize;
-        let end = offset.checked_add(length);
-        if length < data_offset || end.is_none_or(|end| end > bytes.len()) {
-            values
-                .try_reserve(1)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            values.push(builder.atom(Atom::known("bad_data"))?);
-            break;
-        }
-        let end = end.expect("checked cmsg end");
-        let level_offset = std::mem::offset_of!(libc::cmsghdr, cmsg_level);
-        let kind_offset = std::mem::offset_of!(libc::cmsghdr, cmsg_type);
-        let level = i32::from_ne_bytes(
-            header[level_offset..level_offset + 4]
-                .try_into()
-                .expect("complete cmsg level"),
-        );
-        let kind = i32::from_ne_bytes(
-            header[kind_offset..kind_offset + 4]
-                .try_into()
-                .expect("complete cmsg type"),
-        );
-        let data = &bytes[offset + data_offset..end];
+    while let Some(header) = crate::raw_sockopt::received_control_header(bytes, offset) {
+        let header = match header {
+            Ok(header) => header,
+            Err(()) => {
+                values.try_reserve(1).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                values.push(builder.atom(Atom::known("bad_data"))?);
+                break;
+            }
+        };
+        let level = header.level;
+        let kind = header.kind;
+        let data = &bytes[header.data];
         let level_value = match level {
             libc::SOL_SOCKET => builder.atom(Atom::known("socket"))?,
             libc::IPPROTO_IP => builder.atom(Atom::known("ip"))?,
@@ -821,20 +789,194 @@ fn controls<'build>(
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         values.push(message);
-        let Some(next) = end
-            .checked_add(alignment - 1)
-            .map(|next| next & !(alignment - 1))
-        else {
-            break;
-        };
-        if next <= offset {
-            break;
-        }
-        offset = next;
+        offset = header.next;
     }
     let mut list = builder.nil()?;
     for value in values.into_iter().rev() {
         list = builder.cons(value, list)?;
     }
     Ok(list)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use dreamvm_error::*;
+    use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor,
+        PreparedTermBuildPlan, SchedulerTermLease, VmIdentityRuntimeOwner};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixDatagram;
+
+    // This destination injects only an atomic publication refusal. Accepted
+    // plans use the real ProcessHeap graph builder and exact VM term lease.
+    struct Destination<'lease> {
+        lease: &'lease SchedulerTermLease,
+        reject: bool,
+        result: Option<OwnedTerm>,
+        accepted: usize,
+    }
+    impl YieldingResumeDestination for Destination<'_> {
+    fn pop_list_root(
+        &mut self,
+        _source: YieldingRootId,
+    ) -> Result<YieldingListCell, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn tuple_arity(
+        &mut self,
+        _tuple: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn retain_tuple_element(
+        &mut self,
+        _tuple: YieldingRootId,
+        _index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn retain_root(
+        &mut self,
+        _source: YieldingRootId,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn roots_equal(
+        &mut self,
+        _left: YieldingRootId,
+        _right: YieldingRootId,
+        _relation: YieldingEquality,
+    ) -> Result<bool, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn binary_len(&mut self, _root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn copy_binary_window(
+        &mut self,
+        _root: YieldingRootId,
+        _start: usize,
+        _destination: &mut [u8],
+    ) -> Result<bool, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn small_integer(&mut self, _root: YieldingRootId)
+    -> Result<Option<i64>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn install_map_snapshot_step(
+        &mut self,
+        _snapshot: YieldingMapSnapshotId,
+        _accumulator: YieldingRootId,
+    ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn install_return_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn install_length_badarg(
+        &mut self,
+        _original: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+        fn install_term_plan(&mut self, plan: PreparedTermBuildPlan,
+            roots: &[YieldingRootId], target: YieldingBuildTarget)
+            -> Result<(), YieldingResumeFailure> {
+            assert!(roots.is_empty());
+            assert!(matches!(target, YieldingBuildTarget::Return));
+            if self.reject { return Err(YieldingResumeFailure::RootInventory); }
+            let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                self.lease, plan, |atom| Ok::<_, std::convert::Infallible>(
+                    dreamvm_term::atom_registry::intern_atom(&atom)),
+            ).unwrap_or_else(|_| panic!("received message graph build failed"));
+            assert!(!incident);
+            assert!(self.result.replace(value).is_none());
+            self.accepted += 1;
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Binaries(Vec<Vec<u8>>);
+    impl OwnedTermVisitor for Binaries {
+        type Error = std::convert::Infallible;
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            if let OwnedTermVisitEvent::Binary { bytes, tail_bits } = event {
+                assert_eq!(tail_bits, 0);
+                self.0.push(bytes);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn received_rights_survive_result_refusal_and_transfer_or_close_on_terminal() {
+        for cancel in [true, false] {
+            let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
+            let runtime = VmIdentityRuntimeOwner::new(registry.identity_domain.clone());
+            let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+            let (sender, receiver) = UnixDatagram::pair().unwrap();
+            let (source, peer) = UnixDatagram::pair().unwrap();
+            let original_fd = source.as_raw_fd();
+            let identity = std::fs::read_link(format!("/proc/self/fd/{original_fd}")).unwrap();
+            let control = crate::raw_sockopt::sendmsg_control(&[
+                crate::raw_sockopt::SendControl { level: libc::SOL_SOCKET, kind: libc::SCM_RIGHTS,
+                    data: original_fd.to_ne_bytes().to_vec() },
+            ], 128).unwrap().unwrap();
+            assert_eq!(crate::raw_sockopt::sendmsg_ordinal(sender.as_raw_fd(),
+                &[b"received".to_vec()], 0, None, &control).unwrap(), 8);
+            let mut bytes = vec![0; 16];
+            let mut message = crate::raw_sockopt::recvmsg_ordinal(receiver.as_raw_fd(),
+                &mut bytes, 128, libc::MSG_CMSG_CLOEXEC).unwrap();
+            assert_eq!(message.count, 8);
+            assert_eq!(message.rights.len(), 1);
+            let received_fd = message.rights[0].as_raw_fd();
+            assert_ne!(received_fd, original_fd);
+            assert_eq!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(), identity);
+            bytes.truncate(message.count);
+            let address = crate::raw_sockopt::ReceivedAddress {
+                family: message.address.family, reported_len: message.address.reported_len,
+                bytes: std::mem::take(&mut message.address.bytes),
+            };
+            let slot = Arc::new(Slot::new(SocketRegistryEntry {
+                socket_ref: registry.identity_domain.mint_ref([910, 0, 0]).unwrap(),
+                registry_inbox: Arc::new(NativeMessageInbox::new()),
+                use_registry: std::sync::atomic::AtomicBool::new(false),
+            }, SockDomain::Local, SockType::Dgram, 0, None, SockState::Raw(receiver.into())));
+            let key = [911, 0, 0];
+            let reference = registry.identity_domain.mint_ref(key).unwrap();
+            let pid = registry.identity_domain.mint_pid(83, 0).unwrap();
+            let registration = match admit_operation_ref(&slot.read_queue, &slot.pending_recv,
+                key, reference, pid) {
+                QueueAdmission::Active(registration) => registration,
+                _ => panic!("first reader was not admitted"),
+            };
+            let mut seed = ResultSeed {
+                reservation: Reservation { slot: Arc::clone(&slot), registration: Some(registration),
+                    key: Some(key), retained: false },
+                result: ResultFacts::Data { bytes, address, select_read: false,
+                    kind: ReceiveKind::Message, message: Some(message) },
+            };
+            let mut destination = Destination { lease: &lease, reject: true, result: None, accepted: 0 };
+            assert!(matches!(seed.resume(&mut YieldingResumeContext::new(&mut destination)),
+                Err(YieldingResumeFailure::RootInventory)));
+            assert!(destination.result.is_none());
+            assert_eq!(slot.read_queue.lock().unwrap().current, Some(key));
+            assert!(slot.pending_recv.lock().unwrap().contains_key(&key));
+            assert_eq!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(), identity);
+            nix::sys::socket::send(received_fd, b"live", nix::sys::socket::MsgFlags::empty()).unwrap();
+            let mut proof = [0; 4];
+            assert_eq!(peer.recv(&mut proof).unwrap(), 4);
+            assert_eq!(&proof, b"live");
+            if cancel {
+                drop(seed);
+                assert_ne!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).ok(), Some(identity.clone()));
+                assert_eq!(destination.accepted, 0);
+            } else {
+                destination.reject = false;
+                assert!(matches!(seed.resume(&mut YieldingResumeContext::new(&mut destination)),
+                    Ok(YieldingBifStep::Complete { .. })));
+                assert_eq!(destination.accepted, 1);
+                let ResultFacts::Data { message: Some(message), .. } = &seed.result else {
+                    panic!("received message facts disappeared");
+                };
+                assert!(message.rights.is_empty());
+                drop(seed);
+                assert_eq!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).unwrap(), identity);
+                let mut binaries = Binaries::default();
+                assert!(destination.result.take().unwrap().visit_consuming(&mut binaries).is_ok());
+                assert!(binaries.0.contains(&received_fd.to_ne_bytes().to_vec()));
+                assert!(binaries.0.contains(&b"received".to_vec()));
+                nix::sys::socket::send(received_fd, b"live", nix::sys::socket::MsgFlags::empty()).unwrap();
+                assert_eq!(peer.recv(&mut proof).unwrap(), 4);
+                nix::unistd::close(received_fd).unwrap();
+                assert_ne!(std::fs::read_link(format!("/proc/self/fd/{received_fd}")).ok(), Some(identity.clone()));
+            }
+            assert!(slot.read_queue.lock().unwrap().current.is_none());
+            assert!(slot.pending_recv.lock().unwrap().is_empty());
+            assert_eq!(std::fs::read_link(format!("/proc/self/fd/{original_fd}")).unwrap(), identity);
+        }
+    }
 }
