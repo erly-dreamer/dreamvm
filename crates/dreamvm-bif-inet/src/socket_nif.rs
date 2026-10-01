@@ -74,6 +74,8 @@ use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
 #[path = "socket_descriptor.rs"]
 mod socket_descriptor;
+#[path = "socket_meta_selected.rs"]
+mod socket_meta_selected;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalBoundedMapField, NativeBuild,
@@ -796,7 +798,8 @@ struct OtpLevel {
     /// `{select_read, Data}` instead of `{ok, Data}`.
     select_read: bool,
 
-    meta: Option<()>,
+    /// Arbitrary same-VM metadata retained by this exact socket owner.
+    meta: Option<dreamvm_term::OwnedTerm>,
     /// `descP->rNum`: how many `rbufsz`-sized reads a zero-length *stream*
     /// receive may make. Zero means one read, and makes `getopt` report a bare
     /// size instead of `{N, Size}`.
@@ -903,6 +906,14 @@ struct Slot {
     write_queue: Mutex<OperationQueue>,
     /// Input descriptor retained while sendfile awaits writable readiness.
     active_sendfile: Mutex<Option<ActiveSendfile>>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let metadata = self.otp.get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).meta.take();
+        let _ = socket_meta_selected::retire(metadata);
+    }
 }
 
 impl Slot {
@@ -2137,11 +2148,14 @@ fn drop_socket_state(state: SockState) {
 }
 
 fn close_slot_state(slot: &Slot) {
-    let state = {
+    let (state, metadata) = {
         let mut state = slot.state.lock().expect("slot");
-        std::mem::replace(&mut *state, SockState::Closed)
+        let state = std::mem::replace(&mut *state, SockState::Closed);
+        let metadata = slot.otp.lock().expect("socket otp options poisoned").meta.take();
+        (state, metadata)
     };
     drop_socket_state(state);
+    let _ = socket_meta_selected::retire(metadata);
 }
 
 /// Return a canceled asynchronous connect to an ordinary open descriptor.
@@ -2151,6 +2165,7 @@ fn close_slot_state(slot: &Slot) {
 /// the descriptor back to `Raw` clears DREAM's logical `connecting` state while
 /// retaining the same host socket for close or a same-address retry.
 fn reset_cancelled_connect(slot: &Slot) {
+    let _metadata_retirement = socket_meta_selected::ClosedMetadataRetirement(slot);
     let mut state = slot.state.lock().expect("slot");
     if let SockState::Nonowning { connecting, .. } = &mut *state {
         *connecting = false;
@@ -3458,6 +3473,7 @@ pub fn bif_ps_nif_finalize_close_1_selected<'call>(
 }
 
 fn selected_listen_host(slot: &Slot, backlog: i32) -> Result<(), &'static str> {
+    let _metadata_retirement = socket_meta_selected::ClosedMetadataRetirement(slot);
     let mut state = slot.state.lock().expect("slot lock");
     if let SockState::Nonowning { descriptor, listening, .. } = &mut *state {
         descriptor.listen(backlog).map_err(|error| io_reason(&error))?;
@@ -4166,6 +4182,7 @@ fn selected_connect_finalize<'call>(
     if !owns_connector {
         return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
     }
+    let _metadata_retirement = socket_meta_selected::ClosedMetadataRetirement(slot);
     let mut state = slot.state.lock().expect("socket slot poisoned");
     if let SockState::Nonowning { descriptor, connected, connecting, .. } = &mut *state {
         if !*connecting {
@@ -4517,6 +4534,7 @@ pub fn bif_ps_nif_connect_1_selected<'call>(
 }
 
 fn selected_bind_host(slot: &Slot, endpoint: &SocketEndpoint) -> Result<(), &'static str> {
+    let _metadata_retirement = socket_meta_selected::ClosedMetadataRetirement(slot);
     let family_matches = matches!(
         (endpoint, slot.domain),
         (SocketEndpoint::Inet(SocketAddr::V4(_)), SockDomain::Inet)
@@ -5946,6 +5964,15 @@ pub fn bif_ps_nif_setopt_5_selected<'call>(
         SelectedOptionLevel::Otp if native == 0 => {}
         SelectedOptionLevel::Otp => return selected_socket_raise(call, ExceptionSpec::Badarg),
     }
+    if option == 1009 {
+        let Some(caller) = async_bif::owning_pid_attribution() else {
+            return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+        };
+        if caller.local_parts(&registry.identity_domain).is_none() {
+            return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+        }
+        return socket_meta_selected::start_set(slot, caller);
+    }
     if option == 1003 {
         return selected_set_controller(call, args, &registry, key, &slot);
     }
@@ -6046,6 +6073,9 @@ pub fn bif_ps_nif_getopt_3_selected<'call>(
         SelectedOptionLevel::Native(level) => return selected_plain_get(call, args, &slot, level, option),
         SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),
         SelectedOptionLevel::Otp => {}
+    }
+    if option == 1009 {
+        return socket_meta_selected::start_get(slot);
     }
     if option == 1008 {
         let fd = {

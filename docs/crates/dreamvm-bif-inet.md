@@ -680,6 +680,15 @@ file.
 
 ### Modern `socket`
 
+Socket OTP metadata accepts an unrestricted value under the current
+controller and open-descriptor check. Its yielding setter retains one
+argument root and detaches that exact graph once under the complete running
+inventory; result admission precedes replacement. The getter imports the
+retained same-VM graph as `{ok, Value}`; unset metadata is `undefined`.
+Replacement, close, owner exit, cancelled continuations, failed descriptor
+conversions, and final slot retirement release metadata outside socket locks
+with destructor panic containment.
+
 - A failed descriptor conversion leaves the slot `Closed`. The
   message-oriented `SockState::Raw` arm takes the socket out of the slot with
   `mem::replace(.., SockState::Closed)` before `ModernDatagram::from_socket`,
@@ -1426,7 +1435,14 @@ claims that the behavior is permanently out of scope.
   `nowait` callers. Backpressure returns OTP's `{select, BytesSent}` result,
   retains the duplicated input descriptor for `prim_socket:sendfile/4`, and
   uses the shared write-readiness registry for continuation, cancellation,
-  close, and owner-exit cleanup. The same descriptor path supports connected
+  close, and owner-exit cleanup. Start retains the actual file resource and
+  reserves the existing socket writer before the scheduler submits duplication
+  to the bounded dirty-I/O pool. Completion validates the exact current
+  registration and select key before retaining the duplicate on the socket.
+  Late worker results retire their descriptor without reviving a cancelled
+  writer. Completed byte counts remain in a destination-owned resume recipe
+  across terminal capacity retries; the file range is not sent again.
+  The same descriptor path supports connected
   IP and Unix-domain streams. These operations succeed in applicable
   configurations of standard OTP.
 
@@ -1436,7 +1452,10 @@ The workspace denies unsafe code by default. This crate grants
 module-scoped exceptions in these files:
 
 - `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`,
-  encoded `sendto(2)` destinations, and initialized `sendmsg(2)` headers.
+  encoded `sendto(2)` destinations, initialized `sendmsg(2)` headers, and
+  one bounded `sendfile(2)` syscall using the locked socket's descriptor
+  ordinal and the admitted file duplicate. The output ordinal is never
+  converted into a borrowed descriptor or a new descriptor owner.
   The message seam accepts only source-free byte vectors, encoded address
   storage, and scalar control identities. It uses the platform control-header
   length and alignment, checks the configured write-control capacity, and
