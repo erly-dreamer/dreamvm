@@ -99,18 +99,61 @@ fn module_atom() -> Atom {
     Atom::from_utf8(MODULE.as_bytes()).expect("valid atom")
 }
 
-fn code_server() -> CodeServer {
-    CodeServer::new(VmIdentityDomain::new(), Arc::new(AtomTable::default()))
+struct FixtureCodeServer {
+    server: CodeServer,
+    lease: dreamvm_term::SchedulerTermLease,
+    _term_owner: dreamvm_term::TermDomainOwner,
+    _runtime_owner: dreamvm_term::VmIdentityRuntimeOwner,
+}
+
+impl std::ops::Deref for FixtureCodeServer {
+    type Target = CodeServer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.server
+    }
+}
+
+impl std::ops::DerefMut for FixtureCodeServer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.server
+    }
+}
+
+fn code_server() -> FixtureCodeServer {
+    let vm = VmIdentityDomain::new();
+    let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
+    let (term_owner, lease) = runtime_owner
+        .claim_term_domain_owner()
+        .expect("one fixture VM claims its exact term domain");
+    FixtureCodeServer {
+        server: CodeServer::new(vm, Arc::new(AtomTable::default())),
+        lease,
+        _term_owner: term_owner,
+        _runtime_owner: runtime_owner,
+    }
 }
 
 fn publish_portable_batch(
-    cs: &mut CodeServer,
+    cs: &mut FixtureCodeServer,
     module: Arc<DreamModule>,
     info: LoadedModuleInfo,
 ) -> LoadResult {
-    let tokens = cs
-        .stage_modules_atomically(vec![(module, info, None)])
-        .expect("portable activation batch stages atomically");
+    let mut claim = cs
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("the portable module reserves its mutation lane");
+    claim
+        .prepare_activation(&cs.lease)
+        .expect("the reserved module activates under its exact VM lease");
+    let candidate = claim
+        .into_prepared()
+        .expect("the module activation is complete");
+    let token = cs
+        .server
+        .stage_activated(candidate)
+        .expect("the prepared module stages under its exact reservation");
+    let tokens = vec![token];
     let (results, receipt) = cs
         .commit_staged_modules_for_publication(tokens)
         .expect("portable activation batch publishes atomically");
@@ -123,7 +166,7 @@ fn publish_portable_batch(
 }
 
 /// Pre-load the v1 sentinel into `cs`, asserting it registers as a fresh load.
-fn preload_v1(cs: &mut CodeServer) -> Arc<ActivatedExecutionModule> {
+fn preload_v1(cs: &mut FixtureCodeServer) -> Arc<ActivatedExecutionModule> {
     let bytecode = v1_bytecode();
     let repr = dreamvm_loader::parse_beam(&bytecode).expect("v1 fixture parses");
     let bif_table = BifTable::new();
@@ -145,7 +188,7 @@ fn preload_v1(cs: &mut CodeServer) -> Arc<ActivatedExecutionModule> {
 }
 
 /// Execute a participant's `Commit` action against a real `CodeServer`.
-fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> LoadResult {
+fn apply_commit(action: &ClusterReloadAction, cs: &mut FixtureCodeServer) -> LoadResult {
     match action {
         ClusterReloadAction::Commit { repr, .. } => {
             let module = repr.loaded_info().name;

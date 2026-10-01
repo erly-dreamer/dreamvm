@@ -22,6 +22,8 @@ num-traits = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Real code publication fixtures retain the exact VM literal activation lease.
+dreamvm-term = { path = "../dreamvm-term" }
 # A real `.beam` candidate to stage/commit, plus the IR lowerer and BIF resolver
 # used by the commit leg.
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
