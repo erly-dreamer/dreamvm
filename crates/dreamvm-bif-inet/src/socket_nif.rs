@@ -7695,6 +7695,7 @@ mod tests {
     enum SocketTestReply {
         Atom(String),
         Data(Vec<u8>),
+        Ref(dreamvm_term::Ref),
         Error(String, Option<Vec<u8>>),
         Exception(ExceptionSpec),
         Info { pairs: usize, owner_undefined: bool },
@@ -7798,9 +7799,12 @@ mod tests {
                 }).unwrap().unwrap();
             }
             assert_eq!(tag.as_str(), "ok");
-            value.with_tuple_element(1, |data|
-                SocketTestReply::Data(data.as_binary_bytes().unwrap().expect("result binary")))
-                .unwrap().unwrap()
+            value.with_tuple_element(1, |data| {
+                if let Some(reference) = data.with_ordinary_ref(Clone::clone).unwrap() {
+                    return SocketTestReply::Ref(reference);
+                }
+                SocketTestReply::Data(data.as_binary_bytes().unwrap().expect("result binary"))
+            }).unwrap().unwrap()
         })).expect("owned result projection")
     }
 
@@ -7816,6 +7820,24 @@ mod tests {
             let value = builder.atom(Atom::known(name))?;
             builder.select_result(value)
         }).expect("atom plan")
+    }
+
+    fn selected_test_open(registry: &PrimSocketRegistry, use_registry: bool) -> dreamvm_term::Ref {
+        let protocol = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(i64::from(libc::IPPROTO_TCP))?;
+            builder.select_result(value)
+        }).unwrap();
+        let options = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let enabled = builder.atom(Atom::known(if use_registry { "true" } else { "false" }))?;
+            let value = builder.ordered_atom_map(&[(Atom::known("use_registry"), enabled)])?;
+            builder.select_result(value)
+        }).unwrap();
+        match selected_socket_test_call(registry,
+            vec![socket_test_atom("inet"), socket_test_atom("stream"), protocol, options],
+            bif_ps_nif_open_4_selected_shim) {
+            SocketTestReply::Ref(reference) => reference,
+            other => panic!("selected open did not return a socket reference: {other:?}"),
+        }
     }
 
     fn selected_test_recv(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
@@ -7918,6 +7940,37 @@ mod tests {
 
     fn selected_test_key(reference: &dreamvm_term::Ref) -> RefKey {
         reference.ids().try_into().expect("exact three-word socket reference")
+    }
+
+    fn selected_listening_socket(registry: &Arc<PrimSocketRegistry>,
+        inbox: &Arc<NativeMessageInbox>, owner: &Pid) -> (dreamvm_term::Ref, SocketAddr)
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let listener = tokio::net::TcpListener::from_std(listener).expect("Tokio listener");
+        let (reference, key) = selected_test_ref(registry);
+        let slot = Arc::new(Slot::new(SocketRegistryEntry::new(reference.clone(),
+            Arc::clone(inbox), false), SockDomain::Inet, SockType::Stream, libc::IPPROTO_TCP,
+            Some(owner.clone()), SockState::Listener(Arc::new(ModernListener::Tcp(Arc::new(listener))))));
+        slot.bound.store(true, Ordering::Release);
+        registry.insert(key, slot);
+        (reference, address)
+    }
+
+    fn selected_test_accept(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
+        handle: Option<dreamvm_term::Ref>) -> SocketTestReply
+    {
+        selected_socket_test_call(registry, vec![socket_test_plan(socket),
+            handle.map_or_else(|| socket_test_atom("zero"), socket_test_plan)],
+            bif_ps_nif_accept_2_selected_shim)
+    }
+
+    fn selected_accepted(reply: SocketTestReply) -> dreamvm_term::Ref {
+        match reply {
+            SocketTestReply::Ref(reference) => reference,
+            other => panic!("expected selected accepted socket, got {other:?}"),
+        }
     }
 
     fn selected_connected_stream(registry: &Arc<PrimSocketRegistry>,
@@ -8817,24 +8870,23 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 53);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
-        async_bif::set_current_pid(owner);
+        async_bif::set_current_pid(owner.clone());
 
-        let (listener, address) = listening_socket_for_select_test();
-        let (handle, _) = mint_ref();
+        let (listener, address) = selected_listening_socket(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            accept_return(listener.clone(), handle.clone()),
-            atom("select")
+            selected_test_accept(&registry, listener.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(listener.clone(), atom("accept"), handle.clone())
-                .expect("cancel accept"),
-            ok()
+            selected_test_cancel_operation(&registry, listener.clone(), "accept", handle.clone()),
+            SocketTestReply::Atom("ok".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(listener.clone(), atom("accept"), handle).expect("repeat cancel"),
-            atom("not_found")
+            selected_test_cancel_operation(&registry, listener.clone(), "accept", handle),
+            SocketTestReply::Atom("not_found".into())
         );
 
         let _peer = std::net::TcpStream::connect(address).expect("connect peer");
@@ -8843,10 +8895,17 @@ mod tests {
             inbox.drain().is_empty(),
             "cancel left an accept readiness notification"
         );
-        let accepted = assert_accepted(&accept_return(listener.clone(), atom("zero")));
+        let accepted = selected_accepted(selected_test_accept(&registry, listener.clone(), None));
 
-        let _ = bif_ps_close_1_inner(accepted);
-        let _ = bif_ps_close_1_inner(listener);
+        assert_eq!(registry.get(&selected_test_key(&accepted)).unwrap().owner(), Some(owner.clone()));
+        let foreign_vm = Arc::new(PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new()));
+        set_current_prim_socket_registry(Arc::clone(&foreign_vm));
+        assert!(selected_socket_select_ref_key(&accepted, &foreign_vm).is_err());
+        clear_current_prim_socket_registry();
+        assert_eq!(registry.close_owned_by(&owner), 2,
+            "captured registry cleans up both listener and accepted descriptor after context clear");
+        assert!(registry.get(&selected_test_key(&accepted)).is_none());
+        assert!(registry.get(&selected_test_key(&listener)).is_none());
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -8864,17 +8923,17 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 54);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
-        async_bif::set_current_pid(owner);
+        async_bif::set_current_pid(owner.clone());
 
-        let (listener, address) = listening_socket_for_select_test();
-        let (handle, key) = mint_ref();
+        let (listener, address) = selected_listening_socket(&registry, &inbox, &owner);
+        let (handle, key) = selected_test_ref(&registry);
         assert_eq!(
-            accept_return(listener.clone(), handle.clone()),
-            atom("select")
+            selected_test_accept(&registry, listener.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
-        let registration = get_slot(&listener)
+        let registration = registry.get(&selected_test_key(&listener))
             .expect("listener slot")
             .pending_accept
             .lock()
@@ -8897,18 +8956,17 @@ mod tests {
         });
 
         assert_eq!(
-            bif_ps_cancel_3_inner(listener.clone(), atom("accept"), handle)
-                .expect("cancel queued accept"),
-            atom("select_sent")
+            selected_test_cancel_operation(&registry, listener.clone(), "accept", handle),
+            SocketTestReply::Atom("select_sent".into())
         );
         assert!(
             inbox.drain().is_empty(),
             "queued accept select survived cancellation"
         );
-        let accepted = assert_accepted(&accept_return(listener.clone(), atom("zero")));
+        let accepted = selected_accepted(selected_test_accept(&registry, listener.clone(), None));
 
-        let _ = bif_ps_close_1_inner(accepted);
-        let _ = bif_ps_close_1_inner(listener);
+        let _ = selected_test_close(&registry, accepted);
+        let _ = selected_test_close(&registry, listener);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -8926,23 +8984,23 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 55);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (listener, _address) = listening_socket_for_select_test();
-        let (handle, _) = mint_ref();
+        let (listener, _address) = selected_listening_socket(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            accept_return(listener.clone(), handle.clone()),
-            atom("select")
+            selected_test_accept(&registry, listener.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
-        assert_eq!(returned_term(bif_ps_close_1_inner(listener.clone())), ok());
+        assert_eq!(selected_test_close(&registry, listener.clone()), SocketTestReply::Atom("ok".into()));
 
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
 
-        assert_socket_abort_message(&messages[0], &listener, &handle);
+        selected_test_abort_message(&messages[0], &listener, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -8965,11 +9023,11 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (listener, _address) = listening_socket_for_select_test();
-        let (handle, _) = mint_ref();
-        assert_eq!(accept_return(listener.clone(), handle), atom("select"));
+        let (listener, _address) = selected_listening_socket(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
+        assert_eq!(selected_test_accept(&registry, listener.clone(), Some(handle)), SocketTestReply::Atom("select".into()));
         assert_eq!(registry.close_owned_by(&owner), 1);
-        assert!(get_slot(&listener).is_none());
+        assert!(registry.get(&selected_test_key(&listener)).is_none());
         runtime.block_on(async { tokio::task::yield_now().await });
         assert!(
             inbox.drain().is_empty(),
@@ -8993,9 +9051,9 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 61);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(inbox);
-        async_bif::set_current_pid(owner);
+        async_bif::set_current_pid(owner.clone());
 
         let receiver = bound_udp_for_select_test();
         let sender = bound_udp_for_select_test();
@@ -9020,7 +9078,7 @@ mod tests {
                 Term::nil(),
                 first_handle,
             )),
-            ok()
+            SocketTestReply::Atom("ok".into())
         );
         let mut first = [0u8; 16];
         let (first_len, _) = runtime
@@ -9036,7 +9094,7 @@ mod tests {
                 sendto_continuation(destination),
                 continuation_handle,
             )),
-            ok()
+            SocketTestReply::Atom("ok".into())
         );
         let mut continued = [0u8; 16];
         let (continued_len, _) = runtime
@@ -10072,7 +10130,7 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         let owner = test_pid(&registry, 71);
         async_bif::set_current_pid(owner.clone());
-        let (socket, _peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let socket = selected_test_open(&registry, false);
         let key = selected_test_key(&socket);
         let info = |socket| selected_socket_test_call(&registry, vec![socket_test_plan(socket)],
             bif_ps_nif_info_1_selected_shim);
@@ -10600,15 +10658,9 @@ mod tests {
 
         set_current_prim_socket_registry(Arc::clone(&vm_a));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox_a));
-        let open_a = open_for_test(
-            atom("inet"),
-            atom("stream"),
-            atom("tcp"),
-            Term::map_from_pairs(Vec::new()),
-        )
-        .expect("VM A open");
-        let socket_a = opened_ref(&open_a);
-        assert!(get_slot(&socket_a).is_some());
+        let socket_a = selected_test_open(&vm_a, true);
+        assert!(selected_socket_select_ref_key(&socket_a, &vm_a).is_ok()
+            && vm_a.get(&selected_test_key(&socket_a)).is_some());
         assert_eq!(inbox_a.len(), 1, "VM A queued its registry add locally");
         assert_eq!(inbox_b.len(), 0);
         assert_eq!(vm_a.global_counters().num_sockets, 1);
@@ -10617,37 +10669,27 @@ mod tests {
         set_current_prim_socket_registry(Arc::clone(&vm_b));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox_b));
         async_bif::set_current_pid(owner_b.clone());
-        assert!(get_slot(&socket_a).is_none());
-        let closed = bif_ps_sockname_1_inner(socket_a.clone()).expect("cross-VM sockname");
-        assert!(
-            matches!(closed.view(), ReprView::Tuple(elements) if atom_name(&elements[1]) == Some("closed"))
-        );
-        let canceled = bif_ps_cancel_3_inner(socket_a.clone(), atom("recv"), Term::nil())
-            .expect("cross-VM cancel");
-        assert!(
-            matches!(canceled.view(), ReprView::Tuple(elements) if atom_name(&elements[1]) == Some("closed"))
-        );
-        let open_b = open_for_test(
-            atom("inet"),
-            atom("stream"),
-            atom("tcp"),
-            Term::map_from_pairs(Vec::new()),
-        )
-        .expect("VM B open");
-        let socket_b = opened_ref(&open_b);
+        assert!(selected_socket_select_ref_key(&socket_a, &vm_b).is_err());
+        let foreign = dreamvm_term::Ref::external(socket_a.to_erly());
+        assert_eq!(selected_socket_test_call(&vm_b, vec![socket_test_plan(foreign.clone())],
+            bif_ps_nif_sockname_1_selected_shim), SocketTestReply::Exception(ExceptionSpec::Badarg));
+        let (cancel_handle, _) = selected_test_ref(&vm_b);
+        assert_eq!(selected_test_cancel(&vm_b, foreign, cancel_handle),
+            SocketTestReply::Exception(ExceptionSpec::Badarg));
+        let socket_b = selected_test_open(&vm_b, true);
         assert_eq!(inbox_a.len(), 1);
         assert_eq!(inbox_b.len(), 1, "VM B queued its registry add locally");
         assert_eq!(vm_a.global_counters().num_sockets, 1);
         assert_eq!(vm_b.global_counters().num_sockets, 1);
         assert_ne!(
-            ref_key(&socket_a),
-            ref_key(&socket_b),
+            selected_test_key(&socket_a),
+            selected_test_key(&socket_b),
             "socket references use the process-wide canonical counter"
         );
 
         set_current_prim_socket_registry(Arc::clone(&vm_a));
-        assert!(get_slot(&socket_a).is_some());
-        assert!(get_slot(&socket_b).is_none());
+        assert!(vm_a.get(&selected_test_key(&socket_a)).is_some());
+        assert!(selected_socket_select_ref_key(&socket_b, &vm_a).is_err());
         assert_eq!(vm_a.close_owned_by(&owner_b), 0);
         assert_eq!(vm_a.close_owned_by(&owner_a), 1);
         assert_eq!(
@@ -10660,17 +10702,17 @@ mod tests {
         assert_eq!(vm_b.global_counters().num_sockets, 1);
 
         set_current_prim_socket_registry(Arc::clone(&vm_b));
-        assert!(get_slot(&socket_a).is_none());
-        assert!(get_slot(&socket_b).is_some());
+        assert!(selected_socket_select_ref_key(&socket_a, &vm_b).is_err());
+        assert!(vm_b.get(&selected_test_key(&socket_b)).is_some());
 
         clear_current_prim_socket_registry();
         drop(vm_a);
         let recreated_a = Arc::new(PrimSocketRegistry::new(
             dreamvm_term::VmIdentityDomain::new(),
         ));
-        set_current_prim_socket_registry(recreated_a);
-        assert!(get_slot(&socket_a).is_none());
-        assert!(get_slot(&socket_b).is_none());
+        set_current_prim_socket_registry(Arc::clone(&recreated_a));
+        assert!(selected_socket_select_ref_key(&socket_a, &recreated_a).is_err());
+        assert!(selected_socket_select_ref_key(&socket_b, &recreated_a).is_err());
 
         assert_eq!(vm_b.close_owned_by(&owner_a), 0);
         assert_eq!(vm_b.close_owned_by(&owner_b), 1);
@@ -10680,56 +10722,4 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
-    #[test]
-    fn accepted_socket_registration_uses_captured_registry_after_context_clear() {
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        let _enter = runtime.enter();
-        let vm_a = Arc::new(PrimSocketRegistry::new(
-            dreamvm_term::VmIdentityDomain::new(),
-        ));
-        let vm_b = Arc::new(PrimSocketRegistry::new(
-            dreamvm_term::VmIdentityDomain::new(),
-        ));
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let port = listener.local_addr().expect("listener address").port();
-        let accept = std::thread::spawn(move || listener.accept().expect("accept").0);
-        let client = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect");
-        let accepted = accept.join().expect("accept thread");
-        accepted
-            .set_nonblocking(true)
-            .expect("nonblocking accepted");
-        let stream = TcpStream::from_std(accepted).expect("tokio accepted stream");
-        let registry = Arc::clone(&vm_a);
-
-        clear_current_prim_socket_registry();
-        let accepted_ref = runtime
-            .block_on(async move {
-                tokio::spawn(async move {
-                    tokio::task::yield_now().await;
-                    OffHeapTerm::detach(&register_accepted(
-                        &registry,
-                        &native_message_inbox::current_or_fallback(),
-                        stream,
-                        SockIdentity {
-                            domain: SockDomain::Inet,
-                            typ: SockType::Stream,
-                            protocol: libc::IPPROTO_TCP,
-                        },
-                        None,
-                        true,
-                    ))
-                })
-                .await
-                .expect("registration task")
-            })
-            .into_term();
-
-        set_current_prim_socket_registry(vm_b);
-        assert!(get_slot(&accepted_ref).is_none());
-        set_current_prim_socket_registry(Arc::clone(&vm_a));
-        assert!(get_slot(&accepted_ref).is_some());
-        let _ = bif_ps_close_1_inner(accepted_ref);
-        drop(client);
-        clear_current_prim_socket_registry();
-    }
 }
