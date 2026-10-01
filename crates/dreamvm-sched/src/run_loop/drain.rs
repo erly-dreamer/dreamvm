@@ -5859,6 +5859,7 @@ impl Scheduler {
             crate::io::ApplyResultRoute::Device { .. } => {
                 unreachable!("a completed device terminal does not fail before publication")
             }
+            #[cfg(test)]
             crate::io::ApplyResultRoute::Discard => {
                 // These routes have no additive caller to resume.
             }

@@ -940,8 +940,8 @@ pub(crate) enum ApplyResultRoute {
         fiber: DreamPid,
     },
 
-    /// A transient applier whose outcome is intentionally ignored: the
-    /// `erl_tracer` `trace/5` callback returns `ok`, which OTP discards.
+    /// Sink used by transient-applier lifecycle tests.
+    #[cfg(test)]
     Discard,
     /// Off-VM `eval`
     /// ([`HostOp::Eval`](dreamvm_node_substrate::HostOp::Eval)): route the
