@@ -59039,12 +59039,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let needs_flush = demonitor
             && (|| {
                 use dreamvm_bif_traits::{TermRefListItem, TermRefListVisit};
-                let ctx = self.proc_ctx.as_deref()?;
+                let ctx = self.proc_ctx.as_deref_mut()?;
                 let context = ctx.term_context?;
                 let arguments = self.process.x_regs.get(..2)?;
                 let backend = DirectProcessBifTermBackend { arguments, context };
                 let brand = NativeCallBrand::new();
                 let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+                // Match the selected BIF's reference qualification before
+                // requiring its optional flush trap module.
+                let process =
+                    dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops);
+                let valid_reference = args
+                    .with_term_ref(0, |value| match value.class().ok()? {
+                        dreamvm_term::LexicalTermClass::Reference => {
+                            let reference = value.with_ordinary_ref(Clone::clone).ok()?;
+                            Some(reference.as_ref().is_none_or(|reference| {
+                                process.accepts_demonitor_reference(reference)
+                            }))
+                        }
+                        dreamvm_term::LexicalTermClass::Resource => Some(true),
+                        _ => Some(false),
+                    })
+                    .ok()?
+                    .unwrap_or(false);
+                if !valid_reference {
+                    return Some(false);
+                }
                 let mut flush = false;
                 let mut invalid = false;
                 let visit = args
