@@ -5022,7 +5022,6 @@ impl PortTable {
     }
 
     /// Number of committed ports across the VM's sibling tables.
-
     #[must_use]
     pub fn vm_port_count(&self) -> usize {
         self.id_gen.selected_port_count()
