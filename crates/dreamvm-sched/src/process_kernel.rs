@@ -52190,8 +52190,44 @@ impl ProcessKernel {
                 selected.replace_reason(built.0);
                 built.1
             }
-            ResidentExecutionKind::Beam
-            | ResidentExecutionKind::Fiber
+            ResidentExecutionKind::Beam => {
+                if host_attachments.contains(selected.pid()) || fibers.contains(selected.pid()) {
+                    return PendingWorkOverflowReasonBuild::Retry;
+                }
+                let native_owner = TaskNativeOwnerAuthority {
+                    absence: NativeOwnerAbsence { host_attachments, fibers },
+                };
+                let term_lease = state.term_domain_lease();
+                let atom_table = state.arc_atom_table();
+                let state_roots = state.gc_root_authorities();
+                let built = lease.with_active_beam(|scope| {
+                    let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let root_plan = RootCountPlan::running(
+                        resident.process(), &task.interp, x_extent, y_extent,
+                    );
+                    let root_map = root_plan.terminal_term_build_root_map().map_err(|_| ())?;
+                    let authorities = BeamResidentRootAuthorities { state: state_roots, store };
+                    let mut task_roots = task.split_gc_roots();
+                    let scope = RootScope::split_running(
+                        resident.process_mut(), &mut task_roots, native_owner,
+                        x_extent, y_extent, authorities,
+                    );
+                    let inventory = RunningRootInventory::new(scope, root_plan);
+                    build_pending_work_overflow_reason(
+                        &mut heap_scope, term_lease, &atom_table, root_map, source,
+                        |admission| inventory.admit(admission),
+                    )
+                });
+                let built = match built {
+                    Ok(Ok(built)) => built,
+                    Ok(Err(())) | Err(_) => return PendingWorkOverflowReasonBuild::Retry,
+                };
+                *pending_work_overflow = None;
+                selected.replace_reason(built.0);
+                built.1
+            }
+            ResidentExecutionKind::Fiber
             | ResidentExecutionKind::PendingSpawn => {
                 return PendingWorkOverflowReasonBuild::Retry;
             }
