@@ -71637,9 +71637,21 @@ mod tests {
 
         // An ordinary message is already queued, so a tail enqueue is visibly
         // wrong: the priority entries must land in front of it.
-        kernel
-            .with_resident_mut(&host, |host| host.push_with_nil_token(Term::int(1)))
-            .expect("host");
+        let route = kernel.state().prepare_resident_delivery_route(&host).unwrap().unwrap();
+        let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+            OwnedTerm::portable_small(1).unwrap(),
+        ).into_local_message(false, dreamvm_resources::SelectedMessageFrom::Process(peer.clone()));
+        let delivery = route.prepare_user_message_recover(message)
+            .unwrap_or_else(|_| panic!("the ordinary message enters its exact route"));
+        assert!(kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).unwrap());
+        #[cfg(feature = "beam")]
+        assert!(matches!(kernel.drain_selected_resident_staging(&host, None),
+            ResidentStagedDrainOutcome::Drained { .. }));
+        #[cfg(not(feature = "beam"))]
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&host),
+            ResidentStagedDrainOutcome::Drained { .. }));
 
         // A `[priority]` link and a `[priority]` monitor, both marked on the
         // receiver's own half exactly as `link/2` and `monitor/3` do.
@@ -71654,50 +71666,62 @@ mod tests {
         let peer_snapshot = kernel
             .with_resident(&peer, |peer| peer.pid.clone())
             .expect("peer");
-        kernel
-            .with_resident_mut(&host, |host_proc| {
-                host_proc.push_signal(dreamvm_process::Signal::Exit {
-                    from: peer_snapshot.clone(),
-                    reason: ExitReason::Abnormal(Term::int(7)),
-                    link_exit: true,
-                    normal_kills: false,
-                    trace_token: None,
-                    priority: false,
-                });
-                host_proc.push_signal(dreamvm_process::Signal::Down {
-                    ref_id: mref.clone(),
-                    object: dreamvm_process::MonitorObject::Pid(peer_snapshot),
-                    reason: Term::int(8),
-                });
-            })
-            .expect("host");
+        let exit = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
+            peer_snapshot.clone(),
+            dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+            vec![OwnedTerm::portable_small(7).unwrap()], None, true,
+        ).unwrap();
+        let down = dreamvm_process::ResidentSignalPublicationRecipe::down(
+            mref.clone(), dreamvm_process::MonitorObject::Pid(peer_snapshot),
+            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_small(8).unwrap()]).unwrap(),
+        ).unwrap();
+        for recipe in [exit, down] {
+            let route = kernel.state().prepare_resident_delivery_route(&host).unwrap().unwrap();
+            let delivery = route.prepare_signal_recipe(recipe).unwrap_or_else(|_| panic!("the priority signal enters its exact route"));
+            assert!(kernel.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            }).unwrap());
+        }
+        #[cfg(feature = "beam")]
+        assert!(matches!(kernel.drain_selected_resident_staging(&host, None),
+            ResidentStagedDrainOutcome::Drained { .. }));
+        #[cfg(not(feature = "beam"))]
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&host),
+            ResidentStagedDrainOutcome::Drained { .. }));
 
         assert!(kernel.drain_native_process_signals(&host));
 
-        let messages: Vec<Term> = kernel
-            .with_resident_mut(&host, |host_proc| {
-                std::mem::take(&mut host_proc.inbox)
-                    .drain_messages()
-                    .collect()
-            })
-            .expect("host survives a trapped exit");
-        assert_eq!(messages.len(), 3);
-        assert!(
-            matches!(messages[0].view(), ReprView::Tuple(t)
-                if matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT")),
-            "the priority EXIT must precede the already-queued ordinary message, got {:?}",
-            messages[0]
-        );
-        assert!(
-            matches!(messages[1].view(), ReprView::Tuple(t)
-                if matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")),
-            "the priority DOWN must follow the priority EXIT and precede ordinary traffic, got {:?}",
-            messages[1]
-        );
-        assert!(
-            matches!(messages[2].view(), ReprView::Int(1)),
-            "ordinary FIFO is untouched: the pre-existing message stays behind both"
-        );
+        let take_message = |kernel: &mut ProcessKernel| {
+            let key = LocalPidKey::validated(kernel.state.identity_domain(), &host).unwrap();
+            let state = &mut kernel.state;
+            let mut lease = kernel.residents.lease_pid(&host).unwrap().unwrap();
+            let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                let mut context = ResidentCallbackContext {
+                    state, residents: ResidentAccess::Current(resident),
+                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                };
+                ResidentOps::with_callbacks_with_current_heap(
+                    &mut context, &ResidentCallbackContext::CALLBACKS,
+                    CurrentResident::new(&host, &key), &terms,
+                    |ops| ops.take_native_mailbox_message_owned(&host),
+                )
+            });
+            lease.finish_parked();
+            taken.unwrap().map(|(message, token)| { drop(token); message })
+        };
+        for (tag, reason_field, reason) in [("EXIT", 2, 7), ("DOWN", 4, 8)] {
+            let message = take_message(&mut kernel).expect("priority delivery arrives first");
+            let root = dreamvm_term::OwnedTermRolePath::root();
+            let roles = message.select_same_backing_roles(vec![
+                root.tuple_field(0).unwrap(), root.tuple_field(reason_field).unwrap(),
+            ].into_boxed_slice()).unwrap().into_roles();
+            assert_eq!(roles[0].as_portable_atom().map(|atom| atom.as_str()), Some(tag));
+            assert_eq!(roles[1].as_portable_small(), Some(reason));
+        }
+        assert_eq!(take_message(&mut kernel).unwrap().as_portable_small(), Some(1),
+            "ordinary traffic follows both priority messages");
+        assert!(take_message(&mut kernel).is_none());
 
         // The marks leave with their relationships, keeping `priority_links` a
         // subset of `links` and `priority_monitors_out` of `monitors_out`.
