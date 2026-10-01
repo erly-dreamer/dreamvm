@@ -4953,6 +4953,7 @@ enum SelectedOptionValue {
     Binary(Vec<u8>),
     Atom(&'static str),
     Linger(bool, i32),
+    Tos(i32),
 }
 
 fn selected_option_string(value: TermRef<'_>, max: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
@@ -5066,6 +5067,25 @@ fn selected_option_return<'call>(call: &mut NativeCall<'call>, args: BifArgs<'ca
             SelectedOptionValue::Integer(value) => builder.signed_integer(value)?,
             SelectedOptionValue::Binary(bytes) => builder.binary(bytes)?,
             SelectedOptionValue::Atom(value) => builder.atom(Atom::known(value))?,
+            SelectedOptionValue::Tos(value) => {
+                let native = builder.signed_integer(i64::from(value))?;
+                let dscp = (value & 0xfc) >> 2;
+                let dscp = match ip_tos_name(IP_TOS_DSCP_CODES, dscp) {
+                    Some(name) => builder.atom(Atom::known(name))?,
+                    None => builder.small(i64::from(dscp))?,
+                };
+                let precedence = builder.atom(Atom::known(ip_tos_name(IP_TOS_PRECEDENCE_CODES,
+                    (value & 0xe0) >> 2).expect("the three-bit precedence table is complete")))?;
+                let tos = (value & 0x1e) >> 1;
+                let tos = match ip_tos_name(IP_TOS_LEGACY_CODES, tos) {
+                    Some(name) => builder.atom(Atom::known(name))?,
+                    None => builder.small(i64::from(tos))?,
+                };
+                let tos = builder.ordered_atom_map(&[(Atom::known("precedence"), precedence),
+                    (Atom::known("tos"), tos)])?;
+                builder.ordered_atom_map(&[(Atom::known("dscp"), dscp),
+                    (Atom::known("native"), native), (Atom::known("tos"), tos)])?
+            }
             SelectedOptionValue::Linger(onoff, seconds) => {
                 let onoff = builder.atom(Atom::known(if onoff { "true" } else { "false" }))?;
                 let seconds = builder.small(i64::from(seconds))?;
@@ -5124,9 +5144,11 @@ fn selected_structured_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     } else {
         let supported = matches!(kind, ("socket", "domain" | "type" | "protocol")
             | ("ip" | "ipv6", "mtu_discover")
+            | ("ip", "tos")
             | ("ipv6", "multicast_hops" | "unicast_hops"));
         if !supported { return selected_open_result(call, args, "invalid", "socket_option"); }
         selected_option_host(slot, |fd| selected_option_int(fd, level, number)).map(|value| {
+            if kind == ("ip", "tos") { return SelectedOptionValue::Tos(value); }
             let name = match kind {
                 ("socket", "domain") => match value {
                     libc::AF_INET => Some("inet"), libc::AF_INET6 => Some("inet6"),
@@ -5169,9 +5191,29 @@ fn selected_linger_payload(value: TermRef<'_>) -> Result<Option<(bool, i32)>, Ex
 }
 
 fn selected_named_int_payload(value: TermRef<'_>, kind: (&str, &str)) -> Result<Option<i32>, ExceptionSpec> {
+    if kind == ("ip", "tos") && matches!(value.class().map_err(selected_option_projection_failure)?,
+        dreamvm_term::LexicalTermClass::Map { .. }) {
+        let precedence = value.atom_map_scalar(&Atom::known("precedence"), usize::MAX)
+            .map_err(selected_option_projection_failure)?;
+        let tos = value.atom_map_scalar(&Atom::known("tos"), usize::MAX)
+            .map_err(selected_option_projection_failure)?;
+        let decode = |field: Option<(Option<Atom>, Option<i64>)>, codes: &[(&str, i32)], numeric_scale: i32| {
+            let (atom, integer) = field?;
+            if let Some(atom) = atom { ip_tos_code(codes, atom.as_str()) }
+            else { integer.and_then(|integer| u32::try_from(integer).ok())
+                .map(|integer| i32::from(integer as u8) * numeric_scale) }
+        };
+        let Some(precedence) = decode(precedence, IP_TOS_PRECEDENCE_CODES, 8) else { return Ok(None); };
+        let Some(tos) = decode(tos, IP_TOS_LEGACY_CODES, 1) else { return Ok(None); };
+        // OTP truncates numeric map fields to unsigned char before masking.
+        return Ok(Some(((precedence << 2) & 0xe0) | ((tos << 1) & 0x1e)));
+    }
     let atom = value.as_atom().map_err(selected_option_projection_failure)?;
     if let Some(atom) = atom {
         return Ok(match kind {
+            ("ip", "tos") if !cfg!(windows) => ip_tos_code(IP_TOS_LEGACY_CODES, atom.as_str())
+                .filter(|_| atom.as_str() != "default").map(|value| value << 1)
+                .or_else(|| ip_tos_code(IP_TOS_DSCP_CODES, atom.as_str()).map(|value| value << 2)),
             ("ip", "mtu_discover") => ip_tos_code(IP_MTU_DISCOVER_MODES, atom.as_str()),
             ("ipv6", "mtu_discover") => ip_tos_code(IPV6_MTU_DISCOVER_MODES, atom.as_str()),
             ("ipv6", "multicast_hops" | "unicast_hops") if atom.as_str() == "default" => Some(-1),
@@ -5194,6 +5236,7 @@ fn selected_structured_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
         return selected_open_result(call, args, "invalid", "socket_option");
     };
     if !matches!(kind, ("socket", "linger") | ("ip" | "ipv6", "mtu_discover")
+        | ("ip", "tos")
         | ("ipv6", "multicast_hops" | "unicast_hops")) {
         return selected_open_result(call, args, "invalid", "socket_option");
     }
