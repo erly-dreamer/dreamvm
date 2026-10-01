@@ -10953,6 +10953,10 @@ impl RegionSetTermRef<'_> {
     ///
     /// Returns a projection rejection if the owner-joined source is malformed
     /// or semantic projection scratch cannot be allocated.
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested options distinguish absent key, atom value, small integer and other scalar families"
+    )]
     pub fn atom_map_scalar(
         &self,
         key: &Atom,
@@ -24143,6 +24147,10 @@ impl RegionSetOwner {
                 Ok(pair) => pair,
                 Err(rejection) => {
                     let terminal = source.reject_heap_copy_destination(rejection);
+                    #[allow(
+                        clippy::unnecessary_fold,
+                        reason = "every rejected source must retire even after an earlier retirement panic"
+                    )]
                     let retirement_incident = remaining.fold(false, |incident, source| {
                         source
                             .reject_heap_copy_destination(rejection)
