@@ -2495,11 +2495,33 @@ impl RetainedBinaryRange {
         })
     }
 
-    /// Retain a complete shared-byte backing.
+    /// Capture a complete shared-byte binary, copying small inline values.
     ///
     /// # Errors
-    /// Returns a typed extent or owner-admission rejection.
+    /// Returns a typed extent, allocation or owner-admission rejection.
     pub fn try_from_shared_bytes(bytes: Arc<[u8]>) -> Result<Self, RegionSetTermBuildRejection> {
+        let bit_len = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if bit_len <= BINARY_INLINE_BITS_LIMIT {
+            let mut copied = Vec::new();
+            copied
+                .try_reserve_exact(bytes.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            copied.extend_from_slice(&bytes);
+            return Self::from_source(
+                RetainedBinaryRangeOrigin::ConstructedOrCheckedRange,
+                PreparedResidentBinaryMatchSource {
+                    backing: PreparedResidentBinaryMatchBacking::Inline(
+                        OwnedBinaryBytes::from_vec(copied),
+                    ),
+                    bit_len,
+                    bit_position: 0,
+                    bit_end: bit_len,
+                },
+            );
+        }
         Self::from_storage(
             BinaryStorage::ordinary(bytes),
             RetainedBinaryRangeOrigin::ConstructedOrCheckedRange,
@@ -51411,11 +51433,24 @@ mod tests {
         assert_eq!(checked.bytes(), &[3, 4]);
         let constructed =
             RetainedBinaryRange::try_from_shared_bytes(Arc::from([7_u8; 80])).unwrap();
+        let small_parent =
+            RetainedBinaryRange::try_from_shared_bytes(Arc::from(&b"etf"[..])).unwrap();
+        let small_child = small_parent.checked_byte_subrange(1, 1).unwrap();
+        assert_eq!(small_parent.bytes(), b"etf");
+        assert_eq!(small_child.bytes(), b"t");
+        assert!(small_parent.refc_info().is_none());
+        assert!(
+            RetainedBinaryRange::try_from_shared_bytes(Arc::from([]))
+                .unwrap()
+                .bytes()
+                .is_empty()
+        );
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let whole = builder.retained_binary_range(&captured)?;
             let small = builder.retained_binary_range(&checked)?;
             let large = builder.retained_binary_range(&constructed)?;
-            let tuple = builder.tuple(&[whole, small, large])?;
+            let constructed_small = builder.retained_binary_range(&small_child)?;
+            let tuple = builder.tuple(&[whole, small, large, constructed_small])?;
             builder.select_result(tuple)
         })
         .unwrap();
@@ -51447,6 +51482,14 @@ mod tests {
                 ..
             }
         ));
+        let TermBuildNode::Binary {
+            payload: Some(TermBuildBinaryPayload::Inline(bytes)),
+            ..
+        } = &plan.nodes[3]
+        else {
+            panic!("constructed small subbinary must stay inline");
+        };
+        assert_eq!(bytes.bytes, b"t");
     }
 
     #[test]
