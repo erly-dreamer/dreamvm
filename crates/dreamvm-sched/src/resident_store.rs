@@ -5973,6 +5973,9 @@ impl<'store> RunLease<'store> {
                 self.process_mut().status = ProcessStatus::TrapWaiting;
             }
         }
+        // Activation consumes the spawn purpose. The independent startup
+        // gate and cleanup ticket still govern readiness and terminal races.
+        self.remove_pending(PendingResidentKind::Spawn);
         true
     }
 
@@ -6078,6 +6081,9 @@ impl<'store> RunLease<'store> {
             ResidentExecution::Active(ActiveExecution::Beam(Box::new(task)));
         self.process_mut().flags.is_fiber = true;
         self.process_mut().status = ProcessStatus::TrapWaiting;
+        // Do not leave an active fiber at the shared spawn FIFO front, where
+        // it would hide later BEAM intents until that fiber retires.
+        self.remove_pending(PendingResidentKind::Spawn);
         true
     }
 
