@@ -194,9 +194,6 @@ impl RootCategoryCounts {
         self.classified[index] = true;
     }
 
-    fn record(&mut self, category: RootCategory) {
-        self.record_n(category, 1);
-    }
 
     fn record_n(&mut self, category: RootCategory, amount: usize) {
         let index = category.index();
@@ -410,17 +407,11 @@ impl<'roots> CollectorRootsetAdapter<'roots> {
         (Self { roots }, ranges, report)
     }
 
-    pub(crate) fn rootset_mut(&mut self) -> &mut Rootset<'roots> {
-        &mut self.roots
-    }
 
     fn into_rootset(self) -> Rootset<'roots> {
         self.roots
     }
 
-    pub(crate) fn rootset(&self) -> &Rootset<'roots> {
-        &self.roots
-    }
 }
 
 struct ProcessRootScope<'roots> {
@@ -5833,9 +5824,6 @@ impl<'roots> RootInventory<'roots> {
         })
     }
 
-    pub(crate) fn rootset_mut(&mut self) -> &mut Rootset<'roots> {
-        self.adapter.rootset_mut()
-    }
 
     /// Return the verified contiguous range containing every queued message
     /// root and queued sequence-trace label root.
@@ -5968,9 +5956,6 @@ impl<'roots> RootInventory<'roots> {
         (adapter.into_rootset(), _zero_roots, post_collection)
     }
 
-    pub(crate) fn rootset(&self) -> &Rootset<'roots> {
-        self.adapter.rootset()
-    }
 
     #[cfg(any(test, feature = "test-observability"))]
     pub(crate) const fn report(&self) -> RootReport {

@@ -1810,26 +1810,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    /// Admit one BEAM child that has no local parent at all.
-    ///
-    /// Reached from a boundary drain applying an inbound `SPAWN_REQUEST`, so
-    /// the unleased arm is the production one. The leased arm exists because
-    /// the same drain can run while a resident holds its slice, and seating a
-    /// new resident beneath a live lease is what the parent-slice admission
-    /// already does.
-    #[cfg(feature = "beam")]
-    fn admit_boundary_beam_child(
-        &mut self,
-        state: &mut ProcessState,
-        opts: dreamvm_process::SpawnOpts,
-        intent: dreamvm_process::SpawnIntent,
-    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
-        match self {
-            Self::Current(lease) => lease.admit_boundary_beam_child(state, opts, intent),
-            Self::Unleased(store) => store.admit_boundary_beam_child(state, opts, intent),
-        }
-    }
-
     /// Seat one already reserved runtime mailbox under this owner.
     ///
     /// The nonresident file-device bridge is the only caller, and it drives no
@@ -1924,13 +1904,6 @@ impl ResidentAccess<'_> {
         match self {
             Self::Current(lease) => lease.commit_prepared_fiber_apply_cancels(runners),
             Self::Unleased(store) => store.commit_prepared_fiber_apply_cancels(runners),
-        }
-    }
-
-    fn has_pending_resident_actions(&self) -> bool {
-        match self {
-            Self::Current(lease) => lease.has_pending(PendingResidentKind::Action),
-            Self::Unleased(store) => store.has_pending(PendingResidentKind::Action),
         }
     }
 
@@ -3674,25 +3647,6 @@ impl ResidentCallbackContext<'_, '_> {
         self.residents.visit_any_process_by_key_mut(key, visit);
     }
 
-    /// Feature-gated observability recorders.
-    ///
-    /// These exist as named no-ops when the feature is off so that a `cfg`'d
-    /// recording statement never changes the shape of the control flow around
-    /// it - an `if ... { record; return None }` must not collapse into a bare
-    /// `?` in one build and not the other.
-    #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
-    fn record_fast_dead_delivery(&mut self) {
-        #[cfg(feature = "test-observability")]
-        self.state.record_fast_dead_delivery();
-    }
-
-    fn record_resident_alias_delivery(&mut self, admitted: bool) {
-        #[cfg(feature = "test-observability")]
-        self.state.record_resident_alias_delivery(admitted);
-        #[cfg(not(feature = "test-observability"))]
-        let _ = admitted;
-    }
-
     fn record_demonitor(&mut self) {
         #[cfg(feature = "test-observability")]
         self.state.record_demonitor();
@@ -3945,23 +3899,6 @@ impl ResidentCallbackContext<'_, '_> {
         }
         self.state.cross_sched_home().is_none()
             || self.state.coordination_owner_home(target) == self.state.cross_sched_home()
-    }
-
-    fn route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
-        if self.read_process(signal.target(), |process| process.is_some()) {
-            return false;
-        };
-
-        {
-            let target = signal.target();
-            let Some(home) = self.state.coordination_owner_home(target) else {
-                return false;
-            };
-            if self.state.cross_sched_home() == Some(home) {
-                return false;
-            }
-            self.state.route_control_to_home(home, signal)
-        }
     }
 
     fn process_summary(&self, pid: &DreamPid) -> Option<dreamvm_bif_traits::ProcessSummary> {
@@ -5587,6 +5524,7 @@ impl NativeFiber {
 }
 
 impl NativeFiber {
+    #[cfg(not(feature = "beam"))]
     fn assert_selected_gc_field_contract(&self) {
         let Self {
             future,
