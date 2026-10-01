@@ -518,15 +518,6 @@ impl AsFd for ModernReadHalf {
     }
 }
 
-impl ModernReadHalf {
-    async fn readable(&self) -> io::Result<()> {
-        match self {
-            Self::Tcp(half) => half.readable().await,
-            Self::Unix(half) => half.readable().await,
-        }
-    }
-}
-
 enum ModernWriteHalf {
     Tcp(TcpOwnedWriteHalf),
     Unix(UnixOwnedWriteHalf),
@@ -1813,29 +1804,6 @@ fn arm_selected_connect_ready(
                 reset_cancelled_connect(&slot);
                 select_abort_reason(&error)
             }
-        };
-        queue_select_notification(&registration_task, socket_ref, notification);
-    });
-    install_select_abort(&registration, task.abort_handle());
-}
-
-fn arm_queued_recv_ready_ref(
-    socket_ref: dreamvm_term::Ref,
-    registration: Arc<SelectRegistration>,
-    rd: Arc<tokio::sync::Mutex<ModernReadHalf>>,
-) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let registration_task = Arc::clone(&registration);
-    let task = runtime.spawn(async move {
-        let readiness = {
-            let read = rd.lock().await;
-            read.readable().await
-        };
-        let notification = match readiness {
-            Ok(()) => SelectNotification::Select,
-            Err(error) => select_abort_reason(&error),
         };
         queue_select_notification(&registration_task, socket_ref, notification);
     });
