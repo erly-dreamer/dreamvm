@@ -8939,146 +8939,170 @@ fn claim_due_pending_owner_exit_from_store(
             .claim_pending_owner_exit_front()
             .expect("a validated owner-exit front remains claimable")
             .expect("a counted owner-exit retry retains its resident");
-        let mut claim = PendingSelectedOwnerExitClaim {
-            lease: Some(lease),
-            pending: None,
-            reason: None,
-            work: None,
-            retry: Some(retry),
-            post_close: None,
-            post_prepared: None,
-        };
-        let needs_reason = matches!(
-            claim
-                .lease
-                .as_ref()
-                .expect("an armed retry retains its resident")
-                .body()
-                .pending_owner_exit
-                .as_ref(),
-            Some(
-                PendingSelectedResidentTerminal::Prepare { .. }
-                    | PendingSelectedResidentTerminal::LivePanic { .. }
-            )
-        );
-        assert_eq!(
-            claim
-                .lease
-                .as_ref()
-                .expect("an armed retry retains its resident")
-                .body()
-                .process
-                .has_pending_owner_exit_reason(),
-            needs_reason,
-            "one indexed owner-exit purpose retains the exact process root contract"
-        );
-        assert!(
-            claim
-                .lease
-                .as_ref()
-                .expect("an armed retry retains its resident")
-                .body()
-                .pending_owner_exit
-                .is_some(),
-            "an indexed owner-exit retry retains its attachment"
-        );
-        claim.pending = claim
+        return Some(arm_pending_owner_exit_claim(lease, retry));
+    }
+    None
+}
+
+fn arm_pending_owner_exit_claim(
+    lease: RunLease<'_>,
+    retry: PreparedPendingResident,
+) -> PendingSelectedOwnerExitClaim<'_> {
+    let mut claim = PendingSelectedOwnerExitClaim {
+        lease: Some(lease),
+        pending: None,
+        reason: None,
+        work: None,
+        retry: Some(retry),
+        post_close: None,
+        post_prepared: None,
+    };
+    let needs_reason = matches!(
+        claim
             .lease
-            .as_mut()
+            .as_ref()
             .expect("an armed retry retains its resident")
-            .body_mut()
+            .body()
             .pending_owner_exit
-            .take();
-        if needs_reason {
-            claim.reason = Some(
-                claim
-                    .lease
-                    .as_mut()
-                    .expect("an armed retry retains its resident")
-                    .body_mut()
-                    .process
-                    .take_pending_owner_exit_reason(),
-            );
-        }
-        let transition = match (claim.pending.take(), claim.reason.take()) {
-            (
-                Some(PendingSelectedResidentTerminal::Prepare {
-                    prepared,
-                    halted,
-                    containment,
-                    pending_work_overflow,
-                    attempt,
-                    retry_not_before_ms,
-                }),
-                Some(reason),
-            ) => Ok(ClaimedSelectedOwnerExitWork::Prepare {
-                selected: Some(SelectedResidentTerminal {
-                    prepared,
-                    reason,
-                    halted,
-                    retry: None,
-                }),
+            .as_ref(),
+        Some(
+            PendingSelectedResidentTerminal::Prepare { .. }
+                | PendingSelectedResidentTerminal::LivePanic { .. }
+        )
+    );
+    assert_eq!(
+        claim
+            .lease
+            .as_ref()
+            .expect("an armed retry retains its resident")
+            .body()
+            .process
+            .has_pending_owner_exit_reason(),
+        needs_reason,
+        "one indexed owner-exit purpose retains the exact process root contract"
+    );
+    assert!(
+        claim
+            .lease
+            .as_ref()
+            .expect("an armed retry retains its resident")
+            .body()
+            .pending_owner_exit
+            .is_some(),
+        "an indexed owner-exit retry retains its attachment"
+    );
+    claim.pending = claim
+        .lease
+        .as_mut()
+        .expect("an armed retry retains its resident")
+        .body_mut()
+        .pending_owner_exit
+        .take();
+    if needs_reason {
+        claim.reason = Some(
+            claim
+                .lease
+                .as_mut()
+                .expect("an armed retry retains its resident")
+                .body_mut()
+                .process
+                .take_pending_owner_exit_reason(),
+        );
+    }
+    let transition = match (claim.pending.take(), claim.reason.take()) {
+        (
+            Some(PendingSelectedResidentTerminal::Prepare {
+                prepared,
+                halted,
                 containment,
                 pending_work_overflow,
                 attempt,
                 retry_not_before_ms,
             }),
-            (
-                Some(PendingSelectedResidentTerminal::DeferredOverride {
-                    prepared,
-                    payload,
-                    attempt,
-                    retry_not_before_ms,
-                }),
-                None,
-            ) => Ok(ClaimedSelectedOwnerExitWork::DeferredOverride {
+            Some(reason),
+        ) => Ok(ClaimedSelectedOwnerExitWork::Prepare {
+            selected: Some(SelectedResidentTerminal {
+                prepared,
+                reason,
+                halted,
+                retry: None,
+            }),
+            containment,
+            pending_work_overflow,
+            attempt,
+            retry_not_before_ms,
+        }),
+        (
+            Some(PendingSelectedResidentTerminal::DeferredOverride {
                 prepared,
                 payload,
                 attempt,
                 retry_not_before_ms,
             }),
-            (
-                Some(PendingSelectedResidentTerminal::LivePanic {
-                    prepared,
-                    payload,
-                    attempt,
-                    retry_not_before_ms,
-                }),
-                Some(reason),
-            ) => Ok(ClaimedSelectedOwnerExitWork::LivePanic {
-                selected: Some(SelectedResidentTerminal {
-                    prepared,
-                    reason,
-                    halted: false,
-                    retry: None,
-                }),
+            None,
+        ) => Ok(ClaimedSelectedOwnerExitWork::DeferredOverride {
+            prepared,
+            payload,
+            attempt,
+            retry_not_before_ms,
+        }),
+        (
+            Some(PendingSelectedResidentTerminal::LivePanic {
+                prepared,
                 payload,
                 attempt,
                 retry_not_before_ms,
             }),
-            (
-                Some(PendingSelectedResidentTerminal::PreparedContainment {
-                    prepared,
-                    retry_not_before_ms,
-                }),
-                None,
-            ) => Ok(ClaimedSelectedOwnerExitWork::PreparedContainment {
-                prepared: Some(prepared),
+            Some(reason),
+        ) => Ok(ClaimedSelectedOwnerExitWork::LivePanic {
+            selected: Some(SelectedResidentTerminal {
+                prepared,
+                reason,
+                halted: false,
+                retry: None,
+            }),
+            payload,
+            attempt,
+            retry_not_before_ms,
+        }),
+        (
+            Some(PendingSelectedResidentTerminal::PreparedContainment {
+                prepared,
                 retry_not_before_ms,
             }),
-            (pending, reason) => Err((pending, reason)),
-        };
-        match transition {
-            Ok(work) => claim.work = Some(work),
-            Err((pending, reason)) => {
-                claim.pending = pending;
-                claim.reason = reason;
-                panic!("an indexed owner-exit retry changed purpose during withdrawal");
-            }
+            None,
+        ) => Ok(ClaimedSelectedOwnerExitWork::PreparedContainment {
+            prepared: Some(prepared),
+            retry_not_before_ms,
+        }),
+        (pending, reason) => Err((pending, reason)),
+    };
+    match transition {
+        Ok(work) => claim.work = Some(work),
+        Err((pending, reason)) => {
+            claim.pending = pending;
+            claim.reason = reason;
+            panic!("an indexed owner-exit retry changed purpose during withdrawal");
         }
-        return Some(claim);
     }
-    None
+    claim
+}
+
+#[cfg(feature = "beam")]
+fn claim_selected_pending_owner_exit_from_store<'store>(
+    residents: &'store mut ResidentStore,
+    now_ms: u64,
+    exact: Option<(&DreamPid, dreamvm_process::DirectoryGeneration)>,
+) -> Option<PendingSelectedOwnerExitClaim<'store>> {
+    match exact {
+        None => claim_due_pending_owner_exit_from_store(residents, now_ms),
+        Some((pid, generation)) => {
+            let (lease, retry) = residents
+                .claim_pending_owner_exit_pid(pid, generation, now_ms)
+                .expect("an immediate terminal retains its exact pending owner-exit authority")?;
+            Some(arm_pending_owner_exit_claim(lease, retry))
+        }
+    }
 }
 
 fn due_pending_owner_exit_pid(residents: &mut ResidentStore, now_ms: u64) -> Option<DreamPid> {
@@ -51600,6 +51624,9 @@ impl ProcessKernel {
             }
         }
         let now_ms = dreamvm_timer::now_ms();
+        let pid = selected.pid().clone();
+        let generation = selected.prepared.directory;
+        let immediate_startup_close = selected.prepared.startup_selected;
         let _pending_pid = if let Some(reason) = preselection_replacement {
             self.park_live_panic_owner_exit_retry(
                 selected,
@@ -51618,7 +51645,18 @@ impl ProcessKernel {
                 now_ms,
             )
         };
-        Ok(None)
+        // A claimed startup close must settle in its spawn-request drain.
+        // Its sealed prefix is already folded; advance only this exact due purpose.
+        if !immediate_startup_close {
+            return Ok(None);
+        }
+        match self.drive_pending_owner_exit(now_ms, Some((&pid, generation))) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared))
+            | Some(PendingSelectedOwnerExitDrive::Contained(prepared)) => Ok(Some(prepared)),
+            Some(PendingSelectedOwnerExitDrive::Deferred)
+            | Some(PendingSelectedOwnerExitDrive::Reparked) => Ok(None),
+            None => panic!("a just-published terminal retains its exact due owner-exit claim"),
+        }
     }
 
     #[cfg(not(feature = "beam"))]
@@ -52405,9 +52443,23 @@ impl ProcessKernel {
         &mut self,
         now_ms: u64,
     ) -> Option<PendingSelectedOwnerExitDrive> {
-        let due_pid = due_pending_owner_exit_pid(&mut self.residents, now_ms)?;
+        self.drive_pending_owner_exit(now_ms, None)
+    }
+
+    /// Advance one just-published terminal without consuming another retry.
+    #[cfg(feature = "beam")]
+    fn drive_pending_owner_exit(
+        &mut self,
+        now_ms: u64,
+        exact: Option<(&DreamPid, dreamvm_process::DirectoryGeneration)>,
+    ) -> Option<PendingSelectedOwnerExitDrive> {
+        let due_pid = match exact {
+            Some((pid, _)) => pid.clone(),
+            None => due_pending_owner_exit_pid(&mut self.residents, now_ms)?,
+        };
         if self.host_attachments.receive_trace_pending(&due_pid) {
-            let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+            let mut claim =
+                claim_selected_pending_owner_exit_from_store(&mut self.residents, now_ms, exact)?;
             let attempt = match claim
                 .work
                 .as_ref()
@@ -52424,10 +52476,12 @@ impl ProcessKernel {
             claim.repark_selected(attempt, retry_not_before_ms);
             return Some(PendingSelectedOwnerExitDrive::Reparked);
         }
-        let prefix_fatal = if self
-            .residents
-            .pending_owner_exit_front_is_closing()
-            .expect("an indexed closing owner exit retains its Store authority")
+        // Exact startup advancement follows successful prefix folding above.
+        let prefix_fatal = if exact.is_some()
+            || self
+                .residents
+                .pending_owner_exit_front_is_closing()
+                .expect("an indexed closing owner exit retains its Store authority")
         {
             None
         } else {
@@ -52441,8 +52495,11 @@ impl ProcessKernel {
                     unreachable!("a due owner exit drains introspection without opening service")
                 }
                 ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
-                    let mut claim =
-                        claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+                    let mut claim = claim_selected_pending_owner_exit_from_store(
+                        &mut self.residents,
+                        now_ms,
+                        exact,
+                    )?;
                     let attempt = match claim
                         .work
                         .as_ref()
@@ -52471,7 +52528,8 @@ impl ProcessKernel {
             }
         };
 
-        let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+        let mut claim =
+            claim_selected_pending_owner_exit_from_store(&mut self.residents, now_ms, exact)?;
         let overflow_retirement_incident = match Self::materialize_pending_work_overflow_reason(
             &mut self.state,
             &self.host_attachments,

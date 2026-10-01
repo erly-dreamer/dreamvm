@@ -3794,6 +3794,50 @@ impl ResidentStore {
         Ok(Some((lease, prepared)))
     }
 
+    /// Withdraw one exact due owner-exit purpose without rotating other retries.
+    #[cfg(feature = "beam")]
+    pub(crate) fn claim_pending_owner_exit_pid(
+        &mut self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        now_ms: u64,
+    ) -> Result<Option<(RunLease<'_>, PreparedPendingResident)>, ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        if address.directory != generation {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        if !self.pending_owner_exit.members.contains(&address.slot) {
+            return Ok(None);
+        }
+        self.prevalidate_pending_owner_exit_address(address)?;
+        let pending = self
+            .resident_body(address)
+            .pending_owner_exit
+            .as_ref()
+            .expect("an indexed owner exit retains its purpose");
+        if pending.retry_not_before_ms() > now_ms {
+            return Ok(None);
+        }
+        self.next_lease_generation
+            .0
+            .checked_add(1)
+            .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
+        let mut lease = self.lease_prevalidated(address);
+        lease.store_mut().pending_owner_exit.remove(address.slot);
+        let retry = PreparedPendingResident {
+            address,
+            kind: PendingResidentKind::OwnerExit,
+            insert: true,
+        };
+        Ok(Some((lease, retry)))
+    }
+
     fn pending_index_mut(&mut self, kind: PendingResidentKind) -> &mut PendingResidentIndex {
         match kind {
             PendingResidentKind::Spawn => &mut self.pending_spawn,

@@ -2973,6 +2973,10 @@ pre-reserved owner-exit FIFO before releasing the outer lease. Off-slot exits
 use the same path. The due claim is the sole authority that may construct the
 directory close: the process hands its complete close carrier into the armed
 claim before queued relationships, sequence trace, or lifecycle status mutate.
+A claimed startup close advances its just-published exact due purpose once
+within the spawn-request drain. PID and directory generation qualify the
+existing pending claim; unrelated retries keep their order. A refused attempt
+retains the ordinary finite retry deadline and prepared cleanup authority.
 A selected active terminal also retains its heap-independent result and
 scheduler post-effect in that close carrier. Neither an immediate fanout nor a
 retry may surface `RunResult::Exited` while the resident is still present.

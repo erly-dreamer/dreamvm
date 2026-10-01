@@ -503,6 +503,8 @@ impl Scheduler {
     ) {
         let prepared = {
             match self.kernel.prepare_selected_resident_terminal(selected) {
+                // Exact startup-close preparation advances its newly published
+                // owner-exit claim once and returns the same prepared cleanup tail.
                 Ok(Some(prepared)) => prepared,
                 Ok(None) => return,
                 Err(failure) => {
