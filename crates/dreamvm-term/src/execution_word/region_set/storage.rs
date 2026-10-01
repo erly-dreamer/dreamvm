@@ -20112,6 +20112,12 @@ impl<'owner> LiveB5Source<'owner> {
     }
 
     fn unused_record_reserve(&self) -> Result<usize, B5RelocationRejection> {
+        // Header-only owners have no canonical descriptor or record section.
+        // DirectLayout reconstructs inhabited offsets even for zero capacities,
+        // so its section end cannot measure this smaller empty allocation.
+        if self.allocation.size() == size_of::<B5Header>() {
+            return Ok(0);
+        }
         let end = if self.descriptor.cold_len == 0 {
             self.direct.through_cold_slots.size()
         } else {
@@ -52419,6 +52425,11 @@ mod tests {
             let domain = Domain::new();
             let fragments = HamtFragmentDomain::new(&domain.vm);
             let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            assert_eq!(owner.requested_bytes().unwrap(), size_of::<B5Header>());
+            let source = LiveB5Source::open(&owner).unwrap();
+            assert_eq!(source.unused_record_reserve().unwrap(), 0);
+            assert_eq!(source.remaining_record_reserve_after(&[]).unwrap(), 0);
+            drop(source);
             let fragment = fragments.sealed_inline_binary(kind, bit_len, &data);
             let transit = owner
                 .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
