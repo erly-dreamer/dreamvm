@@ -9120,7 +9120,19 @@ impl Scheduler {
         use crate::io::SelectedTraceDeliveredMarkerState;
 
         self.io.drive_trace_delivered_fanout();
-        let Some(mut completion) = self.io.trace_delivered_completion_rx.take_front() else {
+        let Some(mut completion) =
+            self.io
+                .pending_trace_delivered_completion
+                .take()
+                .or_else(|| {
+                    self.io
+                        .trace_delivered_completion_rx
+                        .take_front()
+                        .map(|result| crate::io::SelectedTraceDeliveredCompletion {
+                            state: Some(SelectedTraceDeliveredMarkerState::Pending(result)),
+                        })
+                })
+        else {
             return;
         };
         let state = completion
@@ -9153,9 +9165,7 @@ impl Scheduler {
                     }
                     Err(()) => {
                         completion.state = Some(SelectedTraceDeliveredMarkerState::Pending(result));
-                        self.io
-                            .trace_delivered_completion_rx
-                            .restore_front(completion);
+                        self.io.pending_trace_delivered_completion = Some(completion);
                         return;
                     }
                 };
@@ -9166,9 +9176,7 @@ impl Scheduler {
                         reference: result.reference.clone(),
                     },
                 });
-                self.io
-                    .trace_delivered_completion_rx
-                    .restore_front(completion);
+                self.io.pending_trace_delivered_completion = Some(completion);
             }
             SelectedTraceDeliveredMarkerState::Source { route, source } => {
                 match dreamvm_nif::SelectedEncodeRecipe::try_from_owned(source) {
@@ -9188,9 +9196,7 @@ impl Scheduler {
                             Some(SelectedTraceDeliveredMarkerState::Source { route, source });
                     }
                 }
-                self.io
-                    .trace_delivered_completion_rx
-                    .restore_front(completion);
+                self.io.pending_trace_delivered_completion = Some(completion);
             }
             SelectedTraceDeliveredMarkerState::Build { route, owned, plan } => {
                 match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
@@ -9210,9 +9216,7 @@ impl Scheduler {
                         }
                         completion.state =
                             Some(SelectedTraceDeliveredMarkerState::Owned { route, message });
-                        self.io
-                            .trace_delivered_completion_rx
-                            .restore_front(completion);
+                        self.io.pending_trace_delivered_completion = Some(completion);
                     }
                     Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
                         owned,
@@ -9220,9 +9224,7 @@ impl Scheduler {
                     }) => {
                         completion.state =
                             Some(SelectedTraceDeliveredMarkerState::Build { route, owned, plan });
-                        self.io
-                            .trace_delivered_completion_rx
-                            .restore_front(completion);
+                        self.io.pending_trace_delivered_completion = Some(completion);
                     }
                     Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
                         retirement_incident,
@@ -9252,9 +9254,7 @@ impl Scheduler {
                             Some(SelectedTraceDeliveredMarkerState::Owned { route, message });
                     }
                 }
-                self.io
-                    .trace_delivered_completion_rx
-                    .restore_front(completion);
+                self.io.pending_trace_delivered_completion = Some(completion);
             }
             SelectedTraceDeliveredMarkerState::Staged { route, message } => {
                 completion.state = Some(match route.prepare_user_message_recover(message) {
@@ -9263,9 +9263,7 @@ impl Scheduler {
                         SelectedTraceDeliveredMarkerState::Staged { route, message }
                     }
                 });
-                self.io
-                    .trace_delivered_completion_rx
-                    .restore_front(completion);
+                self.io.pending_trace_delivered_completion = Some(completion);
             }
             SelectedTraceDeliveredMarkerState::Prepared { publication } => {
                 match self.kernel.with_resident_owner(|owner| {

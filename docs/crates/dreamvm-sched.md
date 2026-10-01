@@ -597,9 +597,11 @@ Selected `trace_delivered/1` uses a separate purpose-specific barrier rather
 than the trace-pattern code epoch. The origin admits one move-only token to
 every physical normal scheduler, including itself and workers above the online
 count. Each worker claims tokens before ingress and acknowledges them after the
-complete pass. The last acknowledgement returns one retryable completion to
-the origin, which resolves the caller and publishes the SYSTEM marker through
-its stable arrival ingress. Caller exit or a lost participant retires the
+complete pass. The shared countdown returns only the immutable semantic
+result to the origin. The origin retains its marker build and publication
+retry locally, ahead of later completions, resolves the caller, and publishes
+the SYSTEM marker through its stable arrival ingress. No borrowed publication
+route enters the shared countdown. Caller exit or a lost participant retires the
 completion; target exit after validation does not. This boundary covers the
 current selected process-tracer call and send producers only.
 

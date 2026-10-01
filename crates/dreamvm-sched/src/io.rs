@@ -39,7 +39,6 @@ use dreamvm_resources::cross_sched::{OwnedBatchDrain, PreparedOwnedBatch};
 use dreamvm_resources::os_signal_inbox::{SelectedOsSignalDelivery, SelectedOsSignalFrontClaim};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 
-
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 
@@ -53,7 +52,6 @@ pub(crate) struct SelectedTraceDeliveredMessage {
     pub(crate) target: dreamvm_process::SelectedTraceDeliveredTarget,
     pub(crate) reference: DreamRef,
 }
-
 
 impl dreamvm_nif::Encode for SelectedTraceDeliveredMessage {
     fn selected_owned_role_count(&self) -> usize {
@@ -121,11 +119,10 @@ pub(crate) struct SelectedTraceDeliveredResult {
 pub(crate) struct SelectedTraceDeliveredBarrier {
     remaining: AtomicUsize,
     result: Arc<SelectedTraceDeliveredResult>,
-    completion_tx: CrossSchedSender<SelectedTraceDeliveredCompletion>,
+    completion_tx: CrossSchedSender<Arc<SelectedTraceDeliveredResult>>,
     completion_notify: Arc<tokio::sync::Notify>,
-    completion: Mutex<Option<PreparedOwnedBatch<SelectedTraceDeliveredCompletion>>>,
+    completion: Mutex<Option<PreparedOwnedBatch<Arc<SelectedTraceDeliveredResult>>>>,
 }
-
 
 impl SelectedTraceDeliveredBarrier {
     fn settle(&self, succeeded: bool) {
@@ -154,7 +151,6 @@ pub(crate) struct SelectedTraceDeliveredParticipant {
     barrier: Option<Arc<SelectedTraceDeliveredBarrier>>,
 }
 
-
 impl SelectedTraceDeliveredParticipant {
     pub(crate) fn acknowledge(mut self) {
         if let Some(barrier) = self.barrier.take() {
@@ -162,7 +158,6 @@ impl SelectedTraceDeliveredParticipant {
         }
     }
 }
-
 
 impl Drop for SelectedTraceDeliveredParticipant {
     fn drop(&mut self) {
@@ -186,7 +181,6 @@ pub(crate) struct SelectedTraceDeliveredStart {
     next_route: usize,
 }
 
-
 impl SelectedTraceDeliveredStart {
     pub(crate) fn new(request: dreamvm_process::SelectedTraceDeliveredRequest) -> Self {
         Self {
@@ -196,7 +190,6 @@ impl SelectedTraceDeliveredStart {
         }
     }
 }
-
 
 pub(crate) type SelectedTraceDeliveredStartBatch = PreparedOwnedBatch<SelectedTraceDeliveredStart>;
 
@@ -217,7 +210,6 @@ pub struct SelectedTraceDeliveredObservation {
 pub(crate) struct SelectedOsSignalMessage {
     pub(crate) signal: erly_symbols::Atom,
 }
-
 
 impl dreamvm_nif::Encode for SelectedOsSignalMessage {
     fn selected_owned_role_count(&self) -> usize {
@@ -268,7 +260,6 @@ pub(crate) struct PendingSelectedOsSignalFanout {
     pub(crate) state: Option<PendingSelectedOsSignalState>,
 }
 
-
 impl Drop for PendingSelectedOsSignalFanout {
     fn drop(&mut self) {
         if let Some(state) = self.state.take()
@@ -291,7 +282,6 @@ pub(crate) struct PendingSelectedNativeApplyFun {
     pub(crate) state: PendingSelectedNativeApplyFunState,
     pub(crate) route: ApplyResultRoute,
 }
-
 
 pub(crate) enum PendingSelectedNativeApplyFunState {
     Source(SelectedNativeApplyFunSource),
@@ -320,7 +310,6 @@ pub(crate) struct PendingSelectedApplyMfa {
     pub(crate) state: PendingSelectedApplyMfaState,
     pub(crate) route: ApplyResultRoute,
 }
-
 
 pub(crate) enum PendingSelectedApplyMfaState {
     Source(SelectedApplyMfaSource),
@@ -369,7 +358,6 @@ pub(crate) struct PendingSelectedInetControlQuiescence {
 pub(crate) struct SelectedInetControlDeliveryBarrier {
     fresh_socket_drain_started: bool,
 }
-
 
 impl SelectedInetControlDeliveryBarrier {
     pub(crate) fn begin_ordinary_pass(&mut self, retained_suffix: bool) {
@@ -444,7 +432,6 @@ pub(crate) struct PendingSelectedSocketDeliveries {
     remaining: std::vec::IntoIter<dreamvm_resources::socket_delivery::PendingDelivery>,
 }
 
-
 impl PendingSelectedSocketDeliveries {
     pub(crate) fn from_drained(
         deliveries: Vec<dreamvm_resources::socket_delivery::PendingDelivery>,
@@ -466,7 +453,6 @@ impl PendingSelectedSocketDeliveries {
         self.front = Some(delivery);
     }
 }
-
 
 impl Iterator for PendingSelectedSocketDeliveries {
     type Item = dreamvm_resources::socket_delivery::PendingDelivery;
@@ -570,7 +556,6 @@ pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) incident: Option<crate::host_attachment::HostPanic>,
 }
 
-
 impl PendingSelectedNodeDownFanout {
     pub(crate) fn retain_incident(&mut self, incident: crate::host_attachment::HostPanic) {
         if self.incident.is_none() {
@@ -580,7 +565,6 @@ impl PendingSelectedNodeDownFanout {
         }
     }
 }
-
 
 impl Drop for PendingSelectedNodeDownFanout {
     fn drop(&mut self) {
@@ -718,9 +702,13 @@ pub struct SchedulerIo {
         CrossSchedReceiver<SelectedTraceDeliveredParticipant>,
 
     /// Successful or failed barrier completions returned to this origin.
-    pub(crate) trace_delivered_completion_tx: CrossSchedSender<SelectedTraceDeliveredCompletion>,
+    pub(crate) trace_delivered_completion_tx: CrossSchedSender<Arc<SelectedTraceDeliveredResult>>,
 
-    pub(crate) trace_delivered_completion_rx: CrossSchedReceiver<SelectedTraceDeliveredCompletion>,
+    pub(crate) trace_delivered_completion_rx: CrossSchedReceiver<Arc<SelectedTraceDeliveredResult>>,
+
+    /// Origin-owned marker retry, kept ahead of later barrier completions.
+    /// Publication routes never enter the shared participant countdown.
+    pub(crate) pending_trace_delivered_completion: Option<SelectedTraceDeliveredCompletion>,
 
     /// Every physical scheduler route, including self and offline workers.
     pub(crate) trace_delivered_routes: Arc<[SelectedTraceDeliveredRoute]>,
@@ -931,25 +919,20 @@ pub enum ApplyResultRoute {
         /// The `get_until` token correlating the result to the suspended request.
         token: u64,
         /// Exact selected result retained until destination-owned publication.
-
         pending: Option<SelectedDeviceApplyOutcome>,
         /// Next retained Device result in scheduler-local FIFO order.
-
         pending_next: Option<(u32, u32)>,
     },
     /// Native-callback-into-BEAM: ETF-encode the outcome and send it down the
     /// native caller's one-shot channel. The caller `await`s the receiver off
     /// the scheduler thread.
     Native {
-
         /// Bounded selected result state and exact reply ownership.
-
         pending: SelectedNativeApplyResult,
     },
     /// Fiber `global` / `via` destination resolution. The transient applier
     /// runs the registry's `whereis_name/1`; this payload retains the original
     /// operation until its pid result is available.
-
     FiberResolver(Box<FiberResolverPayload>),
     /// Crash-isolated MFA evaluation requested by a scheduler fiber.
     FiberEval {
@@ -981,7 +964,6 @@ pub(crate) enum SelectedNativeApplyResultKind {
     CaughtExit,
 }
 
-
 impl SelectedNativeApplyResultKind {
     pub(crate) fn public(self) -> dreamvm_node_substrate::SelectedNativeApplyOutcome {
         match self {
@@ -1007,7 +989,6 @@ pub(crate) struct SelectedNativeApplyResult {
     pub(crate) pending_next: Option<(u32, u32)>,
 }
 
-
 impl SelectedNativeApplyResult {
     pub(crate) fn awaiting(reply: dreamvm_node_substrate::NativeCallbackSender) -> Self {
         Self {
@@ -1021,7 +1002,6 @@ impl SelectedNativeApplyResult {
         matches!(self.state, Some(SelectedNativeApplyResultState::Awaiting))
     }
 }
-
 
 impl Drop for SelectedNativeApplyResult {
     fn drop(&mut self) {
@@ -1043,7 +1023,6 @@ pub(crate) struct SelectedDeviceApplyOutcome {
     result: Option<OwnedTerm>,
     raised: bool,
 }
-
 
 impl SelectedDeviceApplyOutcome {
     pub(crate) fn returned(result: OwnedTerm) -> Self {
@@ -1070,7 +1049,6 @@ impl SelectedDeviceApplyOutcome {
         self.raised
     }
 }
-
 
 impl Drop for SelectedDeviceApplyOutcome {
     fn drop(&mut self) {
@@ -1113,14 +1091,10 @@ pub(crate) enum PendingHostApply {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
 
-
         args: Vec<dreamvm_term::OwnedTerm>,
         route: ApplyResultRoute,
     },
     Fun {
-
-
-
         target: SelectedNativeApplyFunTarget,
 
         values: Vec<OwnedTerm>,
@@ -1183,7 +1157,7 @@ impl SchedulerIo {
             Channel::<SelectedTraceDeliveredParticipant>::new();
 
         let (trace_delivered_completion_tx, trace_delivered_completion_rx) =
-            Channel::<SelectedTraceDeliveredCompletion>::new();
+            Channel::<Arc<SelectedTraceDeliveredResult>>::new();
         let sched_inbox_notify = Arc::new(tokio::sync::Notify::new());
 
         let trace_delivered_routes = Arc::from([SelectedTraceDeliveredRoute {
@@ -1236,6 +1210,7 @@ impl SchedulerIo {
             trace_delivered_completion_tx,
 
             trace_delivered_completion_rx,
+            pending_trace_delivered_completion: None,
 
             trace_delivered_routes,
 
@@ -1289,13 +1264,11 @@ impl SchedulerIo {
         }
     }
 
-
     pub(crate) fn trace_delivered_participant_sender(
         &self,
     ) -> CrossSchedSender<SelectedTraceDeliveredParticipant> {
         self.trace_delivered_participant_tx.clone()
     }
-
 
     pub(crate) fn install_trace_delivered_routes(
         &mut self,
@@ -1304,7 +1277,6 @@ impl SchedulerIo {
         assert!(!routes.is_empty(), "a scheduler set has a physical worker");
         self.trace_delivered_routes = routes;
     }
-
 
     pub(crate) fn commit_trace_delivered_start(&self, batch: SelectedTraceDeliveredStartBatch) {
         let _ = self.trace_delivered_start_tx.commit_prepared(batch);
@@ -1344,11 +1316,7 @@ impl SchedulerIo {
                 target,
                 reference,
             });
-            completion.push_prepared(SelectedTraceDeliveredCompletion {
-                state: Some(SelectedTraceDeliveredMarkerState::Pending(Arc::clone(
-                    &result,
-                ))),
-            });
+            completion.push_prepared(Arc::clone(&result));
             start.barrier = Some(Arc::new(SelectedTraceDeliveredBarrier {
                 remaining: AtomicUsize::new(self.trace_delivered_routes.len()),
                 result,
