@@ -92,6 +92,7 @@ pub trait SelectedInetControlSource: Send {
     /// The delivery registry deliberately remains active during this wait, so
     /// the scheduler can drain every message the reader published before the
     /// quiescence acknowledgement into the old owner's mailbox.
+    #[allow(clippy::type_complexity, reason = "the future returns the exact quiesced provider or its terminal control result")]
     fn begin_quiesce(
         self: Box<Self>,
     ) -> Pin<
@@ -121,6 +122,11 @@ pub trait SelectedQuiescedInetControlSource: Send {
     fn old_owner(&self) -> &Pid;
 
     /// Establish the atomic registry cutoff after the scheduler drained I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's terminal control result if the cutoff cannot be
+    /// established. The consumed provider retains its cancellation semantics.
     fn pause_registry(
         self: Box<Self>,
     ) -> Result<Box<dyn SelectedPausedInetControlSource>, SelectedInetControlResult>;
@@ -149,6 +155,11 @@ pub trait SelectedPausedInetControlSource: Send {
     /// This is a pure lexical read. It never clones the message owner and does
     /// not advance receive or send trace state; the scheduler performs those
     /// adjacent transitions only after it has detached the selected message.
+    ///
+    /// # Errors
+    ///
+    /// Returns the resident term projection rejection if the message cannot be
+    /// inspected under its supplied lexical borrow.
     fn classify_message(
         &self,
         message: &RegionSetTermRef<'_>,
@@ -182,7 +193,6 @@ pub struct SelectedInetControlGrant {
 
 impl SelectedInetControlGrant {
     /// Bind the exact passive provider authority to its caller completion.
-    #[must_use]
     pub fn new(
         source: Box<dyn SelectedPausedInetControlSource>,
         ack: SelectedInetControlAck,
@@ -194,6 +204,11 @@ impl SelectedInetControlGrant {
     }
 
     /// Commit the new owner while its ordered target signal is being served.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an unconsumed grant has lost its passive source or caller
+    /// completion, violating its unique ownership invariant.
     pub fn commit(mut self, new_owner: Pid) {
         let source = self
             .source
@@ -207,6 +222,11 @@ impl SelectedInetControlGrant {
     }
 
     /// Finish an already-decided passive terminal without changing owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an unconsumed grant has lost its passive source or caller
+    /// completion, violating its unique ownership invariant.
     pub fn finish_passive(mut self, result: SelectedInetControlResult) {
         let source = self
             .source
@@ -221,7 +241,11 @@ impl SelectedInetControlGrant {
 
     /// Recover the exact passive provider and caller acknowledgement before
     /// the grant enters a target signal queue.
-    #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if an unconsumed grant has lost its passive source or caller
+    /// completion, violating its unique ownership invariant.
     pub fn into_parts(
         mut self,
     ) -> (
@@ -298,7 +322,6 @@ pub struct SelectedInetControlAck {
 
 impl SelectedInetControlAck {
     /// Create one unique producer and its caller-side wait future.
-    #[must_use]
     pub fn channel() -> (Self, SelectedInetControlWait) {
         let state = Arc::new(Mutex::new(SelectedInetControlCompletionState::default()));
         (

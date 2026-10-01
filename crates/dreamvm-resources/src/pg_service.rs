@@ -35,6 +35,12 @@ impl SelectedPgRequestProducer {
     ///
     /// A closed receiver means the caller was cancelled after trap admission;
     /// the supplied owner is then retired by the failed send.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the producer is absent or its caller-side
+    /// receiver has closed. The rejected group owner is retired exactly once.
+    #[allow(clippy::result_unit_err, reason = "the completion protocol exposes only publication or caller cancellation")]
     pub fn publish(mut self, group: Option<dreamvm_term::OwnedTerm>) -> Result<(), ()> {
         self.sender.take().ok_or(())?.send(group).map_err(drop)
     }

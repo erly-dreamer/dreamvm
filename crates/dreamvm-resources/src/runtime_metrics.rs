@@ -48,7 +48,7 @@ impl RuntimeMetrics {
 
     /// `{Total, SinceLastCall}` for the schedule-out-based counter.
     pub fn reductions(&self) -> (u64, u64) {
-        self.observe_reductions(|value| Ok::<_, std::convert::Infallible>(value), Ok)
+        self.observe_reductions(Ok::<_, std::convert::Infallible>, Ok)
             .unwrap_or_else(|never| match never {})
     }
 
@@ -58,6 +58,11 @@ impl RuntimeMetrics {
     /// If another observation changes the baseline, preparation repeats with
     /// the current delta. The final synchronous installation must not reenter
     /// metrics or invoke callbacks. A rejection preserves the baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns the preparation or installation callback's error unchanged,
+    /// without committing the observed baseline.
     pub fn observe_reductions<C, T, E>(
         &self,
         prepare: impl FnMut((u64, u64)) -> Result<C, E>,
@@ -78,7 +83,7 @@ impl RuntimeMetrics {
 
     /// `{Total, SinceLastCall}` milliseconds since this VM was created.
     pub fn wall_clock(&self) -> (u64, u64) {
-        self.observe_wall_clock(|value| Ok::<_, std::convert::Infallible>(value), Ok)
+        self.observe_wall_clock(Ok::<_, std::convert::Infallible>, Ok)
             .unwrap_or_else(|never| match never {})
     }
 
@@ -86,6 +91,11 @@ impl RuntimeMetrics {
     ///
     /// Preparation follows the unlocked retry contract of
     /// [`Self::observe_reductions`]; only final installation holds the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the preparation or installation callback's error unchanged,
+    /// without committing the observed baseline.
     pub fn observe_wall_clock<C, T, E>(
         &self,
         prepare: impl FnMut((u64, u64)) -> Result<C, E>,

@@ -16,7 +16,6 @@ pub struct GroupLeaderAdmissionWait(oneshot::Receiver<()>);
 
 impl GroupLeaderAdmissionAck {
     /// Prepare the unique producer and receiver before trap admission.
-    #[must_use]
     pub fn channel() -> (Self, GroupLeaderAdmissionWait) {
         let (sender, receiver) = oneshot::channel();
         (Self(Some(sender)), GroupLeaderAdmissionWait(receiver))
