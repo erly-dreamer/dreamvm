@@ -26915,6 +26915,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             .checked_add(1)
                             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
                         Ok(GetMapElementsSettlementAction::BifBoolean(false))
+                    } else if matches!(holder.kind, ResidentMapQueryKind::Bif {
+                        operation: ResidentMapQueryBifOperation::MapsFind, ..
+                    }) {
+                        Ok(GetMapElementsSettlementAction::BifAtom("error"))
                     } else {
                         Ok(GetMapElementsSettlementAction::Missing)
                     };
@@ -48548,6 +48552,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && !holder.missing
             && !holder.result_initialized
             && !holder.result_complete;
+        let pending_find_miss = holder.next_pair == 0
+            && holder.missing
+            && !holder.result_initialized
+            && !holder.result_complete
+            && matches!(holder.kind, ResidentMapQueryKind::Bif {
+                operation: ResidentMapQueryBifOperation::MapsFind, ..
+            })
+            && holder.selection.is_none()
+            && holder.semantic_root_admission.is_none()
+            && holder.semantic_roots.is_empty()
+            && holder.candidate_semantics.is_clear();
         let pending_find_wrap = holder.next_pair == holder.keys.len()
             && !holder.missing
             && holder.result_initialized
@@ -48571,7 +48586,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             || !holder.owner.same_dispatch_owner(&owner)
             || holder.destinations.len() != 1
             || holder.keys.len() != 1
-            || !(initial_request || pending_find_wrap)
+            || !(initial_request || pending_find_wrap || pending_find_miss)
             || holder.roots.len() != holder.resident_coordinates.len()
             || !Self::selected_get_map_elements_locus_matches(holder, map, holder.source)
             || !Self::selected_get_map_elements_locus_matches(holder, key, holder.keys[0])
@@ -48586,7 +48601,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             || !self
                 .process
                 .prepared_operand_destination_matches(destination, holder.destinations[0].1)
-            || !pending_find_wrap
+            || !(pending_find_wrap || pending_find_miss)
                 && (holder.selection.is_some()
                     || holder.missing
                     || holder.result_initialized
