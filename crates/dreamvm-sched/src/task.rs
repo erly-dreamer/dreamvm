@@ -2674,7 +2674,6 @@ pub(crate) enum PendingResidentSeqTraceSend {
         recipe: dreamvm_process::ResidentSeqTraceSendRecipe,
     },
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
-    Dropped,
 }
 
 

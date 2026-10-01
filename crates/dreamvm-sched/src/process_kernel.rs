@@ -14721,7 +14721,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 ready @ PendingResidentSeqTraceSend::Ready(_) => seq_trace = Some(ready),
-                PendingResidentSeqTraceSend::Dropped => {}
             }
         }
         let payload_state = payload;
@@ -14746,7 +14745,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Some(event) = seq_trace {
             let delivery = match event {
                 PendingResidentSeqTraceSend::Ready(delivery) => Some(delivery),
-                PendingResidentSeqTraceSend::Dropped => None,
                 PendingResidentSeqTraceSend::Recipe { .. } => {
                     unreachable!("a fiber exit sequential trace prepares before commit")
                 }
@@ -18782,7 +18780,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 ready @ PendingResidentSeqTraceSend::Ready(_) => seq_trace = Some(ready),
-                PendingResidentSeqTraceSend::Dropped => {}
             }
         }
 
@@ -19261,7 +19258,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 ready @ PendingResidentSeqTraceSend::Ready(_) => seq_trace = Some(ready),
-                PendingResidentSeqTraceSend::Dropped => {}
             }
         }
 
@@ -19482,7 +19478,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Some(event) = seq_trace {
             let delivery = match event {
                 PendingResidentSeqTraceSend::Ready(delivery) => Some(delivery),
-                PendingResidentSeqTraceSend::Dropped => None,
                 PendingResidentSeqTraceSend::Recipe { .. } => {
                     unreachable!("the selected sequential trace prepares before publication")
                 }
