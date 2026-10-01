@@ -53,8 +53,6 @@ use dreamvm_bif_traits::{
 };
 
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-#[cfg(test)]
-use dreamvm_resources::OwnedMessagePayload;
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 
@@ -285,22 +283,6 @@ pub(crate) fn test_register_listener_on(
     resource: Resource<ListenerState>,
 ) -> dreamvm_term::ResourceRef {
     register_listener_on(registry, resource).1
-}
-
-#[cfg(test)]
-fn register_socket(res: Resource<SocketState>) -> (usize, dreamvm_term::ResourceRef) {
-    register_socket_on(&current_or_standalone_tcp_registry(), res)
-}
-
-#[cfg(test)]
-fn register_socket_on(
-    registry: &TcpRegistry,
-    res: Resource<SocketState>,
-) -> (usize, dreamvm_term::ResourceRef) {
-    let rref = res.as_resource_ref();
-    let key = rref.as_ptr() as usize;
-    registry.insert_socket(key, res);
-    (key, rref)
 }
 
 pub(crate) fn lookup_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<ListenerState>> {

@@ -299,18 +299,6 @@ impl UdpInner {
             .clone()
     }
 
-    /// Replace only the published peer. This is retained for the focused
-    /// captured-resource test; production reconnect publishes peer and local
-    /// together through [`UdpReconnectTransition::publish`].
-    #[cfg(test)]
-    fn replace_connected_peer(&self, peer: Option<Endpoint>) {
-        self.reconnect
-            .state
-            .lock()
-            .expect("udp reconnect state poisoned")
-            .peer = peer;
-    }
-
     /// Observe the descriptor's local endpoint without crossing an in-flight
     /// reconnect. The short synchronous lock linearizes an idle `getsockname`
     /// before reconnect begins, or returns the last publication while it runs.
@@ -706,11 +694,6 @@ impl UdpSocketState {
 
     pub(crate) fn connected_peer(&self) -> Option<Endpoint> {
         self.inner.connected_peer()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn replace_connected(&self, peer: Option<Endpoint>) {
-        self.inner.replace_connected_peer(peer);
     }
 }
 
@@ -3377,11 +3360,6 @@ async fn udp_reconnect_resolved(inner: &UdpInner, dests: Vec<Endpoint>) -> UdpTr
     drop(io_guard);
     transition.rearm();
     reply
-}
-
-#[cfg(test)]
-fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: Option<Endpoint>) {
-    let _ = resource.with_value(|socket| socket.replace_connected(peer));
 }
 
 // ---------------------------------------------------------------------------

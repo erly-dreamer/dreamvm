@@ -550,14 +550,6 @@ impl AsFd for ModernListener {
 }
 
 impl ModernListener {
-    #[cfg(test)]
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        match self {
-            Self::Tcp(listener) => listener.local_addr(),
-            Self::Unix(_) => Err(io::ErrorKind::AddrNotAvailable.into()),
-        }
-    }
-
     fn poll_accept(&self, context: &mut Context<'_>) -> Poll<io::Result<ModernStream>> {
         match self {
             Self::Tcp(listener) => match listener.poll_accept(context) {
@@ -1046,8 +1038,6 @@ struct ClosedInfo {
     typ: SockType,
     protocol: i32,
     counters: SocketCounters,
-    /// Whether the socket had been bound, which adds `bound` to the read states.
-    bound: bool,
     read_state: u8,
     write_state: u8,
     /// The registry toggle at close time. `esock_getopt_otp_use_registry` is
@@ -1266,7 +1256,6 @@ impl PrimSocketRegistry {
             use_registry: slot.registry.use_registry.load(Ordering::Acquire),
             origin: slot.origin,
             counters: slot.counters.lock().expect("socket counters poisoned").clone(),
-            bound: slot.bound.load(Ordering::Acquire),
             read_state: read_state | 64,
             write_state: write_state | 64,
         });

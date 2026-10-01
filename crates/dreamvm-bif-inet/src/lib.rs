@@ -95,8 +95,6 @@ mod inet_driver_selected;
 #[cfg(feature = "test-observability")]
 mod list_observability;
 mod monitor;
-#[cfg(test)]
-mod owned_reason_test_support;
 // Native `prim_net` host: the modern `net` API backend (ADR 0025). Intercepts
 // the `prim_net` public API (called cross-module from `net.erl`) so
 // `net:getaddrinfo/gethostname/getifaddrs/if_*/getservby*` work natively over
