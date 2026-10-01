@@ -6593,7 +6593,7 @@ impl<'store> RunLease<'store> {
 
     /// Consume one exact selected closing address with its original claim.
     pub(crate) fn begin_close_with_selected_claim(
-        mut self,
+        self,
         closing: PreparedClosingResident,
         directory_claim: ResidentCloseClaim,
     ) -> CloseTransaction<'store> {

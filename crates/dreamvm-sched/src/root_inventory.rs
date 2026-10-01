@@ -2808,7 +2808,8 @@ impl<'roots> RustHostRootInventory<'roots> {
                 RustHostOwnedSendPreparationFailure { source, failure }
             })?;
         process.install_resident_send_source_detach(request, detach);
-        drop((native_owner, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (native_owner, table);
         Ok(request)
     }
 
@@ -2838,7 +2839,8 @@ impl<'roots> RustHostRootInventory<'roots> {
             "a RustHost send detach retains its complete process root plan"
         );
         if !process.resident_send_source_detach_installed(request) {
-            drop((native_owner, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (native_owner, table);
             return Err(
                 dreamvm_process::ResidentSendSourcePreparationFailure::Detach(
                     dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
@@ -2953,7 +2955,8 @@ impl<'roots> RustHostRootInventory<'roots> {
                 }
             }
         };
-        drop((native_owner, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (native_owner, table);
         Ok(outcome)
     }
 }
@@ -3947,7 +3950,8 @@ impl<'roots> RunningRootInventory<'roots> {
             selection,
             identity_domain,
         );
-        drop((interp, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (interp, zero, table);
         result
     }
 
@@ -3993,7 +3997,8 @@ impl<'roots> RunningRootInventory<'roots> {
             source,
             identity_domain,
         );
-        drop((interp, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (interp, zero, table);
         result
     }
 
