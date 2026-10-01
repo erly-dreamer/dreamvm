@@ -11,6 +11,8 @@ generated_at     = "2026-10-01T02:26:03Z"
 git_commit       = "a97b363cfb1d6404eb2672b63f0cf023da954786"
 
 [sources]
+dream_socket_ip_structured_opts_probe = "2579499609b5843a2ee0638d0ef530d7026095b8d482e282016eb1d426eb0e73"
+dream_socket_option_table_probe = "b799ad7516bedd5bc027292233ce4f1bbb76e16c29d25e3b8dc4b0e25431da73"
 dream_socket_sockaddr_ctype_probe = "587802d56718f46c4f4157f88f6b3416e325da242b576365f8f338875e77bffd"
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
 application_get_env_probe = "d81717d840782b56e9f328c8eb1309728b2ad46bd0cdff405bf6b2ba53bf7cda"

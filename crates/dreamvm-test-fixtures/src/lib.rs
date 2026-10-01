@@ -1208,6 +1208,14 @@ static SELECTED_PORT_BUILD_RETIREMENT_BEAM: &[u8] =
 static DREAM_SOCKET_SOCKADDR_CTYPE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/dream_socket_sockaddr_ctype_probe.beam");
 
+/// Scalar socket-option codecs, kernel results, and rejection-shape oracle.
+static DREAM_SOCKET_OPTION_TABLE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/dream_socket_option_table_probe.beam");
+
+/// Structured IP socket-option codecs and kernel-result oracle.
+static DREAM_SOCKET_IP_STRUCTURED_OPTS_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/dream_socket_ip_structured_opts_probe.beam");
+
 /// Complete selected lexical counters MagicRef fixture. It covers every public
 /// counters MFA, exact error metadata, a forced once-terminal retry, and a
 /// payload-bearing reference crossing scheduler homes. `add/3` and `sub/3` wrap at
@@ -2402,6 +2410,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_selected_transport" => PROCESS_INFO_SELECTED_TRANSPORT_BEAM,
         "selected_port_build_retirement" => SELECTED_PORT_BUILD_RETIREMENT_BEAM,
         "dream_socket_sockaddr_ctype_probe" => DREAM_SOCKET_SOCKADDR_CTYPE_PROBE_BEAM,
+        "dream_socket_option_table_probe" => DREAM_SOCKET_OPTION_TABLE_PROBE_BEAM,
+        "dream_socket_ip_structured_opts_probe" => DREAM_SOCKET_IP_STRUCTURED_OPTS_PROBE_BEAM,
         "selected_counters_magic_ref" => SELECTED_COUNTERS_MAGIC_REF_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
@@ -3121,6 +3131,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_persistent_term_hybrid_detach",
         "selected_port_build_retirement",
         "dream_socket_sockaddr_ctype_probe",
+        "dream_socket_option_table_probe",
+        "dream_socket_ip_structured_opts_probe",
         "selected_process_dictionary",
         "selected_receive_candidate_source_stability",
         "selected_self_gc_settlement",
