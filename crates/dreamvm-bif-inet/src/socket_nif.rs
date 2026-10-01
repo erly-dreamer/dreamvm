@@ -9785,6 +9785,34 @@ mod tests {
             socket_test_plan(handle), endpoint], bif_ps_nif_connect_3_selected_shim)
     }
 
+    fn selected_test_sendto(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
+        bytes: &[u8], address: SocketAddr, handle: dreamvm_term::Ref) -> SocketTestReply
+    {
+        let bytes = dreamvm_term::OwnedBinaryBytes::from_vec(bytes.to_vec());
+        let data = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.binary(bytes)?;
+            builder.select_result(value)
+        }).expect("sendto payload plan");
+        let endpoint = PreparedTermBuildPlan::build(0, |builder, _| {
+            let SocketAddr::V4(address) = address else { panic!("IPv4 sendto fixture"); };
+            let family = builder.atom(Atom::known("inet"))?;
+            let octets = address.ip().octets().map(|byte| builder.small(i64::from(byte)))
+                .into_iter().collect::<Result<Vec<_>, _>>()?;
+            let addr = builder.tuple(&octets)?;
+            let port = builder.small(i64::from(address.port()))?;
+            let endpoint = builder.ordered_atom_map(&[(Atom::known("addr"), addr),
+                (Atom::known("family"), family), (Atom::known("port"), port)])?;
+            builder.select_result(endpoint)
+        }).expect("encoded sendto address plan");
+        let flags = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(0)?;
+            builder.select_result(value)
+        }).expect("encoded sendto flags plan");
+        // OTP's initial and continuation wrappers both use this encoded NIF route.
+        selected_socket_test_call(registry, vec![socket_test_plan(socket), data, endpoint,
+            flags, socket_test_plan(handle)], bif_ps_nif_sendto_5_selected_shim)
+    }
+
     fn selected_bound_udp(registry: &PrimSocketRegistry, inbox: &Arc<NativeMessageInbox>,
         owner: &Pid) -> dreamvm_term::Ref
     {
@@ -9857,48 +9885,6 @@ mod tests {
             .expect("valid test pid")
     }
 
-    fn opened_ref(result: &Term) -> Term {
-        match result.view() {
-            ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
-            _ => panic!("expected {{ok, Ref}}, got {result:?}"),
-        }
-    }
-
-    fn returned_term(result: Result<NativeOutcome, Exception>) -> Term {
-        match result.expect("BIF outcome") {
-            NativeOutcome::Return(term) => term,
-            NativeOutcome::Trap(_) => panic!("off-slot option call unexpectedly trapped"),
-            other => panic!("off-slot option call returned {other:?}"),
-        }
-    }
-
-    fn open_for_test(
-        domain: Term,
-        typ: Term,
-        protocol: Term,
-        opts: Term,
-    ) -> Result<Term, Exception> {
-        ps_open_4(domain, typ, protocol, opts).map(|(result, _registered)| result)
-    }
-
-    fn bound_udp_for_select_test() -> Term {
-        let opts = Term::map_from_pairs(vec![(atom("use_registry"), atom("false"))]);
-        let socket = opened_ref(
-            &open_for_test(atom("inet"), atom("dgram"), atom("udp"), opts)
-                .expect("open UDP socket"),
-        );
-        let bind = Term::map_from_pairs(vec![
-            (atom("family"), atom("inet")),
-            (atom("addr"), atom("loopback")),
-            (atom("port"), Term::from(0i64)),
-        ]);
-        assert_eq!(
-            bif_ps_bind_2_inner(socket.clone(), bind).expect("bind UDP socket"),
-            ok()
-        );
-        socket
-    }
-
     /// Receive one datagram on an inet test descriptor.
     async fn test_udp_recv_from(
         socket: &ModernDatagram,
@@ -9909,24 +9895,6 @@ mod tests {
             ModernDatagram::Unix(_) => panic!("expected an inet UDP descriptor"),
         }
     }
-
-    fn udp_local_addr(socket: &Term) -> SocketAddr {
-        let slot = get_slot(socket).expect("live UDP slot");
-        let state = slot.state.lock().expect("slot");
-        match &*state {
-            SockState::Udp(udp) => match udp.local_endpoint() {
-                Some(SocketEndpoint::Inet(address)) => address,
-                other => panic!("expected a bound inet UDP socket, got {other:?}"),
-            },
-            _ => panic!("expected bound UDP socket"),
-        }
-    }
-
-    fn sendto_continuation(address: SocketAddr) -> Term {
-        let address = sockaddr_term(&address);
-        Term::tuple(vec![address.clone(), address, Term::from(0i64)])
-    }
-
 
     #[test]
     fn ref_key_roundtrips_through_mint() {
@@ -10539,7 +10507,7 @@ mod tests {
     }
 
     #[test]
-    fn sendto_public_entrypoints_preserve_the_continuation_contract() {
+    fn sendto_initial_and_continuation_leaf_preserve_payload_and_source() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -10551,14 +10519,14 @@ mod tests {
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 61);
         set_current_prim_socket_registry(Arc::clone(&registry));
-        native_message_inbox::set_current_inbox(inbox);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let receiver = bound_udp_for_select_test();
-        let sender = bound_udp_for_select_test();
-        let destination = udp_local_addr(&receiver);
+        let receiver = selected_bound_udp(&registry, &inbox, &owner);
+        let sender = selected_bound_udp(&registry, &inbox, &owner);
+        let destination = selected_udp_local_addr(&registry, &receiver);
         let receiver_udp = {
-            let slot = get_slot(&receiver).expect("receiver slot");
+            let slot = registry.get(&selected_test_key(&receiver)).expect("receiver slot");
             let state = slot.state.lock().expect("receiver state");
             match &*state {
                 SockState::Udp(udp) => match udp.as_ref() {
@@ -10568,41 +10536,32 @@ mod tests {
                 _ => panic!("expected UDP receiver"),
             }
         };
-        let (first_handle, _) = mint_ref();
+        let (first_handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            returned_term(bif_ps_sendto_5_inner(
-                sender.clone(),
-                Term::binary(b"first".to_vec()),
-                sockaddr_term(&destination),
-                Term::nil(),
-                first_handle,
-            )),
+            selected_test_sendto(&registry, sender.clone(), b"first", destination, first_handle),
             SocketTestReply::Atom("ok".into())
         );
         let mut first = [0u8; 16];
-        let (first_len, _) = runtime
+        let (first_len, first_source) = runtime
             .block_on(test_udp_recv_from(&receiver_udp, &mut first))
             .expect("receive initial sendto");
         assert_eq!(&first[..first_len], b"first");
+        assert_eq!(first_source, selected_udp_local_addr(&registry, &sender));
 
-        let (continuation_handle, _) = mint_ref();
+        let (continuation_handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            returned_term(bif_ps_sendto_4_inner(
-                sender.clone(),
-                Term::binary(b"continued".to_vec()),
-                sendto_continuation(destination),
-                continuation_handle,
-            )),
+            selected_test_sendto(&registry, sender.clone(), b"continued", destination, continuation_handle),
             SocketTestReply::Atom("ok".into())
         );
         let mut continued = [0u8; 16];
-        let (continued_len, _) = runtime
+        let (continued_len, continued_source) = runtime
             .block_on(test_udp_recv_from(&receiver_udp, &mut continued))
             .expect("receive continued sendto");
         assert_eq!(&continued[..continued_len], b"continued");
+        assert_eq!(continued_source, first_source);
 
-        let _ = bif_ps_close_1_inner(sender);
-        let _ = bif_ps_close_1_inner(receiver);
+        assert_eq!(selected_test_close(&registry, sender), SocketTestReply::Atom("ok".into()));
+        assert_eq!(selected_test_close(&registry, receiver), SocketTestReply::Atom("ok".into()));
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
