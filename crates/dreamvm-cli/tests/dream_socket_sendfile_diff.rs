@@ -183,12 +183,13 @@ main(_) ->
     Elapsed = erlang:monotonic_time(millisecond) - T0,
     {FirstShape, TotalSent, Selects} =
         case First of
-            {select, {{select_info, sendfile, H} = Info, N}}
-              when is_reference(H), is_integer(N), 0 =< N, N < FileSize ->
+            {select, {{select_info, sendfile, H} = Info, FirstSent}}
+              when is_reference(H), is_integer(FirstSent),
+                   0 =< FirstSent, FirstSent < FileSize ->
                 %% essio_sendfile reports all progress before EAGAIN. TCP ACKs
                 %% can free capacity between the fill and this first call.
                 Receiver ! go,
-                {true, continue_sendfile(C, Info, N, FileSize - N, 1), count_selects()};
+                {true, continue_sendfile(C, Info, FirstSent, FileSize - FirstSent, 1), count_selects()};
             Other ->
                 Receiver ! go,
                 {Other, result_bytes(Other), 0}
