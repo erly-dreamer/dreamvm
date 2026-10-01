@@ -131,11 +131,11 @@ fn open_returns_device_pid_then_get_line_reads_content() {
         ]),
     ]);
     assert!(
-        send_request(&sched, &caller_pid, &supervisor_pid, &open_envelope),
+        send_request(&sched, &supervisor_pid, &open_envelope),
         "open envelope must enqueue into file_server_2's mailbox"
     );
 
-    let open_reply = poll_for_reply(&mut sched, &caller_pid, 400);
+    let open_reply = poll_for_reply(&mut sched, &caller_pid, 400, "file open");
     // {Mref, {ok, DevicePid}}
     let device_pid = extract_open_ok_pid(&sched, &open_reply, &open_mref);
 
@@ -185,10 +185,10 @@ fn open_returns_device_pid_then_get_line_reads_content() {
         atom_term("close"),
     ]);
     assert!(
-        send_request(&sched, &caller_pid, &device_pid, &close_req),
+        send_request(&sched, &device_pid, &close_req),
         "close request must enqueue into the device pid's mailbox"
     );
-    let close_reply = poll_for_reply(&mut sched, &caller_pid, 400);
+    let close_reply = poll_for_reply(&mut sched, &caller_pid, 400, "device close");
     // {file_reply, ReplyAs, ok}
     assert_file_reply_ok(&close_reply, &close_reply_as);
 
@@ -261,11 +261,11 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
         ]),
     ]);
     assert!(
-        send_request(&sched, &caller_pid, &supervisor_pid, &open_envelope),
+        send_request(&sched, &supervisor_pid, &open_envelope),
         "open envelope must enqueue into file_server_2's mailbox"
     );
 
-    let reply = poll_for_reply(&mut sched, &caller_pid, 400);
+    let reply = poll_for_reply(&mut sched, &caller_pid, 400, "capacity-limited file open");
     assert_open_error(&reply, &open_mref, "system_limit");
     assert_eq!(
         sched.test_resident_count(),
@@ -296,10 +296,10 @@ fn io_get_line(
         ]),
     ]);
     assert!(
-        send_request(sched, caller, device_pid, &req),
+        send_request(sched, device_pid, &req),
         "io_request must enqueue into the device pid's mailbox"
     );
-    let reply = poll_for_reply(sched, caller, 400);
+    let reply = poll_for_reply(sched, caller, 400, "device get_line");
     extract_io_reply_line(&reply, &reply_as)
 }
 
@@ -314,7 +314,14 @@ fn park(sched: &mut Scheduler, pid: &Pid) {
         .expect("process alive");
 }
 
-fn send_request(sched: &Scheduler, caller: &Pid, target: &Pid, request: &EtfTerm) -> bool {
+fn send_request(sched: &Scheduler, target: &Pid, request: &EtfTerm) -> bool {
+    let subject = match sched
+        .process_services()
+        .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0))
+    {
+        Some(RegName::Pid(pid)) => pid,
+        other => panic!("file host must remain registered: {other:?}"),
+    };
     let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
         request,
         sched.vm_identity_domain(),
@@ -323,7 +330,9 @@ fn send_request(sched: &Scheduler, caller: &Pid, target: &Pid, request: &EtfTerm
     sched
         .host_op_sender()
         .send_selected_host_source(
-            caller.clone(),
+            // Only the supervisor has a host attachment; devices own bare
+            // mailboxes. The observer remains the protocol From in the envelope.
+            subject,
             dreamvm_node_substrate::SendDest::LocalPid(target.clone()),
             source,
         )
@@ -416,7 +425,7 @@ fn charlist_to_string(term: &EtfTerm) -> String {
 /// Each iteration runs one slot (draining HostOps + driving the hosts) then
 /// checks the mailbox; a short sleep lets the concurrent tokio drive task make
 /// progress between slots.
-fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> EtfTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize, operation: &str) -> EtfTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
         match sched.test_take_mailbox_message(caller) {
@@ -431,5 +440,5 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> EtfTerm 
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("device reply never reached the caller within {tries} slots");
+    panic!("{operation} reply never reached the caller within {tries} slots");
 }

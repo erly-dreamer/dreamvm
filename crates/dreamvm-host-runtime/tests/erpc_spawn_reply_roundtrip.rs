@@ -195,7 +195,7 @@ fn poll_for_spawn_reply(
     for _ in 0..tries {
         let _ = sched.run_one();
         let mut replies = sched.dist_outbox().take_spawn_replies();
-        if let Some(reply) = replies.pop() {
+        if let Some(reply) = replies.next() {
             assert!(
                 replies.is_empty(),
                 "exactly one spawn reply expected from a single request"
