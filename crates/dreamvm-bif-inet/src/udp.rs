@@ -80,8 +80,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_eafnosupport, atom_einval, atom_error, atom_local,
-    atom_no_runtime, atom_nxdomain, atom_ok, atom_tclass, atom_timeout, atom_tos, atom_ttl,
+    atom_closed, atom_eafnosupport, atom_einval, atom_no_runtime, atom_nxdomain, atom_ok,
+    atom_timeout,
 };
 use crate::resource::{DatagramSocket, Endpoint};
 use crate::trap::trap_io;

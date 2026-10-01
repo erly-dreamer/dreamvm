@@ -1372,8 +1372,8 @@ claims that the behavior is permanently out of scope.
 
 ## Unsafe code
 
-The workspace denies unsafe code by default. This crate grants a
-module-scoped exception in six places:
+The workspace denies unsafe code by default. This crate grants
+module-scoped exceptions in these files:
 
 - `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`;
 - `getifaddrs.rs` for walking the host `getifaddrs(3)` list;
@@ -1381,8 +1381,6 @@ module-scoped exception in six places:
   `prim_net`;
 - `socket_ioctl.rs` for `ioctl(2)` device control and the `struct ifreq` /
   `struct ifconf` layouts `socket:ioctl/2,3,4` reads and writes;
-- `socket_fd.rs` for the single `dup(2)` that turns the integer descriptor
-  `socket:open/1,2` is given into one the runtime owns; and
 - `sctp_sys.rs` for the `sendmsg(2)` / `recvmsg(2)` control-message traffic and
   the `IPPROTO_SCTP` option structures `gen_sctp` runs on, which neither
   `socket2` nor `nix` models.

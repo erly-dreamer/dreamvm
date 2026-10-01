@@ -58,10 +58,6 @@ use dreamvm_resources::OwnedMessagePayload;
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 
-use dreamvm_resources::{
-    InetAsyncResult, OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken,
-};
-
 use tokio::net::TcpListener;
 
 use crate::atoms::{
@@ -272,10 +268,7 @@ pub(crate) fn is_closed_handle_pub(rref: &dreamvm_term::ResourceRef) -> bool {
     is_closed_handle(rref)
 }
 
-fn register_listener(res: Resource<ListenerState>) -> (usize, dreamvm_term::ResourceRef) {
-    register_listener_on(&current_or_standalone_tcp_registry(), res)
-}
-
+#[cfg(test)]
 fn register_listener_on(
     registry: &TcpRegistry,
     res: Resource<ListenerState>,
@@ -299,6 +292,7 @@ fn register_socket(res: Resource<SocketState>) -> (usize, dreamvm_term::Resource
     register_socket_on(&current_or_standalone_tcp_registry(), res)
 }
 
+#[cfg(test)]
 fn register_socket_on(
     registry: &TcpRegistry,
     res: Resource<SocketState>,

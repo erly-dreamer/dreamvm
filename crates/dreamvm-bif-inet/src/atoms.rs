@@ -28,32 +28,17 @@ cached_atom!(atom_econnrefused, "econnrefused");
 cached_atom!(atom_econnreset, "econnreset");
 cached_atom!(atom_timeout, "timeout");
 cached_atom!(atom_no_runtime, "no_runtime");
-cached_atom!(atom_true, "true");
-cached_atom!(atom_false, "false");
 cached_atom!(atom_einval, "einval");
 cached_atom!(atom_nxdomain, "nxdomain");
-cached_atom!(atom_once, "once");
-cached_atom!(atom_binary, "binary");
-cached_atom!(atom_list, "list");
 cached_atom!(atom_eafnosupport, "eafnosupport");
 cached_atom!(atom_emfile, "emfile");
 cached_atom!(atom_emsgsize, "emsgsize");
 cached_atom!(atom_etimedout, "etimedout");
 cached_atom!(atom_enotconn, "enotconn");
 cached_atom!(atom_eacces, "eacces");
-cached_atom!(atom_infinity, "infinity");
-cached_atom!(atom_inet_async, "inet_async");
-cached_atom!(atom_not_owner, "not_owner");
 cached_atom!(atom_inet, "inet");
 cached_atom!(atom_inet6, "inet6");
 cached_atom!(atom_local, "local");
-cached_atom!(atom_unspec, "unspec");
-cached_atom!(atom_term, "term");
-cached_atom!(atom_port, "port");
-cached_atom!(atom_raw, "raw");
-cached_atom!(atom_ttl, "ttl");
-cached_atom!(atom_tos, "tos");
-cached_atom!(atom_tclass, "tclass");
 
 /// The ERTS spelling of a POSIX errno, or `None` when this crate does not name
 /// that code.
