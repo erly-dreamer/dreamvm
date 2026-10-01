@@ -444,6 +444,8 @@ pub struct SupervisorHandle {
 
 /// The running state of one child in a [`SupervisorHandle::children`] snapshot.
 #[derive(Debug, Clone)]
+// Keep an already-formed running handle inline; reporting status needs no extra allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum SupervisorChildStatus {
     /// The child is running under this VM-scoped handle.
     Running(ProcessHandle),
@@ -1116,9 +1118,11 @@ impl ProcessHandle {
         self.node.call_blocking(self, req, timeout)
     }
 
-    /// Selected counterpart that moves one thread-safe semantic value to this
-    /// process without constructing a term in the forwarding handle.
-
+    /// Queue a Rust value for this process, leaving encoding to its scheduler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::VmStopped`] if the VM no longer accepts the message.
     pub async fn send<T>(&self, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -1150,10 +1154,11 @@ impl ProcessHandle {
         self.node.send_owned(self, msg).await
     }
 
-    /// Selected blocking counterpart that moves one thread-safe semantic
-    /// value to this process without constructing a term in the forwarding
-    /// handle.
-
+    /// Queue a Rust value for this process from a blocking caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Node::send_blocking`].
     pub fn send_blocking<T>(&self, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -1177,9 +1182,11 @@ impl ProcessHandle {
         self.node.send_owned_blocking(self, msg)
     }
 
-    /// Selected counterpart that moves one thread-safe semantic value to this
-    /// process and leaves gen-cast envelope construction to [`Node`].
-
+    /// Queue a gen-server cast for this process with scheduler-owned encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::VmStopped`] if the VM no longer accepts the cast.
     pub async fn cast<T>(&self, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -1187,10 +1194,11 @@ impl ProcessHandle {
         self.node.cast(self, msg).await
     }
 
-    /// Selected blocking counterpart that moves one thread-safe semantic
-    /// value to this process and leaves gen-cast envelope construction to
-    /// [`Node`].
-
+    /// Queue a gen-server cast for this process from a blocking caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Node::cast_blocking`].
     pub fn cast_blocking<T>(&self, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -1768,9 +1776,12 @@ impl Node {
         }
     }
 
-    /// Selected counterpart to [`Self::reply`] retaining the complete reply
-    /// source until scheduler-local preparation.
-
+    /// Queue a reply while retaining its value until scheduler-local preparation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DetachedReplyError::Scope`] for an invalid or foreign reply
+    /// capability, or [`DetachedReplyError::VmStopped`] if ingress is closed.
     pub async fn reply<T>(&self, reply_to: ReplyTo, value: T) -> Result<(), DetachedReplyError>
     where
         T: Encode + Send + 'static,
@@ -1794,8 +1805,11 @@ impl Node {
             .map_err(|_| DetachedReplyError::VmStopped)
     }
 
-    /// Selected blocking counterpart to [`Self::reply`].
-
+    /// Queue a reply from a blocking caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`DetachedReplyError`] variants as [`Self::reply`].
     pub fn reply_blocking<T>(&self, reply_to: ReplyTo, value: T) -> Result<(), DetachedReplyError>
     where
         T: Encode + Send + 'static,
@@ -1820,7 +1834,16 @@ impl Node {
         })
     }
 
-    /// Selected owned-source counterpart to [`Self::eval`].
+    /// Evaluate a BEAM function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::VmStopped`], [`EvalError::Timeout`], or
+    /// [`EvalError::EncodingUnavailable`] if the request cannot complete, and
+    /// [`EvalError::Raised`] with the exact exception if the function raises.
+    /// Invalid module or function atom names return the corresponding
+    /// [`EvalError`] name error.
+    /// Returns [`EvalError::Decode`] if the result cannot decode as `T`.
     #[cfg(feature = "beam")]
     pub async fn eval<T, A>(
         &self,
@@ -1839,7 +1862,15 @@ impl Node {
         decode_eval_owned(outcome)
     }
 
-    /// Selected owned-source counterpart to [`Self::eval_mfa`].
+    /// Evaluate a BEAM function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::VmStopped`], [`EvalError::Timeout`], or
+    /// [`EvalError::EncodingUnavailable`] if the request cannot complete, and
+    /// [`EvalError::Raised`] with the exact exception if the function raises.
+    /// Returns [`EvalError::ArityMismatch`] if the argument count differs.
+    /// Returns [`EvalError::Decode`] if the result cannot decode as `T`.
     #[cfg(feature = "beam")]
     pub async fn eval_mfa<T, A>(
         &self,
@@ -1863,7 +1894,15 @@ impl Node {
         decode_eval_owned(outcome)
     }
 
-    /// Selected exact-owner counterpart to [`Self::eval_terms`].
+    /// Evaluate a BEAM function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::VmStopped`], [`EvalError::Timeout`], or
+    /// [`EvalError::EncodingUnavailable`] if the request cannot complete, and
+    /// [`EvalError::Raised`] with the exact exception if the function raises.
+    /// Invalid module or function atom names return the corresponding
+    /// [`EvalError`] name error.
     #[cfg(feature = "beam")]
     pub async fn eval_terms(
         &self,
@@ -1879,7 +1918,14 @@ impl Node {
         self.eval_outcome(module, function, args, timeout).await
     }
 
-    /// Selected exact-owner counterpart to [`Self::eval_terms_mfa`].
+    /// Evaluate a BEAM function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::VmStopped`], [`EvalError::Timeout`], or
+    /// [`EvalError::EncodingUnavailable`] if the request cannot complete, and
+    /// [`EvalError::Raised`] with the exact exception if the function raises.
+    /// Returns [`EvalError::ArityMismatch`] if the argument count differs.
     #[cfg(feature = "beam")]
     pub async fn eval_terms_mfa(
         &self,
@@ -1960,7 +2006,16 @@ impl Node {
         }
     }
 
-    /// Selected owned-source counterpart to [`Self::eval_blocking`].
+    /// Evaluate a BEAM function from a blocking caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::VmStopped`], [`EvalError::Timeout`], or
+    /// [`EvalError::EncodingUnavailable`] if the request cannot complete, and
+    /// [`EvalError::Raised`] with the exact exception if the function raises.
+    /// Invalid module or function atom names return the corresponding
+    /// [`EvalError`] name error.
+    /// Returns [`EvalError::Decode`] if the result cannot decode as `T`.
     #[cfg(feature = "beam")]
     pub fn eval_blocking<T, A>(
         &self,
@@ -1980,7 +2035,15 @@ impl Node {
         })
     }
 
-    /// Selected owned-source counterpart to [`Self::eval_mfa_blocking`].
+    /// Evaluate a BEAM function from a blocking caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::VmStopped`], [`EvalError::Timeout`], or
+    /// [`EvalError::EncodingUnavailable`] if the request cannot complete, and
+    /// [`EvalError::Raised`] with the exact exception if the function raises.
+    /// Returns [`EvalError::ArityMismatch`] if the argument count differs.
+    /// Returns [`EvalError::Decode`] if the result cannot decode as `T`.
     #[cfg(feature = "beam")]
     pub fn eval_mfa_blocking<T, A>(
         &self,
@@ -2005,7 +2068,15 @@ impl Node {
         })
     }
 
-    /// Selected exact-owner counterpart to [`Self::eval_terms_blocking`].
+    /// Evaluate a BEAM function from a blocking caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::VmStopped`], [`EvalError::Timeout`], or
+    /// [`EvalError::EncodingUnavailable`] if the request cannot complete, and
+    /// [`EvalError::Raised`] with the exact exception if the function raises.
+    /// Invalid module or function atom names return the corresponding
+    /// [`EvalError`] name error.
     #[cfg(feature = "beam")]
     pub fn eval_terms_blocking(
         &self,
@@ -2032,7 +2103,11 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns the same [`EvalError`] variants as [`Self::eval_blocking`].
+    /// Returns [`EvalError::InvalidModuleName`] or
+    /// [`EvalError::InvalidFunctionName`] for invalid atom names,
+    /// [`EvalError::VmStopped`] or [`EvalError::Timeout`] if the request cannot
+    /// complete, [`EvalError::EncodingUnavailable`] if construction fails, or
+    /// [`EvalError::Raised`] retaining the exact BEAM exception.
     #[cfg(feature = "beam")]
     pub fn eval_selected_sources_blocking(
         &self,
@@ -2046,7 +2121,14 @@ impl Node {
         })
     }
 
-    /// Selected exact-owner counterpart to [`Self::eval_terms_mfa_blocking`].
+    /// Evaluate a BEAM function from a blocking caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::VmStopped`], [`EvalError::Timeout`], or
+    /// [`EvalError::EncodingUnavailable`] if the request cannot complete, and
+    /// [`EvalError::Raised`] with the exact exception if the function raises.
+    /// Returns [`EvalError::ArityMismatch`] if the argument count differs.
     #[cfg(feature = "beam")]
     pub fn eval_terms_mfa_blocking(
         &self,
@@ -2154,7 +2236,12 @@ impl Node {
         }
     }
 
-    /// Selected exact-owner counterpart to [`Self::compile_and_load`].
+    /// Compile Erlang source and load the resulting module.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompileError`] preserving the failed scan, parse, compile, or
+    /// load stage and its exact eval or protocol failure.
     #[cfg(feature = "beam")]
     pub async fn compile_and_load(
         &self,
@@ -2228,7 +2315,12 @@ impl Node {
         Ok(name)
     }
 
-    /// Selected exact-owner counterpart to [`Self::compile_and_load_blocking`].
+    /// Compile Erlang source and load the resulting module.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompileError`] preserving the failed scan, parse, compile, or
+    /// load stage and its exact eval or protocol failure.
     #[cfg(feature = "beam")]
     pub fn compile_and_load_blocking(
         &self,
@@ -2675,14 +2767,18 @@ impl Node {
             .collect()
     }
 
-    /// Selected counterpart to [`Self::send`] retaining the Rust value until
-    /// the scheduler prepares its bounded semantic build plan.
+    /// Queue a Rust value, retaining it until the scheduler prepares its build plan.
     ///
     /// Success reports ingress admission, not completed delivery. Any embedded
     /// compound [`OwnedTerm`] must originate in this VM; an incompatible source
     /// is rejected during delayed preparation. Use [`Self::send_owned`] to
     /// check a whole owned payload before ingress.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::Destination`] for an invalid destination,
+    /// [`SendError::Resolve`] when registry lookup fails, or
+    /// [`SendError::VmStopped`] when ingress is closed.
     pub async fn send<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -2701,7 +2797,6 @@ impl Node {
     ///
     /// Returns [`SendError::Transfer`] for an incompatible source VM, or the
     /// destination resolution and stopped-VM errors of [`Self::send`].
-
     pub async fn send_owned(
         &self,
         to: impl IntoNodeDest,
@@ -2732,8 +2827,11 @@ impl Node {
             .map_err(send_dispatch_error)
     }
 
-    /// Selected blocking counterpart to [`Self::send`].
-
+    /// Blocking counterpart to [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::send`].
     pub fn send_blocking<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -2741,8 +2839,11 @@ impl Node {
         self.send_source_blocking(to.into_node_dest(), SelectedHostSendSource::from_typed(msg))
     }
 
-    /// Selected blocking counterpart to [`Self::send_owned`].
-
+    /// Blocking counterpart to [`Self::send_owned`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::send_owned`].
     pub fn send_owned_blocking(
         &self,
         to: impl IntoNodeDest,
@@ -2772,9 +2873,11 @@ impl Node {
         })
     }
 
-    /// Selected counterpart to [`Self::cast`] retaining a typed gen-cast
-    /// envelope until scheduler-local plan preparation.
-
+    /// Queue a gen-server cast with scheduler-local envelope preparation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination, resolution, and stopped-VM errors of [`Self::send`].
     pub async fn cast<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -2786,8 +2889,11 @@ impl Node {
         .await
     }
 
-    /// Selected blocking counterpart to [`Self::cast`].
-
+    /// Blocking counterpart to [`Self::cast`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SendError`] variants as [`Self::cast`].
     pub fn cast_blocking<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -4408,6 +4514,8 @@ impl<T: Encode> Encode for SelectedGenCastEnvelope<T> {
 }
 
 impl<T: Encode + Send + 'static> SelectedOffVmCallRecipe for SelectedGenCallEnvelope<T> {
+    // A preparation refusal retains the original source without allocating an error wrapper.
+    #[allow(clippy::result_large_err)]
     fn try_seal(
         self: Box<Self>,
     ) -> Result<
@@ -4978,17 +5086,15 @@ impl BlockingImportHost for Node {
 
 #[cfg(feature = "beam")]
 impl AsyncImportHost for Node {
-    fn invoke_import_async(
+    async fn invoke_import_async(
         &self,
         reg: &'static BeamImportRegistration,
         args: Vec<SelectedEncodeSource>,
         timeout: Duration,
-    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_ {
-        async move {
-            self.eval_outcome(reg.module, reg.function, args, timeout)
-                .await
-                .map_err(|error| eval_error_to_import(error, reg))
-        }
+    ) -> Result<OwnedTerm, ImportError> {
+        self.eval_outcome(reg.module, reg.function, args, timeout)
+            .await
+            .map_err(|error| eval_error_to_import(error, reg))
     }
 }
 

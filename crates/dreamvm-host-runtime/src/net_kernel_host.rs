@@ -325,7 +325,6 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
     /// Move one selected mailbox owner into the drive task. Dropping the
     /// channel or stopping the lifecycle retires every pending owner exactly
     /// once through the channel and tracker drop paths.
-
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()

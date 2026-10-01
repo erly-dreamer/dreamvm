@@ -119,9 +119,7 @@ impl<'a> Context<'a> {
         )
         .ok_or_else(|| EffectError::InvalidDestination(destination.clone()))?;
 
-        {
-            return self.queue_selected_send(dest, &message);
-        }
+        self.queue_selected_send(dest, &message)
     }
 
     /// Queue an ETF message back to this service.
@@ -134,10 +132,7 @@ impl<'a> Context<'a> {
     /// represented by DREAM, or [`EffectError::VmStopped`] after the VM
     /// closes its effect lane.
     pub fn send_self(&mut self, message: EtfTerm) -> Result<(), EffectError> {
-        {
-            return self
-                .queue_selected_send(SendDest::LocalPid(self.service_pid.clone()), &message);
-        }
+        self.queue_selected_send(SendDest::LocalPid(self.service_pid.clone()), &message)
     }
 
     fn queue_selected_send(&self, dest: SendDest, message: &EtfTerm) -> Result<(), EffectError> {
@@ -521,7 +516,6 @@ impl ReplyTo {
     /// Panics if the substrate rejects the reply for an invariant failure
     /// other than term conversion or a closed VM channel. Every `ReplyTo` this
     /// crate hands out is unscoped and targets a pid or alias.
-
     pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
         let mut tx =
             self.host_op_tx

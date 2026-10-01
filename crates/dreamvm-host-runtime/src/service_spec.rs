@@ -45,7 +45,6 @@ mod sealed {
 pub trait IntoServiceInit<T>: sealed::Sealed<T> {
     /// Produce the service or a move-only reason for resident construction.
     #[doc(hidden)]
-
     fn into_service_init(self) -> Result<T, SelectedNativeExitSource>;
 }
 

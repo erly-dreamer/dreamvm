@@ -554,7 +554,6 @@ impl RustProcess for SupervisedSupervisor {
     /// Move one selected mailbox owner into the supervisor task. Every
     /// channel-close, cancellation, and tree-stop path retires queued owners
     /// when the receiver drops.
-
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()

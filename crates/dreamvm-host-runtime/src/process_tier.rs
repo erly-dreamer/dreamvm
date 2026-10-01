@@ -66,7 +66,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::gen_supervisor_host::{ChildFactory, PlannedChild, StartedChild};
 
 /// A selected async body returns one rootless scheduler-buildable terminal.
-
 pub(crate) type AsyncBody = Box<
     dyn FnOnce(
             AsyncCtx,
@@ -76,12 +75,10 @@ pub(crate) type AsyncBody = Box<
 >;
 
 /// A selected thread body returns one rootless scheduler-buildable terminal.
-
 pub(crate) type ThreadBody =
     Box<dyn FnOnce(ThreadCtx) -> Result<(), SelectedNativeExitSource> + Send>;
 
 /// A selected fiber body returns one rootless scheduler-buildable terminal.
-
 pub(crate) type FiberBody =
     Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), SelectedNativeExitSource> + Send>;
 
@@ -531,7 +528,8 @@ mod async_effect_cancellation_tests {
 
     struct TestContext {
         ctx: AsyncCtx,
-        inbound: UnboundedSender<PendingMessage<TaskBridgePayload>>,
+        // Keep receive open while exercising host effects without a mailbox producer.
+        _inbound: UnboundedSender<PendingMessage<TaskBridgePayload>>,
         host_ops: StdReceiver<HostOp>,
         _registry: Arc<ResourceOwnerRegistry>,
     }
@@ -569,7 +567,7 @@ mod async_effect_cancellation_tests {
                 kernel_mask: KernelMask::EMPTY,
                 resource_owner,
             },
-            inbound: inbound_tx,
+            _inbound: inbound_tx,
             host_ops,
             _registry: registry,
         }
@@ -1088,12 +1086,12 @@ where
 
     {
         let source = SelectedHostSendSource::from_typed(msg);
-        return host_op_tx
+        host_op_tx
             .send_selected_host_source(from.clone(), dest, source)
             .map_err(|source| {
                 crate::retire_selected_host_send_source(source);
                 ProcessEffectError::VmStopped
-            });
+            })
     }
 }
 
@@ -1114,12 +1112,12 @@ where
     .map_err(|failure| ProcessEffectError::ReplyScope(failure.error))?;
 
     {
-        return host_op_tx
+        host_op_tx
             .send_selected_reply_source(from.clone(), target, source)
             .map_err(|(_target, source)| {
                 crate::retire_selected_node_reply_source(source);
                 ProcessEffectError::VmStopped
-            });
+            })
     }
 }
 
@@ -1182,7 +1180,6 @@ impl AsyncCtx {
     /// The selected runtime therefore accepts only owned encoders that are
     /// safe to move to the scheduler thread. Borrowed payloads, `Rc` values,
     /// and encoders tied to thread-local state are not accepted.
-
     pub fn send<T>(&self, dest: impl IntoDest, msg: T) -> Result<(), ProcessEffectError>
     where
         T: Encode + Send + 'static,
@@ -1208,7 +1205,6 @@ impl AsyncCtx {
     /// The selected runtime therefore accepts only owned encoders that are
     /// safe to move to the scheduler thread. Borrowed payloads, `Rc` values,
     /// and encoders tied to thread-local state are not accepted.
-
     pub fn reply<T>(&self, to: ReplyTo, value: T) -> Result<(), ProcessEffectError>
     where
         T: Encode + Send + 'static,
@@ -1216,8 +1212,15 @@ impl AsyncCtx {
         reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
     }
 
-    /// Arm a selected one-shot timer from a scheduler-prepared message source.
-
+    /// Arm a one-shot timer delivering `{timeout, Reference, Message}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] for a remote destination,
+    /// or [`ProcessEffectError::UnroutableDestination`] for an alias or registry
+    /// destination. Returns [`ProcessEffectError::VmStopped`] if the arm or its
+    /// acknowledgement cannot complete, or the scheduler's typed preparation
+    /// failure if it refuses the timer source.
     pub async fn start_timer<T>(
         &mut self,
         dest: impl IntoDest,
@@ -1230,8 +1233,15 @@ impl AsyncCtx {
         self.arm_timer(dest, delay, msg, true).await
     }
 
-    /// Arm a selected one-shot timer which delivers the bare message.
-
+    /// Arm a one-shot timer delivering the bare message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] for a remote destination,
+    /// or [`ProcessEffectError::UnroutableDestination`] for an alias or registry
+    /// destination. Returns [`ProcessEffectError::VmStopped`] if the arm or its
+    /// acknowledgement cannot complete, or the scheduler's typed preparation
+    /// failure if it refuses the timer source.
     pub async fn send_after<T>(
         &mut self,
         dest: impl IntoDest,
@@ -1465,7 +1475,6 @@ impl AsyncCtx {
     /// [`ProcessEffectError::EncodingUnavailable`] before the signal becomes
     /// visible. Borrowed payloads, `Rc` values, and encoders tied to
     /// thread-local state are not accepted.
-
     pub async fn exit<T>(&mut self, target: DreamPid, reason: T) -> Result<(), ProcessEffectError>
     where
         T: Encode + Send + 'static,
@@ -1482,13 +1491,13 @@ impl AsyncCtx {
                 crate::retire_selected_host_send_source(source);
                 return Err(ProcessEffectError::VmStopped);
             }
-            return match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
+            match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
                 ProcessEffectOutcome::ExitAccepted { fatal_self: true } => {
                     raise_process_home_self_exit()
                 }
                 ProcessEffectOutcome::ExitAccepted { fatal_self: false } => Ok(()),
                 other => unreachable!("exit returned {other:?}"),
-            };
+            }
         }
     }
 
@@ -1867,7 +1876,6 @@ impl ThreadCtx {
     /// The selected runtime therefore accepts only owned encoders that are
     /// safe to move to the scheduler thread. Borrowed payloads, `Rc` values,
     /// and encoders tied to thread-local state are not accepted.
-
     pub fn send<T>(&self, dest: impl IntoDest, msg: T) -> Result<(), ProcessEffectError>
     where
         T: Encode + Send + 'static,
@@ -1893,7 +1901,6 @@ impl ThreadCtx {
     /// The selected runtime therefore accepts only owned encoders that are
     /// safe to move to the scheduler thread. Borrowed payloads, `Rc` values,
     /// and encoders tied to thread-local state are not accepted.
-
     pub fn reply<T>(&self, to: ReplyTo, value: T) -> Result<(), ProcessEffectError>
     where
         T: Encode + Send + 'static,
@@ -1901,8 +1908,15 @@ impl ThreadCtx {
         reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
     }
 
-    /// Arm a selected one-shot timer from a scheduler-prepared message source.
-
+    /// Arm a one-shot timer delivering `{timeout, Reference, Message}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] for a remote destination,
+    /// or [`ProcessEffectError::UnroutableDestination`] for an alias or registry
+    /// destination. Returns [`ProcessEffectError::VmStopped`] if the arm or its
+    /// acknowledgement cannot complete, or the scheduler's typed preparation
+    /// failure if it refuses the timer source.
     pub fn start_timer<T>(
         &mut self,
         dest: impl IntoDest,
@@ -1915,8 +1929,15 @@ impl ThreadCtx {
         self.arm_timer(dest, delay, msg, true)
     }
 
-    /// Arm a selected one-shot timer which delivers the bare message.
-
+    /// Arm a one-shot timer delivering the bare message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] for a remote destination,
+    /// or [`ProcessEffectError::UnroutableDestination`] for an alias or registry
+    /// destination. Returns [`ProcessEffectError::VmStopped`] if the arm or its
+    /// acknowledgement cannot complete, or the scheduler's typed preparation
+    /// failure if it refuses the timer source.
     pub fn send_after<T>(
         &mut self,
         dest: impl IntoDest,
@@ -2107,7 +2128,6 @@ impl ThreadCtx {
     /// [`ProcessEffectError::EncodingUnavailable`] before the signal becomes
     /// visible. Borrowed payloads, `Rc` values, and encoders tied to
     /// thread-local state are not accepted.
-
     pub fn exit<T>(&mut self, target: DreamPid, reason: T) -> Result<(), ProcessEffectError>
     where
         T: Encode + Send + 'static,
@@ -2124,7 +2144,7 @@ impl ThreadCtx {
                 crate::retire_selected_host_send_source(source);
                 return Err(ProcessEffectError::VmStopped);
             }
-            return match rx
+            match rx
                 .blocking_recv()
                 .map_err(|_| ProcessEffectError::VmStopped)??
             {
@@ -2133,7 +2153,7 @@ impl ThreadCtx {
                 }
                 ProcessEffectOutcome::ExitAccepted { fatal_self: false } => Ok(()),
                 other => unreachable!("exit returned {other:?}"),
-            };
+            }
         }
     }
 
@@ -2365,7 +2385,6 @@ enum TaskFault {
 /// Private unwind payload that makes a fatal async or thread self-exit a
 /// terminal body boundary. The supported catch points translate it to an
 /// ordinary process exit instead of `{rust_panic, _}`.
-
 #[derive(Debug)]
 struct SelectedNativeSelfExit;
 
@@ -2386,7 +2405,6 @@ fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> TaskFault {
 
 /// Select one rootless selected terminal or consume it into the sole
 /// pre-ready startup close transaction.
-
 fn select_terminal_reason(
     outcome: Result<(), TaskFault>,
     latch: &AckLatch,
@@ -2408,14 +2426,10 @@ fn select_terminal_reason(
             SelectedNativeExitSource::rust_panic(&message)
         }
     };
-    match latch.fail_initialization(source) {
-        Ok(()) => None,
-        Err(source) => Some(source),
-    }
+    latch.fail_initialization(source).err()
 }
 
 /// Publish one selected rootless terminal after ready becomes authoritative.
-
 async fn publish_terminal(
     source: SelectedNativeExitSource,
     latch: &AckLatch,
@@ -2488,7 +2502,6 @@ impl ProcessSpec<crate::home::AsyncTask> {
     /// Create a selected process whose Tokio body returns one rootless native
     /// exit source. The scheduler constructs the exact terminal reason under
     /// the process's resident heap authority.
-
     pub fn async_task<F, Fut>(body: F) -> Self
     where
         F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
@@ -2511,7 +2524,6 @@ impl ProcessSpec<crate::home::Thread> {
     /// Create a selected process whose OS-thread body returns one rootless
     /// native exit source. The scheduler constructs the exact terminal reason
     /// under resident authority.
-
     pub fn thread<F>(body: F) -> Self
     where
         F: FnOnce(ThreadCtx) -> Result<(), SelectedNativeExitSource> + Send + 'static,
@@ -2537,7 +2549,6 @@ impl ProcessSpec<crate::home::Fiber> {
     /// selects initialization failure or ordinary completion. On ordinary
     /// completion the scheduler prepares it once under the exact parked
     /// process and builds the exit exception with the complete root inventory.
-
     pub fn fiber<F>(body: F) -> Self
     where
         F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), SelectedNativeExitSource> + Send + 'static,
@@ -3009,7 +3020,6 @@ fn contain_selected_fiber_terminal_incident(incident: dreamvm_messaging::Selecte
 /// its exact source instead. Preparation therefore happens once, only after
 /// return, while the scheduler holds the exact parked process and its complete
 /// root inventory.
-
 struct SelectedFiberExitResumeRecipe {
     source: SelectedHostSendSource,
 }

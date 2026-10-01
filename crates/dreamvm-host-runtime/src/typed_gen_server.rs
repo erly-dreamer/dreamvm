@@ -144,7 +144,6 @@ impl<'a> ServiceContext<'a> {
     /// Returns [`ProcessEffectError::UnroutableDestination`] for `global` or
     /// `via` destinations and [`ProcessEffectError::VmStopped`] when the
     /// scheduler cannot accept the source.
-
     pub fn send(
         &mut self,
         destination: impl IntoDest,
@@ -261,7 +260,13 @@ impl<'a> ServiceContext<'a> {
     }
 
     /// Queue a selected one-shot timer from a scheduler-prepared source.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] for a remote
+    /// destination, [`ProcessEffectError::UnroutableDestination`] for an alias,
+    /// global name, or via destination, and [`ProcessEffectError::VmStopped`]
+    /// when the timer effect lane is closed.
     pub fn start_timer<T>(
         &mut self,
         destination: impl IntoDest,
@@ -275,7 +280,13 @@ impl<'a> ServiceContext<'a> {
     }
 
     /// Queue a selected one-shot timer which delivers the bare message.
-
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] for a remote
+    /// destination, [`ProcessEffectError::UnroutableDestination`] for an alias,
+    /// global name, or via destination, and [`ProcessEffectError::VmStopped`]
+    /// when the timer effect lane is closed.
     pub fn send_after<T>(
         &mut self,
         destination: impl IntoDest,
@@ -418,7 +429,6 @@ pub enum TypedCallReply<R> {
     /// exact reason cannot be built or admitted, the runtime attempts to
     /// submit a `system_limit` terminal and skips the callback because its
     /// reason was never made available.
-
     #[doc(hidden)]
     DefaultBadCall {
         /// Exact unmatched request owner.
@@ -471,13 +481,11 @@ impl<R> TypedCallReply<R> {
     }
 
     /// Reply and stop with an exact selected reason owner.
-
     pub fn stop(reply: R, reason: OwnedTerm) -> Self {
         Self::Stop { reply, reason }
     }
 
     /// Stop without replying, retaining the exact selected reason owner.
-
     pub fn stop_no_reply(reason: OwnedTerm) -> Self {
         Self::StopNoReply { reason }
     }
@@ -507,7 +515,6 @@ pub enum TypedAction {
 
 impl TypedAction {
     /// Stop the selected service with an exact canonical reason owner.
-
     pub fn stop(reason: OwnedTerm) -> Self {
         Self::Stop { reason }
     }
@@ -670,6 +677,9 @@ pub trait HandleCall<R: Request> {
 
 #[doc(hidden)]
 #[allow(missing_docs)]
+// Decode refusal carries the withdrawn request and its exact reply authority
+// inline. Boxing would add an allocation failure after mailbox withdrawal.
+#[allow(clippy::large_enum_variant)]
 pub enum TypedCallDispatch<S> {
     Continue {
         state: S,
@@ -726,7 +736,6 @@ impl SelectedTypedReply {
 pub trait CallSet<S> {
     /// Decode and dispatch one selected owned call without exposing a raw
     /// execution term to the host task.
-
     fn dispatch_owned(
         state: S,
         request: OwnedTerm,
@@ -904,7 +913,6 @@ pub trait TypedGenServer: Send + Sized + 'static {
     /// installs `{bad_call, Request}` before invoking `terminate`; a bounded
     /// construction failure instead attempts a `system_limit` terminal and
     /// does not invoke `terminate` without the exact reason.
-
     fn handle_foreign_call(
         &mut self,
         request: OwnedTerm,
@@ -914,7 +922,6 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Handle one selected cast payload that did not match the declared type.
-
     fn handle_foreign_cast(
         &mut self,
         _message: OwnedTerm,
@@ -924,7 +931,6 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Handle one selected info message that did not match the declared type.
-
     fn handle_foreign_info(
         &mut self,
         _message: OwnedTerm,
@@ -934,7 +940,6 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Return an owned selected state value for `sys:get_state`.
-
     fn inspect_state(&self) -> Option<OwnedTerm> {
         None
     }
@@ -1097,15 +1102,15 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         ContinueControl::Continue(state)
     }
 
-    fn serve_one_owned(
+    async fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
         pid: &DreamPid,
         _atom_table: &AtomTable,
         state: Self::State,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
-    ) -> impl Future<Output = Served<Self::State>> + Send {
-        async move { serve_typed_owned::<T>(tx, timer, pid, state, delivery).await }
+    ) -> Served<Self::State> {
+        serve_typed_owned::<T>(tx, timer, pid, state, delivery).await
     }
 
     async fn stop_continue(
@@ -1350,7 +1355,6 @@ where
 /// [`spawn_typed_gen_server`] instead.
 #[doc(hidden)]
 #[doc(hidden)]
-
 fn dispatch_call_reply<R: Encode + Send + 'static, S>(
     reply: TypedCallReply<R>,
     state: S,

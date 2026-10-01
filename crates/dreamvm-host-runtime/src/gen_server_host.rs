@@ -125,7 +125,6 @@ impl RustProcess for SupervisedGenServer {
     /// Move one selected mailbox owner into the shared drive task. Channel
     /// closure and task cancellation retire queued owners through the pending
     /// tracker without rebuilding a process term.
-
     fn handle_message_owned(
         &mut self,
         msg: dreamvm_term::OwnedTerm,
@@ -161,9 +160,7 @@ mod bridge_accounting_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
     use dreamvm_process::PidGenerator;
-    use dreamvm_rust_process::RustProcess;
-
-    use super::{GenServerInboundEvent, ReceiveTimeout, ReceiveTimeoutArm, SupervisedGenServer};
+    use super::{ReceiveTimeout, ReceiveTimeoutArm};
 
     #[test]
     fn receive_timeout_arm_treats_a_closed_host_op_lane_as_shutdown() {
@@ -900,15 +897,15 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         run_continue_chain::<FacadeAdapter<G>>(tx, timer, pid, state, cont)
     }
 
-    fn serve_one_owned(
+    async fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
         pid: &DreamPid,
         atom_table: &AtomTable,
         state: Self::State,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
-    ) -> impl Future<Output = Served<Self::State>> + Send {
-        async move { serve_one_facade_owned::<G>(tx, timer, pid, atom_table, state, delivery).await }
+    ) -> Served<Self::State> {
+        serve_one_facade_owned::<G>(tx, timer, pid, atom_table, state, delivery).await
     }
 
     async fn stop_continue(
