@@ -10256,19 +10256,19 @@ mod tests {
         let ref_ = make_local_ref(&primary, 93);
 
         primary.io.dist_inbox_routes = None;
-        primary.apply_dist_events(vec![DistEvent::MonitorP {
+        primary.dist_inbox_sender().push(DistEvent::MonitorP {
             peer_node: peer_node.clone(),
             to: dead.clone(),
             ref_: ref_.clone(),
             by: watcher.clone(),
-        }]);
+        });
+        let _ = primary.run_one();
 
-        let replies = primary.take_pending_dist_replies();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].peer_node, peer_node);
-        assert_eq!(replies[0].watcher, watcher);
-        assert_eq!(replies[0].watched, DistMonitorTarget::Pid(dead));
-        assert_eq!(replies[0].ref_, ref_);
+        assert_eq!(primary.dist_outbox().take_relationship_noprocs(), vec![
+            dreamvm_process::PendingDistRelationshipNoproc::Monitor {
+                local: dead, watcher, ref_,
+            }
+        ]);
     }
 
     #[test]
@@ -10289,24 +10289,24 @@ mod tests {
             })
             .expect("sibling target remains resident");
         primary.io.dist_inbox_routes = None;
-        primary.apply_dist_events(vec![DistEvent::MonitorP {
+        primary.dist_inbox_sender().push(DistEvent::MonitorP {
             peer_node: peer_node.clone(),
             to: target.clone(),
             ref_: ref_.clone(),
             by: watcher.clone(),
-        }]);
+        });
+        let _ = primary.run_one();
 
-        let replies = primary.take_pending_dist_replies();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].peer_node, peer_node);
-        assert_eq!(replies[0].watcher, watcher);
-        assert_eq!(replies[0].watched, DistMonitorTarget::Pid(target.clone()));
-        assert_eq!(replies[0].ref_, ref_);
+        assert_eq!(primary.dist_outbox().take_relationship_noprocs(), vec![
+            dreamvm_process::PendingDistRelationshipNoproc::Monitor {
+                local: target.clone(), watcher, ref_,
+            }
+        ]);
         assert_eq!(
             sibling
-                .test_with_resident(&target, |process| process.inbox.signal_len())
+                .test_with_resident(&target, |process| (process.inbox.signal_len(), process.inbox.has_staged_arrival()))
                 .expect("closed target remains resident for the race"),
-            0,
+            (0, false),
             "failed producer admission must not install a monitor"
         );
     }
@@ -10321,30 +10321,25 @@ mod tests {
         let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
         let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
         let ref_ = make_local_ref(&primary, 95);
-        let local_node = primary.test_with_resident_ops(|residents| residents.local_node());
 
         assert_eq!(
             primary.test_with_resident_ops(|residents| residents.whereis_name(&name)),
             None
         );
         primary.io.dist_inbox_routes = None;
-        primary.apply_dist_events(vec![DistEvent::MonitorPName {
+        primary.dist_inbox_sender().push(DistEvent::MonitorPName {
             peer_node: peer_node.clone(),
             name: "absent_server".to_string(),
             ref_: ref_.clone(),
             by: watcher.clone(),
-        }]);
+        });
+        let _ = primary.run_one();
 
-        let replies = primary.take_pending_dist_replies();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].peer_node, peer_node.clone());
-        assert_eq!(replies[0].watcher, watcher);
-        assert!(matches!(
-            &replies[0].watched,
-            DistMonitorTarget::Name { node, name }
-                if node == &local_node && name.as_str() == "absent_server"
-        ));
-        assert_eq!(replies[0].ref_, ref_.clone());
+        assert_eq!(primary.dist_outbox().take_relationship_noprocs(), vec![
+            dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
+                name: erly_symbols::Atom::known("absent_server"), watcher, ref_,
+            }
+        ]);
         assert!(
             primary.dist_outbox().take_name_monitor_binds().is_empty(),
             "an absent name cannot publish a monitor binding"
@@ -10371,35 +10366,30 @@ mod tests {
         let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
         let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
         let ref_ = make_local_ref(&primary, 96);
-        let local_node = primary.test_with_resident_ops(|residents| residents.local_node());
 
         primary.io.dist_inbox_routes = None;
-        primary.apply_dist_events(vec![DistEvent::MonitorPName {
+        primary.dist_inbox_sender().push(DistEvent::MonitorPName {
             peer_node: peer_node.clone(),
             name: "closing_server".to_string(),
             ref_: ref_.clone(),
             by: watcher.clone(),
-        }]);
+        });
+        let _ = primary.run_one();
 
-        let replies = primary.take_pending_dist_replies();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].peer_node, peer_node.clone());
-        assert_eq!(replies[0].watcher, watcher);
-        assert!(matches!(
-            &replies[0].watched,
-            DistMonitorTarget::Name { node, name }
-                if node == &local_node && name.as_str() == "closing_server"
-        ));
-        assert_eq!(replies[0].ref_, ref_.clone());
+        assert_eq!(primary.dist_outbox().take_relationship_noprocs(), vec![
+            dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
+                name: erly_symbols::Atom::known("closing_server"), watcher, ref_,
+            }
+        ]);
         assert!(
             primary.dist_outbox().take_name_monitor_binds().is_empty(),
             "failed producer admission cannot queue a connection binding"
         );
         assert_eq!(
             sibling
-                .test_with_resident(&target, |process| process.inbox.signal_len())
+                .test_with_resident(&target, |process| (process.inbox.signal_len(), process.inbox.has_staged_arrival()))
                 .expect("closed target remains resident for the race"),
-            0,
+            (0, false),
             "failed producer admission must not install a monitor"
         );
     }
@@ -10666,80 +10656,39 @@ mod tests {
     /// test is the end-to-end one).
     #[test]
     fn cross_sched_monitor_dead_target_delivers_noproc_down() {
-        use dreamvm_process::signal_queue::{MonitorObject, Signal};
         use dreamvm_resources::cross_sched::CrossSchedSignal;
-        let atom_table = AtomTable::new(1_024);
-        let mut sched = make_scheduler_with_atom_table(atom_table);
-        let noproc = sched
-            .env
-            .atom_table()
-            .intern("noproc")
-            .expect("the fixed noproc reason is admitted before saturation");
+        let mut sched = make_scheduler_with_atom_table(AtomTable::new(1_024));
+        let watcher = spawn_waiting_dist_beam(&mut sched);
+        let name = sched.atom_table().intern("dead_named_target").unwrap();
+        let node = sched.test_with_resident_ops(|residents| residents.local_node());
+        let noproc = sched.atom_table().intern("noproc").unwrap();
+        let ref_ = make_local_ref(&sched, 91);
+        let dead = absent_local_pid(&sched, &make_erl_pid_remote("nonode@nohost"));
         while sched.env.atom_table().len() < sched.env.atom_table().capacity() {
             let suffix = sched.env.atom_table().len();
-            sched
-                .env
-                .atom_table()
-                .intern(&format!("dead_name_monitor_cap_sentinel_{suffix}"))
+            sched.env.atom_table().intern(&format!("dead_name_monitor_cap_sentinel_{suffix}"))
                 .expect("each remaining atom-table slot must be fillable");
         }
 
-        // The watcher is resident on this scheduler; the monitored target is a
-        // local-node pid absent from the table (already dead).
-        let watcher = spawn_waiting_pid(&mut sched);
-        let dead = make_erl_pid_remote("nonode@nohost");
-        let ref_ = make_local_ref(&sched, 91);
-        let name = AtomIndex::pack(erly_symbols::Atom::known("dead_named_target"), 0, 0);
-        let node = AtomIndex::pack(
-            sched.test_with_resident_ops(|residents| residents.local_node()),
-            0,
-            0,
-        );
-
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
-            target: absent_local_pid(&sched, &dead),
-            from: resident_pid(&sched, &watcher),
-            mref: local_fixture_ref(&sched, &ref_),
-            registered_name: Some(name.clone()),
+        sched.cross_sched_inbox_sender().send(CrossSchedSignal::Monitor {
+            target: dead, from: watcher.clone(), mref: ref_.clone(), registered_name: Some(name.clone()),
         });
-
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&watcher, |process| {
-                process
-                    .next_signal()
-                    .expect("a noproc Down must be queued for the watcher")
-            })
-            .unwrap();
-        match sig {
-            Signal::Down {
-                ref_id,
-                object:
-                    MonitorObject::Name {
-                        name: down_name,
-                        node: down_node,
-                    },
-                reason,
-            } => {
-                assert_eq!(ref_id, ref_, "the DOWN carries the monitor ref");
-                assert_eq!(down_name, name, "the DOWN retains the registered name");
-                assert_eq!(down_node, node, "the DOWN carries the packed local node");
-                assert_eq!(reason, Term::atom_indexed(noproc));
-            }
-            other => panic!("expected Signal::Down for the dead-target monitor; got {other:?}"),
-        }
-        assert!(
-            !sched.test_pending_wakeup_nominations().is_empty(),
-            "the watcher must be woken to drain its noproc DOWN"
-        );
-        assert_eq!(
-            sched.env.atom_table().len(),
-            sched.env.atom_table().capacity(),
-            "dead-target name projection cannot admit the VM-owned node"
-        );
+        let _ = sched.run_one();
+        let down = sched.test_take_mailbox_message(&watcher).unwrap().expect("the dead target publishes noproc DOWN");
+        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+            erly_etf::Term::Reference(ref_.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+            erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(name.atom().clone()), erly_etf::Term::Atom(node)]),
+            erly_etf::Term::Atom(noproc.atom().clone()),
+        ]));
+        assert_eq!(sched.test_with_resident(&watcher, |process| process.status),
+            Some(dreamvm_process::ProcessStatus::Runnable));
+        assert!(sched.has_runnable_work(), "the watcher is queued after its bounded slice");
+        assert!(sched.test_take_mailbox_message(&watcher).unwrap().is_none());
+        assert_eq!(sched.env.atom_table().len(), sched.env.atom_table().capacity(),
+            "dead-target name projection cannot require new atom admission");
     }
-
     /// A dead worker target monitored by a remote watcher must publish the
     /// relationship failure to the distribution coordinator. Routing a local
     /// `MonitorDown` cannot reach an off-node pid.
@@ -10752,12 +10701,14 @@ mod tests {
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 92);
         let dead_local = absent_local_pid(&sched, &dead);
-        sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
+        sched.claim_test_resident_home();
+        sched.cross_sched_inbox_sender().send(CrossSchedSignal::Monitor {
             target: dead_local.clone(),
             from: DreamPid::external(watcher.clone()),
             mref: ref_.clone(),
             registered_name: None,
         });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
         assert_eq!(
             sched.dist_outbox().take_relationship_noprocs(),
