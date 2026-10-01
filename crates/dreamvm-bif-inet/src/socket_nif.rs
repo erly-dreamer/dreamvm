@@ -7647,8 +7647,71 @@ mod tests {
     fn selected_test_cancel(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
         handle: dreamvm_term::Ref) -> SocketTestReply
     {
+        selected_test_cancel_operation(registry, socket, "recv", handle)
+    }
+
+    fn selected_test_cancel_operation(registry: &PrimSocketRegistry,
+        socket: dreamvm_term::Ref, operation: &'static str, handle: dreamvm_term::Ref)
+        -> SocketTestReply
+    {
         selected_socket_test_call(registry, vec![socket_test_plan(socket),
-            socket_test_atom("recv"), socket_test_plan(handle)], bif_ps_nif_cancel_3_selected_shim)
+            socket_test_atom(operation), socket_test_plan(handle)], bif_ps_nif_cancel_3_selected_shim)
+    }
+
+    fn selected_test_send(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
+        handle: dreamvm_term::Ref) -> SocketTestReply
+    {
+        let data = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.binary(b"data".to_vec())?;
+            builder.select_result(value)
+        }).unwrap();
+        let flags = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(0)?;
+            builder.select_result(value)
+        }).unwrap();
+        selected_socket_test_call(registry, vec![socket_test_plan(socket), data, flags,
+            socket_test_plan(handle)], bif_ps_nif_send_4_selected_shim)
+    }
+
+    fn selected_fill_stream_send_buffer(registry: &PrimSocketRegistry,
+        socket: &dreamvm_term::Ref) -> usize
+    {
+        let slot = registry.get(&selected_test_key(socket)).expect("live stream slot");
+        let wr = {
+            let state = slot.state.lock().expect("slot state");
+            match &*state {
+                SockState::Stream(stream) => Arc::clone(&stream.wr),
+                _ => panic!("expected stream socket"),
+            }
+        };
+        let chunk = [0x5au8; 64 * 1024];
+        let mut written = 0;
+        for _ in 0..512 {
+            match try_write_now(&wr, &chunk, 0) {
+                WriteNow::Complete(count) | WriteNow::Partial(count) => {
+                    assert!(count > 0, "host reported a zero-byte stream write");
+                    written += count;
+                }
+                WriteNow::WouldBlock => return written,
+                WriteNow::Error(error) => panic!("fill send buffer: {error}"),
+            }
+        }
+        panic!("stream send buffer accepted more than 32 MiB without blocking")
+    }
+
+    fn selected_test_abort_message(message: &dreamvm_resources::PidMessage,
+        socket: &dreamvm_term::Ref, handle: &dreamvm_term::Ref)
+    {
+        let (payload, token, priority) = message.message.clone().into_parts();
+        assert!(matches!(token, StagedToken::Preserve));
+        assert!(!priority);
+        let OwnedMessagePayload::Recipe(recipe) = payload else {
+            panic!("socket abort must retain its destination recipe")
+        };
+        assert!(matches!(recipe.as_ref(), OwnedMessageBuildRecipe::SocketSelect {
+            socket: actual_socket,
+            event: SocketSelectEvent::Abort { handle: actual_handle, reason },
+        } if actual_socket == socket && actual_handle == handle && reason.as_str() == "closed"));
     }
 
     fn selected_test_close(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref)
@@ -7675,6 +7738,8 @@ mod tests {
         let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("peer");
         let accepted = listener.accept().expect("accept").0;
         accepted.set_nonblocking(true).expect("nonblocking stream");
+        socket2::SockRef::from(&accepted).set_send_buffer_size(4 * 1024)
+            .expect("small send buffer");
         let stream = TcpStream::from_std(accepted).expect("Tokio stream");
         let (reference, key) = selected_test_ref(registry);
         let slot = Arc::new(Slot::new(SocketRegistryEntry::new(reference.clone(),
@@ -9288,8 +9353,8 @@ mod tests {
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(inbox);
         let owner = test_pid(&registry, 52);
-        let (handle, _) = mint_ref();
-        let registration = new_select_registration(&handle, owner, true);
+        let (handle, _) = selected_test_ref(&registry);
+        let registration = new_select_registration_ref(handle, owner, true);
         let task = runtime.spawn(std::future::pending::<()>());
 
         assert_eq!(
@@ -9326,18 +9391,18 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        let queued_bytes = fill_stream_send_buffer(&socket);
-        let (handle, _) = mint_ref();
-        assert_blocked_send(&send_return(socket.clone(), handle.clone()));
+        let (socket, mut peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let queued_bytes = selected_fill_stream_send_buffer(&registry, &socket);
+        let (handle, _) = selected_test_ref(&registry);
+        assert_eq!(selected_test_send(&registry, socket.clone(), handle.clone()),
+            SocketTestReply::Atom("select".into()));
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("send"), handle.clone())
-                .expect("cancel send"),
-            ok()
+            selected_test_cancel_operation(&registry, socket.clone(), "send", handle.clone()),
+            SocketTestReply::Atom("ok".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("send"), handle).expect("repeat cancel"),
-            atom("not_found")
+            selected_test_cancel_operation(&registry, socket.clone(), "send", handle),
+            SocketTestReply::Atom("not_found".into())
         );
 
         let mut drained = vec![0; queued_bytes];
@@ -9348,7 +9413,7 @@ mod tests {
             "cancel left a send readiness notification"
         );
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -9370,11 +9435,12 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        let queued_bytes = fill_stream_send_buffer(&socket);
-        let (handle, key) = mint_ref();
-        assert_blocked_send(&send_return(socket.clone(), handle.clone()));
-        let registration = get_slot(&socket)
+        let (socket, mut peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let queued_bytes = selected_fill_stream_send_buffer(&registry, &socket);
+        let (handle, key) = selected_test_ref(&registry);
+        assert_eq!(selected_test_send(&registry, socket.clone(), handle.clone()),
+            SocketTestReply::Atom("select".into()));
+        let registration = registry.get(&selected_test_key(&socket))
             .expect("slot")
             .pending_send
             .lock()
@@ -9398,16 +9464,15 @@ mod tests {
         });
 
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("send"), handle)
-                .expect("cancel queued send"),
-            atom("select_sent")
+            selected_test_cancel_operation(&registry, socket.clone(), "send", handle),
+            SocketTestReply::Atom("select_sent".into())
         );
         assert!(
             inbox.drain().is_empty(),
             "queued send select survived cancellation"
         );
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -9429,17 +9494,18 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, _peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        fill_stream_send_buffer(&socket);
-        let (handle, _) = mint_ref();
-        assert_blocked_send(&send_return(socket.clone(), handle.clone()));
-        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+        let (socket, _peer) = selected_connected_stream(&registry, &inbox, &owner);
+        selected_fill_stream_send_buffer(&registry, &socket);
+        let (handle, _) = selected_test_ref(&registry);
+        assert_eq!(selected_test_send(&registry, socket.clone(), handle.clone()),
+            SocketTestReply::Atom("select".into()));
+        assert_eq!(selected_test_close(&registry, socket.clone()), SocketTestReply::Atom("ok".into()));
 
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
 
-        assert_socket_abort_message(&messages[0], &socket, &handle);
+        selected_test_abort_message(&messages[0], &socket, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -9462,12 +9528,13 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        let queued_bytes = fill_stream_send_buffer(&socket);
-        let (handle, _) = mint_ref();
-        assert_blocked_send(&send_return(socket.clone(), handle));
+        let (socket, mut peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let queued_bytes = selected_fill_stream_send_buffer(&registry, &socket);
+        let (handle, _) = selected_test_ref(&registry);
+        assert_eq!(selected_test_send(&registry, socket.clone(), handle),
+            SocketTestReply::Atom("select".into()));
         assert_eq!(registry.close_owned_by(&owner), 1);
-        assert!(get_slot(&socket).is_none());
+        assert!(registry.get(&selected_test_key(&socket)).is_none());
 
         let mut drained = vec![0; queued_bytes];
         peer.read_exact(&mut drained).expect("drain queued bytes");
