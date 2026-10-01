@@ -5,6 +5,7 @@ run() ->
     T = ets:new(match_bindings, [ordered_set]),
     true = ets:insert(T, [{a, 11, 11}, {b, 12, 13}]),
     [[11, a], [12, b]] = ets:match(T, {'$9', '$2', '_'}),
+    [[11, a], [12, b]] = ets:match(T, {'$1000000', '$256', '_'}),
     [[11]] = ets:match(T, {'_', '$7', '$7'}),
     [[], []] = ets:match(T, '_'),
     [] = ets:match(T, {'_', 99, '_'}),
