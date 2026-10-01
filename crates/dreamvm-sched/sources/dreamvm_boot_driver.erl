@@ -106,8 +106,10 @@ init_static_nifs() ->
                         _Protocols -> ok
                     end
             end;
-        {error, _} ->
-            ok
+        {error, nofile} ->
+            ok;
+        {error, Reason} ->
+            exit({boot_failed, {prim_load, prim_socket, Reason}})
     end.
 
 init_static_nif(Mod) ->

@@ -976,6 +976,12 @@ sequential `on_load`, cancellation, and the caller's proportional reduction
 charge. Invalid arguments remain on the synchronous compatibility dispatcher so
 their exact OTP exception class is decided in one place.
 
+Only `dreamvm_boot_driver:load_modules/1` issues a script-position-qualified
+boot load request. Other calls from that driver, including static socket
+initialization, use ordinary `ensure_loaded` requests and do not consume the
+boot script's exact `primLoad` plan. Boot load requests retain the issuing
+activated generation for the scheduler's publication check.
+
 Selected `code:get_path/0`, `compiler_dir/0`, and `objfile_extension/0`
 construct their charlist results through the resident build and replay path.
 The code path and code server remain the read authority; replay completes the

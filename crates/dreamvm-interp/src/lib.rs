@@ -51983,7 +51983,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
                 .ok()?;
                 Some(
-                    if self.cur_module.module_name().as_str() == "dreamvm_boot_driver" {
+                    if self.cur_module.module_name().as_str() == "dreamvm_boot_driver"
+                        && self.cur_module.function_at_ip(self.process.ip).is_some_and(|function| {
+                            function.arity == 1
+                                && self.cur_module.atom(function.name).atom().as_str() == "load_modules"
+                        })
+                    {
                         CodeServiceOperation::BootEnsureLoaded {
                             module,
                             origin: code_service::BootLoadOrigin::new(

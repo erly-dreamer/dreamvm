@@ -3382,7 +3382,8 @@ must not infer a failure class by parsing `Display` output.
 Before script execution, the boot driver runs a loaded `prim_socket` module's
 real static initialization. Its failure retains the existing typed apply
 envelope and BEAM stack instead of leaving missing persistent support tables.
-A minimal bootstrap without that module remains valid. If a socket registry
+A minimal bootstrap whose module lookup returns `nofile` remains valid; other
+load failures retain the typed `primLoad` failure. If a socket registry
 already exists but the protocols table is absent, the driver invokes
 `prim_socket:init/0` without spawning another registry.
 
