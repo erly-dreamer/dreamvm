@@ -120,7 +120,6 @@ impl Scheduler {
         caller: &DreamPid,
     ) -> AutoloadRequest {
         if self.module_is_ready_for_dispatch(module) {
-            ;
             return AutoloadRequest::Ready;
         }
 

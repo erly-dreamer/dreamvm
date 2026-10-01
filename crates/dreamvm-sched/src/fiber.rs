@@ -44,7 +44,6 @@ pub const FIBER_BOOT_TRAP_FN: &str = "boot_trap";
 /// `BifTable` handed to [`Scheduler::new`] (the table is consumed by
 /// construction, so this cannot be deferred).
 pub fn register_fiber_bif(bif_table: &mut BifTable) {
-    ;
 
     bif_table.extend_entries(std::iter::once(dreamvm_bif_traits::BifRegistration {
         module: FIBER_MODULE,
@@ -295,7 +294,6 @@ impl Scheduler {
             };
         let token = dreamvm_fiber::deposit_pending_fiber(fiber);
 
-        ;
 
         let mut interp = match lease.with_pending_beam_fiber_bootstrap_term_scope(
             pid,

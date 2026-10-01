@@ -1043,7 +1043,7 @@ impl RootCountPlan {
         x_extent: usize,
         y_extent: usize,
     ) -> Self {
-        { Self::running_with_admission::<false>(process, interp, x_extent, y_extent) }
+        Self::running_with_admission::<false>(process, interp, x_extent, y_extent)
     }
 
     fn running_with_admission<const HEAP_BEARING_ONLY: bool>(
@@ -1066,7 +1066,7 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         continuation: HibernateContinuation,
     ) -> Self {
-        { Self::hibernate_with_admission::<false>(process, interp, continuation) }
+        Self::hibernate_with_admission::<false>(process, interp, continuation)
     }
 
     fn hibernate_with_admission<const HEAP_BEARING_ONLY: bool>(

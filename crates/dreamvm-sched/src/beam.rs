@@ -5260,7 +5260,7 @@ impl Scheduler {
     /// Whether this scheduler's cross-scheduler inbox is currently empty.
     pub fn cross_sched_inbox_is_empty(&self) -> bool {
         self.io.sched_inbox_rx.is_empty() && self.io.routed_pid_inbox_rx.is_empty() && {
-            { self.io.arrival_inbox_rx.is_empty() }
+            self.io.arrival_inbox_rx.is_empty()
         }
     }
 

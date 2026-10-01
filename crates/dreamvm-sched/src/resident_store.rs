@@ -875,7 +875,7 @@ fn selected_exit_trace_observation(
 
 impl ResidentBody {
     fn heap_observation(&self) -> dreamvm_process::ProcessHeapObservation {
-        { dreamvm_process::ProcessHeapObservation::from_gc(self.heap.observation()) }
+        dreamvm_process::ProcessHeapObservation::from_gc(self.heap.observation())
     }
 
     #[cfg(feature = "test-observability")]

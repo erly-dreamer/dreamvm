@@ -3530,7 +3530,7 @@ impl Scheduler {
                 // in the heap, and those still need the normal expiry sweep when they
                 // reach their deadline.
                 if self.kernel.state().timers().has_scheduled_slots() || {
-                    { self.kernel.has_pending_selected_timer_delivery() }
+                    self.kernel.has_pending_selected_timer_delivery()
                 } {
                     let now = dreamvm_timer::now_ms();
                     self.kernel.expire_timers(now);
@@ -7069,7 +7069,6 @@ impl Scheduler {
             // Hand the drained (empty, capacity-preserved) buffer back to the
             // per-scheduler scratch so the next slot's `ProcessBifCtx` reuses it.
             slot.restore_default_message_wakes(wakeups);
-            ;
             slot.restore_default_signal_wakes(signal_wakeups);
 
             // GC trigger: slot-boundary collection between wakeup drain and spawn drain.

@@ -948,7 +948,6 @@ impl Scheduler {
                 self.kernel.services.whereis_name(&controller_name)
         {
 
-            ;
 
             self.publish_selected_node_teardown_exit(controller, parent, shutdown);
             return;

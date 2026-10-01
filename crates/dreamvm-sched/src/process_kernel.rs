@@ -53957,7 +53957,7 @@ impl ProcessKernel {
         self.external_ingress_active.store(true, Ordering::Relaxed);
         Some(EvalHandle::with_live_node(
             self.host_op_bounded_sender(),
-            { { self.host_op_sender() } },
+            self.host_op_sender(),
             Arc::clone(&self.eval_pending),
             self.live_node.clone(),
             caller,

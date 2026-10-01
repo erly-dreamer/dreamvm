@@ -17983,7 +17983,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         );
         assert!(
             !self.terminate_on_resume && !self.resume_via_sentinel_return && {
-                { !self.direct_tail_return_pending && !self.direct_tail_return_after_yielding }
+                !self.direct_tail_return_pending && !self.direct_tail_return_after_yielding
             },
             "hibernate cannot hand off with a trap-return one-shot armed"
         );
@@ -67686,7 +67686,7 @@ pub fn scan_process_code<P: SchedulingPolicy>(
             .return_module
             .as_ref()
             .is_some_and(|owner| owner.references_scan_identity(old))
-    }) || { { false } }
+    })
         || process
             .module_catch_stack
             .iter()
