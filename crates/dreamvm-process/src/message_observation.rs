@@ -479,6 +479,7 @@ pub(crate) enum LocalDeliveryOutcome {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AliasStageOutcome {
     Resident,
+    #[cfg(test)]
     Transfer,
     DeadDrop,
 }
@@ -552,6 +553,7 @@ impl MessageCounters {
                 self.snapshot.alias_resident_stages =
                     self.snapshot.alias_resident_stages.saturating_add(1);
             }
+            #[cfg(test)]
             AliasStageOutcome::Transfer => {
                 self.snapshot.alias_transfer_stages =
                     self.snapshot.alias_transfer_stages.saturating_add(1);
@@ -562,6 +564,7 @@ impl MessageCounters {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_alias_revalidation(&mut self, converted: bool, words: u64) {
         self.snapshot.alias_receiver_revalidations =
