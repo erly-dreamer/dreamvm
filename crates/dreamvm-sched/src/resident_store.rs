@@ -6807,21 +6807,6 @@ impl ActiveBeamResidentScope<'_> {
             .contains(&self.address.slot)
     }
 
-    /// Mint the zero-root Store proof for this exact taskless projection.
-    #[cfg(feature = "beam")]
-    pub(crate) fn taskless_store_root_authority(
-        &mut self,
-    ) -> TasklessResidentStoreRootAuthority<'_> {
-        assert_eq!(
-            self.execution_kind,
-            ResidentExecutionKind::Taskless,
-            "only a taskless resident mints the taskless Store proof"
-        );
-        TasklessResidentStoreRootAuthority {
-            _scope: PhantomData,
-        }
-    }
-
     /// Current allocation-retry attempt for a semantic Service barrier.
     pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
         self.pending_service.as_ref().and_then(|pending| {
@@ -6905,16 +6890,6 @@ impl ActiveBeamResidentScope<'_> {
         })
     }
 
-    pub(crate) fn resident_execution_kind(
-        &self,
-        pid: &Pid,
-    ) -> Result<Option<ResidentExecutionKind>, ResidentSeatError> {
-        if self.process().pid == *pid {
-            return Ok(Some(self.execution_kind));
-        }
-        self.store.resident_execution_kind(pid)
-    }
-
     pub(crate) fn process(&self) -> &Process {
         self.process
     }
@@ -6951,24 +6926,6 @@ impl ActiveBeamResidentScope<'_> {
             return false;
         };
         cleanup.matches(&self.process.pid, self.address.directory, kind)
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn select_owned_startup_terminal(
-        &mut self,
-        reason: dreamvm_process::SelectedStartupCloseReason,
-    ) -> bool {
-        let Some(cleanup) = self.startup_cleanup.as_mut() else {
-            return false;
-        };
-        match cleanup.select_selected_runtime_terminal(reason) {
-            Ok(StartupTerminalSelection::CloseSelected) => true,
-            Ok(StartupTerminalSelection::ReadyWon) => {
-                self.startup_cleanup.take();
-                true
-            }
-            Err(()) => false,
-        }
     }
 
     #[cfg(feature = "beam")]
@@ -7317,17 +7274,6 @@ impl ActiveBeamResidentScope<'_> {
         self.store.commit_prepared_pending(prepared);
     }
 
-    fn remove_pending(&mut self, kind: PendingResidentKind) {
-        self.store.pending_index_mut(kind).remove(self.address.slot);
-    }
-
-    /// Cancel the exact coalesced service nomination while this resident is
-    /// withdrawn for a stronger terminal purpose.
-    pub(crate) fn clear_pending_service(&mut self) {
-        self.remove_pending(PendingResidentKind::Service);
-        *self.pending_service = None;
-    }
-
     pub(crate) fn pending_pids(&mut self, kind: PendingResidentKind) -> Vec<Pid> {
         let current = self.address;
         let mut published = self.store.take_pending(kind);
@@ -7612,17 +7558,6 @@ impl ActiveBeamResidentScope<'_> {
             );
         }
         Ok(child)
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn admit_boundary_beam_child(
-        &mut self,
-        state: &mut ProcessState,
-        opts: SpawnOpts,
-        intent: SpawnIntent,
-    ) -> Result<Pid, SpawnLimitError> {
-        self.prevalidate().map_err(|_| SpawnLimitError)?;
-        self.store.admit_boundary_beam_child(state, opts, intent)
     }
 
     #[cfg(feature = "beam")]
