@@ -23,9 +23,8 @@ use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer
 use dreamvm_host_runtime::{ProcessHandle, ProcessSpec, SchedulerRuntime, spawn_gen_server};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::{Delivery, Request};
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, SelectedEncodeSource};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -33,10 +32,6 @@ const NODE: &str = "dream@127.0.0.1";
 
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
-}
-
-fn pid_term(handle: &ProcessHandle) -> Term {
-    Term::pid(handle.pid().clone())
 }
 
 fn scheduler_with_trace_fixture() -> Scheduler {
@@ -85,17 +80,20 @@ fn enable_receive_trace(
     tracer: &ProcessHandle,
 ) {
     let result = node
-        .eval_terms_blocking(
+        .eval_selected_sources_blocking(
             "trace_events",
             "enable_receive_trace",
             vec![
-                OwnedTerm::from_raw(&pid_term(target)),
-                OwnedTerm::from_raw(&pid_term(tracer)),
+                SelectedEncodeSource::from_owned(target.pid().clone()),
+                SelectedEncodeSource::from_owned(tracer.pid().clone()),
             ],
             Duration::from_secs(2),
         )
         .expect("erlang:trace/3 succeeds");
-    assert_eq!(result.decode::<i64>(), Ok(1));
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(result).expect("project trace result"),
+        EtfTerm::SmallInteger(1)
+    );
 }
 
 fn enable_send_trace(
@@ -104,17 +102,20 @@ fn enable_send_trace(
     tracer: &ProcessHandle,
 ) {
     let result = node
-        .eval_terms_blocking(
+        .eval_selected_sources_blocking(
             "trace_events",
             "enable_send_trace",
             vec![
-                OwnedTerm::from_raw(&pid_term(target)),
-                OwnedTerm::from_raw(&pid_term(tracer)),
+                SelectedEncodeSource::from_owned(target.pid().clone()),
+                SelectedEncodeSource::from_owned(tracer.pid().clone()),
             ],
             Duration::from_secs(2),
         )
         .expect("erlang:trace/3 succeeds");
-    assert_eq!(result.decode::<i64>(), Ok(1));
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(result).expect("project trace result"),
+        EtfTerm::SmallInteger(1)
+    );
 }
 
 fn assert_receive_events(
@@ -126,27 +127,29 @@ fn assert_receive_events(
         let event = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("receive trace event arrives");
-        let top = event
-            .borrow()
-            .raw()
-            .as_tuple()
-            .unwrap_or_else(|| panic!("trace event must be a tuple, got {event:?}"));
+        let event = dreamvm_etf::owned_to_etf(event).expect("project exact receive event");
+        let EtfTerm::Tuple(top) = &event else {
+            panic!("trace event must be a tuple, got {event:?}");
+        };
         assert_eq!(top.len(), 4, "receive trace event is a 4-tuple");
-        assert!(matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"));
-        assert!(matches!(top[1].view(), ReprView::Pid(p) if p == target.pid()));
-        assert!(matches!(top[2].view(), ReprView::Atom(a) if a.atom().as_str() == "receive"));
+        assert!(matches!(&top[0], EtfTerm::Atom(a) if a.as_str() == "trace"));
+        assert!(matches!(&top[1], EtfTerm::Pid(p) if *p == target.pid().to_erly()));
+        assert!(matches!(&top[2], EtfTerm::Atom(a) if a.as_str() == "receive"));
 
-        let call = top[3]
-            .as_tuple()
-            .unwrap_or_else(|| panic!("traced message must be the gen_call call: {:?}", top[3]));
+        let EtfTerm::Tuple(call) = &top[3] else {
+            panic!("traced message must be the gen_call call: {:?}", top[3]);
+        };
         assert_eq!(call.len(), 3);
-        assert!(matches!(call[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$gen_call"));
-        let request = call[2]
-            .as_tuple()
-            .unwrap_or_else(|| panic!("request must be tagged tuple: {:?}", call[2]));
+        assert!(matches!(&call[0], EtfTerm::Atom(a) if a.as_str() == "$gen_call"));
+        let EtfTerm::Tuple(request) = &call[2] else {
+            panic!("request must be tagged tuple: {:?}", call[2]);
+        };
         assert_eq!(request.len(), 2);
-        assert!(matches!(request[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace_req"));
-        assert!(matches!(request[1].view(), ReprView::Int(n) if n == *expected));
+        assert!(matches!(&request[0], EtfTerm::Atom(a) if a.as_str() == "trace_req"));
+        assert_eq!(
+            request[1],
+            EtfTerm::SmallInteger(u8::try_from(*expected).expect("small fixture sequence"))
+        );
     }
     assert!(
         rx.try_recv().is_err(),
@@ -220,20 +223,19 @@ fn context_reply_uses_the_native_process_as_trace_sender() {
     let event = trace_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("send trace event arrives");
-    let fields = event
-        .borrow()
-        .raw()
-        .as_tuple()
-        .unwrap_or_else(|| panic!("send trace event must be a tuple, got {event:?}"));
+    let event = dreamvm_etf::owned_to_etf(event).expect("project exact send event");
+    let EtfTerm::Tuple(fields) = &event else {
+        panic!("send trace event must be a tuple, got {event:?}");
+    };
     assert_eq!(fields.len(), 5);
-    assert!(matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"));
-    assert!(matches!(fields[1].view(), ReprView::Pid(p) if p == target.pid()));
-    assert!(matches!(fields[2].view(), ReprView::Atom(a) if a.atom().as_str() == "send"));
-    let reply_message = fields[3]
-        .as_tuple()
-        .unwrap_or_else(|| panic!("traced reply must be a tuple: {:?}", fields[3]));
+    assert!(matches!(&fields[0], EtfTerm::Atom(a) if a.as_str() == "trace"));
+    assert!(matches!(&fields[1], EtfTerm::Pid(p) if *p == target.pid().to_erly()));
+    assert!(matches!(&fields[2], EtfTerm::Atom(a) if a.as_str() == "send"));
+    let EtfTerm::Tuple(reply_message) = &fields[3] else {
+        panic!("traced reply must be a tuple: {:?}", fields[3]);
+    };
     assert_eq!(reply_message.len(), 2);
-    assert!(matches!(reply_message[1].view(), ReprView::Int(42)));
+    assert_eq!(reply_message[1], EtfTerm::SmallInteger(42));
 }
 
 #[test]
