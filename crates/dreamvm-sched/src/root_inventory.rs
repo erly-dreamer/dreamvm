@@ -5733,8 +5733,6 @@ impl<'roots> RootInventory<'roots> {
             adapter,
             mut _zero_roots,
             ranges,
-            #[cfg(any(test, feature = "test-observability"))]
-                report: _,
         } = self;
         let map_update_range = ranges.ranges[RootCategory::ResidentMapUpdate.index()];
         let mut post_collection = match _zero_roots.map_update_post_collection.take() {
