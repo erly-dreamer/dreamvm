@@ -129,7 +129,7 @@ use dreamvm_native_code::{
     record_native_boundary_event,
 };
 use dreamvm_persistent_term::PersistentTermTable;
-use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps, Signal};
+use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps};
 #[cfg(test)]
 use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
 
@@ -11633,12 +11633,6 @@ impl ResidentLexicalSemanticHolder {
         let generation = u64::try_from(resume_ip).ok()?.checked_add(1)?;
         let semantic_roots_len = self.roots.len().checked_sub(base_roots_len)?;
         Some((generation, base_roots_len, semantic_roots_len))
-    }
-
-    fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ProcessWord)) {
-        for root in &mut self.roots {
-            visit(root);
-        }
     }
 }
 
