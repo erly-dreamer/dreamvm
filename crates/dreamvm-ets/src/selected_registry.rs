@@ -2218,6 +2218,13 @@ impl ResidentEtsRegistry {
     /// identity used by ordinary ETS reads. The immutable table snapshot
     /// remains valid after directory publication changes. A missing table is
     /// reported separately from an absent key.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AccessDenied` for a private table owned by another process,
+    /// `Allocation` if its immutable row cursor cannot reserve storage, or
+    /// `Projection` if directory resolution or backend cursor creation fails
+    /// its invariant. An absent `ac_tab` returns `None`.
     pub fn begin_ac_tab_host_query(
         &self,
         reader: &Pid,
@@ -2283,6 +2290,13 @@ impl ResidentEtsRegistry {
     /// `{{application_master, App}, Pid}` in its named public `ac_tab`. This
     /// scan accepts every valid table size and advances under a fixed local
     /// work bound rather than constructing a `match_object/2` result list.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AccessDenied` for a private table owned by another process,
+    /// `Allocation` if its immutable row cursor cannot reserve storage, or
+    /// `Projection` if directory resolution or backend cursor creation fails
+    /// its invariant. An absent `ac_tab` returns `None`.
     pub fn begin_ac_tab_application_masters(
         &self,
         reader: &Pid,
@@ -2374,6 +2388,11 @@ impl ResidentEtsRegistry {
     }
 
     /// Qualify an exact live table before allocation-free removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original table with `Missing` if it is no longer indexed,
+    /// or `Invariant` if its identity indexes a different table owner.
     pub fn prepare_delete(
         &self,
         table: Arc<ResidentEtsTable>,
@@ -2388,6 +2407,17 @@ impl ResidentEtsRegistry {
     }
 
     /// Atomically remove one exact live table from every directory index.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact receipt with `Missing` if its table was removed, or
+    /// `Invariant` if its table or directory indexes disagree or the directory
+    /// generation is exhausted. Rejection leaves every index unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the checked table disappears while all directory write locks
+    /// are held, which violates the private publication invariant.
     pub fn commit_delete(
         &self,
         receipt: ResidentEtsDeleteReceipt,
@@ -2444,8 +2474,8 @@ impl ResidentEtsRegistry {
     ///
     /// # Panics
     ///
-    /// Panics when a directory or table lock was poisoned, the directory
-    /// generation is exhausted, or an indexed table changes identity or owner
+    /// Panics when the directory generation is exhausted, or an indexed table
+    /// changes identity or owner
     /// while the registry's exclusive directory claim is held. Each case is a
     /// private registry invariant failure rather than a caller error.
     pub fn handle_owner_exit(
@@ -2566,14 +2596,19 @@ impl ResidentEtsRegistry {
     /// the whole-VM halt. It is not an authority for scheduler teardown or
     /// init/drain shutdown. Ordinary process exit must use
     /// [`Self::handle_owner_exit`] so a live heir still receives ownership.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the directory generation is exhausted or an indexed table,
+    /// reference, or name disappears or changes under the exclusive directory
+    /// locks. These are private registry invariant failures; a retirement
+    /// callback panic is caught and returned as an incident.
     pub fn shutdown_owner_without_heir(
         &self,
         owner: &Pid,
         mut retire: impl FnMut(Arc<ResidentEtsTable>),
     ) -> Option<Box<dyn std::any::Any + Send>> {
-        if owner.local_parts(&self.vm).is_none() {
-            return None;
-        }
+        owner.local_parts(&self.vm)?;
 
         let mut first_incident = None;
         loop {
