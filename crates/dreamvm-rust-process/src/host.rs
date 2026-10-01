@@ -277,7 +277,6 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// # Panics
     ///
     /// Panics if the resident scope belongs to a different VM than this host.
-
     fn drive_selected_with_residents(
         &mut self,
         residents: &mut ResidentOps<'_>,
@@ -397,7 +396,6 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// `dreamvm_resources::MAX_PANIC_MSG_BYTES` so a runaway payload cannot bloat
     /// the exit signal every linked / monitoring process receives. The full
     /// payload is also logged loudly.
-
     pub(crate) fn exit_on_panic_selected(
         &mut self,
         payload: &(dyn Any + Send),
