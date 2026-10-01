@@ -32,6 +32,14 @@ same complete source cohort. Fields resolve before the audited B5 writer
 publishes length last; existing roots and binary accounting remain unchanged.
 Capacity misses retain the existing stopped candidate path.
 
+Fitting immutable binary windows and match contexts also append into vacant
+young words, descriptor slots, and the already reserved typed-record tail.
+Every result word and record is prepared before mutation; the initialized
+lengths publish last and resident roots keep their coordinates. A candidate
+replacement preserves any unused record bytes already allocated by the owner,
+after charging its new records against that reserve. Record or word capacity
+misses reuse the same complete-root replacement transaction.
+
 Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
 resident selections retain their existing generation and base accounting.

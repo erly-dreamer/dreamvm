@@ -21612,6 +21612,23 @@ fn test_lifecycle() -> TestLifecycleSnapshot {
     TEST_LIFECYCLE.with(std::cell::Cell::get)
 }
 
+/// Initialized unpublished facts for one fitting resident term tail.
+struct PreparedTermBuildTail<'plan> {
+    base: NonNull<u8>,
+    allocation: Layout,
+    direct: DirectLayout,
+    descriptor: CanonicalDescriptor,
+    young_end: usize,
+    cold_end: usize,
+    words: Vec<ObjectStorageWord>,
+    starts: &'plan [DirectStartShape],
+    records: Vec<(
+        DescriptorRecordPlan,
+        ResidentDescriptorInput,
+        ColdDescriptorSlot,
+    )>,
+}
+
 struct B5Draft {
     base: Option<NonNull<u8>>,
     layout: Layout,
@@ -22052,6 +22069,14 @@ impl RegionSetOwner {
         if let Some(commit) =
             self.try_install_prepared_single_tuple(&existing_roots, &plan, binary_vheap_base)?
         {
+            return Ok(commit);
+        }
+
+        if let Some(commit) = self.try_install_prepared_binary_context_tail(
+            &existing_roots,
+            &plan,
+            binary_vheap_base,
+        )? {
             return Ok(commit);
         }
 
@@ -23756,6 +23781,305 @@ impl RegionSetOwner {
         Ok(commit)
     }
 
+    /// Append fitting binary windows and match contexts under the same owner.
+    fn try_install_prepared_binary_context_tail(
+        &mut self,
+        roots: &[ExecutionWord],
+        plan: &PreparedTermBuild,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        if plan.nodes.is_empty()
+            || plan.active_writable_alias.is_some()
+            || !plan.nodes.iter().all(|node| {
+                matches!(
+                    node,
+                    TermBuildNode::Binary { .. } | TermBuildNode::MatchContext { .. }
+                )
+            })
+            || plan.nodes.iter().any(|node| {
+                matches!(
+                    node, TermBuildNode::Binary {
+                        payload: Some(TermBuildBinaryPayload::Leased(descriptor)), ..
+                    } if descriptor.writable_active
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let descriptor = source.descriptor;
+        let young_end = descriptor
+            .young_len
+            .checked_add(plan.direct_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let cold_end = descriptor
+            .cold_len
+            .checked_add(plan.cold_descriptors)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if young_end > descriptor.young_capacity || cold_end > descriptor.cold_capacity {
+            return Ok(None);
+        }
+        let record_end = if descriptor.cold_len == 0 {
+            source.direct.through_cold_slots.size()
+        } else {
+            let last = source
+                .record_pointer(descriptor.cold_len - 1)
+                .map_err(map_term_build_relocation_rejection)?
+                .1;
+            last.offset
+                .checked_add(last.kind.layout().size())
+                .ok_or(RegionSetTermBuildRejection::Capacity)?
+        };
+        let mut layout = Layout::from_size_align(record_end, source.allocation.align())
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let mut record_plans = Vec::new();
+        record_plans
+            .try_reserve_exact(plan.cold_descriptors)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for node in &plan.nodes {
+            let kind = match node {
+                TermBuildNode::Binary {
+                    payload: Some(TermBuildBinaryPayload::Leased(_)),
+                    ..
+                } => Some(DescriptorRecordKind::ResidentBinaryLease),
+                TermBuildNode::MatchContext { .. } => {
+                    Some(DescriptorRecordKind::ResidentMatchContext)
+                }
+                TermBuildNode::Binary {
+                    payload: Some(TermBuildBinaryPayload::Inline(_)),
+                    ..
+                } => None,
+                _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+            };
+            if let Some(kind) = kind {
+                let (next, offset) = layout
+                    .extend(kind.layout())
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                layout = next;
+                record_plans.push(DescriptorRecordPlan { kind, offset });
+            }
+        }
+        if layout.pad_to_align().size() > source.allocation.size() {
+            return Ok(None);
+        }
+        if record_plans.len() != plan.cold_descriptors
+            || plan.direct_starts.len() != plan.direct_words
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        // PreparedTermBuild seals the complete reachable node graph, binary
+        // extents, placements and packed start shapes before root admission.
+        // Restricting this append to those binary/context nodes keeps that
+        // proof intact. The exact starts length checked above and the vacant
+        // source extent checked below bound every physical word/start write;
+        // each typed record and locator is separately checked before commit.
+        for index in descriptor.young_len..young_end {
+            if source
+                .start(DirectSpace::Young, index)
+                .map_err(map_term_build_relocation_rejection)?
+                != DirectStartShape::Vacant
+                || !matches!(
+                    source
+                        .word(DirectSpace::Young, index)
+                        .map_err(map_term_build_relocation_rejection)?
+                        .decode_control(),
+                    Ok(ObjectStorageControl::Uninitialized)
+                )
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+        }
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(plan.direct_words)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(plan.cold_descriptors)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let mut work = B5RelocationWork::default();
+        for (node_index, node) in plan.nodes.iter().enumerate() {
+            let placement = plan
+                .node_placements
+                .get(node_index)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let record = match node {
+                TermBuildNode::Binary {
+                    kind,
+                    bit_start,
+                    bit_len,
+                    payload,
+                } => {
+                    let TermBuildNodePlacement::Binary {
+                        offset,
+                        lease_ordinal,
+                    } = *placement
+                    else {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    };
+                    if offset != words.len() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    match payload
+                        .as_ref()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    {
+                        TermBuildBinaryPayload::Leased(binary) => {
+                            if lease_ordinal != Some(records.len()) {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                            }
+                            binary
+                                .validate()
+                                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                            let slot = descriptor
+                                .cold_len
+                                .checked_add(records.len())
+                                .and_then(|index| index.checked_add(1))
+                                .and_then(|index| u32::try_from(index).ok())
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                            let reference = ExecutionWord::external(ExternalKind::Boxed, slot, 0)
+                                .map_err(|_| {
+                                RegionSetTermBuildRejection::OwnerStorageInvariant
+                            })?;
+                            words.extend([
+                                ObjectStorageWord::header(*kind, 5)
+                                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                                ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+                                ObjectStorageWord::from_raw(*bit_len),
+                                ObjectStorageWord::from_raw(*bit_start),
+                                ObjectStorageWord::execution(reference),
+                                ObjectStorageWord::from_raw(
+                                    DescriptorSlotGeneration::INITIAL.get(),
+                                ),
+                            ]);
+                            Some(ResidentDescriptorInput::BinaryLease(
+                                ResidentBinaryLeaseDescriptor {
+                                    owner: binary.owner.clone_exact(),
+                                    writable_epoch: binary.writable_epoch,
+                                    generation: binary.generation,
+                                    writable_active: false,
+                                },
+                            ))
+                        }
+                        TermBuildBinaryPayload::Inline(binary) => {
+                            if lease_ordinal.is_some() || *bit_start != 0 {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                            }
+                            let count = binary.bytes.len().div_ceil(BEAM_WORD_BYTES);
+                            words.extend([
+                                ObjectStorageWord::header(
+                                    *kind,
+                                    u64::try_from(count + 2)
+                                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                                )
+                                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                                ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
+                                ObjectStorageWord::from_raw(*bit_len),
+                            ]);
+                            for chunk in binary.bytes.chunks(BEAM_WORD_BYTES) {
+                                let mut bytes = [0; BEAM_WORD_BYTES];
+                                bytes[..chunk.len()].copy_from_slice(chunk);
+                                words.push(ObjectStorageWord::from_raw(u64::from_be_bytes(bytes)));
+                            }
+                            None
+                        }
+                    }
+                }
+                TermBuildNode::MatchContext {
+                    source: value,
+                    bit_position,
+                    bit_end,
+                } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal } if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let source_word = resolve_term_build_value(
+                        plan,
+                        roots,
+                        &[],
+                        *value,
+                        &source,
+                        source.base,
+                        &source.direct,
+                        descriptor.young_len,
+                        descriptor.cold_len,
+                        RelocationWordLocation::Root(roots.len()),
+                        &mut work,
+                    )?;
+                    Some(ResidentDescriptorInput::MatchContext(
+                        ResidentMatchContextDescriptor::new(source_word, *bit_position, *bit_end)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+                    ))
+                }
+                _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+            };
+            if let Some(record) = record {
+                let typed_plan = *record_plans
+                    .get(records.len())
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                if typed_plan.kind != record.kind() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                validate_record_extent(
+                    typed_plan.offset,
+                    typed_plan.kind.layout(),
+                    source.allocation.size(),
+                )
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let slot = ColdDescriptorSlot {
+                    generation: DescriptorSlotGeneration::INITIAL,
+                    locator: PackedDescriptorRecordLocator::new(typed_plan.kind, typed_plan.offset)
+                        .map_err(map_term_build_build_rejection)?,
+                };
+                records.push((typed_plan, record, slot));
+            }
+        }
+        if words.len() != plan.direct_words || records.len() != plan.cold_descriptors {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let exported_root = resolve_term_build_value(
+            plan,
+            roots,
+            &[],
+            plan.root,
+            &source,
+            source.base,
+            &source.direct,
+            descriptor.young_len,
+            descriptor.cold_len,
+            RelocationWordLocation::Root(roots.len()),
+            &mut work,
+        )?;
+        let replacement_young_binary_words = binary_base
+            .young_binary_words
+            .checked_add(plan.young_binary_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let tail = PreparedTermBuildTail {
+            base: source.base,
+            allocation: source.allocation,
+            direct: source.direct,
+            descriptor,
+            young_end,
+            cold_end,
+            words,
+            starts: &plan.direct_starts,
+            records,
+        };
+        drop(source);
+        self.commit_prepared_term_tail(tail);
+        Ok(Some(RegionSetTermBuildCommit {
+            rewritten_existing_roots: None,
+            exported_root,
+            constructed_objects: plan.nodes.len(),
+            constructed_words: plan.direct_words,
+            replacement_young_binary_words,
+            replacement_old_binary_words: binary_base.old_binary_words,
+            retirement_incident: false,
+        }))
+    }
+
     /// Append one sealed tuple into vacant capacity without moving roots.
     fn try_install_prepared_single_tuple(
         &mut self,
@@ -23846,28 +24170,75 @@ impl RegionSetOwner {
         let base = source.base;
         let direct = source.direct;
         drop(source);
-        // SAFETY: the sole B5 owner is exclusively borrowed. Checked vacant
-        // word and packed-start extents belong to this allocation. Fields,
-        // header and result are resolved before writing; no fallible operation
-        // follows. Publishing length last makes the tuple reachable atomically
-        // while every existing root retains its exact coordinate.
+        let mut initialized = Vec::new();
+        initialized
+            .try_reserve_exact(words)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        initialized.push(header);
+        initialized.extend(resolved.into_iter().map(ObjectStorageWord::execution));
+        self.commit_prepared_term_tail(PreparedTermBuildTail {
+            base,
+            allocation: self
+                .live_base_and_layout()
+                .expect("the checked owner remains live")
+                .1,
+            direct,
+            descriptor,
+            young_end: end,
+            cold_end: descriptor.cold_len,
+            words: initialized,
+            starts: &plan.direct_starts,
+            records: Vec::new(),
+        });
+        Ok(Some(RegionSetTermBuildCommit {
+            rewritten_existing_roots: None,
+            exported_root: result,
+            constructed_objects: 1,
+            constructed_words: words,
+            replacement_young_binary_words: binary_base.young_binary_words,
+            replacement_old_binary_words: binary_base.old_binary_words,
+            retirement_incident: false,
+        }))
+    }
+
+    /// Publish an already checked tail with no allocation or refusal afterward.
+    fn commit_prepared_term_tail(&mut self, tail: PreparedTermBuildTail<'_>) {
+        let PreparedTermBuildTail {
+            base,
+            allocation,
+            direct,
+            descriptor,
+            young_end,
+            cold_end,
+            words,
+            starts,
+            records,
+        } = tail;
+        for (ordinal, (plan, record, slot)) in records.into_iter().enumerate() {
+            write_resident_descriptor_record_at(base, allocation, plan, record)
+                .expect("the prepared record kind and extent were checked before mutation");
+            write_initialized_descriptor_slot_at(
+                base,
+                direct.cold_slots_offset,
+                descriptor.cold_len + ordinal,
+                slot,
+            );
+        }
+        // SAFETY: the sole B5 owner is exclusively borrowed. Every word,
+        // packed start and typed record belongs to a checked vacant tail.
+        // All values and slot locators are resolved before the first write.
+        // Both initialized lengths publish last, so existing roots keep their
+        // exact coordinates and no refusal can expose a partial result.
         unsafe {
             let destination = base
                 .as_ptr()
                 .add(direct.young_words_offset)
                 .cast::<ObjectStorageWord>();
-            destination.add(descriptor.young_len).write(header);
-            for (offset, word) in resolved.into_iter().enumerate() {
-                destination
-                    .add(descriptor.young_len + offset + 1)
-                    .write(ObjectStorageWord::execution(word));
+            for (offset, word) in words.into_iter().enumerate() {
+                destination.add(descriptor.young_len + offset).write(word);
             }
-            for index in descriptor.young_len..end {
-                let shape = if index == descriptor.young_len {
-                    DirectStartShape::Boxed
-                } else {
-                    DirectStartShape::Interior
-                };
+            for (offset, shape) in starts.iter().copied().enumerate() {
+                let index = descriptor.young_len + offset;
                 let packed = base
                     .as_ptr()
                     .add(direct.young_starts_offset + index / STARTS_PER_BYTE);
@@ -23878,19 +24249,11 @@ impl RegionSetOwner {
                 .add(direct.descriptor_offset)
                 .cast::<CanonicalDescriptor>()
                 .write(CanonicalDescriptor {
-                    young_len: end,
+                    young_len: young_end,
+                    cold_len: cold_end,
                     ..descriptor
                 });
         }
-        Ok(Some(RegionSetTermBuildCommit {
-            rewritten_existing_roots: None,
-            exported_root: result,
-            constructed_objects: 1,
-            constructed_words: words,
-            replacement_young_binary_words: binary_base.young_binary_words,
-            replacement_old_binary_words: binary_base.old_binary_words,
-            retirement_incident: false,
-        }))
     }
 
     /// Append a bounded sealed cons plan without moving this exact owner.
@@ -33267,11 +33630,21 @@ impl RegionSetOwner {
 
     fn build_inner(
         lease: &SchedulerTermLease,
-        mut input: FreshB5Input,
+        input: FreshB5Input,
         faults: FaultSelector,
     ) -> Result<Self, B5BuildRejection> {
         input.validate_external_domains(lease)?;
         let plan = B5LayoutPlan::prepare(&input)?;
+        Self::build_fresh_with_plan(lease, input, plan, faults)
+    }
+
+    /// Initialize a checked fresh layout after its input domains are validated.
+    fn build_fresh_with_plan(
+        lease: &SchedulerTermLease,
+        mut input: FreshB5Input,
+        plan: B5LayoutPlan,
+        faults: FaultSelector,
+    ) -> Result<Self, B5BuildRejection> {
         let expected_descriptor = plan.canonical_descriptor(&input);
         let marker = lease
             .mint_publication_target_marker()
@@ -33831,8 +34204,39 @@ impl RegionSetOwner {
         if record_kinds.len() != cold_len {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
-        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
-            .map_err(map_term_build_build_rejection)?;
+        // Keep the unused typed-record tail already allocated by the owner.
+        // New records consume that reserve before a replacement adds bytes.
+        // This preserves existing physical capacity without selecting growth.
+        let source_record_end = if source.descriptor.cold_len == 0 {
+            source.direct.through_cold_slots.size()
+        } else {
+            let last = source
+                .record_pointer(source.descriptor.cold_len - 1)
+                .map_err(map_term_build_relocation_rejection)?
+                .1;
+            last.offset
+                .checked_add(last.kind.layout().size())
+                .ok_or(RegionSetTermBuildRejection::Capacity)?
+        };
+        let mut consumed_layout =
+            Layout::from_size_align(source_record_end, source.allocation.align())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        for kind in &record_kinds[source.descriptor.cold_len..] {
+            consumed_layout = consumed_layout
+                .extend(kind.layout())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?
+                .0;
+        }
+        let record_reserve = source
+            .allocation
+            .size()
+            .saturating_sub(consumed_layout.size());
+        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
+            Some(descriptor),
+            &record_kinds,
+            record_reserve,
+        )
+        .map_err(map_term_build_build_rejection)?;
         let faults = RelocationFaultSelector::default();
         let (mut draft, destination) =
             begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
@@ -42064,19 +42468,27 @@ fn initialize_relocated_descriptor_slot(
         .plan
         .cold_slots_offset
         .expect("an inhabited relocation has a cold directory");
+    write_initialized_descriptor_slot_at(draft.base(), slots_offset, index, slot);
+    draft.descriptor_slots_initialized += 1;
+    faults.check(RelocationFaultPoint::AfterDescriptorSlot(index + 1))
+}
+
+/// Write a slot whose vacant extent and initialized record are already checked.
+fn write_initialized_descriptor_slot_at(
+    base: NonNull<u8>,
+    slots_offset: usize,
+    index: usize,
+    slot: ColdDescriptorSlot,
+) {
     // SAFETY: the checked replacement directory reserves this dense-prefix
     // slot and no earlier write touched it.
     unsafe {
-        draft
-            .base()
-            .as_ptr()
+        base.as_ptr()
             .add(slots_offset)
             .cast::<ColdDescriptorSlot>()
             .add(index)
             .write(slot);
     }
-    draft.descriptor_slots_initialized += 1;
-    faults.check(RelocationFaultPoint::AfterDescriptorSlot(index + 1))
 }
 
 fn initialize_fragment_descriptor(
@@ -71810,6 +72222,137 @@ mod tests {
     }
 
     #[test]
+    fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
+        let domain = Domain::new();
+        let bytes = (0_u8..160).collect::<Vec<_>>();
+        let input = FreshB5Input {
+            young: FreshDirectInput {
+                words: leased_binary_words(
+                    ObjectKind::Binary,
+                    0,
+                    1_280,
+                    1,
+                    DescriptorSlotGeneration::INITIAL,
+                )
+                .into_boxed_slice(),
+                starts: Box::new([
+                    DirectStartShape::Boxed,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                ]),
+                capacity: 64,
+            },
+            old: direct_input_with_capacity(2, 2, DirectStartShape::Boxed),
+            resident_descriptors: Box::new([Some(binary_storage_lease(
+                BinaryLeaseGeneration::Young,
+                BinaryStorage::ordinary(bytes.clone().into()),
+            ))]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 8,
+        };
+        input.validate_external_domains(&domain.lease).unwrap();
+        let layout = B5LayoutPlan::prepare(&input).unwrap();
+        let descriptor = layout.canonical_descriptor(&input);
+        let kinds = layout
+            .records
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>();
+        let layout =
+            B5LayoutPlan::prepare_descriptor_with_record_reserve(descriptor, &kinds, 512).unwrap();
+        let mut owner = RegionSetOwner::build_fresh_with_plan(
+            &domain.lease,
+            input,
+            layout,
+            FaultSelector::default(),
+        )
+        .unwrap();
+        let binary = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let tuple = owner
+            .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Boxed)
+            .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: bytes.len() / BEAM_WORD_BYTES,
+            old_binary_words: 0,
+        };
+        // A different result family uses the complete replacement transaction.
+        // Its existing unused record bytes must survive that replacement.
+        let float = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let result = builder.float(1.25)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let fallback = owner
+            .install_prepared_term_build(&domain.lease, Box::new([binary, tuple]), base, float)
+            .unwrap();
+        let roots = fallback.rewritten_existing_roots.unwrap();
+        let before = owner_projection_state(&owner);
+        let before_base = owner.live_base_and_layout().unwrap().0;
+        let source = owner
+            .with_owner_term_ref(roots[0], |term| {
+                term.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
+            panic!("the fixture keeps the original binary backing");
+        };
+        let backing = descriptor.owner.storage().refc_info().id;
+        let make_plan = || {
+            PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let result = builder.binary_match_context(&source)?;
+                builder.select_result(result)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([])).unwrap(),
+            )
+            .unwrap()
+        };
+        let mut refused = make_plan();
+        refused.root = usize::MAX;
+        assert!(matches!(
+            owner.try_install_prepared_binary_context_tail(&roots, &refused, base),
+            Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        ));
+        assert_eq!(owner_projection_state(&owner), before);
+        let appended = owner
+            .install_prepared_term_build(&domain.lease, roots.clone(), base, make_plan())
+            .unwrap();
+        assert!(appended.rewritten_existing_roots.is_none());
+        assert_eq!(owner.live_base_and_layout().unwrap().0, before_base);
+        assert_eq!(
+            appended.replacement_young_binary_words,
+            base.young_binary_words * 2
+        );
+        for root in roots {
+            owner.with_owner_term_ref(root, |_| ()).unwrap();
+        }
+        let result = owner
+            .with_owner_term_ref(appended.exported_root, |term| {
+                assert_eq!(term.copy_aligned_bitstring_bytes().unwrap().unwrap(), bytes);
+                term.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &result.backing else {
+            panic!("the match context retains the same complete binary owner");
+        };
+        assert_eq!(descriptor.owner.storage().refc_info().id, backing);
+        assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+        owner.close();
+    }
+
+    #[test]
     fn binary_match_slice_pins_active_backing_without_losing_writer_charge() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -71888,8 +72431,10 @@ mod tests {
                 term.prepare_binary_match_source().unwrap().unwrap()
             })
             .unwrap();
-        let PreparedResidentBinaryMatchBacking::Leased { descriptor, bit_start } =
-            &sliced_source.backing
+        let PreparedResidentBinaryMatchBacking::Leased {
+            descriptor,
+            bit_start,
+        } = &sliced_source.backing
         else {
             panic!("the slice retains the original backing");
         };
