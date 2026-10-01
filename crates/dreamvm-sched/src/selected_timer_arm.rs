@@ -16,7 +16,6 @@ pub(crate) enum PendingNativeResidentSendSource {
 /// The source advances at most one owner-build stage per scheduler pass. No
 /// wheel entry becomes visible until the final canonical payload is ready and
 /// exact host storage has been reserved for an allocation-free commit.
-
 pub(crate) struct PendingResidentFiberTimerArm {
     destination: Option<dreamvm_timer::SelectedTimerDestination>,
     deadline: u64,
@@ -26,7 +25,6 @@ pub(crate) struct PendingResidentFiberTimerArm {
 }
 
 /// Move-only timer payload source retained across bounded build passes.
-
 pub(crate) enum PendingResidentFiberTimerSource {
     /// The application payload has not yet become a canonical owner.
     Payload(PendingNativeResidentSendSource),

@@ -889,7 +889,6 @@ pub(crate) struct RootInventoryError {
 
 /// Why an exact running X-register prefix could not become a local build-root
 /// cohort.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum XRegisterTermBuildRootMapRejection {
     /// The requested prefix exceeds the X-register roots in this exact plan.
@@ -907,7 +906,6 @@ pub(crate) enum XRegisterTermBuildRootMapRejection {
 
 /// Why one resident-exception source could not be mapped into the complete
 /// running inventory.
-
 pub(crate) enum ResidentExceptionTermBuildRootMapRejection {
     RegisterOutOfRange,
     Allocation,
@@ -915,7 +913,6 @@ pub(crate) enum ResidentExceptionTermBuildRootMapRejection {
 }
 
 /// Why one selected map-query result could not become a local build root.
-
 pub(crate) enum MapQueryTermBuildRootMapRejection {
     RootOutOfRange,
     Allocation,
@@ -924,7 +921,6 @@ pub(crate) enum MapQueryTermBuildRootMapRejection {
 
 /// Why the complete exact resident-exception category could not become one
 /// local build-root cohort.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExceptionTermBuildRootMapRejection {
     /// Exact ordinal scratch could not be allocated.
@@ -934,7 +930,6 @@ pub(crate) enum ExceptionTermBuildRootMapRejection {
 }
 
 /// Why fresh-record inputs could not become one exact local-root cohort.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PutRecordTermBuildRootMapRejection {
     /// The requested prefix exceeds the exact holder category.
@@ -947,7 +942,6 @@ pub(crate) enum PutRecordTermBuildRootMapRejection {
 
 /// Why exact `update_record` register coordinates could not become one local
 /// build-root cohort.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateRecordTermBuildRootMapRejection {
     /// A logical register lies outside this exact suspended root extent.
@@ -960,7 +954,6 @@ pub(crate) enum UpdateRecordTermBuildRootMapRejection {
 
 /// Why process-dictionary coordinates could not become one exact local-root
 /// cohort inside the complete running inventory.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessDictionaryTermBuildRootMapRejection {
     /// One entry coordinate exceeds the dictionary represented by this plan.
@@ -973,7 +966,6 @@ pub(crate) enum ProcessDictionaryTermBuildRootMapRejection {
 
 /// Why a root-free scheduler terminal build could not be bound to the
 /// complete running inventory.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TerminalTermBuildRootMapRejection {
     /// The term owner rejected the empty local-root cohort.
@@ -982,7 +974,6 @@ pub(crate) enum TerminalTermBuildRootMapRejection {
 
 /// Why one process-owned deferred-message builder could not select its exact
 /// local roots from the complete destination inventory.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeferredMessageTermBuildRootMapRejection {
     /// A builder-local root lies outside that builder's retained range.
@@ -995,7 +986,6 @@ pub(crate) enum DeferredMessageTermBuildRootMapRejection {
 
 /// Why continuation-local yielding roots could not join the complete
 /// category-major inventory.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum YieldingBifRootMapRejection {
     /// A local ordinal is outside the occupied yielding-root category.
@@ -1007,7 +997,6 @@ pub(crate) enum YieldingBifRootMapRejection {
 }
 
 /// Why a writable-holder local root could not join the complete inventory.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WritableConstructionRootOrdinalRejection {
     /// The local ordinal is outside the occupied writable-holder category.
@@ -1017,7 +1006,6 @@ pub(crate) enum WritableConstructionRootOrdinalRejection {
 }
 
 /// Fail-closed rejection from exact execution-word admission.
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RootInventoryAdmissionError {
     /// One root word does not belong to the active process RegionSet.
@@ -1112,7 +1100,6 @@ impl RootCountPlan {
     /// local ordinal `i` maps to complete ordinal `i`. The method validates
     /// the requested prefix against this immutable plan and prepares exact
     /// move-only ordinal scratch before any heap or holder mutation.
-
     pub(crate) fn x_register_prefix_term_build_root_map(
         self,
         root_count: usize,
@@ -1145,7 +1132,6 @@ impl RootCountPlan {
     /// while root enumeration visits the backing slice from bottom to top.
     /// Translate that coordinate here, under the immutable complete plan, so
     /// neither a raw word nor a physical stack index leaves the interpreter.
-
     pub(crate) fn resident_exception_term_build_root_map(
         self,
         selection: &dreamvm_interp::ResidentExceptionRootSelection,
@@ -1343,7 +1329,6 @@ impl RootCountPlan {
 
     /// Map one holder-local selected map-query result into the complete
     /// running inventory.
-
     pub(crate) fn map_query_result_term_build_root_map(
         self,
         local: usize,
@@ -1374,7 +1359,6 @@ impl RootCountPlan {
 
     /// Translate the captured take value and removed map under the complete
     /// existing map-update inventory.
-
     pub(crate) fn map_take_term_build_root_map(
         self,
         local: [usize; 2],
@@ -1411,7 +1395,6 @@ impl RootCountPlan {
     /// observes its complete-inventory range. This plan derives every ordinal
     /// from the same category-major reservation later verified by
     /// [`RootInventory::collect`].
-
     pub(crate) fn exception_term_build_root_map(
         self,
     ) -> Result<TermBuildRootMap, ExceptionTermBuildRootMapRejection> {
@@ -1423,7 +1406,6 @@ impl RootCountPlan {
     }
 
     /// Derive the resident input prefix for one fresh-record build.
-
     pub(crate) fn put_record_input_term_build_root_map(
         self,
         input_count: usize,
@@ -1460,7 +1442,6 @@ impl RootCountPlan {
     /// complete inventory enumerates the physical live slice bottom-up. This
     /// translation uses the active frame top within the complete physical scan.
     /// No execution word or mutable slot reference crosses into the request.
-
     pub(crate) fn update_record_term_build_root_map(
         self,
         registers: &[dreamvm_ir::Register],
@@ -1513,7 +1494,6 @@ impl RootCountPlan {
     /// interpreter stores each entry as an adjacent pair. Translating the
     /// logical entry coordinates here keeps raw words and root slots private
     /// to the one complete running inventory.
-
     pub(crate) fn process_dictionary_term_build_root_map(
         self,
         roots: &[dreamvm_interp::ProcessDictionaryBuildRoot],
@@ -1563,7 +1543,6 @@ impl RootCountPlan {
     /// The build receives no process value as a semantic input. The complete
     /// running inventory is still admitted for the heap transaction, while the
     /// local build-root cohort remains structurally empty.
-
     pub(crate) fn terminal_term_build_root_map(
         self,
     ) -> Result<TermBuildRootMap, TerminalTermBuildRootMapRejection> {
@@ -1573,7 +1552,6 @@ impl RootCountPlan {
 
     /// Map one retained deferred builder's local roots into the complete
     /// category-major process inventory.
-
     pub(crate) fn deferred_message_term_build_root_map(
         self,
         builder_offset: usize,
@@ -1603,7 +1581,6 @@ impl RootCountPlan {
     }
 
     /// Bind the exact roots retained by the process-owned signal fold.
-
     pub(crate) fn resident_signal_fold_term_build_root_map(
         self,
         root_count: usize,
@@ -1635,7 +1612,6 @@ impl RootCountPlan {
 
     /// Translate continuation-local yielding-root ordinals into one exact
     /// term-build cohort inside the complete category-major inventory.
-
     pub(crate) fn yielding_bif_term_build_root_map(
         self,
         mut ordinals: Box<[usize]>,
@@ -1660,7 +1636,6 @@ impl RootCountPlan {
     }
 
     /// Translate one yielding-root category ordinal into its complete ordinal.
-
     pub(crate) fn yielding_bif_complete_ordinal(
         self,
         ordinal: usize,
@@ -1675,7 +1650,6 @@ impl RootCountPlan {
     }
 
     /// Translate one writable-holder local ordinal into its complete ordinal.
-
     pub(crate) fn writable_construction_complete_ordinal(
         self,
         ordinal: usize,
@@ -2326,14 +2300,12 @@ pub(crate) struct RootInventory<'roots> {
 
 /// Unadmitted selected running scope retained only until one heap transaction
 /// supplies its narrow owner-bound validator.
-
 pub(crate) struct RunningRootInventory<'roots> {
     scope: RootScope<'roots>,
     plan: RootCountPlan,
 }
 
 /// Result of one bounded owner-scoped deferred-message service pass.
-
 pub(crate) enum DeferredMessageSliceOutcome {
     Absent,
     Retry,
@@ -2342,7 +2314,6 @@ pub(crate) enum DeferredMessageSliceOutcome {
 }
 
 /// Result of one bounded process-owned signal-fold message build.
-
 pub(crate) enum ResidentSignalFoldSliceOutcome {
     Absent,
     Retry,
@@ -2351,7 +2322,6 @@ pub(crate) enum ResidentSignalFoldSliceOutcome {
 
 /// Unadmitted selected hibernate scope retained until the exact collection
 /// supplies its owner-bound root validator.
-
 pub(crate) struct HibernateRootInventory<'roots> {
     scope: RootScope<'roots>,
     plan: RootCountPlan,
@@ -2371,14 +2341,12 @@ impl<'roots> HibernateRootInventory<'roots> {
 }
 
 /// Complete selected process inventory retained by one exact Rust host.
-
 pub(crate) struct RustHostRootInventory<'roots> {
     scope: RootScope<'roots>,
     plan: RootCountPlan,
 }
 
 /// Result of one Rust-host-owned destination-plan build.
-
 pub(crate) enum RustHostOwnedBuildOutcome {
     Ready {
         source: dreamvm_term::OwnedTerm,
@@ -2396,7 +2364,6 @@ pub(crate) enum RustHostOwnedBuildOutcome {
 }
 
 /// Exact precommit refusal which still owns the original native recipe.
-
 pub(crate) enum RustHostOwnedBuildPrecommitFailure {
     TermDomain(dreamvm_term::TermDomainClockRejection),
     Build(dreamvm_term::OwnedTermTermBuildPreparationRejection<dreamvm_atom_table::AtomTableError>),
@@ -2406,21 +2373,18 @@ pub(crate) enum RustHostOwnedBuildPrecommitFailure {
 }
 
 /// Exact committed failure after the destination heap already changed.
-
 pub(crate) enum RustHostOwnedBuildPostcommitFailure {
     Detach(dreamvm_term::RegionSetDetachedTermDetachRejection),
     Publication(dreamvm_term::OwnedTermPublicationRejection),
 }
 
 /// Exact selected send-source refusal under one RustHost inventory.
-
 pub(crate) struct RustHostOwnedSendPreparationFailure {
     pub(crate) source: dreamvm_term::OwnedTerm,
     pub(crate) failure: dreamvm_process::ResidentSendSourcePreparationFailure,
 }
 
 /// One bounded Rust-host send source step under its process-owned slot.
-
 pub(crate) enum RustHostResidentSendDetachOutcome {
     Retry {
         work_charged: usize,
@@ -3040,7 +3004,6 @@ impl<'roots> RustHostRootInventory<'roots> {
 }
 
 /// Why the complete running inventory could not prepare one receive removal.
-
 pub(crate) enum RunningResidentReceivePreparationFailure {
     /// The task-private candidate request no longer names its register root.
     Candidate(dreamvm_interp::ResidentReceiveFailure),
@@ -3049,14 +3012,12 @@ pub(crate) enum RunningResidentReceivePreparationFailure {
 }
 
 /// Why the complete running inventory could not detach one send cohort.
-
 pub(crate) enum RunningResidentSendPreparationFailure {
     Request(dreamvm_interp::SelectedSendFailure),
     Source(dreamvm_process::ResidentSendSourcePreparationFailure),
 }
 
 /// One bounded ordinary-send source step under the complete running holder.
-
 pub(crate) enum RunningResidentSendDetachOutcome {
     Retry {
         work_charged: usize,
@@ -3068,21 +3029,18 @@ pub(crate) enum RunningResidentSendDetachOutcome {
 }
 
 /// Why one complete running inventory could not advance Rustler load-info.
-
 pub(crate) enum RunningResidentNifInitPreparationFailure {
     Request(dreamvm_interp::ResidentNifInitFailure),
     Source(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
 }
 
 /// One bounded Rustler load-info detach step under its owning interpreter.
-
 pub(crate) enum RunningResidentNifInitDetachOutcome {
     Retry { work_charged: usize },
     DocumentReady { work_charged: usize },
 }
 
 /// Why one complete running inventory could not advance persistent-term input.
-
 pub(crate) enum RunningResidentPersistentTermDetachFailure {
     Request(dreamvm_interp::ResidentPersistentTermFailure),
     Source {
@@ -3108,7 +3066,6 @@ fn cohort_detach_allocation_failure(
 }
 
 /// One bounded persistent-term input detach step under its owning interpreter.
-
 pub(crate) enum RunningResidentPersistentTermDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
@@ -3157,7 +3114,6 @@ pub(crate) enum RunningResidentCompletedReturnDetachOutcome {
 }
 
 /// Failure while detaching the exact Rustler call argument cohort.
-
 pub(crate) enum RunningResidentRustlerCallDetachFailure {
     Request(dreamvm_interp::ResidentStatelessBifFailure),
     Source {
@@ -3168,14 +3124,12 @@ pub(crate) enum RunningResidentRustlerCallDetachFailure {
 }
 
 /// Charged progress of the retained Rustler argument cohort.
-
 pub(crate) enum RunningResidentRustlerCallDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
 }
 
 /// Why the exact running inventory could not detach configuration sources.
-
 pub(crate) enum RunningResidentConfigFdDetachFailure {
     Request(dreamvm_interp::ResidentStatelessBifFailure),
     Source {
@@ -3186,14 +3140,12 @@ pub(crate) enum RunningResidentConfigFdDetachFailure {
 }
 
 /// One bounded configuration source detach under its current holder.
-
 pub(crate) enum RunningResidentConfigFdDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
 }
 
 /// Failure at the exact call-argument detach boundary.
-
 pub(crate) enum RunningSelectedCallTraceSourceFailure {
     Request(dreamvm_interp::SelectedCallTraceEmissionFailure),
     Source {
@@ -3204,7 +3156,6 @@ pub(crate) enum RunningSelectedCallTraceSourceFailure {
 }
 
 /// Why the complete running inventory could not advance a trace-pattern source.
-
 pub(crate) enum RunningSelectedTracePatternDetachFailure {
     Request(dreamvm_interp::SelectedTracePatternSourceFailure),
     Source {
@@ -3215,14 +3166,12 @@ pub(crate) enum RunningSelectedTracePatternDetachFailure {
 }
 
 /// One bounded selected trace-pattern source detach step.
-
 pub(crate) enum RunningSelectedTracePatternDetachOutcome {
     Retry { work_charged: usize },
     SourceReady { work_charged: usize },
 }
 
 /// Why the complete running inventory could not qualify one native send.
-
 pub(crate) struct RunningResidentOwnedSendPreparationFailure {
     pub(crate) source: dreamvm_term::OwnedTerm,
     pub(crate) failure: dreamvm_process::ResidentSendSourcePreparationFailure,
@@ -5853,7 +5802,6 @@ impl<'roots> RootInventory<'roots> {
 
     /// Admit and seal one selected inventory through the heap's narrow
     /// owner-bound validator.
-
     pub(crate) fn admit(
         scope: RootScope<'roots>,
         plan: RootCountPlan,
@@ -5895,7 +5843,6 @@ impl<'roots> RootInventory<'roots> {
     /// The category seal reserves these two categories as one aggregate and
     /// verifies every slot before this inventory exists. This projection adds
     /// no second traversal or independently minted root authority.
-
     pub(crate) fn selected_mailbox_root_range(&self) -> dreamvm_term::RegionSetCollectionRootRange {
         let messages = self.ranges.ranges[RootCategory::InboxMessage.index()];
         let labels = self.ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
@@ -5927,7 +5874,6 @@ impl<'roots> RootInventory<'roots> {
     /// The scheduler keeps the second value live beside the one-shot heap
     /// transaction. No raw RegionSet owner or root-scan identity crosses this
     /// boundary.
-
     pub(crate) fn into_process_region_install_parts(
         self,
     ) -> (Rootset<'roots>, RetainedZeroRoots<'roots>) {
@@ -5942,7 +5888,6 @@ impl<'roots> RootInventory<'roots> {
     /// ranges as the rootset. It retains only the purpose-private semantic
     /// workspace borrow and logical holder geometry until the collector has
     /// rewritten every slot.
-
     pub(crate) fn into_process_region_collection_parts(
         self,
     ) -> (

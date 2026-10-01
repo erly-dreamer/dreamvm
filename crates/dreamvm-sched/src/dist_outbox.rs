@@ -87,7 +87,6 @@ impl DistOutbox<'_> {
 
 
     /// Claim selected canonical owned distribution sends.
-
     pub fn take_sends(&mut self) -> Vec<PendingOwnedDistSend> {
         self.kernel.state_mut().take_pending_owned_dist_sends()
     }
@@ -114,7 +113,6 @@ impl DistOutbox<'_> {
     }
 
     /// Claim identity-only remote group-leader controls.
-
     pub fn take_group_leaders(&mut self) -> Vec<dreamvm_process::PendingDistGroupLeader> {
         self.kernel.state_mut().take_pending_dist_group_leaders()
     }
@@ -162,7 +160,6 @@ impl DistOutbox<'_> {
 
 
     /// Claim the selected reply FIFO without copying or rebuilding its entries.
-
     pub fn take_spawn_replies(
         &mut self,
     ) -> dreamvm_resources::OwnedBatchDrain<PendingDistSpawnReply> {
@@ -230,7 +227,6 @@ impl DistOutbox<'_> {
     }
 
     /// Commit one selected off-VM request after its remote monitor is live.
-
     pub fn commit_off_vm_channel_call(
         &mut self,
         admission: PreparedOwnedDistSendAdmission,
@@ -244,7 +240,6 @@ impl DistOutbox<'_> {
 
 
     /// Complete one selected channel call with an owned server-down reason.
-
     pub fn complete_channel_alias_server_down_owned(
         &mut self,
         alias: &DreamRef,

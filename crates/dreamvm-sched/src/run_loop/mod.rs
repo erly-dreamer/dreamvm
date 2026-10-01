@@ -316,7 +316,6 @@ impl ReservedBeamProcess<'_> {
     /// `join` receives the private PID. The join therefore forms part of the
     /// no-error publication tail: it must consume only authority whose
     /// capacity was reserved by the caller and cannot expose the process.
-
     fn publish_after_join<P>(
         self,
         kernel: &mut crate::ProcessKernel,
@@ -484,7 +483,6 @@ struct RunningGcSnapshot {
 /// Clears the snapshot collector's process-local heap-cap state at slot exit.
 ///
 /// The arena collector gets the same restoration from `ProcessArenaGuard`.
-
 struct SnapshotAllocPressureGuard;
 
 impl Drop for SnapshotAllocPressureGuard {
@@ -570,7 +568,6 @@ pub(crate) struct PendingEmulatorErrorReport {
 ///
 /// The exit reason is the only graph role. Every key and every other value is
 /// a scalar known before the dying process gives up its resident authority.
-
 struct SelectedEmulatorErrorReportEncode {
     source: DreamPid,
     group_leader: DreamPid,
@@ -648,7 +645,6 @@ impl PendingEmulatorErrorReport {
     /// Prepare the complete selected emulator message before the dying owner
     /// closes. Only its rootless destination and one owned exit-reason role
     /// survive into post-close settlement.
-
     fn prepare(
         process: &dreamvm_process::Process,
         system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
@@ -720,7 +716,6 @@ pub(crate) enum PostBeamSlotEffect {
 /// owner-exit fanout remains retryable. The selected terminal owns this DTO
 /// beside its resident-close authority and releases it only after scheduler
 /// cleanup and physical close have completed.
-
 pub(crate) struct PendingActiveBeamCompletion {
     pid: DreamPid,
     outcome: PendingActiveBeamOutcome,
@@ -1722,7 +1717,6 @@ impl BeamSlotDriver<'_> {
     /// is suppressed. The port table instead removes one exact owner at a time
     /// and hands each displaced owner to the normal service/data retirement
     /// tail before the halted resident is physically removed.
-
     fn shutdown_close_owned_ports(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -1764,7 +1758,6 @@ impl BeamSlotDriver<'_> {
     }
 
     /// Retire selected ETS tables without heir publication after global halt.
-
     fn shutdown_retire_owned_ets_tables(&self, pid: &DreamPid) {
         let incident = self
             .env
@@ -1793,7 +1786,6 @@ impl BeamSlotDriver<'_> {
     /// A failure installs the reusable resident `system_limit` exception and
     /// leaves ordinary interpreter unwind to terminate the process. No partial
     /// overflow tuple becomes externally visible.
-
     fn build_pending_work_overflow_reason(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -1886,7 +1878,6 @@ impl BeamSlotDriver<'_> {
 /// start trace can deliver a message to the collecting process between this
 /// prediction and collection, so callers refresh the plan after such a runtime
 /// mutation.
-
 fn plan_running_gc_roots(
     process: &Process,
     task: &Task<LatencyPolicy>,
@@ -1930,7 +1921,6 @@ impl Drop for VmGlobalGuard {
 /// belong to the same withdrawn process slot. They may create owned resources
 /// or admit bounded native traps. Keep both under the same attribution contract
 /// without retaining either identity in the continuation.
-
 struct ProcessSlotAttributionGuard<'slot> {
     async_bif_vm_state: &'slot async_bif::AsyncBifVmState,
 }
@@ -1960,7 +1950,6 @@ impl Scheduler {
     /// dispatch. A refusal leaves the immutable source at the FIFO front; a
     /// committed message is removed exactly once. Receiver lookup occurs here,
     /// matching OTP's system-message dispatcher rather than the edge producer.
-
     fn drain_selected_profile_events(&mut self) -> bool {
         use dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget;
 
@@ -2180,7 +2169,6 @@ impl Scheduler {
     /// Publish one allocation-complete selected emulator report after physical
     /// owner close. Destination resolution is the only remaining observation;
     /// message construction and the exact reason role were sealed pre-close.
-
     fn emit_selected_uncaught_error_report(&mut self, report: PendingEmulatorErrorReport) {
         let PendingEmulatorErrorReport {
             system_logger,
@@ -2197,7 +2185,6 @@ impl Scheduler {
 
     /// Compile portable ETF arguments into canonical owners for one direct
     /// selected entry. No process word or heap scope crosses this boundary.
-
     #[doc(hidden)]
     pub fn prepare_selected_direct_entry(
         &self,
@@ -2505,7 +2492,6 @@ impl Scheduler {
     /// fresh heap scope then creates the interpreter nil bank and installs the
     /// one immediate deposit token into `X[0]`; only the complete Task and
     /// process publish together.
-
     pub(crate) fn spawn_selected_beam_fiber_entry(
         &mut self,
         module: Arc<ActivatedExecutionModule>,
@@ -2779,7 +2765,6 @@ impl Scheduler {
 
     /// Admit one private selected Fiber Eval child from canonical argument
     /// owners, then publish it only after every fallible import step completes.
-
     fn spawn_selected_fiber_eval_runner(
         &mut self,
         request: crate::task::PreparedResidentFiberEval,
@@ -2798,7 +2783,6 @@ impl Scheduler {
 
     /// Prepare one selected Fiber Eval child and join caller authority at the
     /// allocation-complete edge immediately before process visibility.
-
     fn spawn_selected_fiber_eval_runner_after_join<P>(
         &mut self,
         request: crate::task::PreparedResidentFiberEval,
@@ -3007,7 +2991,6 @@ impl Scheduler {
     /// The retained send or call payload never enters the child. It crosses the
     /// postlease gate as a canonical owner and stays in the one-shot result
     /// route until `whereis_name/1` returns an exact pid.
-
     fn spawn_selected_fiber_resolver_runner(
         &mut self,
         request: crate::task::PreparedResidentFiberResolver,
@@ -8488,7 +8471,6 @@ impl Scheduler {
 
     /// Whether selected native callback continuation work still owns the host
     /// FIFO cutoff.
-
     fn selected_native_continuation_pending(&self) -> bool {
         self.io.pending_selected_native_apply_result_head.is_some()
             || self.io.pending_selected_apply_mfa.is_some()
@@ -8497,13 +8479,11 @@ impl Scheduler {
     }
 
     /// Arm the bounded retry wake for selected native callback work.
-
     fn arm_selected_native_continuation_retry(&self) {
         self.schedule_timer_wake(SELECTED_NATIVE_APPLY_RETRY_DELAY_MS);
     }
 
     /// Yield an empty process queue to the selected native retry deadline.
-
     fn park_for_selected_native_continuation(&mut self) {
         self.park_for_io(SELECTED_NATIVE_APPLY_RETRY_DELAY_MS);
     }

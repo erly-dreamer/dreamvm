@@ -49,7 +49,6 @@ use crate::code_service::CodeOperationPrepared;
 
 /// Semantic selected trace-delivery marker built only after every physical
 /// scheduler has crossed the request's ingress boundary.
-
 pub(crate) struct SelectedTraceDeliveredMessage {
     pub(crate) target: dreamvm_process::SelectedTraceDeliveredTarget,
     pub(crate) reference: DreamRef,
@@ -80,7 +79,6 @@ impl dreamvm_nif::Encode for SelectedTraceDeliveredMessage {
 }
 
 /// One retryable stage after a selected trace barrier completes successfully.
-
 pub(crate) enum SelectedTraceDeliveredMarkerState {
     Pending(Arc<SelectedTraceDeliveredResult>),
     Source {
@@ -107,13 +105,11 @@ pub(crate) enum SelectedTraceDeliveredMarkerState {
 
 /// Scheduler-owned completion which retains the exact marker across every
 /// recoverable materialization and stable-ingress publication refusal.
-
 pub(crate) struct SelectedTraceDeliveredCompletion {
     pub(crate) state: Option<SelectedTraceDeliveredMarkerState>,
 }
 
 /// Immutable semantic result shared by participant tokens and the completion.
-
 pub(crate) struct SelectedTraceDeliveredResult {
     pub(crate) failed: AtomicBool,
     pub(crate) caller: DreamPid,
@@ -122,7 +118,6 @@ pub(crate) struct SelectedTraceDeliveredResult {
 }
 
 /// Shared countdown for one purpose-specific selected trace barrier.
-
 pub(crate) struct SelectedTraceDeliveredBarrier {
     remaining: AtomicUsize,
     result: Arc<SelectedTraceDeliveredResult>,
@@ -155,7 +150,6 @@ impl SelectedTraceDeliveredBarrier {
 }
 
 /// Move-only participation authority for one physical scheduler.
-
 pub(crate) struct SelectedTraceDeliveredParticipant {
     barrier: Option<Arc<SelectedTraceDeliveredBarrier>>,
 }
@@ -179,7 +173,6 @@ impl Drop for SelectedTraceDeliveredParticipant {
 }
 
 /// One physical destination for selected trace-barrier participation.
-
 #[derive(Clone)]
 pub(crate) struct SelectedTraceDeliveredRoute {
     pub(crate) sender: CrossSchedSender<SelectedTraceDeliveredParticipant>,
@@ -187,7 +180,6 @@ pub(crate) struct SelectedTraceDeliveredRoute {
 }
 
 /// Origin request retained until one token has been admitted to every route.
-
 pub(crate) struct SelectedTraceDeliveredStart {
     request: Option<dreamvm_process::SelectedTraceDeliveredRequest>,
     barrier: Option<Arc<SelectedTraceDeliveredBarrier>>,
@@ -222,7 +214,6 @@ pub struct SelectedTraceDeliveredObservation {
 }
 
 /// Semantic `{notify, Signal}` source retained before selected materialization.
-
 pub(crate) struct SelectedOsSignalMessage {
     pub(crate) signal: erly_symbols::Atom,
 }
@@ -244,7 +235,6 @@ impl dreamvm_nif::Encode for SelectedOsSignalMessage {
 }
 
 /// One bounded selected OS-signal recipient transaction.
-
 pub(crate) enum PendingSelectedOsSignalState {
     Source {
         delivery: SelectedOsSignalDelivery,
@@ -273,7 +263,6 @@ pub(crate) enum PendingSelectedOsSignalState {
 }
 
 /// Exact VM-global signal-front claim and its current bounded delivery stage.
-
 pub(crate) struct PendingSelectedOsSignalFanout {
     pub(crate) claim: Option<SelectedOsSignalFrontClaim>,
     pub(crate) state: Option<PendingSelectedOsSignalState>,
@@ -298,7 +287,6 @@ impl Drop for PendingSelectedOsSignalFanout {
 /// Each state owns its predecessor's complete semantic authority. A rejected
 /// preparation, private owner build, or child admission restores the exact
 /// state without decoding ETF again or reconstructing a runtime term.
-
 pub(crate) struct PendingSelectedNativeApplyFun {
     pub(crate) state: PendingSelectedNativeApplyFunState,
     pub(crate) route: ApplyResultRoute,
@@ -328,7 +316,6 @@ pub(crate) enum PendingSelectedNativeApplyFunState {
 /// Every later state owns the complete predecessor authority, including the
 /// result route, so allocation or child-admission refusal cannot let a later
 /// HostOp overtake this application.
-
 pub(crate) struct PendingSelectedApplyMfa {
     pub(crate) state: PendingSelectedApplyMfaState,
     pub(crate) route: ApplyResultRoute,
@@ -359,7 +346,6 @@ pub(crate) enum PendingSelectedApplyMfaState {
 /// The provider source remains typed and move-only across the off-thread
 /// boundary. The scheduler either installs it in the exact caller task or
 /// drops it, which restores the pre-cutoff active mode.
-
 pub(crate) struct SelectedInetControlQuiesced {
     pub(crate) caller: DreamPid,
     pub(crate) new_owner: DreamPid,
@@ -373,14 +359,12 @@ pub(crate) struct SelectedInetControlQuiesced {
 /// retained-delivery cursor. A cursor that predates the quiescence barrier may
 /// have to finish first, but completing it does not prove that the registry was
 /// drained after the reader published quiescence.
-
 pub(crate) struct PendingSelectedInetControlQuiescence {
     pub(crate) completions: OwnedBatchDrain<SelectedInetControlQuiesced>,
     pub(crate) delivery_barrier: SelectedInetControlDeliveryBarrier,
 }
 
 /// Phase gate for the live-registry drain that follows reader quiescence.
-
 #[derive(Default)]
 pub(crate) struct SelectedInetControlDeliveryBarrier {
     fresh_socket_drain_started: bool,
@@ -454,7 +438,6 @@ pub(crate) type DistInboxRoutes = Arc<Vec<(DistInboxSender, Arc<tokio::sync::Not
 /// Restoring `front` is allocation-free, so a destination placeholder refusal
 /// cannot lose or replay the current delivery and cannot let a later delivery
 /// overtake it.
-
 #[doc(hidden)]
 pub(crate) struct PendingSelectedSocketDeliveries {
     front: Option<dreamvm_resources::socket_delivery::PendingDelivery>,
@@ -494,7 +477,6 @@ impl Iterator for PendingSelectedSocketDeliveries {
 }
 
 /// One process subscription retained by a selected node-up fan-out.
-
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedNodeUpSubscriber {
     pub(crate) pid: DreamPid,
@@ -507,7 +489,6 @@ pub(crate) struct SelectedNodeUpSubscriber {
 /// captured before the first sibling or mailbox publication. Each scheduler
 /// pass advances one sibling route or one mailbox destination, so allocation
 /// retry cannot replay an earlier node-up notification.
-
 #[doc(hidden)]
 pub(crate) struct PendingSelectedNodeUpFanout {
     pub(crate) node: erly_symbols::NodeName,
@@ -526,7 +507,6 @@ pub(crate) struct PendingSelectedNodeUpFanout {
 /// sender snapshot before publishing the first effect. One pass advances one
 /// route or one sender so a failed wake reservation cannot replay an earlier
 /// resume.
-
 #[doc(hidden)]
 pub(crate) struct PendingSelectedDistPortResume {
     pub(crate) dist_port: dreamvm_term::Port,
@@ -537,14 +517,12 @@ pub(crate) struct PendingSelectedDistPortResume {
 }
 
 /// One exact `monitor_node` delivery retained by selected node-down.
-
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedNodeMonitorDown {
     pub(crate) pid: DreamPid,
 }
 
 /// One live selected distributed-spawn reply owned by a disconnected peer.
-
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedNodeDownSpawnReply {
     pub(crate) requester: DreamPid,
@@ -556,7 +534,6 @@ pub(crate) struct SelectedNodeDownSpawnReply {
 /// The connection snapshot remains in the `DistEvent` itself. This holder
 /// retains scheduler-local relationship backstops and observer subscriptions
 /// before the first effect, then advances one exact destination per pass.
-
 #[doc(hidden)]
 pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) node: erly_symbols::NodeName,
@@ -657,23 +634,18 @@ pub struct SchedulerIo {
     pub dist_inbox_routes: Option<DistInboxRoutes>,
 
     /// Exact selected node-up front retained across bounded fan-out passes.
-
     pub(crate) pending_selected_nodeup: Option<PendingSelectedNodeUpFanout>,
 
     /// Exact selected busy-dist down-crossing retained across fan-out passes.
-
     pub(crate) pending_selected_dist_port_resume: Option<PendingSelectedDistPortResume>,
 
     /// Exact selected node-down front retained across bounded cleanup passes.
-
     pub(crate) pending_selected_nodedown: Option<PendingSelectedNodeDownFanout>,
 
     /// Exact socket delivery and drain suffix retained after admission refusal.
-
     pub(crate) pending_selected_socket_deliveries: Option<PendingSelectedSocketDeliveries>,
 
     /// Exact selected OS-signal front and current recipient transaction.
-
     pub(crate) pending_selected_os_signal: Option<PendingSelectedOsSignalFanout>,
 
     /// Wake signal for the daemon's idle select.
@@ -722,11 +694,9 @@ pub struct SchedulerIo {
     pub routed_pid_inbox_rx: CrossSchedReceiver<RoutedPidSignal>,
 
     /// Selected exact-ingress notice lane: producer half.
-
     pub arrival_inbox_tx: CrossSchedSender<ArrivalWakeNotice>,
 
     /// Selected exact-ingress notice lane: VM-owned consumer half.
-
     pub arrival_inbox_rx: CrossSchedReceiver<ArrivalWakeNotice>,
 
     /// Wake signal for the daemon's idle select when a cross-scheduler signal
@@ -737,30 +707,25 @@ pub struct SchedulerIo {
 
     /// Allocation-complete selected trace-barrier starts committed only after
     /// the lexical BIF return becomes visible.
-
     pub(crate) trace_delivered_start_tx: CrossSchedSender<SelectedTraceDeliveredStart>,
 
     pub(crate) trace_delivered_start_rx: CrossSchedReceiver<SelectedTraceDeliveredStart>,
 
     /// Purpose-specific participant lane owned by this physical scheduler.
-
     pub(crate) trace_delivered_participant_tx: CrossSchedSender<SelectedTraceDeliveredParticipant>,
 
     pub(crate) trace_delivered_participant_rx:
         CrossSchedReceiver<SelectedTraceDeliveredParticipant>,
 
     /// Successful or failed barrier completions returned to this origin.
-
     pub(crate) trace_delivered_completion_tx: CrossSchedSender<SelectedTraceDeliveredCompletion>,
 
     pub(crate) trace_delivered_completion_rx: CrossSchedReceiver<SelectedTraceDeliveredCompletion>,
 
     /// Every physical scheduler route, including self and offline workers.
-
     pub(crate) trace_delivered_routes: Arc<[SelectedTraceDeliveredRoute]>,
 
     /// Tokens claimed before ingress and acknowledged after its complete pass.
-
     pub(crate) active_trace_delivered_participants:
         Option<OwnedBatchDrain<SelectedTraceDeliveredParticipant>>,
 
@@ -783,12 +748,10 @@ pub struct SchedulerIo {
     pub(crate) code_operation_rx: CrossSchedReceiver<CodeOperationPrepared>,
 
     /// Typed classic-inet reader-quiescence completions.
-
     pub(crate) inet_control_tx: CrossSchedSender<SelectedInetControlQuiesced>,
 
     pub(crate) inet_control_rx: CrossSchedReceiver<SelectedInetControlQuiesced>,
     /// Quiescence observed before the post-reader socket-delivery drain.
-
     pub(crate) pending_inet_control_quiescence: Option<PendingSelectedInetControlQuiescence>,
 
     /// Wake signal for an idle scheduler when a socket reader task pushes an
@@ -883,19 +846,15 @@ pub struct SchedulerIo {
     ///
     /// Links live in the corresponding [`ApplyResultRoute::Device`] entries,
     /// so retry ordering needs no second allocating container.
-
     pub(crate) pending_selected_device_apply_head: Option<(u32, u32)>,
 
     /// Tail of the selected file-device result retry FIFO.
-
     pub(crate) pending_selected_device_apply_tail: Option<(u32, u32)>,
 
     /// Head of the selected native-callback result continuation FIFO.
-
     pub(crate) pending_selected_native_apply_result_head: Option<(u32, u32)>,
 
     /// Tail of the selected native-callback result continuation FIFO.
-
     pub(crate) pending_selected_native_apply_result_tail: Option<(u32, u32)>,
 
     /// One-shot impossible host reserve used by selected Native-result tests.
@@ -927,11 +886,9 @@ pub struct SchedulerIo {
     pub native_apply_token: Arc<std::sync::atomic::AtomicU64>,
 
     /// Selected fun callback retained before the next HostOp may overtake it.
-
     pub(crate) pending_selected_native_apply_fun: Option<PendingSelectedNativeApplyFun>,
 
     /// Selected MFA input retained before the next HostOp may overtake it.
-
     pub(crate) pending_selected_apply_mfa: Option<PendingSelectedApplyMfa>,
 
     /// One-shot source-capacity refusal for selected MFA continuation tests.
@@ -1018,7 +975,6 @@ pub enum ApplyResultRoute {
 }
 
 /// Catch shape retained while one selected native result is encoded.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedNativeApplyResultKind {
     Return,
@@ -1036,7 +992,6 @@ impl SelectedNativeApplyResultKind {
 }
 
 /// One exact bounded stage in a selected native callback result.
-
 pub(crate) enum SelectedNativeApplyResultState {
     Awaiting,
     Encoding {
@@ -1046,7 +1001,6 @@ pub(crate) enum SelectedNativeApplyResultState {
 }
 
 /// Contained owner for one selected native callback result continuation.
-
 pub(crate) struct SelectedNativeApplyResult {
     pub(crate) reply: Option<dreamvm_node_substrate::NativeCallbackSender>,
     pub(crate) state: Option<SelectedNativeApplyResultState>,
@@ -1085,7 +1039,6 @@ impl Drop for SelectedNativeApplyResult {
 /// The source remains an immutable owner outside every resident heap. Each
 /// attempt shares one role into the destination transaction, which either
 /// publishes before wake or leaves this exact source installed for retry.
-
 pub(crate) struct SelectedDeviceApplyOutcome {
     result: Option<OwnedTerm>,
     raised: bool,
@@ -1176,7 +1129,6 @@ pub(crate) enum PendingHostApply {
 }
 
 /// A fiber operation waiting for a BEAM destination resolver callback.
-
 pub struct FiberResolverPayload {
     /// The fiber whose trap must be resumed.
     pub fiber: DreamPid,
@@ -1185,7 +1137,6 @@ pub struct FiberResolverPayload {
 }
 
 /// Continuation carried across a fiber's `whereis_name/1` callback.
-
 pub enum FiberResolvedOperation {
     /// Route one fire-and-forget message to the resolved pid.
     Send {
@@ -1363,7 +1314,6 @@ impl SchedulerIo {
     /// Admit at most one physical participant per pass. Allocation refusal
     /// restores the exact start, and each admitted participant advances that
     /// start's route cursor before the receiver advances to another start.
-
     pub(crate) fn drive_trace_delivered_fanout(&mut self) {
         let Some(mut start) = self.trace_delivered_start_rx.take_front() else {
             return;
@@ -1446,7 +1396,6 @@ impl SchedulerIo {
     }
 
     /// Claim participant tokens before any ingress producer runs this pass.
-
     pub(crate) fn begin_trace_delivered_ingress_pass(&mut self) {
         if self.active_trace_delivered_participants.is_none() {
             self.active_trace_delivered_participants =
@@ -1457,7 +1406,6 @@ impl SchedulerIo {
     /// Acknowledge only tokens which observed the complete current ingress
     /// pass. Tokens arriving after the begin hook remain queued for a later
     /// slot and can never acknowledge inline with their origin BIF.
-
     pub(crate) fn finish_trace_delivered_ingress_pass(&mut self) {
         let Some(participants) = self.active_trace_delivered_participants.as_ref() else {
             return;

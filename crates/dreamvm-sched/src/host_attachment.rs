@@ -15,7 +15,6 @@ type HostStoredExitReason = dreamvm_term::OwnedTerm;
 use crate::spawn_child::ChildDriveGate;
 
 /// Exact receive-trace work retained before a native callback may run.
-
 pub(crate) enum PendingSelectedNativeReceiveSettlement {
     Native(SelectedNativeReceiveTrace),
     Recipe {
@@ -25,7 +24,6 @@ pub(crate) enum PendingSelectedNativeReceiveSettlement {
 }
 
 /// One selected host terminal emitted after its receive event settles.
-
 pub(crate) enum SelectedHostDriveExit {
     RustFatal(RustHostFatalExit),
     OwnerExitReady,
@@ -103,7 +101,6 @@ pub(crate) struct PendingSelectedRustHostSend {
 }
 
 /// Preparation state for one callback-requested selected hosted exit.
-
 pub(crate) enum PendingSelectedHostedExitState {
     Source(dreamvm_node_substrate::SelectedHostedExitSource),
     Build {
@@ -118,7 +115,6 @@ pub(crate) enum PendingSelectedHostedExitState {
 }
 
 /// Contained owner for the exact hosted-exit source at the HostOp FIFO head.
-
 pub(crate) struct PendingSelectedHostedExit {
     state: Option<PendingSelectedHostedExitState>,
     ack: Option<dreamvm_node_substrate::SelectedHostedExitAck>,
@@ -549,7 +545,6 @@ struct HostAttachmentEntry {
 /// public [`dreamvm_term::OwnedTerm`] owners, never resident execution words,
 /// so the complete process inventory needs only retain this exact keyed entry
 /// while it enumerates the resident heap and mailbox roots.
-
 pub(crate) struct RustHostAttachmentRootAuthority<'scope> {
     entry: &'scope HostAttachmentEntry,
     purpose: RustHostEffectPurpose,
@@ -978,7 +973,6 @@ impl HostAttachmentStore {
     }
 
     /// Retain one exact active host entry for a purpose-specific root scope.
-
     pub(crate) fn exact_active_root_authority(
         &self,
         pid: &Pid,
@@ -1223,7 +1217,6 @@ impl HostAttachmentStore {
     }
 
     /// Whether one exact host still owes its pre-callback receive event.
-
     pub(crate) fn receive_trace_pending(&self, pid: &Pid) -> bool {
         self.entries.iter().any(|entry| {
             entry.pid == *pid
@@ -1242,7 +1235,6 @@ impl HostAttachmentStore {
 
     /// Whether one move-only Rust-host operation blocks the ordered HostOp
     /// lane.
-
     pub(crate) fn selected_operation_pending(&self) -> bool {
         self.entries.iter().any(|entry| {
             #[cfg(feature = "beam")]
@@ -1254,7 +1246,6 @@ impl HostAttachmentStore {
     }
 
     /// Identify the selected hosted exit currently blocking later HostOps.
-
     pub(crate) fn selected_hosted_exit_identity(
         &self,
     ) -> Option<(Pid, DirectoryGeneration, HostAttachmentKey)> {
@@ -1287,7 +1278,6 @@ impl HostAttachmentStore {
 
     /// Return one active host's exact root-scope identity without exposing its
     /// attachment payload.
-
     pub(crate) fn active_identity(
         &self,
         pid: &Pid,
@@ -1361,7 +1351,6 @@ impl HostAttachmentStore {
 
     /// Install one callback-requested hosted exit before later HostOps may
     /// advance.
-
     pub(crate) fn install_selected_hosted_exit(
         &mut self,
         pid: &Pid,
@@ -1392,7 +1381,6 @@ impl HostAttachmentStore {
 
     /// Withdraw the selected hosted-exit head for one bounded preparation
     /// pass.
-
     pub(crate) fn take_selected_hosted_exit(
         &mut self,
     ) -> Option<(
@@ -1417,7 +1405,6 @@ impl HostAttachmentStore {
     }
 
     /// Restore one exact hosted-exit pass without accepting a later HostOp.
-
     pub(crate) fn restore_selected_hosted_exit(
         &mut self,
         pid: &Pid,
@@ -1466,7 +1453,6 @@ impl HostAttachmentStore {
 
     /// Whether one prepared live host is owned by its callback-requested exit
     /// producer rather than by a scheduler callback.
-
     pub(crate) fn callback_exit_waiting(&self, prepared: &PreparedHostTerminalAttachment) -> bool {
         self.entries.iter().any(|entry| {
             Self::entry_matches(entry, &prepared.pid, prepared.key)
@@ -1482,7 +1468,6 @@ impl HostAttachmentStore {
 
     /// Whether the callback abandoned its build result after owner-exit
     /// selection began.
-
     pub(crate) fn selected_hosted_exit_callback_abandoned(&self, pid: &Pid) -> bool {
         self.entries
             .iter()
@@ -1494,7 +1479,6 @@ impl HostAttachmentStore {
 
     /// Release the rootless FIFO cutoff after the complete owner-exit
     /// transaction is parked for the callback's later completion fence.
-
     pub(crate) fn complete_selected_hosted_exit_preparation(&mut self, pid: &Pid) -> bool {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.pid == *pid) else {
             return false;
@@ -1584,7 +1568,6 @@ impl HostAttachmentStore {
     ///
     /// The corresponding reason remains in the resident's inventoried
     /// pending-owner-exit holder. This store retains no term or root authority.
-
     pub(crate) fn arm_exit_behind_receive_trace(
         &mut self,
         pid: &Pid,
@@ -1610,7 +1593,6 @@ impl HostAttachmentStore {
 
     /// Refresh a pre-callback proof to the exact terminal phase retained by
     /// the same key after an immediate or deferred callback.
-
     pub(crate) fn refresh_prepared_terminal_attachment(
         &self,
         prepared: &PreparedHostTerminalAttachment,
@@ -1623,7 +1605,6 @@ impl HostAttachmentStore {
     /// The callback role crosses into the implementation. The attachment role
     /// stays with the keyed terminal phase until physical resident close, so a
     /// deferred callback cannot recreate or view the process-owned graph.
-
     pub(crate) fn select_terminal_exit_owned(
         &mut self,
         prepared: &PreparedHostTerminalAttachment,
@@ -1707,7 +1688,6 @@ impl HostAttachmentStore {
 
     /// Retain a callback-requested selected terminal without invoking the
     /// host's exit callback a second time.
-
     pub(crate) fn mark_terminal_pending_owned(
         &mut self,
         prepared: &PreparedHostTerminalAttachment,
@@ -1821,7 +1801,6 @@ impl HostAttachmentStore {
     /// again in the same pass. A later pass first publishes the retained event
     /// through `settle`; only a successful settlement permits a subsequent
     /// pass to enter user code.
-
     pub(crate) fn drive_selected_with(
         &mut self,
         mut service: impl for<'host> FnMut(

@@ -223,7 +223,6 @@ pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
 /// The semantic source is `Send` and crosses only the ingress channel. Its
 /// thread-bound build plan is minted here, under scheduler ownership, and is
 /// consumed into one canonical immutable owner before route publication.
-
 struct PendingSelectedOffVmCall {
     alias: DreamRef,
     from: DreamPid,
@@ -245,7 +244,6 @@ enum PendingSelectedOffVmCallState {
 /// Each state transition consumes its predecessor. Allocation pressure
 /// restores the exact current state, so semantic encoding, owner construction,
 /// and destination publication are each performed at most once.
-
 struct PendingSelectedOffVmSend {
     from: DreamPid,
     purpose: PendingSelectedHostPublicationPurpose,
@@ -863,7 +861,6 @@ pub(crate) enum RustHostSelectedSendDrive {
 }
 
 /// Result of one callback-requested selected hosted-exit preparation pass.
-
 pub(crate) enum RustHostSelectedExitDrive {
     /// The owner-exit transaction now owns the exact reason source.
     Installed,
@@ -1023,7 +1020,6 @@ enum SelectedFiberRelationshipPreparationFailure {
 
 /// Result of applying one arrival-ordered selected signal under its resident
 /// owner. A retry leaves the original signal rooted behind its exact marker.
-
 enum SelectedSignalFoldService {
     Absent,
     Retry,
@@ -3786,7 +3782,6 @@ impl ResidentCallbackContext<'_, '_> {
     /// so a failed seat or stale resident must return the future intact. The
     /// caller can then abort the continuation before it retires the future,
     /// including when the future's destructor panics.
-
     fn install_pending_direct_process_bif_trap(
         &mut self,
         pid: &DreamPid,
@@ -3796,7 +3791,6 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     /// Install one selected trap future without consuming it on refusal.
-
     fn install_pending_trap_recovering(
         &mut self,
         pid: &DreamPid,
@@ -3830,7 +3824,6 @@ impl ResidentCallbackContext<'_, '_> {
     /// The semantic action already proved the resident generation and route.
     /// Committing through this surface never falls back to PID lookup or a
     /// second directory observation.
-
     fn write_exact_process_by_status<R>(
         &mut self,
         address: crate::resident_store::ResidentAddress,
@@ -4832,7 +4825,6 @@ impl ResidentCallbackContext<'_, '_> {
     /// distributed demonitor before entering this allocation-free terminal.
     /// A same-home target is removed directly first. Passing no target records
     /// that the remote, sibling, or dead-target half has already settled.
-
     fn commit_selected_process_demonitor(
         &mut self,
         observer: &DreamPid,
@@ -5400,7 +5392,6 @@ impl FileDeviceServiceContext<'_, '_> {
     }
 
     /// Classify one selected file-device mailbox without lending raw authority.
-
     pub fn mailbox_is_resident(
         &self,
         pid: &DreamPid,
@@ -5416,7 +5407,6 @@ impl FileDeviceServiceContext<'_, '_> {
     /// A rejected Store lease or cohort detach leaves the mailbox entry
     /// installed. A successful take returns the immutable message plus the
     /// optional receive-trace label that must settle before host dispatch.
-
     pub fn take_mailbox_message(
         &mut self,
         pid: &DreamPid,
@@ -5473,13 +5463,11 @@ pub trait FileDeviceServiceDriver: Send {
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32;
 
     /// Move pending selected receive settlement to the scheduler owner.
-
     fn take_pending_receive_settlement(&mut self) -> Option<SelectedFileDeviceReceiveSettlement> {
         None
     }
 
     /// Restore exact selected receive work after an admission retry.
-
     fn restore_pending_receive_settlement(
         &mut self,
         _settlement: SelectedFileDeviceReceiveSettlement,
@@ -5488,7 +5476,6 @@ pub trait FileDeviceServiceDriver: Send {
     }
 
     /// Release retained callback dispatch after receive settlement commits.
-
     fn commit_pending_receive_settlement(&mut self) {
         panic!("a file-device driver must commit the settlement it produced")
     }
@@ -6228,7 +6215,6 @@ pub(crate) enum ResidentTerminalSelection {
 }
 
 /// Rootless selected watcher classification before any deferred claim moves.
-
 #[derive(Debug, Eq, PartialEq)]
 enum SelectedSupervisedHostStop {
     /// A live callback owner stopped by panicking.
@@ -6244,7 +6230,6 @@ enum SelectedSupervisedHostStop {
 }
 
 /// Why one root-free terminal plan could not become a heap-independent value.
-
 #[derive(Debug)]
 pub(crate) enum RunningOwnedTermBuildFailure {
     BuildPlan,
@@ -6335,7 +6320,6 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
 }
 
 /// Owner-side result of consuming one selected arrival front.
-
 pub(crate) enum ResidentStagedDrainOutcome {
     /// The exact resident no longer exists.
     Missing,
@@ -6980,7 +6964,6 @@ pub(crate) enum SelectedInboundExitTargetKind {
 }
 
 /// Result of one selected inbound pid-targeted `EXIT` or `EXIT2` publication.
-
 pub(crate) enum SelectedInboundExitPublication {
     /// The destination disappeared or the complete signal was published.
     Settled {
@@ -7001,7 +6984,6 @@ pub(crate) enum SelectedInboundExitPublication {
 }
 
 /// Result of one selected inbound distribution monitor completion.
-
 pub(crate) enum SelectedInboundMonitorExitPublication {
     /// The relationship was absent or its complete terminal was published.
     Settled {
@@ -7771,7 +7753,6 @@ pub(crate) struct SelectedResidentTerminal {
 
 /// Rootless source retained until its exact resident heap can build the
 /// canonical pending-work overflow reason.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingWorkOverflowReason {
     kind: dreamvm_process::PendingWorkKind,
@@ -7849,7 +7830,6 @@ fn build_pending_work_overflow_reason<'roots>(
 /// deferred terminal override instead retains the fully prepared close and a
 /// rootless watcher DTO here, so it adds no process root and cannot alias the
 /// ordinary preparation holder.
-
 pub(crate) enum PendingSelectedResidentTerminal {
     Prepare {
         prepared: PreparedResidentTerminal,
@@ -7900,14 +7880,12 @@ enum LivePanicOwnerExitPayload {
 /// scheduler-term builder can retain it in place until the immutable owner is
 /// ready. `Owned` adds no process root and retains that immutable source until
 /// fanout replacement succeeds.
-
 enum DeferredOwnerExitOverride {
     Rootless { message: RustPanicMessage },
     Owned { reason: Option<OwnedTerm> },
 }
 
 /// One bounded result from the shared pending owner-exit FIFO.
-
 pub(crate) enum PendingSelectedOwnerExitDrive {
     Prepared(PreparedSelectedResidentTerminal),
     /// A structurally invalid prepared transaction must still retire its exact
@@ -8038,7 +8016,6 @@ impl PendingSelectedResidentTerminal {
 /// Drop restores the exact reason, attachment, and reserved index entry before
 /// returning the resident to parked membership. No move-only terminal half can
 /// disappear if a retry driver unwinds between withdrawal and reconstruction.
-
 #[must_use = "a pending owner-exit claim must commit or restore on drop"]
 pub(crate) struct PendingSelectedOwnerExitClaim<'store> {
     lease: Option<crate::resident_store::RunLease<'store>>,
@@ -8088,7 +8065,6 @@ enum ClaimedSelectedOwnerExitWork {
 /// detached reason cohort. Drop restores it to the same resident before the
 /// withdrawn lease returns to parked membership, so a completion-path unwind
 /// cannot discard a frozen terminal transaction.
-
 #[must_use = "a deferred owner-exit claim must commit or restore on drop"]
 pub(crate) struct DeferredSelectedOwnerExitClaim<'store> {
     lease: Option<crate::resident_store::RunLease<'store>>,
@@ -8262,7 +8238,6 @@ fn claim_deferred_selected_owner_exit<'store>(
 }
 
 /// Park one fully prepared close after its live host selected deferral.
-
 fn park_deferred_selected_owner_exit_on_lease(
     mut lease: RunLease<'_>,
     prepared: PreparedSelectedResidentTerminal,
@@ -8279,7 +8254,6 @@ fn park_deferred_selected_owner_exit_on_lease(
 
 /// Park one already-selected active terminal while its outer run lease is
 /// still withdrawn.
-
 fn park_selected_owner_exit_on_lease(
     mut lease: RunLease<'_>,
     selected: SelectedResidentTerminal,
@@ -8335,7 +8309,6 @@ fn park_selected_owner_exit_on_lease(
 /// Prepare selected owner-exit fanout while the caller's exact lease remains
 /// withdrawn. The active BEAM path has already sealed and folded its stable
 /// prefix under the running task inventory before entering this function.
-
 fn prepare_selected_owner_exit_close_on_lease(
     state: &mut ProcessState,
     lease: &mut RunLease<'_>,
@@ -9060,7 +9033,6 @@ enum ClaimedSelectedOwnerExitAdvance {
 /// purpose to prepared containment before invoking startup or host selection,
 /// so unwind on either side of the directory close claim leaves one restorable
 /// persistent state rather than an empty retry index.
-
 fn advance_claimed_selected_owner_exit(
     state: &mut ProcessState,
     host_attachments: &mut HostAttachmentStore,
@@ -9439,7 +9411,6 @@ fn advance_claimed_selected_owner_exit(
 /// The payload moves through rootless, resident-rooted, and immutable-owned
 /// stages. Every fallible boundary precedes the next ownership transition, so
 /// dropping `claim` always restores one complete retry state.
-
 fn advance_deferred_owner_exit_override(
     state: &ProcessState,
     host_attachments: &mut HostAttachmentStore,
@@ -9588,7 +9559,6 @@ enum SelectedScheduledExitTrace {
 }
 
 /// Selected owner-exit carriers prepared before external cleanup.
-
 pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
     owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
@@ -9795,7 +9765,6 @@ impl PreparedSelectedResidentTerminal {
 }
 
 /// Recoverable selected owner-exit preparation rejection.
-
 pub(crate) struct SelectedResidentTerminalPrepareFailure {
     terminal: SelectedResidentTerminal,
     lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
@@ -9804,7 +9773,6 @@ pub(crate) struct SelectedResidentTerminalPrepareFailure {
 }
 
 /// Failure metadata produced while an outer guard still owns the terminal.
-
 struct ArmedSelectedResidentTerminalPrepareFailure {
     lower: Option<dreamvm_gc::ProcessOwnedTermFanoutDetachFailure>,
     forced_disposition: Option<SelectedOwnerExitPrepareDisposition>,
@@ -9830,7 +9798,6 @@ impl ArmedSelectedResidentTerminalPrepareFailure {
 }
 
 /// Scheduler action for one selected owner-exit preparation rejection.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedOwnerExitPrepareDisposition {
     /// Allocation-backed storage may become available on a later timer turn.
@@ -9933,7 +9900,6 @@ impl SelectedResidentTerminal {
     /// chronological first payload. Any later snapshot incident is retired
     /// under containment now, while this exact payload remains attached to the
     /// ordinary owner-exit and physical-close transaction across retries.
-
     pub(crate) fn retain_contained_publication_incident(
         &mut self,
         incident: crate::host_attachment::HostPanic,
@@ -10180,7 +10146,6 @@ impl PreparedResidentTerminal {
     /// In particular, a deferred terminal-producer panic remains an owned
     /// rootless payload here. The later replacement transaction must prove its
     /// retry carrier before it may claim the parked prepared owner exit.
-
     fn classify_selected_supervised_host_stop(
         &self,
         role: SupervisedHostTaskRole,
@@ -10229,7 +10194,6 @@ impl PreparedResidentTerminal {
     /// exact registry before the execution union is rewritten. A pending BEAM
     /// or fiber plan lives in the execution union itself, so every destructor
     /// is caught here and resumed only after physical resident close.
-
     fn reproject_selected_holder(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -10289,7 +10253,6 @@ impl PreparedResidentTerminal {
     /// Their startup runtime must already have won readiness; a non-ready
     /// startup and a live Rust host require the supplemental owned-reason
     /// fanout and are rejected before either status or terminal state changes.
-
     fn select_exit_selected(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -11789,7 +11752,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Resume one selected CPU continuation while its process remains
     /// withdrawn under this exact active resident lease.
-
     pub(crate) fn resume_running_yielding_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -11936,7 +11898,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// are reserved while the current resident remains withdrawn. Only after
     /// both reservations succeed are the detached argument, option, reply-tag,
     /// and monitor-tag roles split from their source-conserving holder.
-
     pub(crate) fn install_running_selected_dist_spawn(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -12191,7 +12152,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Whether this active resident is retained by the Service retry lane.
-
     pub(crate) fn has_pending_resident_service(&self) -> bool {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.has_pending_service(),
@@ -12202,7 +12162,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Current allocation retry attempt for this Task's semantic Service.
-
     pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.lexical_semantic_service_attempt(),
@@ -12213,7 +12172,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Current allocation retry attempt for this Task's receive removal.
-
     pub(crate) fn receive_removal_service_attempt(&self) -> Option<u8> {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.receive_removal_service_attempt(),
@@ -12224,7 +12182,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Retire the semantic Service cutoff after the instruction settles.
-
     pub(crate) fn complete_lexical_semantic_service(&mut self) -> bool {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident.complete_lexical_semantic_service(),
@@ -12235,7 +12192,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Retire the receive-removal cutoff after exact commit or contained abort.
-
     pub(crate) fn complete_receive_removal_service(&mut self) -> bool {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident.complete_receive_removal_service(),
@@ -12328,7 +12284,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Refusal returns the future intact so the caller can retire the
     /// continuation first. Generic native and fiber traps keep using the
     /// ordinary consuming trap seat.
-
     pub(crate) fn install_pending_direct_process_bif_trap(
         &mut self,
         pid: &DreamPid,
@@ -12339,7 +12294,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Bind current-resident semantics beside this lease's exact heap scope.
-
     pub(crate) fn with_resident_ops<R>(
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -12379,7 +12333,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Its heap transaction must consume the scope through
     /// [`RunningRootInventory::admit`], which couples every category placement
     /// to the heap's narrow owner-bound validator.
-
     pub(crate) fn with_running_root_inventory<R>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -12445,7 +12398,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// selected terminal is then parked and retries through the ordinary
     /// task-owning BEAM holder. Permanent source failure retires the sealed
     /// suffix and asks the caller to replace the terminal with `system_limit`.
-
     fn service_current_selected_receive_trace(
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -12786,7 +12738,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// next inventory recounts its live roots. Every later pass refreshes and
     /// advances that same session. Only the completed immutable source enters
     /// the compiler; every terminal path clears the interpreter holder.
-
     pub(crate) fn install_running_selected_trace_pattern_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -12869,7 +12820,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// recipe. The provider generation is checked again immediately before
     /// publication; a replacement or dead tracer retires this exact event and
     /// advances the caller's monotonic mark cursor.
-
     pub(crate) fn settle_running_exception_from_event(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -13084,7 +13034,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// or generation-stale event advances the sequence once. Publication
     /// incidents are retained chronologically for the later owner terminal;
     /// they do not replay an already durable trace event.
-
     pub(crate) fn settle_running_exception_from_sequence(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -13125,7 +13074,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The interpreter retains only a rootless destination recipe. A route or
     /// batch-capacity refusal restores that exact recipe and request, while a
     /// committed or dead-tracer outcome acknowledges the same-IP boundary.
-
     pub(crate) fn publish_running_selected_call_trace(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -13355,7 +13303,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Build one destination-neutral native encoding under the sender owner.
-
     fn build_running_native_send_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -13454,7 +13401,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The live fiber remains the sole process-heap owner for recipe builds.
     /// A completed pass exports canonical owners only. The private Eval child
     /// is admitted later, after this running scope and its RunLease have ended.
-
     pub(crate) fn prepare_running_selected_fiber_eval(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -13537,7 +13483,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The resolver name is completed before the retained send or call payload.
     /// Both builds run under the source fiber's complete root inventory. Only
     /// canonical owners may cross the later postlease child-admission gate.
-
     pub(crate) fn prepare_running_selected_fiber_resolver(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -13683,7 +13628,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// remote operations reserve their exact FIFO seat. A retry therefore
     /// returns the unchanged pid/ref request, while Ready is safe to expose on
     /// the fiber's later poll.
-
     pub(crate) fn settle_running_selected_fiber_relationship(
         &mut self,
         pending: crate::task::PendingResidentFiberRelationship,
@@ -14410,7 +14354,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// sequential SEND event followed by the local signal or remote outbox
     /// entry. A retry therefore retains only move-owned carriers and never
     /// advances the token or publishes the exit twice.
-
     pub(crate) fn settle_running_selected_fiber_exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -14789,7 +14732,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// `{timeout, Ref, Msg}` recipe on a later pass, and reserves wheel storage
     /// before the final envelope build. Every retry therefore performs at most
     /// one process-heap build and leaves the wheel unchanged.
-
     pub(crate) fn prepare_running_selected_fiber_timer(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -14955,7 +14897,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// deadline are admitted before the monitor becomes visible. The common
     /// send then retains the exact wait continuation through destination,
     /// trace, and payload retries, and installs it only after payload commit.
-
     pub(crate) fn prepare_running_selected_fiber_gen_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -15095,7 +15036,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Admit one selected `dreamvm_native:get_state` mailbox await before its
     /// common send becomes visible. Every refusal reconstructs the seed with
     /// the same lexical call, recipe, alias, monitor, and timeout identities.
-
     pub(crate) fn prepare_running_selected_mailbox_await_start(
         &mut self,
         pending: crate::task::PendingResidentMailboxAwaitSeed,
@@ -15359,7 +15299,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Freeze every protocol identity for one selected mailbox await before
     /// the first fallible admission pass.
-
     pub(crate) fn seed_running_selected_mailbox_await_start(
         &mut self,
         call: dreamvm_interp::ResidentProcessBifCall,
@@ -15684,7 +15623,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Advance one allocation-complete selected multi-call scatter target.
-
     pub(crate) fn prepare_running_selected_fiber_multi_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -15954,7 +15892,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Resolve and reserve one selected send destination before source build.
-
     fn prepare_selected_send_destination(
         &mut self,
         sender: &DreamPid,
@@ -15970,7 +15907,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// its exact RustHost inventory builds and detaches the encoding, then
     /// pair it with the resulting [`dreamvm_process::ResidentSendSources`]
     /// through [`crate::task::PendingResidentSend::rust_host_prepared`].
-
     pub(crate) fn prepare_rust_host_selected_send_preflight(
         &mut self,
         target: dreamvm_messaging::runtime::ReplyTarget,
@@ -16043,7 +15979,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// queued TCP closed notification was forwarded during the scan, in which
     /// case the old owner finishes passively after the complete matching
     /// prefix has been forwarded.
-
     pub(crate) fn drive_running_selected_inet_control(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -16233,7 +16168,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the acknowledgement or publish/drop the target grant. The caller's
     /// task still retains the running root inventory, so no later seat lookup
     /// can reject after the provider owner became externally visible.
-
     pub(crate) fn install_running_inet_control_final_wait(
         &mut self,
         future: dreamvm_process::TrapFuture,
@@ -16264,7 +16198,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Advance one selected Rustler module initialization without replaying
     /// either the calling opcode or its linked callback.
-
     pub(crate) fn settle_running_resident_nif_init(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -16652,7 +16585,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Build one synthetic Args list in the existing process owner.
-
     fn prepare_running_selected_call_trace_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -17179,7 +17111,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Advance argument preparation before matching or publishing any route.
     /// `Some` reports whether a retry needs allocation; `None` is ready.
-
     pub(crate) fn settle_running_selected_call_trace_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -17311,7 +17242,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Prepare the exact synthetic `erlang:send/2` badarg without publishing
     /// an ordinary trace. A rejected heap transaction changes no send state,
     /// so the same request can retry without replaying classification.
-
     fn prepare_running_selected_send_badarg(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -17442,7 +17372,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// pass commits ordinary trace, sequential SEND, and payload in that
     /// order, so retry can neither replay an event nor expose the message
     /// before its traces.
-
     pub(crate) fn settle_running_selected_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -18941,7 +18870,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Reserve all ordinary IP trace frames without publishing a prefix.
     /// The first port event retains the owned batch through any later payload
     /// or containment retry; every other port event retains its exact source.
-
     fn prepare_selected_send_port_trace_batch(
         port_table: &mut dreamvm_port::PortTable,
         ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
@@ -19014,7 +18942,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// inventory. This terminal consumes only the source-free destination
     /// preflight and owned send roles, then preserves OTP's ordinary trace,
     /// sequential SEND, and payload publication order.
-
     fn settle_rust_host_selected_send_in(
         context: &mut ResidentCallbackContext<'_, '_>,
         mut port_table: Option<&mut dreamvm_port::PortTable>,
@@ -21473,7 +21400,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Advance one selected native mailbox await under this exact run lease.
-
     pub(crate) fn drive_selected_mailbox_await(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -21699,7 +21625,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// commits the allocation-free mailbox/token/timer transition. A route or
     /// destination-capacity refusal retains only the owned recipe and rootless
     /// removal proof; it never reopens the source heap.
-
     pub(crate) fn settle_running_resident_receive_removal(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -21856,7 +21781,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// allocation-free mailbox, token, and fiber-timer commit. A successful
     /// pass installs only a later-poll resume payload; it never calls the fiber
     /// body while this lease remains active.
-
     pub(crate) fn drive_selected_fiber_receive(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22496,7 +22420,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// admits the complete running root inventory, and the resulting private
     /// word is detached under the same term-domain lease before it can escape
     /// this method.
-
     pub(crate) fn build_running_owned_terminal(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22557,7 +22480,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// interpreter's one-shot private cohort partition. The terminal only
     /// marks the holder ready. The same-IP Move consumer performs the reserved
     /// write, advances once, and retires the holder without scheduler fairness.
-
     pub(crate) fn install_running_operand_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22662,7 +22584,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// root, projects both children into unpublished local slots, then consumes
     /// the prepared target in an infallible register/IP commit. Root-inventory
     /// refusal retains the exact request for a later service slot.
-
     pub(crate) fn install_running_list_deconstruction(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22778,7 +22699,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Root-inventory refusal retains the exact request. Once the qualified
     /// literal installs, projection into unpublished scratch and the final
     /// register/IP publication have no failure edge.
-
     pub(crate) fn install_running_tuple_element_projection(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -22891,7 +22811,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Drive one interpreter-owned map-update semantic action.
-
     pub(crate) fn settle_running_map_update(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -23621,7 +23540,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Install and publish the current GetMapElements pair.
-
     pub(crate) fn install_running_get_map_elements_settlement(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24102,7 +24020,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// prepublication rejection restores the exact payload; success first
     /// publishes the writer into its dedicated holder root and only then
     /// latches copied-bit reductions in the interpreter.
-
     pub(crate) fn install_running_writable_construction_phase_one(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24470,7 +24387,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The request contains only frozen scalar geometry. X0 remains part of
     /// the exact running inventory until the heap transaction commits, and
     /// publication plus IP advance occur only after every fallible step.
-
     pub(crate) fn install_running_writable_initialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24637,7 +24553,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Stream and settle one committed writable construction without replay.
-
     pub(crate) fn finish_running_writable_construction_postappend(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24669,7 +24584,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// therefore rebuilds only exception roles, never phase one or an ordered
     /// put. Fatal request preparation explicitly retires the holder; fatal
     /// heap settlement has already done so through the exception terminal.
-
     pub(crate) fn install_running_writable_construction_exception(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24718,7 +24632,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Settle the reversible phase, non-yielding puts, and final terminal.
-
     pub(crate) fn settle_running_writable_construction(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24793,7 +24706,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// exact register-root map, and activated-source qualification all precede
     /// RegionSet mutation. Capacity refusal retains the rootless request. Once
     /// the fused build commits, register and IP publication are infallible.
-
     pub(crate) fn install_running_update_record_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24905,7 +24817,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// before the complete inventory is admitted. The heap transaction builds
     /// the old-value result before the exact BIF row is charged and the final
     /// allocation-free dictionary mutation arms the generic holder terminal.
-
     fn settle_running_resident_process_dictionary(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24988,7 +24899,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Settle one selected persistent-term call without exposing resident words.
-
     pub(crate) fn install_running_persistent_term_settlement(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -25401,7 +25311,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Settle one selected ETS lookup or membership without exposing roots.
-
     pub(crate) fn install_running_ets_settlement(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26287,7 +26196,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// under the complete running inventory. It then performs the scalar
     /// comparison under the sole process term scope and marks only the scalar
     /// branch target ready for same-IP replay.
-
     pub(crate) fn install_running_select_val_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26394,7 +26302,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Build one fresh native record or its OTP semantic exception atomically.
-
     pub(crate) fn install_running_put_record_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26511,7 +26418,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// values. The fused lower imports zero, one, or two exact-generation
     /// literal roles and constructs the enclosing answer while the complete
     /// running inventory is withdrawn.
-
     pub(crate) fn install_running_module_info_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26620,7 +26526,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// one fused owned-term build publishes into the private interpreter
     /// holder. Any precommit rejection clears only the placeholder, leaving
     /// the original request available for retry.
-
     fn import_running_selected_introspect_source(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26914,7 +26819,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Build one callback-complete zero-pin terminal without losing its plan
     /// when the complete execution-root inventory requests a retry.
-
     fn build_running_resident_once_rootless_term(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -26992,7 +26896,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Import one immutable owned source and publish it only as
     /// the direct call's private destination build.
-
     fn build_running_owned_value(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27073,7 +26976,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Detach, decode, invoke, and build one selected `port_control/3`
     /// transaction under the running slot's single root inventory.
-
     fn build_running_selected_port_control<'table>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27225,7 +27127,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Build a private inet control reply that requires no host effect.
-
     fn build_running_selected_inet_control_reply(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27252,7 +27153,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Detach and decode one selected port command after the lexical resident
     /// read has ended, while retaining the running process's sole inventory.
-
     fn decode_running_selected_port_command(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27318,7 +27218,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Decode one private port-command argument under the running inventory.
     /// A valid source with invalid content stays distinct from installation
     /// refusal, so the caller can return OTP's raw sentinel atom in order.
-
     fn decode_running_selected_port_argument<T>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27446,7 +27345,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The request remains parked until a detached result has been built. Only
     /// then is its retained default reply selected, the imported request holder
     /// cleared, and the stable requester delivery committed.
-
     pub(crate) fn complete_running_selected_introspect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27536,7 +27434,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Assemble a launch map into the same VM's immutable cache ownership.
-
     fn build_config_fd_launch_map(
         &self,
         owned: &mut Option<Vec<OwnedTerm>>,
@@ -27588,7 +27485,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Install one retained source-role recipe under the caller's full root inventory.
-
     fn build_running_retained_owned_plan(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -27641,7 +27537,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Materialize, invoke, and settle one selected stateless BIF while its
     /// process remains withdrawn from the scheduler store.
-
     pub(crate) fn install_running_resident_stateless_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -28997,7 +28892,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Settle one already invoked selected process BIF without replaying its
     /// lexical instruction or constructing a shadow stateless request.
-
     fn prepare_running_selected_process_flag(
         &mut self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -29385,7 +29279,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Replace a local timer-access placeholder with its exact synchronous
     /// wheel result. The same scheduler owns the wheel throughout the build,
     /// so cancellation can follow a prepared return without racing expiry.
-
     fn settle_running_selected_local_timer_access(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29435,7 +29328,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// roots before any wheel mutation. A sibling-home request carries only
     /// canonical reference identity and returns before its owner reads the
     /// wheel, as in OTP `access_bif_timer`.
-
     fn settle_running_selected_async_timer_access(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29578,7 +29470,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Replace the lexical timer placeholder with one wheel-owned message and
     /// its exact caller-visible reference. The wheel reservation precedes
     /// detachment; the no-fallible publication tail follows the return build.
-
     fn settle_running_selected_start_timer(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29729,7 +29620,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Replace the lexical local-spawn placeholder with one exact private
     /// child, caller result, and parent relationship transaction.
-
     fn settle_running_selected_local_spawn(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -29892,7 +29782,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit one direct BEAM exit without advancing a sequential token.
-
     fn settle_running_selected_direct_exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -30143,7 +30032,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Install the private terminal before publishing OTP's authored event.
     /// No BEAM continuation can run until this synchronous transaction returns.
-
     fn settle_running_selected_relationship(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -30382,7 +30270,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Admit the complete caller relationship without publishing a signal.
     /// The caller retains any source-session write guard through publication.
-
     fn prepare_running_selected_relationship(
         &mut self,
         target: Result<DreamPid, dreamvm_bif_traits::ExceptionSpec>,
@@ -30586,7 +30473,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Adjudicate once under the sole registry lock. All process routes and
     /// rootless port holders exist before the canonical mutation commits.
-
     fn settle_running_selected_name_registry(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -30800,7 +30686,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Resume only frozen registration traces. The name operation never
     /// repeats, and a durable event advances before any retirement incident.
-
     pub(crate) fn publish_running_selected_name_registry(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -30854,7 +30739,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit the exact print event before advancing its sole token counter.
-
     fn settle_running_selected_seq_trace_print(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31072,7 +30956,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Install the prior token value before replacing the active label.
-
     fn settle_running_selected_seq_trace(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31190,7 +31073,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Share the existing prior-value and token commit across exact destinations.
-
     fn settle_running_selected_seq_trace_token(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31414,7 +31296,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit every owner fence before advancing the exact VM reset generation.
-
     fn settle_running_selected_seq_trace_reset(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31504,7 +31385,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit every canonical reply before any normal scheduler observes it.
-
     fn settle_running_selected_allocator(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31687,7 +31567,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit the complete scalar owner fanout before trapping and publication.
-
     fn settle_running_selected_native_info(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31899,7 +31778,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Install a static capability from the interpreter's compiled authority.
-
     fn settle_running_selected_system_info_build(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32022,7 +31900,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Read the calling VM's admitted identities, configuration, and defaults.
-
     fn settle_running_selected_system_info_vm(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32200,7 +32077,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Render existing VM accounting into the exact caller's selected heap.
-
     fn settle_running_selected_statistics(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32287,7 +32163,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Normalize one exact retained topology through the sole CPU renderer.
-
     fn prepare_selected_cpu_topology_plan(
         value: dreamvm_term::OwnedTerm,
         use_detected_when_undefined: bool,
@@ -32322,7 +32197,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Read one topology snapshot and install it before advancing the caller.
-
     fn settle_running_selected_cpu_topology(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32354,7 +32228,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit every home control and the prior return before changing binding policy.
-
     fn settle_running_selected_scheduler_binding(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -32554,7 +32427,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Admit the exact previous flag value before publishing its replacement.
-
     fn settle_running_selected_system_flag(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33111,7 +32983,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
     /// Commit the scalar fast-path result while the target owner lease is held.
-
     fn settle_running_selected_group_leader(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33264,7 +33135,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Prepare the exact alias return before publishing or withdrawing its seat.
-
     fn settle_running_selected_alias(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -33343,7 +33213,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Supply exact VM services only to the selected native diagnostic effect.
-
     pub(crate) fn settle_running_process_bif_with_services(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -34318,7 +34187,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// destination. This frame runs the host-only body once, builds any
     /// destination value under the sole running inventory, and publishes the
     /// terminal without replaying the lexical instruction.
-
     pub(crate) fn settle_running_direct_port_call(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -36267,7 +36135,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Prevalidate the runtime handle, exact Boolean terminal, link delivery,
     /// and containment before publishing the return and closing the port.
     /// The close receipt borrows the sole table until its allocation-free commit.
-
     fn settle_running_selected_direct_port_exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -36470,7 +36337,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// containment seat is private before the lexical terminal publishes.
     /// The borrowed close then commits allocation-free, followed by the
     /// already-prepared link signal and contained source retirement.
-
     fn settle_running_selected_port_exit_effect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -36667,7 +36533,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Publish one selected malformed/non-owner port signal after its lexical
     /// send terminal is private.
-
     fn settle_running_selected_port_badsig_effect(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -36794,7 +36659,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Freeze one name resolution and reserve every monitor publication before
     /// the lexical reference terminal or either relationship half is visible.
-
     fn prepare_running_selected_process_monitor(
         &mut self,
         reference: &DreamRef,
@@ -38436,7 +38300,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Publish a prepared direct process-BIF effect after its trap authority is
     /// durably installed. A caught postpublication incident is returned for
     /// caller-fatal containment and never resumed through the scheduler.
-
     pub(crate) fn commit_running_selected_process_bif_effect(
         &mut self,
         publication: Option<PreparedSelectedProcessBifPublication>,
@@ -38459,7 +38322,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Complete every selected system-GC reply after the collection has
     /// committed, while the target's running holder still supplies its exact
     /// source-root inventory.
-
     pub(crate) fn complete_running_selected_system_gc(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -38480,7 +38342,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Complete every selected code-check reply against this exact running
     /// interpreter state before any BEAM instruction executes.
-
     pub(crate) fn complete_running_selected_system_code_checks(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -38698,7 +38559,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// inventory, the term build commits once, and fixed stack scratch
     /// partitions the private result tuple into semantic exception roles. No
     /// partially projected role becomes visible to the interpreter.
-
     pub(crate) fn install_running_resident_exception_materialization(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39103,7 +38963,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// until the stacktrace and class outputs commit. Only then does the
     /// interpreter consume the holder, unwind scalar stacks, and publish X0
     /// through X3 in one infallible terminal.
-
     pub(crate) fn install_running_resident_exception_unwind(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39233,7 +39092,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// request holder and replaces an exception whose unwind failed, so the
     /// interpreter can re-enter ordinary catch or uncaught routing without a
     /// stuck same-IP request.
-
     pub(crate) fn install_running_resident_transaction_failure(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39257,7 +39115,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Lend one complete selected hibernate holder to its exact collection.
-
     pub(crate) fn with_hibernate_root_inventory<R>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39319,7 +39176,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// The terminal has already selected fail-closed owner exit. Retaining the
     /// incident here makes it the chronological first containment payload and
     /// keeps it alive through every close retry.
-
     pub(crate) fn retain_active_terminal_contained_incident(
         &mut self,
         incident: crate::host_attachment::HostPanic,
@@ -39332,7 +39188,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Select one active BEAM owner exit while the exact task and heap remain
     /// withdrawn, then retain the move-only terminal for the outer lease.
-
     pub(crate) fn exit(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -39443,7 +39298,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// the pending tail-return continuation, selects a rootless `system_limit`
     /// owner exit, and retains the ordinary close transaction for the outer
     /// lease. No fallible preparation or unwind remains after publication.
-
     pub(crate) fn contain_running_process_bif_postpublication(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -42256,7 +42110,6 @@ enum KernelShutdownAuthority {
 /// inner state advances monotonically from the exact fired value to one common
 /// prepared resident delivery, so a capacity refusal never overtakes the next
 /// due timer or repeats fire-time registered-name lookup.
-
 struct PendingSelectedTimerDelivery {
     state: Option<PendingSelectedTimerDeliveryState>,
 }
@@ -42316,7 +42169,6 @@ impl Drop for PendingSelectedTimerDelivery {
 
 /// One fully built native-host timer held off-wheel until its FIFO-ordered
 /// commit operation arrives.
-
 struct PreparedSelectedNativeTimer {
     owner: DreamPid,
     generation: DirectoryGeneration,
@@ -42329,7 +42181,6 @@ struct PreparedSelectedNativeTimer {
 
 /// Scalar ownership index for a selected native timer already published to
 /// the scheduler wheel.
-
 struct SelectedNativeTimerOwner {
     owner: DreamPid,
     generation: DirectoryGeneration,
@@ -42870,7 +42721,6 @@ impl ProcessKernel {
     /// waiter receives either the already-built exact reason or a typed
     /// interruption before its ticket completes, so teardown cannot leave an
     /// impossible reason expectation or a stranded close owner.
-
     fn retire_selected_shutdown_ingress(&mut self) {
         self.selected_ingress_gate.close();
         self.external_ingress_active.store(false, Ordering::Release);
@@ -45720,7 +45570,6 @@ impl ProcessKernel {
     /// capacity rejection therefore precedes publication and can retry the
     /// same FIFO head. Scalar `normal` and `kill` reasons need no root role;
     /// every other reason enters the destination inventory exactly once.
-
     fn publish_selected_host_exit(
         &mut self,
         target: &DreamPid,
@@ -46047,7 +45896,6 @@ impl ProcessKernel {
     /// origin-map seat are all prepared. A retry therefore leaves no monitor
     /// half behind. Once committed, the ordinary selected signal fold removes
     /// that origin while publishing the `DOWN` mailbox message.
-
     pub(crate) fn publish_selected_immediate_monitor_down(
         &mut self,
         observer: &DreamPid,
@@ -50542,7 +50390,6 @@ impl ProcessKernel {
 
     /// Select one queue-cap terminal and retain its rootless reason recipe
     /// until the exact process heap is available to build it.
-
     pub(crate) fn select_pending_work_overflow_exit(
         &mut self,
         pid: &DreamPid,
@@ -50604,7 +50451,6 @@ impl ProcessKernel {
     }
 
     /// Select an unclaimed startup close carrying one detached reason role.
-
     pub(crate) fn select_owned_startup_close_request(
         &mut self,
         pid: &DreamPid,
@@ -50618,7 +50464,6 @@ impl ProcessKernel {
 
     /// Select an exact admission-abort close whose cleanup incidents cannot
     /// replace the builder result already chosen for the waiting caller.
-
     pub(crate) fn select_owned_child_admission_abort(
         &mut self,
         pid: &DreamPid,
@@ -50658,7 +50503,6 @@ impl ProcessKernel {
     }
 
     /// Continue one runtime-selected startup close from its exact owner claim.
-
     pub(crate) fn select_claimed_startup_close_request(
         &mut self,
         pid: &DreamPid,
@@ -51013,7 +50857,6 @@ impl ProcessKernel {
     /// The parked prepared transaction owns every reason carrier. The host
     /// task consumed only its callback role, so this fence never reconstructs
     /// a resident term or accepts a caller-supplied replacement reason.
-
     pub(crate) fn select_hosted_exit_owned_completion(
         &mut self,
         pid: &DreamPid,
@@ -51065,7 +50908,6 @@ impl ProcessKernel {
     /// fence. A retained producer panic first reserves the shared retry index,
     /// then moves the full prepared close and rootless DTO into one atomic
     /// pending purpose.
-
     pub(crate) fn select_supervised_host_task_stopped(
         &mut self,
         pid: &DreamPid,
@@ -51300,7 +51142,6 @@ impl ProcessKernel {
     /// prepared transaction is marked for reason-independent scheduler cleanup.
     /// Its complete scalar fanout still retires relationship peers before the
     /// physical-close tail.
-
     fn prepare_live_panic_containment(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -51357,7 +51198,6 @@ impl ProcessKernel {
     }
 
     /// Drive a selected terminal through preparation or its retained retry.
-
     pub(crate) fn finish_selected_resident_terminal(&mut self, selected: SelectedResidentTerminal) {
         if selected.halted {
             self.finish_selected_halt_terminal(selected);
@@ -51401,7 +51241,6 @@ impl ProcessKernel {
     /// [`Self::select_resident_halt`]; this consumes that exact authority
     /// through the common halted walk and contains owner-hook incidents until
     /// the resident seat is dead.
-
     fn finish_selected_halt_terminal(&mut self, selected: SelectedResidentTerminal) {
         let SelectedResidentTerminal {
             mut prepared,
@@ -51513,7 +51352,6 @@ impl ProcessKernel {
     /// Lower fanout rejection returns the exact selected terminal, including
     /// its original reason and attachment claim. No directory or relationship
     /// close is published until the source detach succeeds.
-
     pub(crate) fn prepare_selected_resident_terminal(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -51529,7 +51367,6 @@ impl ProcessKernel {
     /// The ordinary preparation transaction still seals and folds the admitted
     /// producer prefix. Its complete carrier set is then consumed only by the
     /// contained cleanup and physical-close tail.
-
     pub(crate) fn prepare_selected_resident_terminal_containment(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -51881,7 +51718,6 @@ impl ProcessKernel {
 
     /// Park one recoverable selected owner-exit without losing either terminal
     /// half or allocating after preparation failed.
-
     pub(crate) fn park_selected_owner_exit_retry(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -51904,7 +51740,6 @@ impl ProcessKernel {
     /// original claim. Installing this purpose and restoring the index are
     /// therefore allocation-free, and the resident remains physically live
     /// until the scheduler can prepare every external retirement.
-
     pub(crate) fn park_prepared_selected_owner_exit_retry(
         &mut self,
         mut prepared: PreparedSelectedResidentTerminal,
@@ -52063,19 +51898,16 @@ impl ProcessKernel {
     }
 
     /// Number of exact owner-exit retry holders currently parked.
-
     pub(crate) fn pending_owner_exit_retry_len(&self) -> usize {
         self.residents.pending_len(PendingResidentKind::OwnerExit)
     }
 
     /// Earliest absolute owner-exit retry deadline.
-
     pub(crate) fn pending_owner_exit_retry_deadline(&self) -> Option<u64> {
         self.residents.pending_owner_exit_earliest_deadline()
     }
 
     /// Number of coalesced resident-service nominations currently indexed.
-
     pub(crate) fn pending_resident_service_len(&self) -> usize {
         self.residents.pending_len(PendingResidentKind::Service)
     }
@@ -52087,7 +51919,6 @@ impl ProcessKernel {
     /// but idle parking and virtual-clock compression must observe both through
     /// one scalar authority or a short owner-exit retry can hide behind a much
     /// later receive timer.
-
     pub(crate) fn next_scheduler_deadline(&mut self) -> Option<u64> {
         let process = self.state.next_timer_deadline();
         let owner_exit = self.residents.pending_owner_exit_earliest_deadline();
@@ -52106,7 +51937,6 @@ impl ProcessKernel {
 
     /// Claim one due retry while rotating later deadlines behind their FIFO
     /// peers. The returned guard restores both terminal halves on unwind.
-
     pub(crate) fn claim_due_pending_owner_exit(
         &mut self,
         now_ms: u64,
@@ -52364,7 +52194,6 @@ impl ProcessKernel {
     }
 
     /// Coalesce one resident-service retry under exact Store authority.
-
     pub(crate) fn nominate_pending_resident_service(
         &mut self,
         pid: &DreamPid,
@@ -52376,7 +52205,6 @@ impl ProcessKernel {
     }
 
     /// Coalesce one same-IP lexical semantic Service nomination.
-
     pub(crate) fn nominate_pending_lexical_semantic_service(
         &mut self,
         pid: &DreamPid,
@@ -52388,7 +52216,6 @@ impl ProcessKernel {
     }
 
     /// Coalesce one same-IP selected receive-removal Service nomination.
-
     pub(crate) fn nominate_pending_receive_removal_service(
         &mut self,
         pid: &DreamPid,
@@ -52400,7 +52227,6 @@ impl ProcessKernel {
     }
 
     /// Observe one due service front without withdrawing its unwind authority.
-
     pub(crate) fn pending_resident_service_due(
         &mut self,
         now_ms: u64,
@@ -52417,20 +52243,17 @@ impl ProcessKernel {
     }
 
     /// Observe the exact-generation resident at the owner-action FIFO front.
-
     pub(crate) fn pending_resident_action_front(&self) -> Option<DreamPid> {
         self.residents.pending_action_front_pid()
     }
 
     /// Snapshot the finite owner-action frontier for one scheduler turn.
-
     pub(crate) fn pending_resident_action_len(&self) -> usize {
         self.residents
             .pending_len(crate::resident_store::PendingResidentKind::Action)
     }
 
     /// Commit one exact routed owner action after its sibling handoff arrives.
-
     pub(crate) fn commit_routed_resident_action(
         &mut self,
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
@@ -52446,7 +52269,6 @@ impl ProcessKernel {
     }
 
     /// Re-arm one still-current service observation after a retryable result.
-
     pub(crate) fn renew_pending_resident_service(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -52458,7 +52280,6 @@ impl ProcessKernel {
     }
 
     /// Remove one still-current completed service observation.
-
     pub(crate) fn complete_pending_resident_service(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -53303,7 +53124,6 @@ impl ProcessKernel {
     /// relationship retirement. Scheduler-only supplemental policy is
     /// suppressed, while peers, resident, attachment, and process-admission
     /// slot still retire once.
-
     pub(crate) fn finish_contained_prepared_selected_resident_terminal(
         &mut self,
         selected: PreparedSelectedResidentTerminal,
@@ -53392,7 +53212,6 @@ impl ProcessKernel {
     /// Scheduler-owned ports, ETS objects, resources, and tracing borrow the
     /// prepared external reason before this method. This terminal publishes
     /// process relationships and then consumes the exact resident seat.
-
     pub(crate) fn finish_prepared_selected_resident_terminal(
         &mut self,
         selected: PreparedSelectedResidentTerminal,
@@ -53499,7 +53318,6 @@ impl ProcessKernel {
 
     /// Select one exact canonical owner-exit reason and drive the existing
     /// retryable resident terminal transaction.
-
     pub(crate) fn exit_process_owned(&mut self, pid: &DreamPid, reason: Option<OwnedTerm>) {
         let selected = match reason {
             None => self.select_resident_exit(pid, ExitReason::Normal),
@@ -53522,7 +53340,6 @@ impl ProcessKernel {
     /// The incident remains the chronological first owner-exit payload and is
     /// retired only after relationship cleanup and physical close. It never
     /// resumes through the scheduler after a reply has become durable.
-
     pub(crate) fn exit_process_with_contained_incident(
         &mut self,
         pid: &DreamPid,
@@ -53785,7 +53602,6 @@ impl ProcessKernel {
     }
 
     /// Clone the shutdown-fenced bounded off-VM ingress sender.
-
     #[must_use]
     pub fn host_op_bounded_sender(&self) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
         self.external_ingress_active.store(true, Ordering::Relaxed);
@@ -53844,7 +53660,6 @@ impl ProcessKernel {
     }
 
     /// Apply a binding notification only on its exact current normal home.
-
     pub(crate) fn service_selected_scheduler_binding(
         &mut self,
         domain: dreamvm_term::VmIdentityDomain,
@@ -53895,7 +53710,6 @@ impl ProcessKernel {
     }
 
     /// Commit one preadmitted allocator response on its actual normal home.
-
     pub(crate) fn service_selected_allocator_observation(
         &mut self,
         domain: dreamvm_term::VmIdentityDomain,
@@ -54169,7 +53983,6 @@ impl ProcessKernel {
     }
 
     /// Remove the reply route deposited for an admitted eval or call.
-
     pub(crate) fn take_pending_eval(
         &self,
         alias: &DreamRef,
@@ -54181,7 +53994,6 @@ impl ProcessKernel {
     }
 
     /// Whether a deposited off-VM reply route remains live.
-
     fn has_pending_eval(&self, alias: &DreamRef) -> bool {
         self.eval_pending
             .lock()
@@ -54190,7 +54002,6 @@ impl ProcessKernel {
     }
 
     /// Restore the exact reply route after a prepublication rejection.
-
     pub(crate) fn restore_pending_eval(
         &self,
         alias: DreamRef,
@@ -54531,7 +54342,6 @@ impl ProcessKernel {
     /// Retain one generation-bound native timer source at the HostOp FIFO
     /// cutoff. The deadline and local destination are frozen before semantic
     /// preparation so retries cannot observe a later clock or name shape.
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn accept_selected_native_timer_source(
         &mut self,
@@ -54636,7 +54446,6 @@ impl ProcessKernel {
     /// Retain one rootless native-process terminal at the external-ingress
     /// FIFO cutoff. A startup close keeps the exact ticket in the same
     /// transaction until the scheduler has built and selected its reason.
-
     pub(crate) fn accept_selected_native_exit_source(
         &mut self,
         pid: DreamPid,
@@ -54687,7 +54496,6 @@ impl ProcessKernel {
     }
 
     /// Advance one bounded selected fire-and-forget send state transition.
-
     pub(crate) fn drive_selected_off_vm_send(&mut self) -> bool {
         let Some(mut pending) = self.pending_selected_off_vm_send.take() else {
             return false;
@@ -55102,7 +54910,6 @@ impl ProcessKernel {
 
     /// Move one prepared timer back to the FIFO cutoff for allocation-free
     /// wheel publication.
-
     pub(crate) fn commit_selected_native_timer(
         &mut self,
         owner: DreamPid,
@@ -55150,7 +54957,6 @@ impl ProcessKernel {
 
     /// Read or cancel one generation-bound native timer, including a payload
     /// which is prepared but not yet published to the wheel.
-
     pub(crate) fn access_selected_native_timer(
         &mut self,
         owner: DreamPid,
@@ -55270,7 +55076,6 @@ impl ProcessKernel {
     /// Retire every native timer state owned by one disappearing process
     /// generation. Published wheel payloads are cancelled under destructor
     /// containment; prepared and in-flight owners never escape their wrappers.
-
     fn retire_selected_native_timers_for(
         &mut self,
         owner: &DreamPid,
@@ -55345,7 +55150,6 @@ impl ProcessKernel {
 
     /// Prepare an alias-directed message without erasing its receiver-side
     /// lifetime check. The immutable source stays with the caller on refusal.
-
     fn prepare_selected_off_vm_alias_message(
         &self,
         alias: &DreamRef,
@@ -55423,7 +55227,6 @@ impl ProcessKernel {
 
     /// Keep the request's destination alias distinct from its monitored reply
     /// alias. Admission refusal retains both identities at the HostOp cutoff.
-
     fn settle_selected_off_vm_alias_call(
         &mut self,
         reply_alias: DreamRef,
@@ -56026,7 +55829,6 @@ impl ProcessKernel {
     }
 
     /// Retain one selected call at the HostOp FIFO cutoff.
-
     pub(crate) fn accept_selected_off_vm_call(
         &mut self,
         alias: DreamRef,
@@ -56051,7 +55853,6 @@ impl ProcessKernel {
     }
 
     /// Advance one bounded selected off-VM call preparation or publication.
-
     pub(crate) fn drive_selected_off_vm_call(&mut self) -> bool {
         let Some(mut pending) = self.pending_selected_off_vm_call.take() else {
             return false;
@@ -57306,7 +57107,6 @@ impl ProcessKernel {
     }
 
     /// Whether one retained Rust-host send blocks every later HostOp.
-
     pub(crate) fn selected_host_op_cutoff_active(&self) -> bool {
         self.host_attachments.selected_operation_pending() || {
             #[cfg(feature = "beam")]
@@ -57427,7 +57227,6 @@ impl ProcessKernel {
 
     /// Return the rootless identity of the hosted-exit source blocking later
     /// HostOps.
-
     pub(crate) fn selected_rust_host_exit_identity(
         &self,
     ) -> Option<(
@@ -57441,7 +57240,6 @@ impl ProcessKernel {
     /// Advance one callback-owned hosted-exit source through semantic build
     /// and owner-exit admission. The `Waiting` state remains as a rootless
     /// HostOp cutoff until owner-exit preparation parks the complete close.
-
     pub(crate) fn drive_rust_host_selected_exit(
         &mut self,
         expected_pid: &DreamPid,
@@ -58128,7 +57926,6 @@ impl ProcessKernel {
 
     /// Install one exact-generation callback-owned hosted-exit source at the
     /// HostOp FIFO head.
-
     pub(crate) fn accept_selected_rust_host_exit_source(
         &mut self,
         subject: DreamPid,
@@ -58154,7 +57951,6 @@ impl ProcessKernel {
     }
 
     /// Take at most one trusted HostOp without crossing the selected cutoff.
-
     pub(crate) fn take_one_trusted_host_op(&mut self) -> Option<HostOp> {
         if self.selected_host_op_cutoff_active() {
             return None;
@@ -58163,7 +57959,6 @@ impl ProcessKernel {
     }
 
     /// Take at most one bounded HostOp without crossing the selected cutoff.
-
     pub(crate) fn take_one_bounded_host_op(&mut self) -> Option<HostOp> {
         if self.selected_host_op_cutoff_active()
             || !self.external_ingress_active.load(Ordering::Relaxed)
@@ -59477,7 +59272,6 @@ impl ProcessKernel {
     }
 
     /// Fold native signals under one observed due Service authority.
-
     pub(crate) fn drain_native_process_signals_with_service_authority(
         &mut self,
         resident_pid: &DreamPid,
@@ -59492,7 +59286,6 @@ impl ProcessKernel {
 
     /// Fold native signals while an earlier Service marker retains exclusive
     /// authority to retry accepted selected system tasks.
-
     pub(crate) fn drain_native_process_signals_without_service(
         &mut self,
         resident_pid: &DreamPid,
@@ -62700,7 +62493,6 @@ impl ProcessKernel {
     }
 
     /// Install one selected substrate timer from an already canonical payload.
-
     pub(crate) fn arm_selected_substrate_timer(
         &mut self,
         destination: DreamPid,
@@ -63966,7 +63758,6 @@ impl ProcessKernel {
     /// timer from overtaking it. Registered names resolve once at the first
     /// fire-time pass. A prepared route and message then retain that result
     /// without a second registry read.
-
     pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
         fn retire_contained<T>(source: T) {
             if let Err(incident) =
@@ -64232,7 +64023,6 @@ impl ProcessKernel {
     }
 
     /// Whether one removed selected timer still owns the FIFO delivery head.
-
     pub(crate) fn has_pending_selected_timer_delivery(&self) -> bool {
         self.pending_selected_timer_delivery.is_some()
     }
@@ -64821,14 +64611,12 @@ impl ProcessKernel {
     }
 
     /// Whether one selected arrival entry awaits this resident.
-
     pub(crate) fn resident_has_staged_ingress(&self, pid: &DreamPid) -> bool {
         self.with_resident(pid, dreamvm_process::Process::has_staged_arrival)
             .unwrap_or(false)
     }
 
     /// Whether a staged direct kill must precede a semantic Service barrier.
-
     pub(crate) fn resident_has_staged_high_priority_signal(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,
@@ -64839,7 +64627,6 @@ impl ProcessKernel {
 
     /// Whether one public system-task request awaits the resident's exact FIFO
     /// ingress fold.
-
     pub(crate) fn resident_has_staged_system_task_request(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,
@@ -64849,7 +64636,6 @@ impl ProcessKernel {
     }
 
     /// Whether `pid` already has the sole durable resident-service retry.
-
     pub(crate) fn resident_has_pending_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_service(pid)
@@ -64857,7 +64643,6 @@ impl ProcessKernel {
     }
 
     /// Whether `pid` owns the same-IP lexical semantic Service barrier.
-
     pub(crate) fn resident_has_pending_lexical_semantic_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_lexical_semantic_service(pid)
@@ -64865,7 +64650,6 @@ impl ProcessKernel {
     }
 
     /// Whether `pid` owns an unpublished receive-removal cutoff.
-
     pub(crate) fn resident_has_pending_receive_removal_service(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_receive_removal_service(pid)
@@ -64873,7 +64657,6 @@ impl ProcessKernel {
     }
 
     /// Whether a selected owner-exit purpose dominates ordinary wake work.
-
     pub(crate) fn resident_has_pending_owner_exit(&self, pid: &DreamPid) -> bool {
         self.residents
             .resident_has_pending_owner_exit(pid)
@@ -64907,7 +64690,6 @@ impl ProcessKernel {
     ///
     /// It is not a wake. A caller that owes the resident a scheduler slot
     /// still nominates it; the two are idempotent.
-
     pub(crate) fn with_rescheduled_resident_mut<R>(
         &mut self,
         pid: &DreamPid,
@@ -65194,7 +64976,6 @@ impl ProcessKernel {
     }
 
     /// Resume one autoload waiter through an exact-generation owner action.
-
     pub(crate) fn publish_selected_autoload_ready(&mut self, target: &DreamPid) -> bool {
         let route = match self.state.pid_directory_handle().resolve_route(target) {
             Ok(route) => route,
@@ -65230,7 +65011,6 @@ impl ProcessKernel {
     }
 
     /// Release one dead suspender under the target's current exact generation.
-
     pub(crate) fn commit_selected_release_suspend(
         &mut self,
         target: &DreamPid,
@@ -65252,7 +65032,6 @@ impl ProcessKernel {
     /// cannot precede the event or repeat the mailbox removal. If an owner exit
     /// was selected meanwhile, settlement releases that inventoried terminal
     /// and a later scheduler phase closes the host before its retained callback.
-
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
         #[cfg(feature = "beam")] port_table: Option<&mut dreamvm_port::PortTable>,

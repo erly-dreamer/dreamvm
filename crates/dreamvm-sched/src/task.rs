@@ -37,7 +37,6 @@ pub(crate) enum OnLoadCoordinatorDestination {
 }
 
 /// Exact prepublication request retained while a runnable resident reparks.
-
 pub(crate) enum PendingResidentMaterialization {
     Operand(OperandMaterializationRequest),
     ListDeconstruction(ListDeconstructionRequest),
@@ -75,7 +74,6 @@ pub(crate) enum PendingResidentMaterialization {
 /// materialization. Pids and references are VM identities rather than process
 /// heap roots, while the dedicated field still blocks every later fiber poll
 /// until the relationship transaction either commits or selects containment.
-
 pub(crate) enum PendingResidentFiberRelationship {
     Link {
         target: dreamvm_term::Pid,
@@ -98,7 +96,6 @@ pub(crate) enum PendingResidentFiberRelationship {
 /// The lexical continuation has already detached every semantic role. This
 /// holder keeps those exact owners alive while the scheduler reserves the
 /// outbound FIFO seat and the requester's reply-state entry as one transaction.
-
 pub(crate) struct PendingResidentDistSpawn {
     publication: Option<dreamvm_process::SelectedDistSpawnPublication>,
 }
@@ -131,7 +128,6 @@ impl Drop for PendingResidentDistSpawn {
 /// inventory admits one process-heap build. Completed arguments are canonical
 /// owners in caller order. The scheduler moves them into a private child only
 /// after the fiber RunLease and every owner borrow have ended.
-
 pub(crate) struct PendingResidentFiberEval {
     module: Option<erly_symbols::Atom>,
     function: Option<erly_symbols::Atom>,
@@ -228,7 +224,6 @@ impl Drop for PendingResidentFiberEval {
 }
 
 /// Rootless postlease handoff for one fully encoded Eval request.
-
 pub(crate) struct PreparedResidentFiberEval {
     pub(crate) module: erly_symbols::Atom,
     pub(crate) function: erly_symbols::Atom,
@@ -242,7 +237,6 @@ pub(crate) struct PreparedResidentFiberEval {
 /// source fiber's complete running inventory. Only canonical owners cross the
 /// postlease gate into the private `whereis_name/1` child and its one-shot
 /// result route.
-
 pub(crate) struct PendingResidentFiberResolver {
     module: Option<erly_symbols::Atom>,
     name: Option<PendingNativeResidentSendSource>,
@@ -251,7 +245,6 @@ pub(crate) struct PendingResidentFiberResolver {
 }
 
 /// Selected resolver payload retained before its owner-backed build.
-
 pub(crate) enum PendingResidentFiberResolverOperation {
     Send {
         message: PendingNativeResidentSendSource,
@@ -345,7 +338,6 @@ impl Drop for PendingResidentFiberResolver {
 }
 
 /// Rootless postlease handoff for one fully encoded resolver request.
-
 pub(crate) struct PreparedResidentFiberResolver {
     pub(crate) module: erly_symbols::Atom,
     pub(crate) name: dreamvm_term::OwnedTerm,
@@ -353,7 +345,6 @@ pub(crate) struct PreparedResidentFiberResolver {
 }
 
 /// Canonical selected payload retained through one resolver callback.
-
 pub(crate) enum PreparedResidentFiberResolverOperation {
     Send {
         message: dreamvm_term::OwnedTerm,
@@ -371,7 +362,6 @@ pub(crate) enum PreparedResidentFiberResolverOperation {
 /// remote queue admission exists. The prepared state contains only
 /// allocation-complete destination carriers, so publication can order the
 /// sequential SEND event before the exit signal without reopening the source.
-
 pub(crate) enum PendingResidentFiberExit {
     Unprepared {
         target: Pid,
@@ -399,7 +389,6 @@ impl PendingResidentFiberExit {
 }
 
 /// Stable selected exit destination reserved before source construction.
-
 pub(crate) enum PendingResidentFiberExitDestination {
     Local {
         target: Pid,
@@ -412,7 +401,6 @@ pub(crate) enum PendingResidentFiberExitDestination {
 }
 
 /// Allocation-complete payload half of one selected fiber exit.
-
 pub(crate) enum PendingResidentFiberExitPayload {
     LocalRecipe {
         route: dreamvm_process::PreparedResidentDeliveryRoute,
@@ -436,7 +424,6 @@ pub(crate) use crate::selected_timer_arm::{
 /// owns the process-issued rootless removal proof plus immutable message and
 /// receive-trace sources. The ready form is the sole postcommit handoff to the
 /// next fiber poll. No form contains a process word or resident borrow.
-
 pub(crate) enum PendingResidentFiberReceive {
     Waiting {
         refs: Vec<dreamvm_term::Ref>,
@@ -461,7 +448,6 @@ pub(crate) enum PendingResidentFiberReceive {
 }
 
 /// Scalar receive semantics retained beside one selected fiber wait.
-
 pub(crate) enum PendingResidentFiberReceivePurpose {
     Message,
     GenCall {
@@ -488,7 +474,6 @@ pub(crate) enum PendingResidentFiberReceivePurpose {
 }
 
 /// Preallocated target-half authority for one selected fiber monitor.
-
 pub(crate) enum PendingResidentFiberMonitorAdmission {
     Resident,
     Routed {
@@ -504,7 +489,6 @@ pub(crate) enum PendingResidentFiberMonitorAdmission {
 /// Rootless, once-minted selected mailbox-await seed retained before request
 /// send admission. Retries keep the same alias, monitor, timeout identity,
 /// lexical call, and recipe, so no visible protocol identity can be reminted.
-
 pub(crate) struct PendingResidentMailboxAwaitSeed {
     call: Option<dreamvm_interp::ResidentProcessBifCall>,
     target: Option<Pid>,
@@ -586,7 +570,6 @@ impl Drop for PendingResidentMailboxAwaitSeed {
 }
 
 /// Monitor publication retained by one selected BEAM mailbox-await start.
-
 pub(crate) enum PendingResidentMailboxAwaitMonitor {
     Resident {
         noproc: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -607,7 +590,6 @@ pub(crate) enum PendingResidentMailboxAwaitMonitor {
 /// Every field is rootless. The process holder, alias, monitor, timer, direct
 /// BIF continuation, and request send remain invisible until the common send
 /// terminal reaches its allocation-free prepublication boundary.
-
 pub(crate) struct PendingResidentMailboxAwaitStart {
     pub(crate) call: Option<dreamvm_interp::ResidentProcessBifCall>,
     pub(crate) admission: Option<dreamvm_process::SelectedMailboxAwaitAdmission>,
@@ -622,7 +604,6 @@ pub(crate) struct PendingResidentMailboxAwaitStart {
 }
 
 /// One preallocated monitor and reply projection in a selected multi-call wait.
-
 pub(crate) struct PendingResidentFiberMultiCallMonitor {
     pub(crate) outcome_index: usize,
     pub(crate) reply_ref: dreamvm_term::Ref,
@@ -633,7 +614,6 @@ pub(crate) struct PendingResidentFiberMultiCallMonitor {
 }
 
 /// Contained monitor admissions retained across one selected gather.
-
 pub(crate) struct PendingResidentFiberMultiCallMonitors(
     Option<Vec<PendingResidentFiberMultiCallMonitor>>,
 );
@@ -678,7 +658,6 @@ impl Drop for PendingResidentFiberMultiCallMonitors {
 }
 
 /// Contained, pre-reserved result slots retained across one selected gather.
-
 pub(crate) struct PendingResidentFiberMultiCallOutcomes(
     Option<
         Vec<(
@@ -778,14 +757,12 @@ impl PendingResidentFiberMultiCallMonitor {
 }
 
 /// Move-only selected multi-call scatter retained across per-target sends.
-
 pub(crate) enum PendingResidentFiberMultiCall {
     Unprepared(PendingResidentFiberMultiCallUnprepared),
     Scatter(PendingResidentFiberMultiCallScatter),
 }
 
 /// Contained application ingress before the scatter workspace is admitted.
-
 pub(crate) struct PendingResidentFiberMultiCallUnprepared {
     servers: Option<Vec<dreamvm_messaging::Dest>>,
     request: Option<PendingNativeResidentSendSource>,
@@ -838,7 +815,6 @@ impl Drop for PendingResidentFiberMultiCallUnprepared {
 }
 
 /// Allocation-complete scatter workspace shared by every target send.
-
 pub(crate) struct PendingResidentFiberMultiCallScatter {
     pub(crate) request: PendingResidentFiberMultiCallRequest,
     pub(crate) reply_refs: Vec<dreamvm_term::Ref>,
@@ -851,7 +827,6 @@ pub(crate) struct PendingResidentFiberMultiCallScatter {
 }
 
 /// Contained canonical request source shared by every scatter target.
-
 pub(crate) struct PendingResidentFiberMultiCallRequest(Option<PendingNativeResidentSendSource>);
 
 
@@ -969,7 +944,6 @@ impl PendingResidentFiberReceive {
 }
 
 /// Contained immutable application message held behind receive publication.
-
 pub(crate) struct PendingFiberReceiveMessage(Option<dreamvm_term::OwnedTerm>);
 
 
@@ -997,7 +971,6 @@ impl Drop for PendingFiberReceiveMessage {
 }
 
 /// Contained postcommit payload installed for exactly one later fiber poll.
-
 pub(crate) struct PendingFiberReceiveResume(Option<dreamvm_fiber::Resume>);
 
 
@@ -1025,7 +998,6 @@ impl Drop for PendingFiberReceiveResume {
 }
 
 /// A selected fiber gen-call target before any monitor or timer is visible.
-
 pub(crate) enum PendingResidentFiberGenCallTarget {
     Pid(Pid),
     Missing,
@@ -1037,7 +1009,6 @@ pub(crate) enum PendingResidentFiberGenCallTarget {
 }
 
 /// Source progression for one selected fiber gen-call envelope.
-
 pub(crate) enum PendingResidentFiberGenCallSource {
     Request(PendingNativeResidentSendSource),
     Envelope(dreamvm_nif::SelectedEncodeRecipe),
@@ -1048,7 +1019,6 @@ pub(crate) enum PendingResidentFiberGenCallSource {
 /// Request construction and envelope sealing may retry before the monitor,
 /// deadline, or common send becomes visible. The holder contains every owned
 /// source and retires it under containment if process exit destroys the Task.
-
 pub(crate) struct PendingResidentFiberGenCall {
     target: Option<PendingResidentFiberGenCallTarget>,
     source: Option<PendingResidentFiberGenCallSource>,
@@ -1131,7 +1101,6 @@ impl Drop for PendingResidentFiberGenCall {
 /// of the exception value. The prepared form has consumed both into the
 /// destination-neutral process recipe. Neither form retains a process word,
 /// resident owner, registry borrow, or destination route.
-
 pub(crate) enum PendingResidentExceptionFromEvent {
     Unprepared {
         mark: dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark,
@@ -1154,7 +1123,6 @@ pub(crate) enum PendingResidentExceptionFromEvent {
 /// immutable exception value. This holder advances one pre-armed call-entry
 /// mark at a time. A route refusal retains the exact current recipe; an
 /// earlier published event is never reconstructed or replayed.
-
 pub(crate) struct PendingResidentExceptionFromSequence {
     tracee: Pid,
     class: dreamvm_error::Class,
@@ -1166,7 +1134,6 @@ pub(crate) struct PendingResidentExceptionFromSequence {
 }
 
 /// Continuation held behind one selected exception trace sequence.
-
 pub(crate) enum PendingResidentExceptionContinuation {
     Caught,
     Uncaught {
@@ -1177,7 +1144,6 @@ pub(crate) enum PendingResidentExceptionContinuation {
 }
 
 /// Completed sequence returned to the run loop exactly once.
-
 pub(crate) struct CompletedResidentExceptionFromSequence {
     pub(crate) tracee: Pid,
     pub(crate) class: dreamvm_error::Class,
@@ -1276,7 +1242,6 @@ impl PendingResidentExceptionFromSequence {
 /// state. Once every destination accepts its allocation-complete batch, the
 /// scheduler commits ordinary trace, sequential trace, and payload in one
 /// uninterrupted terminal pass.
-
 pub(crate) enum PendingResidentSend {
     BeamUnprepared {
         request: SelectedSendRequest,
@@ -1532,7 +1497,6 @@ impl PendingResidentSend {
 }
 
 /// Source-free selected send preflight retained across an owner-local build.
-
 pub(crate) struct PendingResidentSendPreflight {
     pub(crate) completion: PendingResidentSendCompletion,
     pub(crate) destination: PendingResidentSendDestination,
@@ -1554,7 +1518,6 @@ impl PendingResidentSendPreflight {
 }
 
 /// Identity-only selected destination retained before source construction.
-
 pub(crate) enum PendingResidentSendTarget {
     Pid(Pid),
     RemotePidGenCall {
@@ -1709,7 +1672,6 @@ impl PendingResidentSendTarget {
 
 /// Allocation-complete selected destination frozen before source ownership
 /// changes.
-
 pub(crate) enum PendingResidentSendDestination {
     LocalPid {
         route: dreamvm_process::PreparedResidentDeliveryRoute,
@@ -1899,7 +1861,6 @@ impl Drop for PendingRustlerNifReply {
 /// The completion travels with the exact send source through destination,
 /// source-build, trace, and payload retries. Only the committed payload
 /// terminal may consume it.
-
 pub(crate) enum PendingNativeFiberSendContinuation {
     EffectDone,
     GenCall {
@@ -1913,7 +1874,6 @@ pub(crate) enum PendingNativeFiberSendContinuation {
 }
 
 /// Body-order continuation selected after one send terminal commits.
-
 pub(crate) enum PendingResidentSendOutcome {
     BeamContinue,
     MailboxAwaitStarted,
@@ -1933,7 +1893,6 @@ pub(crate) enum PendingResidentSendOutcome {
 /// started. It moves into this holder while the scheduler forwards the exact
 /// mailbox prefix, then returns to the process trap slot after the target
 /// grant is published.
-
 pub(crate) struct PendingResidentInetControl {
     pub(crate) new_owner: Pid,
     pub(crate) source: Box<dyn dreamvm_resources::inet_control::SelectedPausedInetControlSource>,
@@ -1963,7 +1922,6 @@ impl PendingResidentInetControl {
 }
 
 /// One inet mailbox source retained between receive-trace publication retries.
-
 pub(crate) struct PendingResidentInetControlForward {
     pub(crate) removal: dreamvm_process::PreparedResidentInetControlForward,
     pub(crate) message: dreamvm_term::OwnedTerm,
@@ -1971,7 +1929,6 @@ pub(crate) struct PendingResidentInetControlForward {
 }
 
 /// Postcommit native-fiber outcome installed exactly once by the scheduler.
-
 pub(crate) enum PendingNativeFiberSendSuccess {
     EffectDone,
     Deliver(dreamvm_process::FiberDeliver),
@@ -2000,7 +1957,6 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
 
 /// The canonical name mutation has committed. Its exact trace sequence must
 /// settle before the retained caller return advances the BEAM continuation.
-
 pub(crate) struct PendingResidentNameRegistry {
     pub(crate) call: dreamvm_interp::ResidentProcessBifCall,
     pub(crate) result: dreamvm_term::AtomIndex,
@@ -2016,7 +1972,6 @@ pub(crate) enum PendingResidentNameRegistryTrace {
 }
 
 /// One same-IP selected call trace with an optional bounded IP port encoder.
-
 pub(crate) struct PendingResidentCallTrace {
     pub(crate) request: SelectedCallTraceEmissionRequest,
     pub(crate) port: Option<PendingSelectedPortTrace>,
@@ -2037,7 +1992,6 @@ impl PendingResidentCallTrace {
 /// One source-free IP port event retained while its detached roles encode and
 /// its complete ETF frame is copied in bounded slices. The original parts
 /// remain owned here until queue admission commits or the event retires.
-
 pub(crate) struct PendingSelectedPortTrace {
     pub(crate) port: dreamvm_term::Port,
     pub(crate) parts: dreamvm_process::inbox::ResidentTracePortParts,
@@ -2707,7 +2661,6 @@ pub(crate) enum PendingResidentSendPayload {
 /// root. This scheduler holder contains only a request generation, a rootless
 /// allocation-complete removal proof, and an optional destination-owned trace
 /// recipe. It can neither inspect nor remove a mailbox entry by itself.
-
 pub(crate) enum PendingResidentReceiveRemoval {
     Unprepared {
         request: ResidentReceiveRemovalRequest,
@@ -2724,7 +2677,6 @@ pub(crate) enum PendingResidentReceiveRemoval {
 /// Both fields are optional solely so `Drop` can retire them under a caught
 /// boundary. Ordinary settlement consumes them exactly once through
 /// [`Self::into_parts`].
-
 pub(crate) struct PendingResidentReceiveTrace {
     tracer: Option<Pid>,
     recipe: Option<dreamvm_process::ResidentSeqTraceReceiveRecipe>,
@@ -2862,7 +2814,6 @@ pub struct Task<P: SchedulingPolicy> {
     pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
 
     /// Move-only request reparking after a retryable prepublication refusal.
-
     pub(crate) pending_resident_materialization: Option<PendingResidentMaterialization>,
 
     /// Consumer half of one selected yielding distributed-spawn admission.
@@ -2871,23 +2822,19 @@ pub struct Task<P: SchedulingPolicy> {
     /// continuation is active. On completion the matching ticket contains the
     /// exact detached canonical roles and blocks bytecode progress until the
     /// scheduler atomically publishes the request queue and reply state.
-
     pub(crate) pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
 
 
     /// One selected fiber monitor or demonitor ahead of its later-pass poll.
-
     pub(crate) pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
 
     /// One selected BEAM-fiber mailbox wait or postcommit resume payload.
-
     pub(crate) pending_fiber_receive: Option<PendingResidentFiberReceive>,
 
     /// Destination-owned sequential receive event for one selected native
     /// mailbox terminal. The process holder owns the matched message root and
     /// frozen return request; this rootless recipe survives only destination
     /// refusal and is published before the exact mailbox removal.
-
     pub(crate) pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
 
     /// Lazy, host-only scratch for this task's operand-local semantic work.
@@ -3007,7 +2954,6 @@ impl<P: SchedulingPolicy> Task<P> {
     }
 
     /// Fallibly materialize and preflight the cold root-task slot.
-
     pub(crate) fn try_prepare_lexical_semantic_workspace(
         &mut self,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
@@ -3040,7 +2986,6 @@ impl<P: SchedulingPolicy> Task<P> {
     /// boundary. An absent workspace is significant: the first semantic
     /// instruction must run far enough to request fallible workspace
     /// preparation from the scheduler.
-
     pub(crate) fn with_optional_lexical_semantic_workspace<R, F>(&mut self, lend: F) -> R
     where
         F: for<'scope> FnOnce(
@@ -3062,7 +3007,6 @@ impl<P: SchedulingPolicy> Task<P> {
     }
 
     /// Whether this task must resume its same-IP semantic Service barrier.
-
     pub(crate) fn has_active_lexical_semantic_workspace(&self) -> bool {
         self.lexical_semantic_workspace
             .as_deref()
@@ -3075,7 +3019,6 @@ impl<P: SchedulingPolicy> Task<P> {
     /// its own operation. The scheduler must still call it for failures while
     /// installing a barrier, including a purpose mismatch against a barrier
     /// left by an earlier contained operation.
-
     pub(crate) fn finish_lexical_semantic_instruction(&mut self) {
         if let Some(workspace) = self.lexical_semantic_workspace.as_deref_mut() {
             workspace[0].finish_instruction_barrier();

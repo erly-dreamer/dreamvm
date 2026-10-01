@@ -362,7 +362,6 @@ pub(crate) enum ResidentExecutionKind {
 
 /// Typed reason a leased resident cannot mint Store GC-root authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-
 pub(crate) enum ResidentRootAuthorityBlock {
     Execution(ResidentExecutionKind),
 }
@@ -407,7 +406,6 @@ pub(crate) struct TasklessResidentStoreRootAuthority<'scope> {
 }
 
 /// Exact taskless capability for retiring the current Action while ingress is locked.
-
 pub(crate) struct CurrentPendingResidentAction<'scope> {
     index: &'scope mut PendingResidentIndex,
     address: ResidentAddress,
@@ -613,7 +611,6 @@ impl ResidentExecution {
     /// exact host or fiber from its registry, then this infallible transition
     /// removes the execution union which otherwise prevents a complete
     /// taskless root inventory from preparing the owner-exit fanout.
-
     fn prevalidate_selected_terminal_holder(
         &self,
         expected: ResidentTerminalAttachment,
@@ -759,7 +756,6 @@ pub(crate) struct ResidentBody {
 }
 
 /// One discoverable resident-service retry retained beside its exact body.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingResidentServiceRetry {
     pub(crate) kind: PendingResidentServiceKind,
@@ -768,7 +764,6 @@ pub(crate) struct PendingResidentServiceRetry {
 }
 
 /// Purpose of one coalesced resident Service nomination.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingResidentServiceKind {
     /// Selected arrival drain or parked system work.
@@ -780,7 +775,6 @@ pub(crate) enum PendingResidentServiceKind {
 }
 
 /// Exact non-withdrawing observation of one resident-service FIFO front.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingResidentServiceObservation {
     address: ResidentAddress,
@@ -1156,13 +1150,11 @@ impl ResidentAddress {
 /// also require the [`dreamvm_process::PreparedSelectedOwnerExit`] which owns
 /// the matching [`ResidentCloseClaim`]. Ordinary [`RunLease`] validation keeps
 /// requiring a current PID-directory route.
-
 pub(crate) struct PreparedClosingResident {
     address: ResidentAddress,
 }
 
 /// Prevalidated closing-lease disposition after its claim proof was checked.
-
 pub(crate) struct PreparedClosingLeaseDisposition {
     address: ResidentAddress,
 }
@@ -1211,7 +1203,6 @@ impl PreparedPendingResident {
 
 /// Allocation-complete owner-private preparation for one selected resident
 /// transaction.
-
 pub(crate) enum PreparedResidentReconcile {
     Semantic {
         address: ResidentAddress,
@@ -2384,7 +2375,6 @@ impl ResidentStore {
     /// Before the directory close claim this is an ordinary live resident.
     /// After the claim, live PID lookup is deliberately unavailable and the
     /// retained prepared close is the sole exact validation authority.
-
     fn prevalidate_pending_owner_exit_address(
         &self,
         address: ResidentAddress,
@@ -2934,7 +2924,6 @@ impl ResidentStore {
 
     /// Mutably borrow one already validated resident body while no lease is
     /// active for its slot.
-
     fn resident_body_mut(&mut self, address: ResidentAddress) -> &mut ResidentBody {
         self.arena[address.slot.index()]
             .body
@@ -3078,7 +3067,6 @@ impl ResidentStore {
     /// Unlike the PID-shaped convenience surface, this consumes the retained
     /// address directly. No directory observation or route re-resolution can
     /// intervene between preparation and lease acquisition.
-
     pub(crate) fn with_resident_address_disposed<R>(
         &mut self,
         address: ResidentAddress,
@@ -3202,7 +3190,6 @@ impl ResidentStore {
     }
 
     /// Visit every parked nonheap record beside its owned heap census.
-
     pub(crate) fn visit_residents_with_heap_observation(
         &self,
         mut visit: impl for<'resident> FnMut(
@@ -3250,7 +3237,6 @@ impl ResidentStore {
     }
 
     /// Reserve pending work for an exact deferred selected close.
-
     pub(crate) fn prepare_pending_deferred_selected_closing(
         &mut self,
         pid: &Pid,
@@ -3274,7 +3260,6 @@ impl ResidentStore {
     }
 
     /// Reserve the pre-sized scheduler action index for one exact route.
-
     pub(crate) fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,
@@ -3508,7 +3493,6 @@ impl ResidentStore {
     }
 
     /// Count one purpose-bound pending index without disturbing its storage.
-
     pub(crate) fn pending_len(&self, kind: PendingResidentKind) -> usize {
         match kind {
             PendingResidentKind::Spawn => self.pending_spawn.order.len(),
@@ -3521,7 +3505,6 @@ impl ResidentStore {
     }
 
     /// Observe the exact-generation resident at the owner-action FIFO front.
-
     pub(crate) fn pending_action_front_pid(&self) -> Option<Pid> {
         let address = *self.pending_action.order.first()?;
         self.prevalidate_address(address)
@@ -3531,7 +3514,6 @@ impl ResidentStore {
 
     /// Observe the FIFO front of the owner-exit retry index without claiming
     /// either resident half.
-
     pub(crate) fn pending_owner_exit_front(&self) -> Option<(Pid, u64)> {
         let address = *self.pending_owner_exit.order.first()?;
         self.prevalidate_pending_owner_exit_address(address)
@@ -3545,7 +3527,6 @@ impl ResidentStore {
     }
 
     /// Whether the indexed owner-exit front already owns its directory close.
-
     pub(crate) fn pending_owner_exit_front_is_closing(&self) -> Result<bool, ResidentSeatError> {
         let Some(address) = self.pending_owner_exit.order.first().copied() else {
             return Ok(false);
@@ -3572,7 +3553,6 @@ impl ResidentStore {
     }
 
     /// Earliest absolute retry deadline retained by the owner-exit index.
-
     pub(crate) fn pending_owner_exit_earliest_deadline(&self) -> Option<u64> {
         self.pending_owner_exit
             .order
@@ -3593,7 +3573,6 @@ impl ResidentStore {
 
     /// Make one inventoried owner exit immediately eligible after its
     /// pre-callback receive event becomes durable.
-
     pub(crate) fn release_trace_blocked_owner_exit(
         &mut self,
         pid: &Pid,
@@ -3614,7 +3593,6 @@ impl ResidentStore {
     }
 
     /// Coalesce one allocation-complete resident-service retry nomination.
-
     pub(crate) fn nominate_pending_service(
         &mut self,
         pid: &Pid,
@@ -3630,7 +3608,6 @@ impl ResidentStore {
     }
 
     /// Coalesce one same-IP lexical semantic Service nomination.
-
     pub(crate) fn nominate_pending_lexical_semantic_service(
         &mut self,
         pid: &Pid,
@@ -3646,7 +3623,6 @@ impl ResidentStore {
     }
 
     /// Coalesce one same-IP selected receive-removal Service nomination.
-
     pub(crate) fn nominate_pending_receive_removal_service(
         &mut self,
         pid: &Pid,
@@ -3716,7 +3692,6 @@ impl ResidentStore {
     }
 
     /// Whether one exact live resident already has a service retry authority.
-
     pub(crate) fn resident_has_pending_service(
         &self,
         pid: &Pid,
@@ -3729,7 +3704,6 @@ impl ResidentStore {
     }
 
     /// Whether one exact live resident retains the stable-ingress Action.
-
     pub(crate) fn resident_has_pending_action(&self, pid: &Pid) -> Result<bool, ResidentSeatError> {
         let Some(address) = self.observe(pid)? else {
             return Ok(false);
@@ -3739,7 +3713,6 @@ impl ResidentStore {
     }
 
     /// Whether one exact live resident owns a semantic Service barrier.
-
     pub(crate) fn resident_has_pending_lexical_semantic_service(
         &self,
         pid: &Pid,
@@ -3755,7 +3728,6 @@ impl ResidentStore {
     }
 
     /// Whether one exact live resident owns a receive-removal cutoff.
-
     pub(crate) fn resident_has_pending_receive_removal_service(
         &self,
         pid: &Pid,
@@ -3771,7 +3743,6 @@ impl ResidentStore {
     }
 
     /// Whether one stronger selected terminal purpose owns this resident.
-
     pub(crate) fn resident_has_pending_owner_exit(
         &self,
         pid: &Pid,
@@ -3788,7 +3759,6 @@ impl ResidentStore {
     }
 
     /// Observe the exact FIFO front without withdrawing its retry authority.
-
     pub(crate) fn pending_service_front(&self) -> Option<PendingResidentServiceObservation> {
         let address = *self.pending_service.order.first()?;
         self.prevalidate_address(address)
@@ -3805,7 +3775,6 @@ impl ResidentStore {
     }
 
     /// Earliest absolute resident-service retry deadline.
-
     pub(crate) fn pending_service_earliest_deadline(&self) -> Option<u64> {
         self.pending_service
             .order
@@ -3822,13 +3791,11 @@ impl ResidentStore {
     }
 
     /// Rotate one not-yet-due resident-service retry behind its FIFO peers.
-
     pub(crate) fn rotate_pending_service_front(&mut self) {
         self.pending_service.rotate_front_to_back();
     }
 
     /// Re-arm and rotate the still-indexed resident-service front.
-
     pub(crate) fn renew_pending_service_front(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -3862,7 +3829,6 @@ impl ResidentStore {
     }
 
     /// Retire one successfully completed resident-service front.
-
     pub(crate) fn complete_pending_service_front(
         &mut self,
         observed: &PendingResidentServiceObservation,
@@ -3888,7 +3854,6 @@ impl ResidentStore {
     }
 
     /// Rotate one not-yet-due owner-exit retry behind its FIFO peers.
-
     pub(crate) fn rotate_pending_owner_exit_front(&mut self) {
         self.pending_owner_exit.rotate_front_to_back();
     }
@@ -3898,7 +3863,6 @@ impl ResidentStore {
     /// The address is validated before it leaves the index. If lease
     /// acquisition rejects, the exact address is restored through the capacity
     /// reserved by its original insertion.
-
     pub(crate) fn claim_pending_owner_exit_front(
         &mut self,
     ) -> Result<Option<(RunLease<'_>, PreparedPendingResident)>, ResidentSeatError> {
@@ -4022,7 +3986,6 @@ impl ResidentStore {
     /// Ordinary PID lookup is intentionally unavailable after the close claim.
     /// This path therefore accepts only the pre-claim Store address joined to
     /// the lower owner-exit's exact `ResidentCloseClaim`.
-
     pub(crate) fn lease_selected_closing(
         &mut self,
         closing: &PreparedClosingResident,
@@ -4045,7 +4008,6 @@ impl ResidentStore {
     }
 
     /// Lease the exact prepared close retained by one deferred host terminal.
-
     pub(crate) fn lease_deferred_selected_closing(
         &mut self,
         pid: &Pid,
@@ -5010,7 +4972,6 @@ impl<'store> RunLease<'store> {
 
     /// Move one already-selected non-BEAM execution holder out of the
     /// resident union while leaving its prepared external attachment exact.
-
     pub(crate) fn prevalidate_selected_terminal_holder(
         &self,
         expected: ResidentTerminalAttachment,
@@ -5022,7 +4983,6 @@ impl<'store> RunLease<'store> {
 
     /// Commit a prevalidated holder reprojection after its external payload
     /// has been detached. No fallible work remains in this tail.
-
     pub(crate) fn commit_selected_terminal_holder_reprojection(
         &mut self,
         expected: ResidentTerminalAttachment,
@@ -5057,7 +5017,6 @@ impl<'store> RunLease<'store> {
     ///
     /// The returned token has no closing authority until a later Store
     /// operation joins it to the matching prepared owner-exit claim.
-
     pub(crate) fn prepare_closing_resident(&self) -> PreparedClosingResident {
         self.prevalidate();
         PreparedClosingResident {
@@ -5090,7 +5049,6 @@ impl<'store> RunLease<'store> {
     }
 
     /// Prevalidate parking after the directory generation entered `Closing`.
-
     pub(crate) fn prepare_closing_disposition(
         &self,
         closing: &PreparedClosingResident,
@@ -5147,7 +5105,6 @@ impl<'store> RunLease<'store> {
 
     /// Withdraw the current resident's exact pending-index entry after its
     /// lease has made every fallible ownership check.
-
     fn take_pending_current(&mut self, kind: PendingResidentKind) -> PreparedPendingResident {
         let address = self.address;
         let pending = self.store_mut().pending_index_mut(kind);
@@ -5175,7 +5132,6 @@ impl<'store> RunLease<'store> {
 
     /// Publish one pre-reserved pending membership while this resident stays
     /// withdrawn.
-
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
         if prepared.kind == PendingResidentKind::OwnerExit {
             self.remove_pending(PendingResidentKind::Service);
@@ -5196,7 +5152,6 @@ impl<'store> RunLease<'store> {
 
     /// Cancel the exact coalesced service nomination before a stronger
     /// terminal purpose restores this lease.
-
     pub(crate) fn clear_pending_service(&mut self) {
         self.remove_pending(PendingResidentKind::Service);
         self.body_mut().pending_service = None;
@@ -5212,7 +5167,6 @@ impl<'store> RunLease<'store> {
     /// Retain one immediate General Service disposition under this exact
     /// withdrawn lease. Every index allocation was reserved when the resident
     /// was seated, so this tail is infallible.
-
     pub(crate) fn retain_immediate_general_service(&mut self) {
         let _ = self.retain_immediate_service(PendingResidentServiceKind::General);
     }
@@ -5224,7 +5178,6 @@ impl<'store> RunLease<'store> {
     /// runnable. The holder remains the execution authority, so the Action
     /// consumer restores `TrapWaiting` and uses this allocation-complete
     /// purpose instead of publishing the saved bytecode continuation.
-
     pub(crate) fn retain_immediate_receive_removal_service(&mut self) -> bool {
         self.retain_immediate_service(PendingResidentServiceKind::ReceiveRemoval)
     }
@@ -5804,7 +5757,6 @@ impl<'store> RunLease<'store> {
     /// The two borrows come from one withdrawn resident body. The higher-ranked
     /// continuation cannot retain either half or recover the body after the
     /// lease returns to its Store membership.
-
     pub(crate) fn with_exact_resident<R>(
         &mut self,
         run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
@@ -5814,7 +5766,6 @@ impl<'store> RunLease<'store> {
     }
 
     /// Project one closing resident after its exact claim join was validated.
-
     pub(crate) fn with_prepared_closing_resident<R>(
         &mut self,
         prepared: &PreparedClosingLeaseDisposition,
@@ -5933,7 +5884,6 @@ impl<'store> RunLease<'store> {
     }
 
     /// Match an already-claimed runtime close to its resident startup owner.
-
     pub(crate) fn startup_cleanup_matches_claimed_close(
         &self,
         pid: &Pid,
@@ -5947,7 +5897,6 @@ impl<'store> RunLease<'store> {
     }
 
     /// Commit one prepared move-only startup reason after owner-exit fanout.
-
     pub(crate) fn select_owned_startup_terminal(
         &mut self,
         reason: dreamvm_process::SelectedStartupCloseReason,
@@ -5976,7 +5925,6 @@ impl<'store> RunLease<'store> {
     /// that completed baton, preserving its already published reason. An
     /// absent cleanup is already disarmed; an armed or closing cleanup remains
     /// installed for its purpose-specific terminal selection.
-
     pub(crate) fn retire_completed_startup_terminal(&mut self) -> bool {
         let Some(cleanup) = self.body_mut().startup_cleanup.as_ref() else {
             return true;
@@ -6017,7 +5965,6 @@ impl<'store> RunLease<'store> {
     /// No exit reason is consumed because the ready runtime has no pending
     /// close terminal. A non-ready owner remains installed for the selected
     /// supplemental owned-reason fanout.
-
     pub(crate) fn select_ready_startup_terminal(&mut self) -> bool {
         let selected = {
             let Some(cleanup) = self.body_mut().startup_cleanup.as_mut() else {
@@ -6638,7 +6585,6 @@ impl<'store> RunLease<'store> {
     }
 
     /// Restore one claim-validated closing resident to parked membership.
-
     pub(crate) fn finish_parked_closing(mut self, prepared: PreparedClosingLeaseDisposition) {
         assert_eq!(
             prepared.address, self.address,
@@ -6751,7 +6697,6 @@ impl<'store> RunLease<'store> {
     }
 
     /// Consume one exact selected closing address with its original claim.
-
     pub(crate) fn begin_close_with_selected_claim(
         mut self,
         closing: PreparedClosingResident,
@@ -6931,7 +6876,6 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
 
 impl ActiveBeamResidentScope<'_> {
     /// Whether the withdrawn current resident retains a service retry marker.
-
     pub(crate) fn has_pending_service(&self) -> bool {
         self.store
             .pending_service
@@ -6955,7 +6899,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Current allocation-retry attempt for a semantic Service barrier.
-
     pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
         self.pending_service.as_ref().and_then(|pending| {
             (pending.kind == PendingResidentServiceKind::LexicalSemantic).then_some(pending.attempt)
@@ -6963,7 +6906,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Current allocation retry attempt for a selected receive removal.
-
     pub(crate) fn receive_removal_service_attempt(&self) -> Option<u8> {
         self.pending_service.as_ref().and_then(|pending| {
             (pending.kind == PendingResidentServiceKind::ReceiveRemoval).then_some(pending.attempt)
@@ -6971,7 +6913,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Retire the semantic Service marker after its instruction settles.
-
     pub(crate) fn complete_lexical_semantic_service(&mut self) -> bool {
         if !self
             .pending_service
@@ -6985,7 +6926,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Retire the selected receive Service marker after removal or abort.
-
     pub(crate) fn complete_receive_removal_service(&mut self) -> bool {
         if !self
             .pending_service
@@ -7343,7 +7283,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Visit every resident beside heap scalars available in this scope.
-
     pub(crate) fn visit_residents_with_heap_observation(
         &self,
         mut visit: impl for<'resident> FnMut(
@@ -7366,7 +7305,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Whether the active resident owns this exact pending action.
-
     pub(crate) fn has_current_pending_action(&self) -> bool {
         self.store
             .pending_action
@@ -7381,7 +7319,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Retire the active resident's exact action after its transaction settles.
-
     pub(crate) fn complete_current_pending_action(&mut self) {
         assert!(
             self.has_current_pending_action(),
@@ -7467,7 +7404,6 @@ impl ActiveBeamResidentScope<'_> {
 
     /// Cancel the exact coalesced service nomination while this resident is
     /// withdrawn for a stronger terminal purpose.
-
     pub(crate) fn clear_pending_service(&mut self) {
         self.remove_pending(PendingResidentKind::Service);
         *self.pending_service = None;
@@ -7546,7 +7482,6 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Whether one prepared exact address names the active resident.
-
     pub(crate) fn is_current_address(&self, address: ResidentAddress) -> bool {
         address == self.address
     }
@@ -9336,7 +9271,6 @@ mod tests {
     /// `Process` is eight bytes larger and that delta is not absorbed by
     /// `ResidentBody` padding. `Process` retains its independent exact
     /// 808/816-byte guards.
-
     const RECORDED_LIVE_RESIDENT_BYTES: usize = 1240;
 
     /// D1's density reading, taken with the switch fresh rather than only at

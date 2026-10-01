@@ -131,7 +131,6 @@ impl dreamvm_nif::Encode for SelectedDeviceApplyMessage<'_> {
 /// The argument owners stay in the eval request. Encoding borrows them into
 /// shared roles so a recoverable build can retain its own exact source while
 /// admission retry still restores the original request unchanged.
-
 struct SelectedOffVmEvalUndefStack<'a> {
     module: &'a Atom,
     function: &'a Atom,
@@ -458,7 +457,6 @@ fn module_activation_wake_requires_cancel(
 /// The capability owns no process, heap, root, atom, or register handle. Each
 /// terminal delegates immediately to the ProcessKernel transaction that joins
 /// the exact resident and its complete mutable RootInventory.
-
 struct ParkedTrapResumeDestination<'kernel> {
     kernel: &'kernel mut crate::process_kernel::ProcessKernel,
     pid: &'kernel DreamPid,
@@ -466,7 +464,6 @@ struct ParkedTrapResumeDestination<'kernel> {
 }
 
 /// Typed direct-exit cancellation result for one still-pending native trap.
-
 struct InterruptedTrapClosed;
 
 impl ResumeRecipe for InterruptedTrapClosed {
@@ -596,7 +593,6 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
 ///
 /// A panic payload may itself have a hostile destructor. Catch that second
 /// unwind and forget its replacement payload so the terminal remains final.
-
 fn retire_native_resume_owner<T>(owner: T) -> bool {
     let Err(panic_payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)))
     else {
@@ -913,7 +909,6 @@ impl Scheduler {
     }
 
     /// Drive at most one exact-generation resident action under its owner.
-
     pub(super) fn drain_resident_signal_wakeups(&mut self) {
         let frontier = self.kernel.pending_resident_action_len();
         for _ in 0..frontier {
@@ -1554,7 +1549,6 @@ impl Scheduler {
     /// Drive one bounded FIFO pass over due stable-ingress and system-task
     /// service nominations. Observations remain indexed throughout service, so
     /// unwind or a retryable destination build cannot erase discoverability.
-
     pub(super) fn drain_pending_resident_services(&mut self) {
         let now = dreamvm_timer::now_ms();
         let candidates = self.kernel.pending_resident_service_len();
@@ -2339,7 +2333,6 @@ impl Scheduler {
     /// destination recipe. `Ok(Some(_))` returns a rootless scheduler control
     /// to the legacy control switch; `Err(_)` preserves the exact FIFO head for
     /// a later capacity retry.
-
     fn apply_selected_cross_sched_delivery(
         &mut self,
         signal: CrossSchedSignal,
@@ -4210,7 +4203,6 @@ impl Scheduler {
 
     /// Admit one fully built selected off-VM eval without losing either the
     /// reply sender or any canonical argument owner on capacity rejection.
-
     fn admit_selected_off_vm_eval(
         &mut self,
         request: crate::process_kernel::PreparedSelectedOffVmEval,
@@ -4440,7 +4432,6 @@ impl Scheduler {
     }
 
     /// Retain one selected file-device MFA source at the HostOp FIFO head.
-
     fn apply_host_apply_mfa(
         &mut self,
         device_pid: DreamPid,
@@ -4463,7 +4454,6 @@ impl Scheduler {
     }
 
     /// Retain one selected native-callback MFA source and its exact reply route.
-
     fn apply_host_apply_mfa_native(
         &mut self,
         token: u64,
@@ -4488,7 +4478,6 @@ impl Scheduler {
     }
 
     /// Install one selected MFA continuation before another HostOp may dequeue.
-
     fn retain_selected_apply_mfa(
         &mut self,
         source: dreamvm_node_substrate::SelectedApplyMfaSource,
@@ -4505,7 +4494,6 @@ impl Scheduler {
     }
 
     /// Advance one selected MFA state transition without admitting later work.
-
     fn drive_pending_selected_apply_mfa(&mut self) {
         use crate::io::{PendingSelectedApplyMfa, PendingSelectedApplyMfaState};
 
@@ -4667,7 +4655,6 @@ impl Scheduler {
     }
 
     /// Publish one selected MFA runner only after reserving its result route.
-
     fn admit_selected_apply_mfa(
         &mut self,
         mut request: crate::task::PreparedResidentFiberEval,
@@ -4763,7 +4750,6 @@ impl Scheduler {
     }
 
     /// Retain one selected native fun callback at the scheduler FIFO head.
-
     fn apply_host_apply_fun_native(
         &mut self,
         token: u64,
@@ -4794,7 +4780,6 @@ impl Scheduler {
 
     /// Advance one selected native fun state transition without allowing a
     /// later HostOp to overtake a recoverable preparation or admission retry.
-
     fn drive_pending_selected_native_apply_fun(&mut self) {
         use crate::io::{PendingSelectedNativeApplyFun, PendingSelectedNativeApplyFunState};
 
@@ -4930,7 +4915,6 @@ impl Scheduler {
     }
 
     /// Resolve or autoload one fully owner-built selected native fun target.
-
     fn continue_selected_native_apply_fun(
         &mut self,
         mut target: dreamvm_node_substrate::SelectedNativeApplyFunTarget,
@@ -5048,7 +5032,6 @@ impl Scheduler {
     }
 
     /// Publish one private selected callback runner after reserving its route.
-
     fn admit_selected_native_apply_fun(
         &mut self,
         request: crate::task::PreparedResidentFiberEval,
@@ -5182,7 +5165,6 @@ impl Scheduler {
     /// destination owner transaction, which publishes the mailbox placeholder
     /// before committing the wake. Every other route retains its existing
     /// one-shot terminal.
-
     pub(super) fn route_transient_apply_result(&mut self, pid: &DreamPid, result: OwnedTerm) {
         if self.io.apply_result_routes.is_empty() {
             return;
@@ -5268,7 +5250,6 @@ impl Scheduler {
     }
 
     /// Retry one retained device result before admitting later host work.
-
     fn drive_one_pending_selected_device_apply_result(
         &mut self,
     ) -> Option<SelectedDeviceApplySettlement> {
@@ -5375,7 +5356,6 @@ impl Scheduler {
     }
 
     /// Append one ready native result to the scheduler-local continuation FIFO.
-
     fn enqueue_selected_native_apply_result(
         &mut self,
         key: (u32, u32),
@@ -5422,7 +5402,6 @@ impl Scheduler {
     }
 
     /// Advance one bounded selected native-result stage at the FIFO head.
-
     fn drive_one_pending_selected_native_apply_result(
         &mut self,
     ) -> Option<SelectedNativeApplySettlement> {
@@ -5609,7 +5588,6 @@ impl Scheduler {
     /// owns its original result while the failed attempt's shared roles retire,
     /// so a later pass can repeat the exact transaction without rebuilding the
     /// tokenizer result or waking the device early.
-
     fn try_publish_selected_device_apply_route(
         &mut self,
         route: &crate::io::ApplyResultRoute,
@@ -5758,7 +5736,6 @@ impl Scheduler {
     /// cursor advances. No runner identity or second result queue is minted for
     /// a call that never admits execution. Legacy native callbacks return
     /// `{'EXIT', undef}` for this input, distinct from a structural failure.
-
     fn finish_selected_unresolved_apply(
         &mut self,
         route: crate::io::ApplyResultRoute,
@@ -5844,7 +5821,6 @@ impl Scheduler {
 
     /// Terminalize one selected apply-result route without crossing a mailbox
     /// or raw-term boundary.
-
     fn fail_selected_apply_result_route(&mut self, route: crate::io::ApplyResultRoute) {
         match route {
             crate::io::ApplyResultRoute::Device {
@@ -5920,7 +5896,6 @@ impl Scheduler {
     /// argument owners to the same fiber Task and keeps every callback behind
     /// its EvalPending park. A published child receives its route before any
     /// later scheduler slot can execute it.
-
     pub(super) fn start_selected_fiber_eval(
         &mut self,
         fiber: DreamPid,
@@ -6018,7 +5993,6 @@ impl Scheduler {
 
     /// Cross one selected resolver request into a private `whereis_name/1`
     /// child after the source fiber's running owner and inventory have ended.
-
     pub(super) fn start_selected_fiber_resolver(
         &mut self,
         fiber: DreamPid,
@@ -6190,7 +6164,6 @@ impl Scheduler {
 
     /// Continue one selected resolver result without exposing its resident
     /// representation or rebuilding the retained application payload.
-
     fn continue_selected_fiber_after_resolver(
         &mut self,
         payload: crate::io::FiberResolverPayload,
@@ -6315,7 +6288,6 @@ impl Scheduler {
 
     /// Route one selected transient-applier exception through the same
     /// destination-owned device terminal as a normal return.
-
     pub(super) fn route_transient_apply_exception(
         &mut self,
         pid: &DreamPid,
@@ -7060,7 +7032,6 @@ impl Scheduler {
     /// live selected message family is admitted here; later event families
     /// remain durably blocked behind their original front until they acquire a
     /// selected consumer.
-
     fn apply_selected_dist_event(&mut self, event: DistEvent) -> Result<(), DistEvent> {
         match &event {
             DistEvent::NodeUp {
@@ -9035,7 +9006,6 @@ impl Scheduler {
 
     /// Publish one immutable selected distribution recipe under the exact
     /// destination root inventory.
-
     fn publish_selected_dist_message(
         &mut self,
         target: &DreamPid,
@@ -9108,7 +9078,6 @@ impl Scheduler {
     /// (`tcp_message`/`tcp_closed_message`/`tcp_error_message`/
     /// `packet_passive_message`); ports -- `erts/emulator/beam/io.c`
     /// `deliver_read_message`.
-
     fn settle_selected_os_signal_recipient(
         &mut self,
         mut pending: crate::io::PendingSelectedOsSignalFanout,
@@ -9143,7 +9112,6 @@ impl Scheduler {
     /// never a process heap. The marker route is resolved only after every
     /// physical scheduler acknowledges, so caller exit retires the completion
     /// while target exit has no effect on the already validated identity.
-
     fn drive_selected_trace_delivered(&mut self) {
         use crate::io::SelectedTraceDeliveredMarkerState;
 
@@ -9315,7 +9283,6 @@ impl Scheduler {
     }
 
     /// Advance one bounded selected OS-signal fan-out transition.
-
     fn drive_pending_selected_os_signal(&mut self) {
         use crate::io::{
             PendingSelectedOsSignalFanout, PendingSelectedOsSignalState, SelectedOsSignalMessage,
@@ -10188,7 +10155,6 @@ impl Scheduler {
     /// is already visible to the shared delivery registry. Retaining the owned
     /// completion batch across the immediately following generic drain creates
     /// the required happens-before barrier without pausing that registry yet.
-
     pub(crate) fn stage_selected_inet_control_quiescence(&mut self) {
         if self.io.pending_inet_control_quiescence.is_some() {
             return;
@@ -10208,7 +10174,6 @@ impl Scheduler {
     /// A retained suffix predating the barrier must finish first. Only a pass
     /// that starts with no retained suffix performs a fresh destructive drain
     /// of the live registry and therefore closes the reader cutoff.
-
     pub(crate) fn begin_selected_inet_control_delivery_barrier(&mut self) {
         let Some(staged) = self.io.pending_inet_control_quiescence.as_mut() else {
             return;
@@ -10224,7 +10189,6 @@ impl Scheduler {
     /// pre-barrier retry cursor. It cannot be folded into settlement: the
     /// quiescence completion remains owned until every delivery from this
     /// fresh drain is admitted under the old owner.
-
     pub(crate) fn finish_selected_inet_control_delivery_barrier(&mut self) {
         let needs_fresh_drain = self
             .io
@@ -10254,7 +10218,6 @@ impl Scheduler {
     /// suffix is empty, the quiesced reader cannot add a later write and every
     /// earlier write has materialized under the old owner. Only then may the
     /// provider registry pause and the mailbox-forwarding holder become live.
-
     pub(crate) fn settle_selected_inet_control_quiescence(&mut self) {
         let retained_suffix = self.io.pending_selected_socket_deliveries.is_some();
         if self
@@ -10281,7 +10244,6 @@ impl Scheduler {
     /// A failed recipe preparation or destination transaction restores the
     /// exact notification to the service head. Dead subscribers consume their
     /// event, matching ordinary send-to-dead-pid semantics.
-
     fn deliver_selected_pg_notifications(&mut self) {
         const PG_NOTIFICATION_PASS_BOUND: usize = 64;
 
@@ -10329,7 +10291,6 @@ impl Scheduler {
     /// OTP analogue: a trapped BIF's continuation is scheduled when its async
     /// dependency is ready (`erts_resume` / the I/O readiness path), placing the
     /// result in the process's argument registers before it runs again.
-
     pub(super) fn resume_completed_traps(&mut self, retry_exclusions: &mut Vec<DreamPid>) {
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
@@ -10445,7 +10406,6 @@ impl Scheduler {
     /// body), and either apply its next park desire to `Process` state
     /// (`Pending`) or resolve the completed body through the shared trap tail
     /// (`Ready`), exactly as an I/O trap would.
-
     fn poll_fiber_trap(&mut self, pid: &DreamPid) {
         if self
             .kernel
@@ -10602,7 +10562,6 @@ impl Scheduler {
     /// parked (its mailbox or timer event republishes it later). On the FIRST
     /// poll (no `fiber_park` yet) returns `Resume::Start`. `None` also covers a
     /// vanished process.
-
     fn resolve_fiber_wake(&mut self, pid: &DreamPid) -> Option<Resume> {
         let _dream_pid = self.kernel.resident_pid(pid)?;
         let park = match self
@@ -11181,7 +11140,6 @@ impl Scheduler {
 
     /// Admit one selected timer arm without exposing a resident word or legacy
     /// term holder outside the active BEAM-fiber transaction.
-
     fn apply_selected_fiber_timer(
         &mut self,
         pid: &DreamPid,
@@ -11268,7 +11226,6 @@ impl Scheduler {
 
     /// Admit one selected gen-call without exposing a mailbox or term
     /// authority outside the active BEAM-fiber transaction.
-
     fn apply_selected_fiber_gen_call(
         &mut self,
         pid: &DreamPid,
@@ -11364,7 +11321,6 @@ impl Scheduler {
     /// Admit one selected multi-call transaction. Its task-owned scatter and
     /// receive continuation retain the request, monitor set, and result slots
     /// under one shared deadline.
-
     fn apply_selected_fiber_multi_call(
         &mut self,
         pid: &DreamPid,
@@ -11396,7 +11352,6 @@ impl Scheduler {
     /// A vanished resident is already terminal. A still-live resident must
     /// settle; restoring TrapWaiting would strand it without the future that
     /// justified that state, so rejection is an invariant failure.
-
     fn finish_consumed_trap_terminal(&mut self, pid: &DreamPid, terminal: ResumeContextTerminal) {
         if self.kernel.finish_parked_trap_resume(pid, terminal) {
             return;
@@ -11408,7 +11363,6 @@ impl Scheduler {
     }
 
     /// Remove and retire the exact pending future before a typed terminal.
-
     fn take_pending_trap_for_terminal(&mut self, pid: &DreamPid) -> bool {
         let pending = self
             .kernel
@@ -11433,7 +11387,6 @@ impl Scheduler {
     /// committing. The context latch is the publication truth in every case;
     /// the scheduler inspects it after the guarded call and then settles the
     /// resident exactly once.
-
     fn resolve_ready_trap_completion(
         &mut self,
         pid: &DreamPid,
@@ -11580,7 +11533,6 @@ impl Scheduler {
     /// decides terminate-vs-message (A.15). `Term::tuple`/`Term::atom` build
     /// heap-independent `Box`-RAII terms, so the abandon result is safe to hand
     /// to the resuming process without an arena copy.
-
     pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &DreamPid) {
         if self.kernel.resident_pid(pid).is_none() {
             return;
@@ -11813,7 +11765,6 @@ impl Scheduler {
     }
 
     /// Drain selected move-only spawn intents through their stopped child heap.
-
     pub(super) fn drain_spawn_intents(&mut self) {
         use crate::process_kernel::{SelectedPendingBeamActivation, SelectedPendingBeamExit};
         use crate::resident_store::PendingBeamIntentHeader;

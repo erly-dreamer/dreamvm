@@ -81,7 +81,6 @@ pub(super) fn max_heap_size_do_kill(
 
 
 /// Canonical function identity retained by one selected long-schedule event.
-
 #[derive(Clone)]
 pub(super) struct SelectedSystemMonitorMfa {
     module: erly_symbols::Atom,
@@ -95,7 +94,6 @@ pub(super) struct SelectedSystemMonitorMfa {
 /// generation. It therefore crosses neither a resident word nor a lexical
 /// build plan, and the ordinary selected host-send drain retains it across
 /// destination capacity retries.
-
 pub(super) enum SelectedSystemMonitorEvent {
     LargeHeap {
         process: DreamPid,
@@ -223,7 +221,6 @@ impl Encode for SelectedSystemMonitorEvent {
 }
 
 /// Snapshot the canonical function identity at one selected instruction.
-
 pub(super) fn selected_system_monitor_mfa_at_ip(
     module: &ActivatedExecutionModule,
     ip: usize,
@@ -238,7 +235,6 @@ pub(super) fn selected_system_monitor_mfa_at_ip(
 }
 
 /// Capture the same current instruction as an OTP profile where term.
-
 pub(super) fn selected_profile_mfa_at_ip(
     module: &ActivatedExecutionModule,
     ip: usize,
@@ -257,7 +253,6 @@ pub(super) fn selected_profile_mfa_at_ip(
 /// Host ingress retains the semantic source through preparation and resident
 /// capacity retries. A disappeared monitor or sealed ingress returns the
 /// unchanged source here for one contained retirement.
-
 pub(super) fn queue_selected_system_monitor_event(
     sender: &dreamvm_node_substrate::HostOpSender,
     monitor: &DreamPid,
@@ -290,7 +285,6 @@ pub(super) fn queue_selected_system_monitor_event(
 /// by the ETS registry; it becomes the sole imported graph role and remains
 /// recoverable through destination-capacity retries in the ordinary selected
 /// host-send drain.
-
 pub(super) struct SelectedEtsOwnerTransferEvent {
     handle: dreamvm_ets::ResidentEtsPublicHandle,
     previous_owner: DreamPid,
@@ -326,7 +320,6 @@ impl Encode for SelectedEtsOwnerTransferEvent {
 /// destination. A stale recipient or sealed ingress returns the unchanged
 /// semantic source for one contained retirement; destination capacity refusal
 /// instead retains it inside the ordinary host-send retry owner.
-
 pub(crate) fn queue_selected_ets_owner_transfer(
     sender: &dreamvm_node_substrate::HostOpSender,
     transfer: dreamvm_ets::ResidentEtsOwnerTransfer,
@@ -364,7 +357,6 @@ pub(crate) fn queue_selected_ets_owner_transfer(
 /// watermark changes. This matches OTP's per-session low-edge list rather than
 /// sharing one process-wide high/low toggle. Capacity is reserved before any
 /// state change, and each event retains its exact receiver identity.
-
 pub(super) fn check_long_msgq_edges(
     proc: &mut dreamvm_process::Process,
     sessions: &[(u64, dreamvm_trace::message::SystemMonitorSnapshot)],

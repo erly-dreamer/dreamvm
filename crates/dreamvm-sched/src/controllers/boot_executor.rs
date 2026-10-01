@@ -666,7 +666,6 @@ fn apply_path_directives(
 // ---------------------------------------------------------------------------
 
 /// Build the portable selected script source without creating resident words.
-
 fn build_script_etf(scheduler: &Scheduler, script: &BootScript) -> erly_etf::Term {
     let atom = |name: &str| erly_etf::Term::Atom(Atom::known(name));
     let mut items = Vec::with_capacity(script.instructions.len());

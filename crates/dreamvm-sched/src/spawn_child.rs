@@ -1067,7 +1067,6 @@ impl SpawnChildRequest {
 
     /// Settle any exact startup-close ownership when the scheduler request
     /// receiver has already stopped.
-
     pub(crate) fn reject_scheduler_stopped(self) {
         if let SpawnChildRequestKind::Close { reason, ticket, .. } = self.0 {
             settle_disconnected_child_close(reason, ticket);
@@ -1225,7 +1224,6 @@ impl ChildRequestSender {
 
     /// Run one selected child publication while shutdown admission is held
     /// open, without recursively acquiring the shared ingress gate.
-
     fn with_open_raw<R>(
         &self,
         publish: impl FnOnce(&std::sync::mpsc::Sender<SpawnChildRequest>) -> R,
@@ -1657,7 +1655,6 @@ impl<'a> ChildAdmission<'a> {
     /// named. Any preparation, allocation, build, or publication rejection
     /// leaves admission private and returns `Err` so the caller can report a
     /// portable `system_limit` reason without opening another delivery lane.
-
     #[doc(hidden)]
     pub fn materialize_selected_child_admission_reason(
         &mut self,
@@ -2184,7 +2181,6 @@ impl ResidentRuntime {
     }
 
     /// Select a source-free pre-ready failure and retain its completion claim.
-
     #[doc(hidden)]
     pub fn fail_initialization_claim(
         &self,
@@ -2366,7 +2362,6 @@ pub(crate) struct StartupCloseTicket {
 /// This is distinct from an ordinary child exit. It is returned only when the
 /// scheduler ingress or resident owner disappeared before the semantic source
 /// reached its heap-authorized build terminal.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartupCloseInterrupted;
@@ -2605,7 +2600,6 @@ impl StartupCloseClaim {
     }
 
     /// Wait for selected cleanup and return the exact scheduler-built reason.
-
     pub async fn wait_reason(self) -> Result<OwnedTerm, StartupCloseInterrupted> {
         self.ticket.wait_completed().await;
         self.ticket
@@ -2617,7 +2611,6 @@ impl StartupCloseClaim {
     }
 
     /// Blocking counterpart to [`Self::wait_reason`].
-
     pub fn wait_reason_blocking(self) -> Result<OwnedTerm, StartupCloseInterrupted> {
         self.ticket.wait_completed_blocking();
         self.ticket
@@ -2836,7 +2829,6 @@ impl ExactChildCleanup {
     }
 
     /// Whether another exact owner already completed this startup terminal.
-
     pub(crate) fn terminal_is_completed(&self) -> bool {
         self.ticket.is_completed()
     }
@@ -2879,7 +2871,6 @@ impl ExactChildCleanup {
     }
 
     /// Select the startup terminal with one move-only prepared reason role.
-
     pub(crate) fn select_selected_runtime_terminal(
         &mut self,
         reason: dreamvm_process::SelectedStartupCloseReason,
@@ -2953,7 +2944,6 @@ impl ExactChildCleanup {
     /// This selected-only probe needs no exit reason: a ready runtime owns no
     /// close request to populate. A non-ready slot remains completely intact
     /// for the later supplemental owned-reason transaction.
-
     pub(crate) fn select_ready_runtime_terminal(&mut self) -> bool {
         let binding = self
             .ticket
@@ -3703,7 +3693,6 @@ impl ResidentRuntimeSlot {
 
     /// Select one bound startup close and make its exact request durable in
     /// the same shutdown-gate critical section.
-
     fn publish_selected_bound_close(
         &self,
         mut slot: std::sync::MutexGuard<'_, ResidentRuntimeSlotState>,

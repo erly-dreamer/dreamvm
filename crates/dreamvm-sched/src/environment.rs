@@ -872,7 +872,6 @@ impl Environment {
     }
 
     /// Admit one freshly constructed scheduler into this VM's term domain.
-
     pub(crate) fn acquire_scheduler_term_lease(
         &self,
     ) -> Result<dreamvm_term::SchedulerTermLease, dreamvm_term::SchedulerTermLeaseRejection> {
@@ -880,7 +879,6 @@ impl Environment {
     }
 
     /// Snapshot cold term-domain lifecycle accounting for migration proofs.
-
     #[doc(hidden)]
     pub fn term_domain_lifecycle_snapshot(&self) -> dreamvm_term::TermDomainLifecycleSnapshot {
         self.term_domain_owner.lifecycle_snapshot()

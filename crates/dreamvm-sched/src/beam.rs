@@ -57,7 +57,6 @@ pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
 
 /// Failure to publish OTP's dynamic-name key in this VM's persistent-term table.
-
 #[derive(Debug, thiserror::Error)]
 pub enum DynamicNodeNameKeyError {
     /// One of the two fixed key atoms could not be admitted.
@@ -672,7 +671,6 @@ impl std::error::Error for DirectSpawnError {}
 
 /// Heap-independent value surfaced by a completed scheduler drive.
 #[doc(hidden)]
-
 pub type SchedulerRunValue = dreamvm_term::OwnedTerm;
 
 /// Heap-independent reason surfaced after one scheduler-owned process close.
@@ -682,7 +680,6 @@ pub type SchedulerRunValue = dreamvm_term::OwnedTerm;
 /// result outlives that resident, so the selected boundary carries the exact
 /// immutable owner instead. `normal` remains the semantic sentinel; every
 /// other reason is reported as an abnormal owned value.
-
 #[derive(Debug)]
 pub enum SchedulerExitReason {
     /// The process completed with the canonical `normal` reason.
@@ -796,7 +793,6 @@ pub enum RunResult {
 ///
 /// This has no allocator path at an activity edge. A refused front stays in
 /// place and stops the next BEAM dispatch until publication or target loss.
-
 pub(crate) struct PendingSelectedSystemProfiles {
     entries: [Option<dreamvm_bif_erlang::system_profile::SelectedProfileEvent>; 8],
     len: usize,
@@ -2717,7 +2713,6 @@ impl Scheduler {
     ///
     /// `erts_internal:dynamic_node_name/{0,1}` are preloaded BEAM functions.
     /// Host startup and shutdown use this same key instead of a second flag.
-
     pub fn set_dynamic_node_name_key(&self, enabled: bool) -> Result<(), DynamicNodeNameKeyError> {
         let module = self
             .atom_table()
@@ -4472,7 +4467,6 @@ impl Scheduler {
     }
 
     /// Publish selected arrival-cell routes without eagerly installing ingress.
-
     pub(crate) fn publish_initial_resident_routes(&mut self, home: usize) {
         let directory = self.kernel.state.pid_directory_handle();
         for (pid, generation) in self.kernel.residents.stopped_resident_routes() {
@@ -4651,7 +4645,6 @@ impl Scheduler {
     }
 
     /// Observe selected canonical owned distribution sends before claim.
-
     pub fn pending_dist_sends(&self) -> &[PendingOwnedDistSend] {
         self.kernel.state().pending_owned_dist_sends()
     }
@@ -4788,7 +4781,6 @@ impl Scheduler {
     }
 
     /// Wake this scheduler when a final session handle queues retirement.
-
     fn register_selected_trace_session_retirement_waker(&self) {
         let notify = Arc::clone(&self.io.socket_delivery_notify);
         self.env
@@ -5067,7 +5059,6 @@ impl Scheduler {
     }
 
     /// Clone this scheduler's selected exact-ingress notice sender.
-
     #[doc(hidden)]
     pub fn arrival_inbox_sender(
         &self,
@@ -5245,7 +5236,6 @@ impl Scheduler {
     }
 
     /// Install the selected exact-ingress notice topology.
-
     #[doc(hidden)]
     pub fn install_arrival_cross_sched_outbox(
         &mut self,
@@ -5347,7 +5337,6 @@ impl Scheduler {
     /// # Panics
     ///
     /// Panics if `app` cannot be admitted to the VM atom table.
-
     pub fn is_application_running(&self, app: &str) -> bool {
         let application = self
             .env
@@ -5372,7 +5361,6 @@ impl Scheduler {
     }
 
     /// Read one independently owned value from OTP's named `ac_tab`.
-
     fn application_env_value(&self, app: &str, key: &str) -> Option<OwnedTerm> {
         let application = self.env.atom_table.intern(app).ok()?.atom().clone();
         let key = self.env.atom_table.intern(key).ok()?.atom().clone();
@@ -5528,7 +5516,6 @@ impl Scheduler {
     /// Snapshot every matching application-master PID from the resident
     /// `ac_tab` publication without building a process term or imposing a
     /// table-size cap. A failed observation keeps shutdown pending.
-
     fn running_application_masters(
         &self,
     ) -> Result<Vec<dreamvm_term::Pid>, ResidentAcTabHostQueryRejection> {
@@ -5676,7 +5663,6 @@ impl Scheduler {
     /// Publish the isolated-boot `ac_tab` through one unpublished resident
     /// table draft. OTP's application controller creates its own table during
     /// full boot, so an existing name is left untouched.
-
     pub fn init_otp_ac_tab_ets(&mut self) {
         use dreamvm_ets::ResidentEtsTableLookup;
         use dreamvm_term::{OwnedTermRolePath, PreparedTermBuildPlan};

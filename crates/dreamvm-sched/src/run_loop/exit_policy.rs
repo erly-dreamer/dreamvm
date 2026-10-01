@@ -31,7 +31,6 @@ impl Scheduler {
     /// publish its process terminal. Raw `prim_socket` cleanup is synchronous
     /// and remains outside this gate. The caller must retain and retry the
     /// prepared resident terminal after either refusal.
-
     pub(super) fn close_owned_ports_with_reason(
         &mut self,
         pid: &DreamPid,
@@ -110,7 +109,6 @@ impl Scheduler {
 
     /// Publish or discard selected busy-port system-monitor events from their
     /// guarded rootless FIFO.
-
     pub(super) fn flush_busy_port_suspends(&mut self) {
         loop {
             let mut suspends = self.io.port_table.guard_busy_suspends();
@@ -169,7 +167,6 @@ impl Scheduler {
     }
 
     /// Publish selected port-monitor DOWNs from their guarded source FIFO.
-
     pub(super) fn flush_port_monitor_downs(&mut self) {
         let local_node = self.kernel.state().local_node().clone();
         loop {
@@ -345,7 +342,6 @@ impl Scheduler {
     /// This terminal moves it into the ordinary complete owner-exit fanout,
     /// then applies the same scheduler-owned cleanup and retry policy as every
     /// other immediate selected exit.
-
     pub(crate) fn reap_failed_child_admission_owned(
         &mut self,
         pid: &DreamPid,
@@ -377,7 +373,6 @@ impl Scheduler {
 
     /// Select a queue-cap owner exit without constructing its reason outside
     /// the target resident heap.
-
     pub(crate) fn terminate_pending_work_overflow_immediately(
         &mut self,
         pid: &DreamPid,
@@ -407,7 +402,6 @@ impl Scheduler {
     /// absorbed only after complete scheduler cleanup and physical close. This
     /// is distinct from an ordinary terminal panic, which still resumes after
     /// close.
-
     pub(crate) fn terminate_process_immediately_with_incident(
         &mut self,
         pid: &DreamPid,
@@ -447,7 +441,6 @@ impl Scheduler {
     }
 
     /// Finish the rootless completion fence for one deferred selected host.
-
     pub(crate) fn complete_hosted_exit_owned_immediately(&mut self, pid: &DreamPid) {
         let prepared = match self
             .kernel
@@ -503,7 +496,6 @@ impl Scheduler {
     /// visible until source fanout succeeds. Representation capacity escalates
     /// once to the rootless `system_limit` reason; structural violations are
     /// retained before the scheduler fails fast.
-
     pub(super) fn finish_selected_process_immediately(
         &mut self,
         selected: crate::process_kernel::SelectedResidentTerminal,
@@ -579,7 +571,6 @@ impl Scheduler {
     /// Apply scheduler-owned cleanup and close one already prepared selected
     /// owner exit. Active BEAM preparation reaches this tail only after its
     /// current-slot prefix was folded under the withdrawn running inventory.
-
     pub(super) fn finish_prepared_selected_process_immediately(
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
@@ -707,7 +698,6 @@ impl Scheduler {
     /// publishes so peer halves cannot leak, while invalid scheduler-only
     /// supplemental policy remains suppressed. Cleanup panics are retained
     /// until the exact resident and directory claim reach physical close.
-
     fn finish_contained_prepared_selected_process_immediately(
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
@@ -824,7 +814,6 @@ impl Scheduler {
     }
 
     /// Drive one bounded FIFO pass over due selected owner-exit retries.
-
     pub(super) fn drain_pending_selected_owner_exits(
         &mut self,
     ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
@@ -863,7 +852,6 @@ impl Scheduler {
     /// Publish one local node-teardown exit through the selected resident
     /// signal terminal, retaining the exact carrier at the scheduler FIFO
     /// head when destination preparation refuses capacity.
-
     fn publish_selected_node_teardown_exit(
         &mut self,
         target: DreamPid,
