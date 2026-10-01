@@ -31,6 +31,8 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 tokio = { workspace = true }
 erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
+erly-term-hash = { workspace = true }
 inventory = { workspace = true }
 num-traits = { workspace = true }
 num-bigint = { version = "0.4", optional = true }
