@@ -444,6 +444,36 @@ impl EvalHandle {
         Ok(())
     }
 
+    /// Materialize a shared call request through the ordinary scheduler build lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SchedulerGone` if bounded ingress closes before admission.
+    #[doc(hidden)]
+    pub async fn materialize_call_request(
+        &self,
+        alias: Ref,
+        reply: CompletionSender,
+        source: OffVmCallSource,
+    ) -> Result<(), EvalDispatchError> {
+        let permit = self.reserve_ingress().await?;
+        self.pending
+            .lock()
+            .expect("eval registry poisoned")
+            .insert(alias.clone(), reply);
+        let op = HostOp::MaterializeCallRequest {
+            alias: alias.clone(),
+            from: self.caller.clone(),
+            source,
+        };
+        if publish_reserved(permit, op).is_err() {
+            self.reclaim(&alias);
+            return Err(EvalDispatchError::SchedulerGone);
+        }
+        self.wake();
+        Ok(())
+    }
+
     /// The non-blocking sibling of [`Self::request_call`].
     ///
     /// # Errors

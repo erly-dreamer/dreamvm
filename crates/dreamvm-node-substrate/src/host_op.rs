@@ -2401,6 +2401,17 @@ pub enum HostOp {
         alias: Ref,
     },
 
+    /// Build one shared call request under scheduler term ownership.
+    #[doc(hidden)]
+    MaterializeCallRequest {
+        /// Exact completion and cancellation key.
+        alias: Ref,
+        /// VM-scoped off-VM caller identity.
+        from: Pid,
+        /// Move-only source prepared once by the ordinary call build driver.
+        source: OffVmCallSource,
+    },
+
     /// Off-VM `gen_call` to an existing process: register the reply channel
     /// alias, then send the
     /// `'$gen_call'` envelope to the server.

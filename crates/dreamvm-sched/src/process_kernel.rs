@@ -229,8 +229,13 @@ pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
 struct PendingSelectedOffVmCall {
     alias: DreamRef,
     from: DreamPid,
-    dest: SendDest,
+    dest: PendingSelectedOffVmCallDestination,
     state: PendingSelectedOffVmCallState,
+}
+
+enum PendingSelectedOffVmCallDestination {
+    Call(SendDest),
+    Materialize,
 }
 
 enum PendingSelectedOffVmCallState {
@@ -55113,9 +55118,9 @@ impl ProcessKernel {
             this.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                 alias: reply_alias,
                 from,
-                dest: SendDest::LocalAliasRef {
+                dest: PendingSelectedOffVmCallDestination::Call(SendDest::LocalAliasRef {
                     alias_ref: destination_alias,
-                },
+                }),
                 state: PendingSelectedOffVmCallState::Owned(message),
             });
             true
@@ -55711,12 +55716,43 @@ impl ProcessKernel {
         dest: SendDest,
         source: OffVmCallSource,
     ) {
+        self.accept_selected_off_vm_call_destination(
+            alias,
+            from,
+            PendingSelectedOffVmCallDestination::Call(dest),
+            source,
+        );
+    }
+
+    pub(crate) fn accept_selected_off_vm_materialize(
+        &mut self,
+        alias: DreamRef,
+        from: DreamPid,
+        source: OffVmCallSource,
+    ) {
+        self.accept_selected_off_vm_call_destination(
+            alias,
+            from,
+            PendingSelectedOffVmCallDestination::Materialize,
+            source,
+        );
+    }
+
+    fn accept_selected_off_vm_call_destination(
+        &mut self,
+        alias: DreamRef,
+        from: DreamPid,
+        dest: PendingSelectedOffVmCallDestination,
+        source: OffVmCallSource,
+    ) {
         if alias.local_parts(self.state().identity_domain()).is_none()
             || from.local_parts(self.state().identity_domain()).is_none()
             || self.pending_selected_off_vm_call.is_some()
         {
             self.fail_selected_off_vm_call(&alias, "system_limit");
-            drop(source);
+            if let Some(incident) = retire_selected_send_values(source) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
             return;
         }
         self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
@@ -55733,7 +55769,9 @@ impl ProcessKernel {
             return false;
         };
         if !self.has_pending_eval(&pending.alias) {
-            drop(pending);
+            if let Some(incident) = retire_selected_send_values(pending) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
             return true;
         }
         pending.state = match pending.state {
@@ -55814,12 +55852,26 @@ impl ProcessKernel {
                 }
             }
             PendingSelectedOffVmCallState::Owned(message) => {
-                return self.settle_selected_off_vm_call(
-                    pending.alias,
-                    pending.from,
-                    pending.dest,
-                    message,
-                );
+                return match pending.dest {
+                    PendingSelectedOffVmCallDestination::Call(dest) => {
+                        self.settle_selected_off_vm_call(pending.alias, pending.from, dest, message)
+                    }
+                    PendingSelectedOffVmCallDestination::Materialize => {
+                        if let Some(sender) = self.take_pending_eval(&pending.alias) {
+                            let incident =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    sender.send_owned(message)
+                                }))
+                                .err();
+                            if let Some(incident) = incident {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        } else if let Some(incident) = retire_selected_send_values(message) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        true
+                    }
+                };
             }
         };
         self.pending_selected_off_vm_call = Some(pending);
@@ -55909,7 +55961,9 @@ impl ProcessKernel {
                         self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                             alias,
                             from,
-                            dest: SendDest::AliasRef { alias_ref },
+                            dest: PendingSelectedOffVmCallDestination::Call(SendDest::AliasRef {
+                                alias_ref,
+                            }),
                             state: PendingSelectedOffVmCallState::Owned(message),
                         });
                         return true;
@@ -55932,7 +55986,9 @@ impl ProcessKernel {
                         self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                             alias,
                             from,
-                            dest: SendDest::AliasRef { alias_ref },
+                            dest: PendingSelectedOffVmCallDestination::Call(SendDest::AliasRef {
+                                alias_ref,
+                            }),
                             state: PendingSelectedOffVmCallState::Owned(message),
                         });
                     }
@@ -55996,7 +56052,7 @@ impl ProcessKernel {
         self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
             alias,
             from,
-            dest: SendDest::LocalPid(target),
+            dest: PendingSelectedOffVmCallDestination::Call(SendDest::LocalPid(target)),
             state: PendingSelectedOffVmCallState::Owned(message),
         });
     }
@@ -56111,7 +56167,7 @@ impl ProcessKernel {
                 self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                     alias,
                     from,
-                    dest: SendDest::LocalPid(target),
+                    dest: PendingSelectedOffVmCallDestination::Call(SendDest::LocalPid(target)),
                     state: PendingSelectedOffVmCallState::Owned(message),
                 });
                 return true;
@@ -56157,7 +56213,7 @@ impl ProcessKernel {
                 self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                     alias,
                     from,
-                    dest: SendDest::LocalPid(target),
+                    dest: PendingSelectedOffVmCallDestination::Call(SendDest::LocalPid(target)),
                     state: PendingSelectedOffVmCallState::Owned(message),
                 });
             }
@@ -56182,7 +56238,9 @@ impl ProcessKernel {
             self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                 alias,
                 from,
-                dest: off_vm_monitor_target_to_send_dest(&monitor_target),
+                dest: PendingSelectedOffVmCallDestination::Call(
+                    off_vm_monitor_target_to_send_dest(&monitor_target),
+                ),
                 state: PendingSelectedOffVmCallState::Owned(message),
             });
             return true;
@@ -56197,7 +56255,9 @@ impl ProcessKernel {
                 self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                     alias,
                     from,
-                    dest: off_vm_monitor_target_to_send_dest(&monitor_target),
+                    dest: PendingSelectedOffVmCallDestination::Call(
+                        off_vm_monitor_target_to_send_dest(&monitor_target),
+                    ),
                     state: PendingSelectedOffVmCallState::Owned(message),
                 });
                 return true;
@@ -56227,7 +56287,9 @@ impl ProcessKernel {
                 self.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                     alias,
                     from,
-                    dest: off_vm_monitor_target_to_send_dest(&monitor_target),
+                    dest: PendingSelectedOffVmCallDestination::Call(
+                        off_vm_monitor_target_to_send_dest(&monitor_target),
+                    ),
                     state: PendingSelectedOffVmCallState::Owned(message),
                 });
             }
@@ -58465,6 +58527,13 @@ impl ProcessKernel {
                 ));
             }
 
+            HostOp::MaterializeCallRequest {
+                alias,
+                from,
+                source,
+            } => {
+                self.accept_selected_off_vm_materialize(alias, from, source);
+            }
             HostOp::Call {
                 alias,
                 from,
