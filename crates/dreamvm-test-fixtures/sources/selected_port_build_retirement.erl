@@ -7,7 +7,7 @@
 %% test-only continuation-arm refusal, without using an unrelated host-open
 %% error path.
 -module(selected_port_build_retirement).
--export([probe/0, probe_data/0]).
+-export([probe/0, probe_data/0, probe_return/0]).
 
 probe() ->
     receive
@@ -58,3 +58,16 @@ probe_data() ->
             ets:delete(Tid),
             port_data_success
     end.
+
+%% Retain an unnamed table's payload reference inside the completed result.
+%% The table's lifetime ends with this process; its reference remains an opaque
+%% value in the immutable result and must preserve its original payload owner.
+probe_return() ->
+    Tid = ets:new(return_payload, [set]),
+    Base = #{1 => v, 2 => v, 3 => v, 4 => v, 5 => v, 6 => v,
+             7 => v, 8 => v, 9 => v, 10 => v, 11 => v, 12 => v,
+             13 => v, 14 => v, 15 => v, 16 => v, 17 => v, 18 => v,
+             19 => v, 20 => v, 21 => v, 22 => v, 23 => v, 24 => v,
+             25 => v, 26 => v, 27 => v, 28 => v, 29 => v, 30 => v,
+             31 => v, 32 => v, nested => undefined},
+    Base#{nested := #{tid => Tid, value => {deep, [1, 2]}}}.

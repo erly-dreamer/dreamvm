@@ -122,6 +122,8 @@
     is_map_key_result/2,
     is_map_key_guard/2,
     map_get_result/2,
+    maps_find_result/2,
+    maps_find_error/2,
     map_get_guard/3,
     exact_key/3,
     check_map/1,
@@ -1458,3 +1460,21 @@ has_literal(Map) ->
 preserve_on_miss(Map, First, Second, Sentinel) ->
     Result = has_keys(Map, First, Second),
     {Result, Sentinel}.
+
+%% Ordinary maps:find/2 resolution must reach the emulator BIF, including its
+%% exact-key result and non-map badmap exception rather than maps.erl's stub.
+maps_find_result(Key, Map) ->
+    maps:find(Key, Map).
+
+maps_find_error(Key, Map) ->
+    try maps:find(Key, Map) of
+        Result -> Result
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenKey, SeenMap], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_stdlib_errors} ->
+                    {error, Reason, {Module, Function, SeenKey, SeenMap,
+                                     erl_stdlib_errors}}
+            end
+    end.

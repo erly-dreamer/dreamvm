@@ -9284,3 +9284,45 @@ fn selected_map_size_badmap_retries_with_one_root_and_no_provider_replay() {
         "terminal publication retires the marker and its sole argument root",
     );
 }
+
+#[test]
+fn selected_maps_find_matches_pinned_otp_for_values_missing_and_badmap() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let numeric = EtfTerm::Map(vec![
+        (etf_integer(1), etf_atom("integer_value")),
+        (etf_float(1.0), etf_atom("float_value")),
+    ]);
+    let compound = compound_non_integer();
+    let nested = EtfTerm::Map(vec![(etf_atom("value"), map_get_compound_value())]);
+    let mut actual = vec![
+        scenario.run_etf("maps_find_result", vec![etf_integer(1), numeric.clone()]),
+        scenario.run_etf("maps_find_result", vec![etf_float(1.0), numeric]),
+        scenario.run_etf("maps_find_result", vec![compound.clone(), EtfTerm::Map(vec![(compound.clone(), nested)])]),
+        scenario.run_etf("maps_find_result", vec![etf_integer(39), is_map_key_hamt_map()]),
+        scenario.run_etf("maps_find_result", vec![etf_atom("missing"), EtfTerm::Map(Vec::new())]),
+    ];
+    actual.push(scenario.run_etf("maps_find_error", vec![compound, compound_non_map_term()]));
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP maps:find oracle");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}}=code:load_abs(\"{}\"), \
+         Numeric=#{{1=>integer_value,1.0=>float_value}}, \
+         Compound={{not_integer,{{nested,42}}}}, \
+         Nested=#{{value=>{{compound_value,[1,2]}}}}, \
+         Hamt=maps:from_list([{{I,I}} || I<-lists:seq(0,39)]), \
+         Result=[map_ops_test:maps_find_result(1,Numeric), \
+                 map_ops_test:maps_find_result(1.0,Numeric), \
+                 map_ops_test:maps_find_result(Compound,#{{Compound=>Nested}}), \
+                 map_ops_test:maps_find_result(39,Hamt), \
+                 map_ops_test:maps_find_result(missing,#{{}}), \
+                 map_ops_test:maps_find_error(Compound,{{not_a_map,{{nested,42}}}})], \
+         ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)),halt().",
+        fixture.display(),
+    );
+    let output = Command::new(otp.root().join("bin/erl"))
+        .env("ERL_FLAGS", "+S 1:1 +SDcpu 1 +SDio 1")
+        .args(["-noshell", "-eval"]).arg(eval).output().expect("run pinned maps:find oracle");
+    assert!(output.status.success(), "maps:find oracle failed: {}", String::from_utf8_lossy(&output.stderr));
+    let expected = erly_etf::decode_with_prefix(&output.stdout).expect("maps:find oracle ETF");
+    assert_eq!(etf_list(actual), expected);
+}
