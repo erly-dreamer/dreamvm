@@ -94,8 +94,8 @@ fn leftover_is_incomplete(src: &[u8]) -> bool {
 
 /// Result of decoding the single UTF-8 sequence at the head of a byte slice.
 enum DecodeOne {
-    /// A valid codepoint of `len` bytes.
-    Char(i64, usize),
+    /// A valid codepoint.
+    Char(i64),
     /// A valid lead byte but the slice is too short to hold the whole sequence.
     NeedMore,
     /// A malformed sequence (bad lead/continuation byte, overlong, surrogate,
@@ -109,7 +109,7 @@ enum DecodeOne {
 fn decode_one(src: &[u8]) -> DecodeOne {
     let b0 = src[0];
     if b0 & 0x80 == 0 {
-        return DecodeOne::Char(b0 as i64, 1);
+        return DecodeOne::Char(b0 as i64);
     }
     if b0 & 0xE0 == 0xC0 {
         if src.len() < 2 {
@@ -119,7 +119,7 @@ fn decode_one(src: &[u8]) -> DecodeOne {
             return DecodeOne::Invalid;
         }
         let cp = (((b0 & 0x1F) as i64) << 6) | (src[1] & 0x3F) as i64;
-        return DecodeOne::Char(cp, 2);
+        return DecodeOne::Char(cp);
     }
     if b0 & 0xF0 == 0xE0 {
         if src.len() < 3 {
@@ -134,7 +134,7 @@ fn decode_one(src: &[u8]) -> DecodeOne {
         }
         let cp =
             (((b0 & 0x0F) as i64) << 12) | (((src[1] & 0x3F) as i64) << 6) | (src[2] & 0x3F) as i64;
-        return DecodeOne::Char(cp, 3);
+        return DecodeOne::Char(cp);
     }
     if b0 & 0xF8 == 0xF0 {
         if src.len() < 4 {
@@ -153,7 +153,7 @@ fn decode_one(src: &[u8]) -> DecodeOne {
             | (((src[1] & 0x3F) as i64) << 12)
             | (((src[2] & 0x3F) as i64) << 6)
             | (src[3] & 0x3F) as i64;
-        return DecodeOne::Char(cp, 4);
+        return DecodeOne::Char(cp);
     }
     DecodeOne::Invalid
 }
@@ -516,16 +516,6 @@ impl SelectedUnicodeContinuation {
         })
     }
 
-    fn system_limit(
-        context: &mut YieldingResumeContext<'_>,
-        work: usize,
-    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        context.raise_system_limit()?;
-        Ok(YieldingBifStep::Complete {
-            reductions: Self::reductions(work),
-        })
-    }
-
     fn start(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -659,7 +649,7 @@ impl SelectedUnicodeContinuation {
             }
             self.pending.push(byte);
             match decode_one(&self.pending) {
-                DecodeOne::Char(cp, _) => {
+                DecodeOne::Char(cp) => {
                     self.push_codepoint(cp);
                     self.pending.clear();
                     binary.pending_start = None;

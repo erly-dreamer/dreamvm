@@ -45,37 +45,11 @@ use std::mem::{MaybeUninit, size_of};
 use std::os::raw::c_int;
 
 use libz_sys::{
-    Bytef, Z_BUF_ERROR, Z_DATA_ERROR, Z_DEFAULT_COMPRESSION, Z_DEFAULT_STRATEGY, Z_DEFLATED,
-    Z_ERRNO, Z_FILTERED, Z_FINISH, Z_FULL_FLUSH, Z_HUFFMAN_ONLY, Z_MEM_ERROR, Z_NO_FLUSH, Z_OK,
-    Z_RLE, Z_STREAM_END, Z_STREAM_ERROR, Z_SYNC_FLUSH, Z_VERSION_ERROR, deflate, deflateEnd,
+    Bytef, Z_BUF_ERROR, Z_DATA_ERROR, Z_DEFLATED, Z_ERRNO, Z_FINISH, Z_FULL_FLUSH,
+    Z_MEM_ERROR, Z_NO_FLUSH, Z_OK, Z_STREAM_END, Z_STREAM_ERROR, Z_SYNC_FLUSH,
+    Z_VERSION_ERROR, deflate, deflateEnd,
     deflateInit2_, deflateParams, deflateReset, deflateSetDictionary, uInt, z_stream, zlibVersion,
 };
-
-/// zlib `memLevel`. Mirrors OTP's `?DEFAULT_MEMLEVEL`, the value
-/// `deflateInit/1,2` supply; `deflateInit/6` forwards the caller's. Required
-/// for byte-identity with OTP -- memLevel selects zlib's internal hash-table
-/// size and changes the compressed output.
-pub(crate) const DEFAULT_MEM_LEVEL: c_int = 8;
-
-/// zlib `windowBits` for the default zlib (header + Adler-32) format, used by
-/// `deflateInit/1,2`. Mirrors OTP's `?DEFAULT_WBITS`.
-pub(crate) const DEFAULT_WINDOW_BITS: c_int = 15;
-
-/// `Z_DEFAULT_COMPRESSION` (-1). OTP's `arg_level(default)`; zlib maps it to
-/// level 6 internally, so the stream is identical to an explicit level 6.
-pub(crate) const LEVEL_DEFAULT: c_int = Z_DEFAULT_COMPRESSION;
-
-/// zlib strategy constants exposed so the BIF layer can map OTP's strategy atoms
-/// without importing libz-sys directly (keeps the FFI surface in this module).
-pub(crate) const STRATEGY_DEFAULT: c_int = Z_DEFAULT_STRATEGY;
-pub(crate) const STRATEGY_FILTERED: c_int = Z_FILTERED;
-pub(crate) const STRATEGY_HUFFMAN_ONLY: c_int = Z_HUFFMAN_ONLY;
-pub(crate) const STRATEGY_RLE: c_int = Z_RLE;
-
-/// Output buffer size per `deflate` call. zlib produces identical compressed
-/// bytes regardless of the output chunk size, so this only affects how many
-/// times we loop, not the result.
-const CHUNK: usize = 16 * 1024;
 
 /// Flush mode for a `deflate` call, mirroring zlib's flush constants.
 ///
@@ -267,72 +241,6 @@ impl RawDeflate {
             produced: (output_len - remaining_output) as usize,
             status,
         })
-    }
-
-    /// Feed `input` and run `deflate` with `flush`, returning all output produced.
-    pub(crate) fn run(&mut self, input: &[u8], flush: DeflateFlush) -> Result<Vec<u8>, ()> {
-        let zflush = flush.to_zlib();
-        let p = self.strm.as_mut_ptr();
-        // SAFETY: writing scalar/pointer fields through the raw pointer; `input`
-        // stays borrowed for every `deflate` call below and is reset to NULL after.
-        unsafe {
-            (*p).next_in = input.as_ptr() as *mut Bytef;
-            (*p).avail_in = input.len() as uInt;
-        }
-
-        let mut out = Vec::new();
-        let mut buf = [0u8; CHUNK];
-        loop {
-            // SAFETY: point next_out at our stack buffer with CHUNK bytes of room.
-            unsafe {
-                (*p).next_out = buf.as_mut_ptr();
-                (*p).avail_out = CHUNK as uInt;
-            }
-            // SAFETY: `p` is an initialised, exclusively-owned stream; next_in/
-            // next_out and their avail_* are set above.
-            let rc = unsafe { deflate(p, zflush) };
-            if rc == Z_STREAM_ERROR {
-                // SAFETY: neither borrowed slice may remain in the stream on
-                // this error exit.
-                unsafe {
-                    (*p).next_in = std::ptr::null_mut();
-                    (*p).avail_in = 0;
-                    (*p).next_out = std::ptr::null_mut();
-                    (*p).avail_out = 0;
-                }
-                return Err(());
-            }
-            // SAFETY: reading the scalar avail_out the call just updated.
-            let avail_out = unsafe { (*p).avail_out } as usize;
-            let produced = CHUNK - avail_out;
-            out.extend_from_slice(&buf[..produced]);
-
-            let done = if matches!(flush, DeflateFlush::Finish) {
-                rc == Z_STREAM_END
-            } else {
-                // For non-finish flushes, output-room remaining means all input was
-                // consumed and the flush completed.
-                avail_out != 0
-            };
-            if done {
-                break;
-            }
-            // Belt-and-suspenders: if zlib made no progress and left room, stop
-            // (e.g. a redundant sync flush on an already-flushed stream emits 0
-            // bytes -- matching OTP's empty deflateParams "Progress").
-            if produced == 0 && avail_out != 0 {
-                break;
-            }
-        }
-
-        // SAFETY: drop the borrowed-input pointer so no dangling pointer survives.
-        unsafe {
-            (*p).next_in = std::ptr::null_mut();
-            (*p).avail_in = 0;
-            (*p).next_out = std::ptr::null_mut();
-            (*p).avail_out = 0;
-        }
-        Ok(out)
     }
 
     /// Change the live compression level and strategy with OTP's one-byte

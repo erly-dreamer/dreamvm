@@ -320,6 +320,10 @@ impl PreparedCodeRegistry {
         self.try_claim_many(handles).ok()
     }
 
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "canonical reference equality and hashing use immutable identity fields"
+    )]
     fn try_claim_many(
         self: &Arc<Self>,
         handles: &[Ref],

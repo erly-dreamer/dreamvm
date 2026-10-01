@@ -59,7 +59,7 @@ fn inspect_pattern(
         .with_tuple_element(0, |field| field.as_atom())?
         .transpose()?
         .flatten();
-    if !tag.is_some_and(|tag| tag.as_str() == "re_pattern") {
+    if tag.is_none_or(|tag| tag.as_str() != "re_pattern") {
         return Ok(PatternInput::Invalid);
     }
     let captures = value
@@ -730,9 +730,9 @@ impl InputContinuation {
             self.source_root = Some(self.arguments[if self.operation.compiles() { 0 } else { 1 }]);
         }
         if matches!(self.operation, Operation::Inspect) {
-            if !context
+            if context
                 .atom_identity(self.arguments[1])?
-                .is_some_and(|key| key.as_str() == "namelist")
+                .is_none_or(|key| key.as_str() != "namelist")
                 || !matches!(self.pattern, PatternInput::Compiled(_))
             {
                 self.failure = Some(WorkerFailure::Badarg);
