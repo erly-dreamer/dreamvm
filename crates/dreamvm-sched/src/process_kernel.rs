@@ -59495,7 +59495,7 @@ impl ProcessKernel {
                 let outcome = match kind {
                     ResidentExecutionKind::Beam => lease
                         .with_active_beam(|scope| {
-                            let (task, heap_scope, mut store_roots, mut resident) =
+                            let (task, mut heap_scope, mut store_roots, mut resident) =
                                 scope.into_parts();
                             let Some((index, id)) =
                                 resident.process().inbox.next_deferred_message_signal()
