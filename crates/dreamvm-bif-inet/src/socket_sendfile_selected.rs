@@ -256,7 +256,10 @@ fn range(args: BifArgs<'_>) -> Result<(i64, usize), Result<usize, ExceptionSpec>
         TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow => return Err(Ok(2)),
         _ => return Err(Err(ExceptionSpec::Badarg)),
     };
-    if (offset as libc::off_t) as i64 != offset {
+    // Preserve the off_t round trip on hosts whose file offsets are narrower.
+    #[allow(clippy::unnecessary_cast)]
+    let native_roundtrip = (offset as libc::off_t) as i64;
+    if native_roundtrip != offset {
         return Err(Ok(2));
     }
     let count = match count {

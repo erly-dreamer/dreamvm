@@ -151,6 +151,8 @@ pub(crate) fn received_control_header(bytes: &[u8], offset: usize)
     // SAFETY: every integer field lies in the complete initialized header.
     // Field pointers create no references and unaligned reads permit byte
     // storage. This also preserves the actual platform cmsg_len field width.
+    // BSD uses a narrower cmsg_len than Linux's size_t.
+    #[allow(clippy::unnecessary_cast)]
     let (length, level, kind) = unsafe {
         let pointer = header.as_ptr().cast::<libc::cmsghdr>();
         (std::ptr::addr_of!((*pointer).cmsg_len).read_unaligned() as usize,
@@ -205,8 +207,11 @@ pub(crate) fn recvmsg_ordinal(
     message.msg_iov = &mut vector;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = control_capacity.try_into()
+    // BSD msg_controllen is narrower than Linux's size_t.
+    #[allow(clippy::useless_conversion)]
+    let control_length = control_capacity.try_into()
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    message.msg_controllen = control_length;
     // SAFETY: all output buffers are exclusive, initialized, and live through
     // this synchronous call. The kernel validates fd and retains no pointers.
     let count = unsafe { libc::recvmsg(fd, &mut message, flags) };
@@ -325,12 +330,18 @@ pub(crate) fn sendmsg_ordinal(
         message.msg_namelen = address.len();
     }
     message.msg_iov = vectors.as_mut_ptr();
-    message.msg_iovlen = vectors.len().try_into()
+    // BSD msg_iovlen is a signed C integer rather than Linux's size_t.
+    #[allow(clippy::useless_conversion)]
+    let vector_count = vectors.len().try_into()
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    message.msg_iovlen = vector_count;
     if !control.is_empty() {
         message.msg_control = control.as_ptr().cast_mut().cast();
-        message.msg_controllen = control.len().try_into()
+        // BSD msg_controllen can refuse a length representable by size_t.
+        #[allow(clippy::useless_conversion)]
+        let control_length = control.len().try_into()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        message.msg_controllen = control_length;
     }
     // SAFETY: all msghdr ranges were initialized and remain alive for this
     // synchronous read-only syscall. Descriptor validation belongs to kernel.
@@ -577,7 +588,10 @@ pub(crate) fn sendfile_ordinal(
         let Some(bytes) = native_offset.checked_sub(previous).and_then(|bytes| usize::try_from(bytes).ok()).filter(|bytes| *bytes <= count) else {
             return failure(io::Error::from(io::ErrorKind::InvalidData));
         };
-        *offset = native_offset as i64;
+        // off_t can be narrower than the public offset on 32-bit hosts.
+        #[allow(clippy::unnecessary_cast)]
+        let updated_offset = native_offset as i64;
+        *offset = updated_offset;
         SendfileSyscall { bytes, error }
     }
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly"))]
