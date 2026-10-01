@@ -215,6 +215,11 @@ impl SelectedNodeReplySource {
     }
 
     /// Attempt scheduler-local destination-plan construction once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after a previous attempt returned Ready or Fatal.
+    /// A Retry outcome retains the source for another attempt.
     pub fn prepare(&mut self) -> SelectedNodeReplyPreparation {
         self.source
             .as_mut()
@@ -253,6 +258,11 @@ impl SelectedNodeMessageSource {
     }
 
     /// Attempt scheduler-local destination-plan construction once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after a previous attempt returned Ready or Fatal.
+    /// A Retry outcome retains the source for another attempt.
     pub fn prepare(&mut self) -> SelectedNodeReplyPreparation {
         self.source
             .as_mut()
@@ -414,6 +424,7 @@ impl ReplyTo {
     }
 
     /// Verify the VM scope and seal `{Tag, Reply}` without building a term.
+    #[allow(clippy::result_large_err, reason = "refusal retains the exact reply capability or tag, typed payload, and prepared roles without another allocation")]
     pub(crate) fn into_scoped_reply_parts<T: Encode>(
         self,
         scope: &ReplyScope,
@@ -431,6 +442,7 @@ impl ReplyTo {
 
     /// Seal an unscoped reply for scheduler settlement.
     #[doc(hidden)]
+    #[allow(clippy::result_large_err, reason = "refusal retains the exact reply capability or tag, typed payload, and prepared roles without another allocation")]
     pub fn into_unscoped_reply_recipe<T: Encode>(
         self,
         value: T,
@@ -488,6 +500,7 @@ impl ReplyTo {
         Ok((target, SelectedNodeReplySource::new(self.reply_tag, value)))
     }
 
+    #[allow(clippy::result_large_err, reason = "encoding refusal returns the exact target, tag, typed reply, and already-created roles without allocating an error wrapper")]
     fn into_reply_parts<T: Encode>(
         self,
         value: T,

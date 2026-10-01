@@ -278,7 +278,11 @@ pub enum OpenGenServerDeliveryProgress {
 
 impl OpenGenServerDeliveryProgress {
     /// Retry exact same-backing role selection after host storage refusal.
-    #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if the retained envelope draft and its selected roles disagree,
+    /// which violates the classifier's internal schema invariant.
     pub fn retry_role_selection(self) -> Self {
         let Self::RoleSelectionFailed {
             failure,
@@ -459,6 +463,11 @@ impl OpenGenServerDeliverySession {
     }
 
     /// Read at most one bounded root announcement per work unit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internally constructed envelope draft disagrees with its
+    /// selected role count or schema.
     pub fn resume(mut self, work_budget: usize) -> OpenGenServerDeliveryProgress {
         let mut charged = 0;
         while charged < work_budget {
@@ -1397,7 +1406,11 @@ impl<T: Decode> SelectedDeliveryProgress<T> {
     /// cross-backing paths, and projection failures remain explicit so the
     /// caller can treat them as authority invariants rather than replaying the
     /// source walk.
-    #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if the retained delivery draft and its selected roles disagree,
+    /// which violates the classifier's internal schema invariant.
     pub fn retry_role_selection(self) -> Self {
         let Self::RoleSelectionFailed {
             failure,
@@ -1449,6 +1462,11 @@ impl<T: Decode> SelectedDeliverySession<T> {
     }
 
     /// Advance classification under one positive work budget.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internally constructed delivery draft disagrees with its
+    /// selected role count or schema.
     pub fn resume(self, work_budget: usize) -> SelectedDeliveryProgress<T> {
         let Self {
             decode,

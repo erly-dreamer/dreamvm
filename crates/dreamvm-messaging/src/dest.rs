@@ -94,6 +94,11 @@ impl Dest {
     ///
     /// The name is prepared once as a destination-owned recipe and may have
     /// any shape accepted by `global`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an encoding or recipe-preparation refusal with the original
+    /// name and any already-created owned roles retained in the failure.
     pub fn global<T: Encode>(name: T) -> Result<Self, SelectedEncodeFailure<T>> {
         SelectedEncodeRecipe::try_from_owned(name).map(Self::Global)
     }
@@ -102,6 +107,11 @@ impl Dest {
     ///
     /// The registry name is prepared once as a destination-owned recipe and
     /// may have any shape accepted by the registry module.
+    ///
+    /// # Errors
+    ///
+    /// Returns an encoding or recipe-preparation refusal with the original
+    /// name and any already-created owned roles retained in the failure.
     pub fn via<T: Encode>(module: Atom, name: T) -> Result<Self, SelectedEncodeFailure<T>> {
         SelectedEncodeRecipe::try_from_owned(name).map(|name| Self::Via(module, name))
     }
