@@ -2562,6 +2562,103 @@ impl Node {
         })
     }
 
+    async fn materialize_call_request<T: Encode + Send + 'static>(
+        &self,
+        request: T,
+        deadline: AsyncDeadline,
+    ) -> Result<OwnedTerm, SelectedCallRequestFailure> {
+        let alias = self
+            .eval
+            .mint_alias()
+            .map_err(|_| SelectedCallRequestFailure::VmStopped)?;
+        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
+        let (sender, rx) = monitored_completion_channel();
+        let source = OffVmCallSource::new(SelectedCallRequest(request));
+        match deadline
+            .run(
+                self.eval
+                    .materialize_call_request(alias.clone(), sender, source),
+            )
+            .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                cancellation.disarm();
+                return Err(SelectedCallRequestFailure::VmStopped);
+            }
+            None => {
+                cancellation.cancel();
+                return Err(SelectedCallRequestFailure::Timeout);
+            }
+        }
+        match deadline.run(rx).await {
+            Some(Ok(Ok(request))) => {
+                cancellation.disarm();
+                Ok(request)
+            }
+            Some(Ok(Err(reason))) => {
+                cancellation.disarm();
+                retire_selected_call_recipe_value(reason);
+                Err(SelectedCallRequestFailure::CodecUnavailable)
+            }
+            Some(Err(_)) => {
+                cancellation.cancel();
+                Err(SelectedCallRequestFailure::VmStopped)
+            }
+            None => {
+                cancellation.cancel();
+                Err(SelectedCallRequestFailure::Timeout)
+            }
+        }
+    }
+
+    fn materialize_call_request_blocking<T: Encode + Send + 'static>(
+        &self,
+        request: T,
+        deadline: BlockingDeadline,
+    ) -> Result<OwnedTerm, SelectedCallRequestFailure> {
+        let alias = self
+            .eval
+            .mint_alias()
+            .map_err(|_| SelectedCallRequestFailure::VmStopped)?;
+        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
+        let (sender, rx) = blocking_monitored_completion_channel();
+        let source = OffVmCallSource::new(SelectedCallRequest(request));
+        match deadline.run(
+            self.eval
+                .materialize_call_request(alias.clone(), sender, source),
+        ) {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                cancellation.disarm();
+                return Err(SelectedCallRequestFailure::VmStopped);
+            }
+            None => {
+                cancellation.cancel();
+                return Err(SelectedCallRequestFailure::Timeout);
+            }
+        }
+        match rx.recv_timeout(deadline.remaining()) {
+            Ok(Ok(request)) => {
+                cancellation.disarm();
+                Ok(request)
+            }
+            Ok(Err(reason)) => {
+                cancellation.disarm();
+                retire_selected_call_recipe_value(reason);
+                Err(SelectedCallRequestFailure::CodecUnavailable)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                cancellation.cancel();
+                Err(SelectedCallRequestFailure::VmStopped)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                cancellation.cancel();
+                Err(SelectedCallRequestFailure::Timeout)
+            }
+        }
+    }
+
     /// Send the same request to every destination and gather the outcomes under
     /// one shared deadline.
     ///
@@ -2575,8 +2672,10 @@ impl Node {
     /// `dests` may be any iterator of values accepted by [`IntoNodeDest`]. This
     /// includes borrowed process handles, names, and `NodeDest` values; callers
     /// do not need to allocate a `Vec<NodeDest>` first. DREAM encodes `req`
-    /// once, then reuses that detached term for every destination. The request
-    /// type therefore does not need to implement [`Clone`].
+    /// once under scheduler ownership, then reuses that detached term for every
+    /// destination. Materialization, resolution, ingress and replies all spend
+    /// the same deadline. An empty destination list returns without encoding.
+    /// The request type therefore does not need to implement [`Clone`].
     ///
     /// # Cancellation
     ///
@@ -2590,10 +2689,24 @@ impl Node {
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = AsyncDeadline::new(timeout);
 
-        let req = Arc::new(req);
+        let dests: Vec<_> = dests
+            .into_iter()
+            .map(IntoNodeDest::into_node_dest)
+            .collect();
+        if dests.is_empty() {
+            return Vec::new();
+        }
+        let req = match self.materialize_call_request(req, deadline).await {
+            Ok(req) => req,
+            Err(error) => {
+                return dests
+                    .into_iter()
+                    .map(|dest| MultiCallOutcome::new(dest, Err(error.call_error())))
+                    .collect();
+            }
+        };
         let calls = dests.into_iter().map(|dest| {
-            let dest = dest.into_node_dest();
-            let req = Arc::clone(&req);
+            let req = req.clone();
             async move {
                 let result = match self
                     .resolve_dest(dest.clone(), deadline.remaining())
@@ -2601,12 +2714,8 @@ impl Node {
                     .map_err(call_resolution_error)
                 {
                     Ok(resolved) => {
-                        self.dispatch_call::<R::Reply, _>(
-                            resolved,
-                            SelectedSharedEncode(req),
-                            deadline,
-                        )
-                        .await
+                        self.dispatch_call::<R::Reply, _>(resolved, req, deadline)
+                            .await
                     }
                     Err(error) => Err(error),
                 };
@@ -2653,7 +2762,6 @@ impl Node {
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = BlockingDeadline::new(timeout);
 
-        let req = Arc::new(req);
         let mut outcomes: Vec<MultiCallSlot<R::Reply>> = dests
             .into_iter()
             .map(|destination| MultiCallSlot {
@@ -2661,6 +2769,19 @@ impl Node {
                 result: None,
             })
             .collect();
+
+        if outcomes.is_empty() {
+            return Vec::new();
+        }
+        let req = match self.materialize_call_request_blocking(req, deadline) {
+            Ok(req) => req,
+            Err(error) => {
+                return outcomes
+                    .into_iter()
+                    .map(|slot| MultiCallOutcome::new(slot.destination, Err(error.call_error())))
+                    .collect();
+            }
+        };
 
         let (completion_tx, completion_rx) =
             std::sync::mpsc::channel::<(usize, MonitoredCompletion)>();
@@ -2691,18 +2812,15 @@ impl Node {
             };
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
 
-            let envelope = match build_selected_gen_call_envelope(
-                self.eval.caller(),
-                &alias,
-                SelectedSharedEncode(Arc::clone(&req)),
-            ) {
-                Ok(envelope) => envelope,
-                Err(error) => {
-                    cancellation.disarm();
-                    slot.result = Some(Err(error));
-                    continue;
-                }
-            };
+            let envelope =
+                match build_selected_gen_call_envelope(self.eval.caller(), &alias, req.clone()) {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        cancellation.disarm();
+                        slot.result = Some(Err(error));
+                        continue;
+                    }
+                };
             let indexed_tx = completion_tx.clone();
 
             let sender = CompletionSender::new_monitored_owned(move |completion| {
@@ -4468,13 +4586,28 @@ struct SelectedGenCastEnvelope<T> {
     request: T,
 }
 
-struct SelectedSharedEncode<T>(Arc<T>);
+enum SelectedCallRequestFailure {
+    VmStopped,
+    Timeout,
+    CodecUnavailable,
+}
 
-impl<T: Encode> Encode for SelectedSharedEncode<T> {
+impl SelectedCallRequestFailure {
+    fn call_error(&self) -> CallError {
+        match self {
+            Self::VmStopped => CallError::VmStopped,
+            Self::Timeout => CallError::Timeout,
+            Self::CodecUnavailable => CallError::CodecUnavailable,
+        }
+    }
+}
+
+struct SelectedCallRequest<T>(T);
+
+impl<T: Encode> Encode for SelectedCallRequest<T> {
     fn selected_owned_role_count(&self) -> usize {
         self.0.selected_owned_role_count()
     }
-
     fn encode_selected<'build>(
         &self,
         context: &mut SelectedEncodeContext<'build, '_>,
@@ -4519,43 +4652,78 @@ impl<T: Encode> Encode for SelectedGenCastEnvelope<T> {
 }
 
 impl<T: Encode + Send + 'static> SelectedOffVmCallRecipe for SelectedGenCallEnvelope<T> {
-    // A preparation refusal retains the original source without allocating an error wrapper.
-    #[allow(clippy::result_large_err)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "sealing retains the exact move-only source on refusal without allocating another error owner"
+    )]
     fn try_seal(
         self: Box<Self>,
     ) -> Result<
-        (
-            Vec<dreamvm_term::OwnedTerm>,
-            dreamvm_term::PreparedTermBuildPlan,
-        ),
+        (Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan),
         SelectedOffVmCallRecipeSealFailure,
     > {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dreamvm_nif::SelectedEncodeRecipe::try_from_owned(*self)
-        }));
-        match result {
-            Ok(Ok(recipe)) => Ok(recipe.into_parts()),
-            Ok(Err(failure)) => {
-                drop(failure.owned_roles);
-                match failure.rejection {
-                    dreamvm_nif::SelectedEncodeRejection::Storage => Err(
-                        SelectedOffVmCallRecipeSealFailure::Retry(Box::new(failure.source)),
-                    ),
-                    dreamvm_nif::SelectedEncodeRejection::RoleArity
-                    | dreamvm_nif::SelectedEncodeRejection::Plan(_) => {
-                        drop(failure.source);
-                        Err(SelectedOffVmCallRecipeSealFailure::Fatal)
-                    }
+        seal_selected_call_recipe(*self)
+    }
+}
+
+impl<T: Encode + Send + 'static> SelectedOffVmCallRecipe for SelectedCallRequest<T> {
+    #[allow(
+        clippy::result_large_err,
+        reason = "sealing retains the exact move-only source on refusal without allocating another error owner"
+    )]
+    fn try_seal(
+        self: Box<Self>,
+    ) -> Result<
+        (Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan),
+        SelectedOffVmCallRecipeSealFailure,
+    > {
+        seal_selected_call_recipe(*self)
+    }
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "sealing retains the exact move-only source on refusal without allocating another error owner"
+)]
+fn seal_selected_call_recipe<T: Encode + SelectedOffVmCallRecipe>(
+    source: T,
+) -> Result<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan), SelectedOffVmCallRecipeSealFailure>
+{
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dreamvm_nif::SelectedEncodeRecipe::try_from_owned(source)
+    }));
+    match result {
+        Ok(Ok(recipe)) => Ok(recipe.into_parts()),
+        Ok(Err(failure)) => {
+            retire_selected_call_recipe_value(failure.owned_roles);
+            match failure.rejection {
+                dreamvm_nif::SelectedEncodeRejection::Storage => Err(
+                    SelectedOffVmCallRecipeSealFailure::Retry(Box::new(failure.source)),
+                ),
+                dreamvm_nif::SelectedEncodeRejection::RoleArity
+                | dreamvm_nif::SelectedEncodeRejection::Plan(_) => {
+                    retire_selected_call_recipe_value(failure.source);
+                    Err(SelectedOffVmCallRecipeSealFailure::Fatal)
                 }
             }
-            Err(incident) => {
-                if let Err(replacement) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-                {
-                    std::mem::forget(replacement);
-                }
-                Err(SelectedOffVmCallRecipeSealFailure::Fatal)
+        }
+        Err(incident) => {
+            if let Err(replacement) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(replacement);
             }
+            Err(SelectedOffVmCallRecipeSealFailure::Fatal)
+        }
+    }
+}
+
+fn retire_selected_call_recipe_value<T>(value: T) {
+    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
+        if let Err(replacement) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        {
+            std::mem::forget(replacement);
         }
     }
 }

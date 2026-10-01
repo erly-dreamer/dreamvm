@@ -798,7 +798,7 @@ pub enum SelectedOffVmCallRecipeSealFailure {
 #[doc(hidden)]
 #[must_use = "an off-VM call source must seal, retry, or retire"]
 pub struct OffVmCallSource {
-    recipe: Box<dyn SelectedOffVmCallRecipe>,
+    recipe: Option<Box<dyn SelectedOffVmCallRecipe>>,
 }
 
 impl core::fmt::Debug for OffVmCallSource {
@@ -810,26 +810,50 @@ impl core::fmt::Debug for OffVmCallSource {
 }
 
 impl OffVmCallSource {
-    /// Erase one Send-safe semantic encoder for bounded HostOp ingress.
+    /// Retain one Send-safe semantic encoder for bounded HostOp ingress.
+    /// Unsealed source retirement contains a panic from the boxed encoder.
     #[doc(hidden)]
     pub fn new(recipe: impl SelectedOffVmCallRecipe) -> Self {
         Self {
-            recipe: Box::new(recipe),
+            recipe: Some(Box::new(recipe)),
         }
     }
 
     /// Seal one lexical plan on the scheduler thread.
     #[doc(hidden)]
     pub fn try_seal(
-        self,
+        mut self,
     ) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), SelectedOffVmCallSealFailure> {
-        match self.recipe.try_seal() {
+        let recipe = self
+            .recipe
+            .take()
+            .expect("call source seals its recipe once");
+        match recipe.try_seal() {
             Ok(parts) => Ok(parts),
             Err(SelectedOffVmCallRecipeSealFailure::Retry(recipe)) => {
-                Err(SelectedOffVmCallSealFailure::Retry(Self { recipe }))
+                Err(SelectedOffVmCallSealFailure::Retry(Self {
+                    recipe: Some(recipe),
+                }))
             }
             Err(SelectedOffVmCallRecipeSealFailure::Fatal) => {
                 Err(SelectedOffVmCallSealFailure::Fatal)
+            }
+        }
+    }
+}
+
+impl Drop for OffVmCallSource {
+    fn drop(&mut self) {
+        let Some(recipe) = self.recipe.take() else {
+            return;
+        };
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(recipe)))
+        {
+            if let Err(replacement) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(replacement);
             }
         }
     }
@@ -3511,6 +3535,56 @@ mod tests {
         fn drop(&mut self) {
             panic!("init reason destructor panic")
         }
+    }
+
+    #[test]
+    fn cancelled_off_vm_call_source_contains_encoder_retirement_once() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CancelledEncoder(Arc<AtomicUsize>);
+        impl dreamvm_nif::Encode for CancelledEncoder {
+            fn encode_selected<'build>(
+                &self,
+                context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+            {
+                context.atom(erly_symbols::Atom::known("cancelled_request"))
+            }
+        }
+        impl super::SelectedOffVmCallRecipe for CancelledEncoder {
+            fn try_seal(
+                self: Box<Self>,
+            ) -> Result<
+                (
+                    Vec<dreamvm_term::OwnedTerm>,
+                    dreamvm_term::PreparedTermBuildPlan,
+                ),
+                super::SelectedOffVmCallRecipeSealFailure,
+            > {
+                match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(self.as_ref()) {
+                    Ok(recipe) => Ok(recipe.into_parts()),
+                    Err(_) => Err(super::SelectedOffVmCallRecipeSealFailure::Retry(self)),
+                }
+            }
+        }
+        impl Drop for CancelledEncoder {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("cancelled encoder retirement panic");
+            }
+        }
+
+        let retired = Arc::new(AtomicUsize::new(0));
+        let source = super::OffVmCallSource::new(CancelledEncoder(Arc::clone(&retired)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)));
+        assert!(
+            outcome.is_ok(),
+            "preadmission cancellation contains encoder retirement"
+        );
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
     }
 
     #[test]
