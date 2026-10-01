@@ -84,6 +84,7 @@ use super::{
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, PreparedFragmentDescriptor,
+    PreparedFragmentFlatMap,
 };
 #[cfg(test)]
 use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
@@ -19098,7 +19099,7 @@ enum PreparedMultiFragmentHeapCopy {
 
 struct PreparedEmptyMapAppend {
     tail: PreparedTermBuildTail<'static>,
-    plan: FragmentCopyPlan,
+    map: PreparedFragmentFlatMap,
     existing_roots: Box<[ExecutionWord]>,
     exported_roots: Box<[ExecutionWord]>,
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
@@ -28226,15 +28227,10 @@ impl RegionSetOwner {
                 // All allocation, shape, extent, root, fault and binding
                 // checks are complete. Move only the qualified empty map
                 // into the checked record hole, then use the sole writer.
-                let Some(PreparedFragmentDescriptor::FlatMap(map)) =
-                    prepared.plan.descriptor_inputs[0].take()
-                else {
-                    unreachable!("the prepared empty map remains present until commit")
-                };
                 let record = ResidentFlatMapDescriptor::new(
                     0,
                     FlatMapPhysicalOrder::CanonicalAtBuild,
-                    map.destination_children.into_boxed_slice(),
+                    prepared.map.destination_children.into_boxed_slice(),
                 )
                 .expect("the checked empty map has no destination children");
                 prepared.tail.records[0].1 = Some(ResidentDescriptorInput::FlatMap(record));
@@ -36521,10 +36517,19 @@ impl RegionSetOwner {
                     starts: &[],
                     records,
                 };
+                // Only the typed payload is needed after preparation. Keep
+                // it owned through final binding, without retaining the
+                // planner's completed schedule and diagnostic scratch.
+                let mut plan = plans.pop().expect("one qualified empty-map plan");
+                let Some(PreparedFragmentDescriptor::FlatMap(map)) =
+                    plan.descriptor_inputs[0].take()
+                else {
+                    unreachable!("the checked empty-map plan retains its typed input")
+                };
                 return Ok((
                     PreparedMultiFragmentHeapCopy::EmptyMapAppend(PreparedEmptyMapAppend {
                         tail,
-                        plan: plans.pop().expect("one qualified empty-map plan"),
+                        map,
                         existing_roots: retained_roots,
                         exported_roots,
                         binary_vheap_base,
