@@ -110,9 +110,11 @@ The execution path is deliberately staged:
 The loader parses and validates `.beam` data. The IR crate lowers decoded
 instructions into DREAM's fixed execution form. The interpreter executes that
 form against a process, while the scheduler owns fairness, lifecycle, timers,
-asynchronous completion, and cross-scheduler coordination. The Cranelift JIT
-is an optional higher-layer execution engine and does not change the BEAM-facing
-term or process contracts.
+asynchronous completion, and cross-scheduler coordination. The interpreter is
+the sole admitted execution engine in the ordinary product. Cranelift lowering
+and passive AOT object inspection remain available, but generated JIT and AOT
+execution is disabled until the selected statepoint and code-binding contracts
+are integrated.
 
 `dreamvm-boot-image` is the layer-7 home for pre-lowered module envelopes. No
 build or CLI path generates or carries the envelope yet, so the raw `.beam`
@@ -133,11 +135,21 @@ ProcessState or the resident Store. They submit typed effects or queries, wake t
 the scheduler apply the result. This keeps ordering visible and prevents two
 threads from independently mutating one process.
 
-The [runtime authority protocols](runtime-authority-protocols.md) define the
-target ownership, reachability, ingress, wake, run-lease, statepoint, and code
-lifetime contracts for the active architecture tournament. They are target
-contracts rather than a description of the current production layout; accepted
-ADRs remain authoritative until a measured replacement is integrated.
+The selected C1 term authority is the ordinary product default: one B5
+`RegionSetOwner` per `ProcessHeap`, non-owning `ExecutionWord` storage, and one
+typed `RootInventory` for collection and moving installation. Detached graphs
+use canonical Fragments with exact manifests; resident mailbox values are
+heap-only. Public Rust uses scoped borrows or explicit `OwnedTerm` values.
+The incompatible owning-term backend and migration selector are deleted.
+
+The selected C3 PID lifecycle, stable `ArrivalIngress`, indexed `ResidentStore`,
+run membership, scoped `ResidentOps`, and exclusive `RunLease` are production
+authorities. Residency is fixed. Consuming owner-granted movement, same-pid
+Rust and BEAM process-home transitions, optional Fragment attachment, generated
+statepoints, and native code binding remain later work. The
+[runtime authority protocols](runtime-authority-protocols.md) specify both the
+selected authorities and those deferred contracts. Source cutover does not
+establish integrated validation acceptance.
 
 All schedulers in a VM share an `Environment` containing VM-owned registries
 and configuration. Each scheduler owns its `ProcessState`, resident Store and

@@ -47,26 +47,29 @@ spaces, qualified typed cold descriptors, stopped relocation, Fragment and
 owned-input installation, direct construction, and collection compose with
 the scheduler's complete `RootInventory`. The older Slice-4 attachment
 carrier, incompatible owning-term and collector implementations, and temporary
-migration selector are deleted; repository history retains them. Remaining
-terminal and build joins and integrated validation keep file 02 acceptance
-open.
+migration selector are deleted; repository history retains them. Integrated
+boundary, ownership, resource, failure, deletion, and build validation keep
+file 02 acceptance open.
 
 The selected representation is an ordinary product default. That switch
 alone does not establish complete boundary or validation acceptance.
 
-DREAM will migrate to one 64-bit, copyable, non-owning execution word backed
+DREAM uses one 64-bit, copyable, non-owning execution word backed
 by a compacting generational process heap, immutable transferable fragments,
 and call-scoped Rust handles. Process-resident compound values use direct
-addresses on the hot path. Attached fragments and exact-generation literals
-use an owner-slot plus word-offset reference. Binaries, resources, and other
-independently owned payloads remain external to the word heap and are retained
+addresses on the hot path. Resident mailbox values are heap-only. Module
+literals retain exact activated VM and generation ownership, and installation
+preserves their qualified origin.
+Fragment ingress heap-copies into the receiver. Attached Fragment storage is
+not part of the ordinary product; its schema and receipts remain optional 5c
+work. Binaries, resources, and other independently owned payloads remain external to the word heap and are retained
 through an owner-level manifest.
 
 That is the completed-kernel contract. The private execution word is `Copy`
 and has no drop glue from its first production constructor. It is private inert
 `Send + Sync` storage, not projection, lifetime, root, or mutation authority.
-Transferable sealed Fragments use the distinct `FragmentStorageWord`. An
-unmigrated family survives only inside a typed owner-level descriptor retained
+Transferable sealed Fragments use the distinct `FragmentStorageWord`. A
+family requiring external ownership uses a typed owner-level descriptor retained
 by a `RegionSetOwner`, Fragment manifest, or exact literal owner. Resident
 descriptor children are `ExecutionWord` slots; immutable descriptors use exact
 Fragment or literal ranges in a separate owner type. A descriptor never retains
@@ -100,11 +103,19 @@ The selection adjudicates these packets against the current production paths:
 - [runtime authority protocols](../runtime-authority-protocols.md)
 - [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md)
 
-No production execution-word constructor lands before the ADR, this design,
-the holder inventory, and the `dreamvm-term` and `dreamvm-gc` scope contracts
-agree. The proof-only constructors remain doc-hidden until that join.
+The ordinary constructors and consumers now implement this selected authority.
+The detailed precursor observations below retain the rationale and proof
+sequence, not a second runtime or a pending default switch. Current production
+contracts live in the term, GC, interpreter, and scheduler scope documents and
+the [production cutover inventory](slice-5b-production-cutover-inventory.md).
+Historical feature, owning-term, compatibility-root, and attachment descriptions
+do not authorize those deleted paths.
 
 ## Why selection is now justified
+
+This section records the pre-cut production control that motivated selection.
+Its owning boxes, slabs, roots, and public facade are historical observations,
+not the current ordinary implementation.
 
 The shadow packets were built to expose decisions, not to become a parallel
 runtime. Their combined evidence, plus an inspection of the production term,
@@ -1568,6 +1579,12 @@ contract.
 
 ## First reversible production vertical
 
+The sequence below records the historical precursor and direct-cutover review
+plan. Its feature-on controls and private-only observations describe those
+packet boundaries. The ordinary product now uses B5, complete word holders,
+canonical Fragments, and the selected RootInventory; no selector or old control
+remains live. Unique proof laws and experiment links remain applicable.
+
 The first vertical migrates the complete interpreter execution-storage slice,
 all arbitrary-term holders, and the cons and tuple allocation families
 together. Cons already exercises moving cells; tuples introduce a
@@ -1897,6 +1914,11 @@ These are correctness authorities, not interchangeable helper APIs.
 
 ### Root authority
 
+The current running authority is production `RunLease`, lending the exact
+process, task, heap, and complete `RootInventory` split. The old compatibility
+grant, `LegacyRootsetAdapter`, and owning-term root visitor are deleted. Their
+precursor descriptions below preserve proof history, not an alternate mint.
+
 One `RootInventory` schema is the sole list of process term holders.
 `root-inventory-adapter-v1` consumes a `RootScope` together with a
 non-cloneable exclusive execution/collection authority bound to the exact
@@ -2178,6 +2200,10 @@ generic type or conversion.
 
 ### Process density
 
+Measurements below belong to their named historical packet boundaries. They
+are not fresh ordinary-product baselines. Current density and retained-memory
+acceptance must use the selected heap-only owner and complete durable holders.
+
 Performance is the first priority, but process density constrains the design.
 The selected kernel removes several fixed or per-object costs at once:
 
@@ -2421,6 +2447,12 @@ age is poor.
 
 ## Blocking facts and migration measurements
 
+The constructor and V0 subsections below preserve historical prerequisites and
+packet evidence. They are not a current-source blocker list. The ordinary B5
+owner, Fragment installers, public facade, literal activation, and complete
+RootInventory consumers are production. Integrated validation remains open;
+the production cutover inventory carries the current closure obligations.
+
 The distinction below prevents both premature coding and endless tournament
 work.
 
@@ -2644,6 +2676,11 @@ while the selected vertical is being proved. The identical-word safe backend's
 `ProcessHeap`-owned object blocks are an intentional algorithmic control.
 
 ## Completion condition
+
+The source authority is switched, but this condition is not an acceptance
+declaration. Integrated validation remains open until the current candidate
+passes its required behavioral, ownership, resource, failure, and deletion
+gates. Generated execution and optional attachment remain deferred.
 
 The migration contract is complete when every term family has one production
 representation, every process heap edge is described by one collector layout,
