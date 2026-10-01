@@ -68291,25 +68291,29 @@ mod tests {
     }
 
     #[cfg(feature = "beam")]
+    fn stage_taskless_test_gc(kernel: &mut ProcessKernel, requester: &DreamPid, target: &DreamPid, id: i64) {
+        let route = kernel.state.prepare_resident_delivery_route(target).unwrap().unwrap();
+        let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1).unwrap();
+        roles.push(OwnedTerm::portable_small(id).unwrap());
+        let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles).unwrap();
+        let delivery = route.prepare_system_task(roles, requester.clone(),
+            SystemTaskKind::GarbageCollect { mode: dreamvm_process::GcRequest::Major }, None).unwrap();
+        assert!(kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).unwrap());
+        assert!(matches!(kernel.drain_selected_resident_staging(target, None),
+            ResidentStagedDrainOutcome::Drained { .. }));
+        assert!(kernel.drain_native_process_signals_without_service(target));
+        assert!(kernel.with_resident(target, dreamvm_process::Process::has_pending_system_gc).unwrap());
+    }
+
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_service_retry_redrives_taskless_reply_exactly_once() {
         let mut kernel = claimed_kernel();
         let requester = kernel.spawn_resident(SpawnOpts::default());
         let target = kernel.spawn_resident(SpawnOpts::default());
-        let request_id = dreamvm_term::execution_word_proof()
-            .small(71)
-            .expect("fixture request identifier");
-        kernel
-            .with_resident_mut(&target, |process| {
-                process.accept_selected_taskless_system_task(
-                    requester.clone(),
-                    dreamvm_process::ResidentSignalRoot::unpublished(request_id),
-                    SystemTaskKind::GarbageCollect {
-                        mode: dreamvm_process::GcRequest::Major,
-                    },
-                );
-            })
-            .expect("the taskless target is live");
+        stage_taskless_test_gc(&mut kernel, &requester, &target, 71);
         kernel
             .nominate_pending_resident_service(&target, 0, 10)
             .expect("resident admission pre-reserved Service capacity");
@@ -68384,20 +68388,12 @@ mod tests {
         let mut kernel = claimed_kernel();
         let requester = kernel.spawn_resident(SpawnOpts::default());
         let target = kernel.spawn_resident(SpawnOpts::default());
-        let request_id = dreamvm_term::execution_word_proof()
-            .small(72)
-            .expect("fixture request identifier");
+        stage_taskless_test_gc(&mut kernel, &requester, &target, 72);
         kernel
             .with_resident_mut(&target, |process| {
-                process.accept_selected_taskless_system_task(
-                    requester.clone(),
-                    dreamvm_process::ResidentSignalRoot::unpublished(request_id),
-                    SystemTaskKind::GarbageCollect {
-                        mode: dreamvm_process::GcRequest::Major,
-                    },
-                );
                 process.push_signal(Signal::Exit {
                     from: requester.clone(),
+                    origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
                     reason: ExitReason::Kill,
                     link_exit: false,
                     normal_kills: false,
