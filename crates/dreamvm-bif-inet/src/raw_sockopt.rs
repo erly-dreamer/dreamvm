@@ -134,6 +134,91 @@ pub(crate) fn recvfrom_ordinal(
     Ok((received as usize, ReceivedAddress { family: i32::from(family), reported_len, bytes }))
 }
 
+/// A consumed message retains freshly received descriptor ownership until
+/// its destination result is accepted. Dropping it closes untransferred rights.
+pub(crate) struct ReceivedMessage {
+    pub count: usize,
+    pub address: ReceivedAddress,
+    pub control: Vec<u8>,
+    pub flags: i32,
+    pub rights: Vec<std::os::fd::OwnedFd>,
+}
+
+/// Receive initialized message facts once. Every buffer and descriptor slot
+/// is reserved before the syscall, so allocation refusal cannot strand rights.
+pub(crate) fn recvmsg_ordinal(
+    fd: i32, data: &mut [u8], control_capacity: usize, flags: i32,
+) -> io::Result<ReceivedMessage> {
+    use std::os::fd::FromRawFd;
+    let allocation = || io::Error::from(io::ErrorKind::OutOfMemory);
+    let address_capacity = std::mem::size_of::<libc::sockaddr_storage>();
+    let mut address_bytes = Vec::new();
+    address_bytes.try_reserve_exact(address_capacity).map_err(|_| allocation())?;
+    address_bytes.resize(address_capacity, 0);
+    let mut control = Vec::new();
+    control.try_reserve_exact(control_capacity).map_err(|_| allocation())?;
+    control.resize(control_capacity, 0);
+    let mut rights = Vec::new();
+    rights.try_reserve_exact(control_capacity / std::mem::size_of::<i32>())
+        .map_err(|_| allocation())?;
+    let mut address = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut vector = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+    // SAFETY: zero is a valid initial msghdr, including all platform padding.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_name = address.as_mut_ptr().cast();
+    message.msg_namelen = address_capacity as libc::socklen_t;
+    message.msg_iov = &mut vector;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = control_capacity.try_into()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: all output buffers are exclusive, initialized, and live through
+    // this synchronous call. The kernel validates fd and retains no pointers.
+    let count = unsafe { libc::recvmsg(fd, &mut message, flags) };
+    if count < 0 { return Err(io::Error::last_os_error()); }
+    control.truncate((message.msg_controllen as usize).min(control_capacity));
+    // SAFETY: initialized ABI storage and destination both cover this copy.
+    unsafe { std::ptr::copy_nonoverlapping(address.as_ptr().cast::<u8>(),
+        address_bytes.as_mut_ptr(), address_capacity); }
+    let family_offset = std::mem::offset_of!(libc::sockaddr, sa_family);
+    // SAFETY: the family field is in the completely initialized allocation.
+    let family = unsafe { std::ptr::read_unaligned(address_bytes.as_ptr()
+        .add(family_offset).cast::<libc::sa_family_t>()) };
+    let reported_len = message.msg_namelen as usize;
+    address_bytes.truncate(reported_len.min(address_capacity));
+    // CMSG macros operate on aligned cmsghdr storage. Decode header fields
+    // with unaligned reads instead, since the byte vector promises no alignment.
+    let header = unsafe { libc::CMSG_LEN(0) } as usize;
+    let mut offset = 0usize;
+    while control.len().saturating_sub(offset) >= std::mem::size_of::<libc::cmsghdr>() {
+        // SAFETY: the complete header is in bounds; unaligned access permits
+        // byte storage. These integer fields have no invalid representations.
+        let current = unsafe { std::ptr::read_unaligned(control.as_ptr().add(offset)
+            .cast::<libc::cmsghdr>()) };
+        let length = current.cmsg_len as usize;
+        let Some(end) = offset.checked_add(length) else { break; };
+        if length < header || end > control.len() { break; }
+        if current.cmsg_level == libc::SOL_SOCKET && current.cmsg_type == libc::SCM_RIGHTS {
+            for bytes in control[offset + header..end].chunks_exact(std::mem::size_of::<i32>()) {
+                let ordinal = i32::from_ne_bytes(bytes.try_into().expect("descriptor width"));
+                if ordinal >= 0 {
+                    // SAFETY: SCM_RIGHTS contains new descriptors installed by
+                    // this successful recvmsg. Each is adopted exactly once.
+                    rights.push(unsafe { std::os::fd::OwnedFd::from_raw_fd(ordinal) });
+                }
+            }
+        }
+        let Ok(payload) = u32::try_from(length - header) else { break; };
+        let space = unsafe { libc::CMSG_SPACE(payload) } as usize;
+        let Some(next) = offset.checked_add(space) else { break; };
+        if next <= offset { break; }
+        offset = next;
+    }
+    Ok(ReceivedMessage { count: count as usize,
+        address: ReceivedAddress { family: i32::from(family), reported_len, bytes: address_bytes },
+        control, flags: message.msg_flags, rights })
+}
+
 /// Encode the host control ABI inside OTP's configured write-control capacity.
 /// Each header and padding byte is initialized before the synchronous syscall.
 pub(crate) fn sendmsg_control(
