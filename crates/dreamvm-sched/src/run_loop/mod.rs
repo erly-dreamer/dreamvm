@@ -3724,6 +3724,13 @@ impl Scheduler {
 
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
 
+                // Timer expiry can publish Store membership directly without
+                // a mailbox wakeup. Consume its continuation under this exact
+                // resident lease before any opcode can re-arm the receive.
+                // The saved execution module remains the one that parked.
+                if let Some(timeout_ip) = active_kernel.process_mut().receive_timed_out.take() {
+                    task.interp.ip = timeout_ip;
+                }
                 let erl_pid = active_kernel.process().pid.clone();
                 slot.apply_autoload_completion(&active_kernel, task, &erl_pid);
                 let mut post_effect = PostBeamSlotEffect::None;

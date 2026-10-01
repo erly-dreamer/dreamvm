@@ -2337,6 +2337,10 @@ The process timer wheel handles receive timeouts, `send_after`, `start_timer`,
 native mailbox-await deadlines, and fiber sleeps. The nearest deadline is part
 of the idle wait. Successful receive cancels its logical timer; stale wheel
 entries are harmless because delivery checks the current ref and state.
+The exact resident task admission consumes a fired receive's retained timeout
+continuation before dispatch, including when expiry publishes run membership
+without a mailbox wakeup. A signal wakeup may consume that same continuation
+earlier; taking it makes the two routes apply it only once.
 `Scheduler::time_until_next_timer` exposes that same VM-clock-relative bound to
 runtime owners whose wait lives outside the scheduler, including the
 distribution coordinator's peer read.
