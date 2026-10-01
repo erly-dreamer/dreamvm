@@ -534,6 +534,8 @@ impl PendingResidentMailboxAwaitSeed {
         }
     }
 
+    // Consume the complete ordered await protocol in one move-only handoff.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn into_parts(
         mut self,
     ) -> (
@@ -727,6 +729,8 @@ impl Drop for PendingResidentFiberMultiCallOutcomes {
 }
 
 impl PendingResidentFiberMultiCallMonitor {
+    // Return the monitor and demonitor role paths as one matched pair.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn try_paths() -> Result<
         (
             Box<[dreamvm_term::OwnedTermRolePath]>,

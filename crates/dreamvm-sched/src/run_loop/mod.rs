@@ -141,6 +141,9 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
     }
 }
 
+// A completed effect transfers its exact continuation without another
+// allocation; retries keep their original transaction holder.
+#[allow(clippy::large_enum_variant)]
 enum PendingResidentMaterializationAttempt {
     Installed,
     MailboxAwaitStarted,
@@ -783,6 +786,7 @@ impl BeamSlotDriver<'_> {
         );
     }
 
+    #[allow(clippy::too_many_arguments, reason = "the stopped interpreter, exact owner, and terminal operands join in one transaction")]
     fn select_active_uncaught_exception(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -4627,6 +4631,9 @@ impl Scheduler {
                                 interp.bif_table =
                                     Some(Arc::clone(&slot.env.bifs.bif_table));
                             }
+                            // Preserve the completed interpreter handoff without
+                            // allocating after an effect or refusal.
+                            #[allow(clippy::result_large_err)]
                             let outcome = match workspace {
                                 Some(workspace) => proc_ctx.with_lexical_semantics(
                                     workspace,
@@ -6801,9 +6808,6 @@ impl Scheduler {
             //
             // OTP: `erts_chk_sys_mon_long_msgq_on` / `_off`
             // (`erl_proc_sig_queue.h:1979-1993`).
-            if dreamvm_bif_erlang::trace::system_monitor_long_msgq_on(&slot.env.vm_registries) {
-
-            }
 
             if dreamvm_bif_erlang::trace::system_monitor_msgq_edges_on(&slot.env.vm_registries)
                 || active_kernel
@@ -7385,7 +7389,7 @@ impl Scheduler {
                                     observation.bin_vheap > observation.bin_vheap_size,
                                 );
                                 if !should_gc {
-                                    drop(inventory);
+                                    let _ = inventory;
                                     return false;
                                 }
                                 gc_peak_cell.set(
@@ -8901,6 +8905,12 @@ impl Scheduler {
     /// exiting -- not a real unsupported opcode, but a scheduler-invariant
     /// violation reusing that variant's shape to signal "this should be
     /// unreachable."
+    ///
+    /// # Panics
+    ///
+    /// Panics if a completed terminal loses its owned value or violates
+    /// an interpreter/owner authority invariant.
+    #[allow(clippy::result_large_err, reason = "return the completed move-only interpreter handoff without allocating on failure")]
     pub fn run_entry(
         &mut self,
         entry_pid: &DreamPid,

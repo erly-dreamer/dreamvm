@@ -2331,6 +2331,8 @@ impl Scheduler {
     /// destination recipe. `Ok(Some(_))` returns a rootless scheduler control
     /// to the legacy control switch; `Err(_)` preserves the exact FIFO head for
     /// a later capacity retry.
+    // Restore the original ingress owner on refusal without allocating.
+    #[allow(clippy::result_large_err)]
     fn apply_selected_cross_sched_delivery(
         &mut self,
         signal: CrossSchedSignal,
@@ -7037,6 +7039,8 @@ impl Scheduler {
     /// live selected message family is admitted here; later event families
     /// remain durably blocked behind their original front until they acquire a
     /// selected consumer.
+    // Restore the original ingress owner on refusal without allocating.
+    #[allow(clippy::result_large_err)]
     fn apply_selected_dist_event(&mut self, event: DistEvent) -> Result<(), DistEvent> {
         match &event {
             DistEvent::NodeUp {
@@ -7864,10 +7868,11 @@ impl Scheduler {
                 let dist_port = dist_port.clone();
                 self.apply_selected_dist_port_resume(event, dist_port, false)
             }
-            _ => Err(event),
         }
     }
 
+    // Restore the original ingress owner on refusal without allocating.
+    #[allow(clippy::result_large_err)]
     fn apply_selected_dist_port_resume(
         &mut self,
         event: DistEvent,
@@ -8354,6 +8359,8 @@ impl Scheduler {
         })
     }
 
+    // Restore the original ingress owner on refusal without allocating.
+    #[allow(clippy::result_large_err)]
     fn apply_selected_nodeup_event(
         &mut self,
         event: DistEvent,
@@ -8488,6 +8495,8 @@ impl Scheduler {
         Ok(())
     }
 
+    // Restore the original ingress owner on refusal without allocating.
+    #[allow(clippy::result_large_err)]
     fn apply_selected_nodedown_event(
         &mut self,
         event: DistEvent,
@@ -10028,10 +10037,7 @@ impl Scheduler {
                 Ok(deliveries) => deliveries,
                 Err(_) => return,
             };
-            loop {
-                let Some(front) = deliveries.front() else {
-                    break;
-                };
+            while let Some(front) = deliveries.front() {
                 let (port, owner, binary_mode, _owner_linked, message) = front.parts();
                 if matches!(message, PortMessage::Exit) {
                     let port_identity = port.clone();
@@ -11246,9 +11252,9 @@ impl Scheduler {
                     .is_none()
                 {
                     PendingResidentFiberGenCallTarget::Unsupported
-                } else if self.kernel.resident_is_alive(&target) {
-                    PendingResidentFiberGenCallTarget::Pid(target)
-                } else if self.kernel.resident_is_alive_observed(&target) {
+                } else if self.kernel.resident_is_alive(&target)
+                    || self.kernel.resident_is_alive_observed(&target)
+                {
                     PendingResidentFiberGenCallTarget::Pid(target)
                 } else {
                     PendingResidentFiberGenCallTarget::Missing
@@ -11410,7 +11416,7 @@ impl Scheduler {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recipe.resume(&mut context)));
         let extra_reductions = context.take_reductions();
         let terminal = context.into_terminal();
-        drop(destination);
+        let _ = destination;
         if extra_reductions != 0 {
             let scaled = extra_reductions
                 .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
