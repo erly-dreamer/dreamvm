@@ -68930,22 +68930,6 @@ mod tests {
         pid
     }
 
-    /// Seat one active BEAM resident for the backend differential fixture.
-    #[cfg(feature = "beam")]
-    fn seat_beam_runtime_resident(
-        state: &mut dreamvm_process::ProcessState,
-        store: &mut crate::resident_store::ResidentStore,
-    ) -> DreamPid {
-        let pid = seat_runtime_resident(state, store);
-        let mut lease = store
-            .lease_pid(&pid)
-            .expect("the fixture store remains coherent")
-            .expect("the freshly published taskless resident is parked");
-        install_test_beam_execution(&mut lease, state);
-        lease.finish_parked();
-        pid
-    }
-
     struct CompositeTerminalFixture {
         state: dreamvm_process::ProcessState,
         store: crate::resident_store::ResidentStore,
@@ -71654,12 +71638,6 @@ mod tests {
         );
     }
 
-    fn inbox_root_count(process: &mut dreamvm_process::Process) -> usize {
-        let mut count = 0usize;
-        let _authority = process.inbox.visit_roots_mut(|_, _| count += 1);
-        count
-    }
-
     fn deferred_builder_root_count(process: &dreamvm_process::Process) -> usize {
         process.rare_opt().map_or(0, |rare| {
             rare.deferred_message_builders
@@ -71894,7 +71872,7 @@ mod tests {
         // Already-owned payloads do not require resident graph traversal.
         // The real resident sequential-trace label supplies the detach work.
         let atoms = Arc::clone(&kernel.atom_table);
-        let (state, residents, mut native_owner) = kernel
+        let (state, residents, native_owner) = kernel
             .split_rust_host_gc_owner(
                 &pid,
                 directory,

@@ -124,6 +124,7 @@ pub(crate) struct RunningProcessGcRootCounters {
 }
 
 impl RunningProcessGcRootCounters {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_collection(
         &mut self,

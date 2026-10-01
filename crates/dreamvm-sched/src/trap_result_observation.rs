@@ -47,12 +47,14 @@ pub(crate) struct TrapResultOwnershipCounters {
 }
 
 impl TrapResultOwnershipCounters {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_certified_local_adoption(&mut self) {
         self.snapshot.certified_local_adoptions =
             self.snapshot.certified_local_adoptions.saturating_add(1);
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_home_copy(&mut self, words: usize) {
         self.snapshot.home_copy_operations = self.snapshot.home_copy_operations.saturating_add(1);

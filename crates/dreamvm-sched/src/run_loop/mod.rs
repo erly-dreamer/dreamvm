@@ -548,8 +548,6 @@ struct BeamSlotDriver<'slot> {
 
     pending_profile_events: &'slot mut crate::PendingSelectedSystemProfiles,
     #[cfg(feature = "test-observability")]
-    gc_root_observation: &'slot mut crate::gc_root_observation::RunningProcessGcRootCounters,
-    #[cfg(feature = "test-observability")]
     work_observation: &'slot mut crate::work_observation::SchedulerWorkCounters,
     #[cfg(feature = "test-observability")]
     authority_observation: &'slot mut crate::authority_observation::SchedulerAuthorityCounters,
@@ -2059,7 +2057,7 @@ impl Scheduler {
             #[cfg(debug_assertions)]
                 wedge_detections: _,
             #[cfg(feature = "test-observability")]
-            gc_root_observation,
+                gc_root_observation: _,
             #[cfg(feature = "test-observability")]
             work_observation,
             #[cfg(feature = "test-observability")]
@@ -2089,8 +2087,6 @@ impl Scheduler {
                 sched_profile_active,
 
                 pending_profile_events,
-                #[cfg(feature = "test-observability")]
-                gc_root_observation,
                 #[cfg(feature = "test-observability")]
                 work_observation,
                 #[cfg(feature = "test-observability")]

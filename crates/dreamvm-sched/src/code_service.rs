@@ -4453,11 +4453,22 @@ mod tests {
         outcome: CodeServiceOutcome,
         destination: &mut SelectedCodeDestination,
     ) {
+        let returns = outcome.is_ok();
         let TrapCompletion::Resume(recipe) = selected_code_completion(outcome);
         let mut context = dreamvm_error::ResumeContext::new(destination);
-        recipe
+        let disposition = recipe
             .resume(&mut context)
             .expect("selected code-service DTO builds at its destination");
+        assert_eq!(disposition.returned(), returns);
+        assert_eq!(disposition.raised(), !returns);
+        assert_eq!(
+            context.into_terminal(),
+            if returns {
+                dreamvm_error::ResumeContextTerminal::Returned
+            } else {
+                dreamvm_error::ResumeContextTerminal::Raised
+            }
+        );
     }
 
     #[test]
