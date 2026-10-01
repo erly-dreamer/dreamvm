@@ -314,6 +314,11 @@ impl PreparedSelectedTracePortBatch {
     }
 
     /// Publish one admitted route through the command's restricted capability.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an unconnected inet route now requires a prepared connected
+    /// driver effect, violating the retained admission invariant.
     pub fn commit_next_in(&mut self, authority: &mut SelectedTracePortCommit<'_>) -> Option<bool> {
         let table = &mut *authority.table;
         let entry = self.entries.pop()?;
@@ -356,7 +361,7 @@ impl PreparedSelectedTracePortBatch {
                 Some(true)
             }
             PreparedSelectedTracePortBatchEntry::Os(_, id, write) => {
-                if !table.ports.get(&id).is_some_and(|port| !port.closed) {
+                if table.ports.get(&id).is_none_or(|port| port.closed) {
                     return Some(false);
                 }
                 Some(write.commit())
@@ -405,6 +410,10 @@ impl PreparedSelectedIpTraceBatch {
     }
 }
 
+// Keep the unpublished host object inline: open preparation returns typed
+// host failures, and boxing would add an allocation after host construction
+// before the pre-reserved, allocation-free table publication.
+#[allow(clippy::large_enum_variant)]
 enum PreparedPortOpenSlot {
     Os(Port),
     Ram(RamFilePort),
@@ -2118,7 +2127,6 @@ impl PortTable {
     }
 
     /// Borrow the selected busy-port event FIFO for prepared publication.
-
     #[doc(hidden)]
     pub fn guard_busy_suspends(&mut self) -> GuardedBusyPortSuspends<'_> {
         GuardedBusyPortSuspends {
@@ -2265,7 +2273,6 @@ impl PortTable {
     /// be installed into a private process destination before
     /// [`PreparedPortOpenIdentity::prepare_host`] starts a child, wraps a
     /// descriptor, binds a listener, or constructs an in-VM driver.
-
     #[doc(hidden)]
     pub fn prepare_selected_port_open(
         &mut self,
@@ -2315,7 +2322,6 @@ impl PortTable {
 
     /// Bind the selected source clock before any port worker is admitted.
     /// The callback returns `None` when runnable-port profiling is disabled.
-
     #[doc(hidden)]
     pub fn bind_selected_port_profile_timestamp(
         &self,
@@ -2329,14 +2335,12 @@ impl PortTable {
     }
 
     /// Borrow the oldest selected OS-port activity edge without withdrawing it.
-
     #[doc(hidden)]
     pub fn selected_port_profile_front(&self) -> Option<crate::PortProfileEdge> {
         self.profile_activity.front()
     }
 
     /// Commit delivery of the current selected OS-port activity edge.
-
     #[doc(hidden)]
     pub fn selected_port_profile_pop(&self) {
         self.profile_activity.pop();
@@ -2514,7 +2518,6 @@ impl PortTable {
     /// The frame and possible drop notice are allocated before any queue
     /// mutation. A missing local tracer consumes the event without delivery;
     /// storage refusal returns the exact original bytes for retry.
-
     #[doc(hidden)]
     pub fn prepare_selected_encoded_ip_trace(
         &mut self,
@@ -2802,7 +2805,6 @@ impl PortTable {
     ///
     /// `Ok(None)` means this live local Port belongs to a different driver.
     /// An IP tracer rejects every other operation with `badarg`.
-
     #[doc(hidden)]
     pub fn prepare_ip_tracer_control(
         &mut self,
@@ -3006,7 +3008,6 @@ impl PortTable {
     /// Prepare the unordered selected `ports/0` destination build input.
     ///
     /// Capacity is reserved before any identity is cloned into the result.
-
     #[doc(hidden)]
     pub fn selected_ports_plan(&self) -> Result<crate::ResidentPortBuildPlan, PortIdentityError> {
         let mut ports = Vec::new();
@@ -3018,7 +3019,6 @@ impl PortTable {
     }
 
     /// Prepare one selected `port_info/1,2` destination build input.
-
     #[doc(hidden)]
     pub fn selected_port_info_plan(
         &self,
@@ -3049,7 +3049,6 @@ impl PortTable {
 
     /// Reserve both profile edges for one live `port_info/1,2` callback.
     /// A closed local port has no driver callback and returns `None`.
-
     #[doc(hidden)]
     pub fn prepare_port_info_activity(
         &self,
@@ -3139,7 +3138,6 @@ impl PortTable {
     }
 
     /// Prepare one selected `port_get_data/1` destination build input.
-
     #[doc(hidden)]
     pub fn selected_port_data_plan(
         &self,
@@ -3179,7 +3177,6 @@ impl PortTable {
     ///
     /// A dead local port returns `Ok(None)`. Reservation failure leaves the
     /// live port, owner link, monitor set, and pending-DOWN queue unchanged.
-
     #[doc(hidden)]
     pub fn prepare_port_close(
         &mut self,
@@ -3215,7 +3212,6 @@ impl PortTable {
     }
 
     /// Prepare a bang-op close and its owner acknowledgement before removal.
-
     #[doc(hidden)]
     pub fn prepare_port_bang_close(
         &mut self,
@@ -3262,7 +3258,6 @@ impl PortTable {
     }
 
     /// Write selected bytes through the decoded default command policy.
-
     #[doc(hidden)]
     pub fn write(
         &mut self,
@@ -3294,7 +3289,6 @@ impl PortTable {
     }
 
     /// Write owned bytes and retain one selected send return through a park.
-
     #[doc(hidden)]
     pub fn write_owned_return(
         &mut self,
@@ -3387,7 +3381,6 @@ impl PortTable {
     /// snapshot is set. An ordinary busy command reserves its system-monitor
     /// event before the driver accepts the payload, then passes that same
     /// snapshot into the asynchronous write.
-
     #[doc(hidden)]
     pub fn write_owned_command_policy(
         &mut self,
@@ -3462,7 +3455,6 @@ impl PortTable {
     /// OS workers wait on a private start latch until the lexical trap and
     /// continuation are installed. RAM-file bytes return to the upper frame so
     /// it can enter the driver's borrowing transaction in that same frame.
-
     #[doc(hidden)]
     pub fn prepare_port_command_owned(
         &mut self,
@@ -3542,7 +3534,6 @@ impl PortTable {
     }
 
     /// Lend the existing table's closed trace-publication capability.
-
     #[doc(hidden)]
     pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
         SelectedTracePortCommit { table: self }
@@ -3554,7 +3545,6 @@ impl PortTable {
     /// returned guard borrows the table until its allocation-free commit, so
     /// the driver and prepared file state remain unchanged. Its restricted
     /// trace capability can publish preceding events without mutating the file.
-
     #[doc(hidden)]
     pub fn prepare_ram_file_command<'table, 'command>(
         &'table mut self,
@@ -3601,7 +3591,6 @@ impl PortTable {
     /// integration dependency for the full `prim_inet` protocol. The initial
     /// cut covers `INET_REQ_OPEN` and descriptor-local fixed-width SETOPTS
     /// and GETOPTS records.
-
     #[doc(hidden)]
     pub fn prepare_inet_driver_control(
         &mut self,
@@ -3750,7 +3739,6 @@ impl PortTable {
     /// `None` means a live non-inet port. The inner error is an OTP private
     /// control reply, not a process exception; callers may encode it through
     /// [`selected_inet_bind_reply`] without admitting a host effect.
-
     #[doc(hidden)]
     pub fn prepare_inet_bind_request(
         &self,
@@ -3777,7 +3765,6 @@ impl PortTable {
     /// The scheduler calls this only after the private request parser finds a
     /// live inet driver. The token has no table borrow, so the admitted host
     /// effect can borrow the same slot before the token commits and drops.
-
     #[doc(hidden)]
     pub fn prepare_inet_driver_callback_activity(
         &self,
@@ -3805,7 +3792,6 @@ impl PortTable {
     /// `None` is a live non-inet port. A stale socket generation never runs
     /// the host syscall and is reported separately from OTP's private bind
     /// errors. This method must not be called again for a `Finished` result.
-
     #[doc(hidden)]
     pub fn bind_inet_driver_after_admission(
         &mut self,
@@ -3828,7 +3814,6 @@ impl PortTable {
     ///
     /// `None` is a live non-inet port. The inner error is an OTP private
     /// control reply, including `exbadport` for a UDP linked driver.
-
     #[doc(hidden)]
     pub fn prepare_inet_listen_request(
         &self,
@@ -3854,7 +3839,6 @@ impl PortTable {
     ///
     /// `None` is a live non-inet port. The caller must save the exact
     /// `Finished` result for destination retries, never invoking this twice.
-
     #[doc(hidden)]
     pub fn listen_inet_driver_after_admission(
         &mut self,
@@ -3874,7 +3858,6 @@ impl PortTable {
     }
 
     /// Reserve the one possible selected busy-suspend record before writing.
-
     fn reserve_selected_busy_suspend(
         &mut self,
         attributed: bool,
@@ -3952,7 +3935,6 @@ impl PortTable {
     ///
     /// A dead port or a port not owned by `caller` prepares an allocation-free
     /// no-op, matching OTP's idempotent `unlink(Port)` result.
-
     #[doc(hidden)]
     pub fn prepare_port_unlink(
         &mut self,
@@ -4010,7 +3992,6 @@ impl PortTable {
     /// The caller retires `SelectedClosedPort::into_parts().2` only after the
     /// port-table borrow and every destination publication authority have been
     /// restored.
-
     #[doc(hidden)]
     pub fn close_port(
         &mut self,
@@ -4029,7 +4010,6 @@ impl PortTable {
     ///
     /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
     /// this table's identity domain.
-
     pub fn close_port_with_owned_reason(
         &mut self,
         port: &DreamPort,
@@ -4048,7 +4028,6 @@ impl PortTable {
     /// mutable port table. The live entry therefore cannot change between
     /// them, and every monitor-DOWN append fits the capacity reserved by the
     /// preparation.
-
     #[doc(hidden)]
     fn commit_prepared_port_close(
         &mut self,
@@ -4117,7 +4096,6 @@ impl PortTable {
     /// Returns [`PortIdentityError::NonLocalPid`] when `owner` is outside this
     /// table's VM identity domain, or [`PortIdentityError::Storage`] when any
     /// required cohort cannot be reserved.
-
     #[doc(hidden)]
     pub fn prepare_close_ports_for_owner(
         &mut self,
@@ -4229,7 +4207,6 @@ impl PortTable {
     ///
     /// Returns [`PortIdentityError::NonLocalPid`] when `owner` is outside this
     /// table's VM identity domain.
-
     #[doc(hidden)]
     pub fn shutdown_close_ports_for_owner(
         &mut self,
@@ -4390,7 +4367,6 @@ impl PortTable {
     }
 
     /// Validate and retain one selected ownership transfer through commit.
-
     #[doc(hidden)]
     pub fn prepare_port_connect(
         &mut self,
@@ -4423,7 +4399,6 @@ impl PortTable {
     }
 
     /// Prepare a bang-op ownership transfer and its old-owner acknowledgement.
-
     #[doc(hidden)]
     pub fn prepare_port_bang_connect(
         &mut self,
@@ -4474,7 +4449,6 @@ impl PortTable {
     ///
     /// Returns [`PortIdentityError::Storage`] before withdrawing any new
     /// source when exact stable-FIFO capacity cannot be reserved.
-
     #[doc(hidden)]
     pub fn guard_port_deliveries(
         &mut self,
@@ -4544,7 +4518,6 @@ impl PortTable {
     /// Monitor-DOWN capacity is reserved before any mutation. The caller must
     /// retire the returned data owner under containment after restoring every
     /// scheduler publication authority.
-
     #[doc(hidden)]
     pub fn remove_port(
         &mut self,
@@ -4607,7 +4580,6 @@ impl PortTable {
     /// process-side origin preparation and commits the target half without
     /// allocation. A missing local port returns `Ok(None)` for the immediate
     /// `noproc` path.
-
     #[doc(hidden)]
     pub fn prepare_port_monitor(
         &mut self,
@@ -4652,7 +4624,6 @@ impl PortTable {
     /// The exact table borrow prevents another notification from consuming
     /// the reserved deque capacity before the caller publishes its reference
     /// terminal. Commit then queues `noproc` without allocation.
-
     #[doc(hidden)]
     pub fn prepare_port_monitor_noproc(
         &mut self,
@@ -4683,7 +4654,6 @@ impl PortTable {
     /// half is gone. `flush` additionally retains the exact queued DOWN
     /// position. The guard keeps table authority until commit, so neither
     /// position can become stale and commit performs no allocation.
-
     #[doc(hidden)]
     pub fn prepare_port_demonitor(
         &mut self,
@@ -4720,7 +4690,6 @@ impl PortTable {
     ///
     /// The query validates only scalar identity and leaves the source in its
     /// guarded FIFO for a later prepared demonitor or ordinary publication.
-
     #[doc(hidden)]
     pub fn has_pending_monitor_down(&self, mref: &DreamRef) -> Result<bool, PortIdentityError> {
         self.require_local_ref(mref)?;
@@ -4844,7 +4813,6 @@ impl PortTable {
     }
 
     /// Reserve exact selected pending-DOWN storage before port mutation.
-
     fn reserve_selected_monitor_downs(
         &mut self,
         additional: usize,
@@ -4863,7 +4831,6 @@ impl PortTable {
     /// The consumer may inspect and prepare the front, then commit that exact
     /// source allocation-free. Dropping this guard leaves every uncommitted
     /// source in original order.
-
     #[doc(hidden)]
     pub fn guard_monitor_downs(&mut self) -> GuardedPortMonitorDowns<'_> {
         GuardedPortMonitorDowns {
@@ -4876,7 +4843,6 @@ impl PortTable {
     /// Global halt suppresses process notification, but the immutable reason
     /// owners already queued by earlier port deaths must still be destroyed
     /// under containment before the port table itself is released.
-
     #[doc(hidden)]
     pub fn shutdown_retire_monitor_downs(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         let mut incident = None;
@@ -4921,7 +4887,6 @@ impl PortTable {
     /// port-table authority and under the caller's containment discipline.
     /// Removal is allocation-free and preserves the order of every other
     /// pending notification.
-
     #[doc(hidden)]
     pub fn take_pending_monitor_down(
         &mut self,
@@ -4948,7 +4913,6 @@ impl PortTable {
     ///
     /// Returns the foreign identity rejection together with the exact input
     /// owner, without mutating this table.
-
     #[doc(hidden)]
     pub fn set_port_data_owned(
         &mut self,
@@ -4982,7 +4946,6 @@ impl PortTable {
     ///
     /// Every map growth point completes before the caller publishes its BEAM
     /// terminal. The returned guard then commits without allocation.
-
     #[doc(hidden)]
     pub fn prepare_port_data_owned(
         &mut self,
@@ -5022,7 +4985,6 @@ impl PortTable {
     ///
     /// Returns [`PortIdentityError::NonLocalPort`] for an identity outside
     /// this table's VM domain.
-
     #[doc(hidden)]
     pub fn get_port_data_owned(
         &self,
