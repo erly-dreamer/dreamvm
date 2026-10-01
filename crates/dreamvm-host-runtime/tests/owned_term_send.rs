@@ -433,11 +433,22 @@ async fn cancellation_drops_the_consumed_owner_once() {
             retained_binary_source(vec![1; 128], Arc::clone(&cancelled_drops)),
         )
         .expect("encode cancellation owner in the tested VM");
-    let _ = sched.run_one();
-    let cancelled = sched
-        .test_take_mailbox_message(&observer)
-        .expect("prepared cancellation mailbox remains available")
-        .expect("cancellation payload enters its destination owner");
+    let preparation_deadline = Instant::now() + Duration::from_secs(3);
+    let cancelled = loop {
+        assert!(
+            Instant::now() < preparation_deadline,
+            "cancellation owner preparation completes"
+        );
+        let _ = sched.run_one();
+        match sched.test_take_mailbox_message(&observer) {
+            Ok(Some(owner)) => break owner,
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => std::thread::yield_now(),
+            Err(error) => panic!("prepared cancellation mailbox remains available: {error:?}"),
+        }
+    };
     sched.terminate_process(&observer, dreamvm_process::ExitReason::Normal);
     loop {
         match ingress.try_send(dreamvm_node_substrate::HostOp::Unregister {

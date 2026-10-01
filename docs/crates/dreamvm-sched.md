@@ -7,6 +7,11 @@ process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning
 ProcessState and resident Store, and coordinates sibling scheduler threads.
 
+Substrate wrapped timers seal `{timeout, Ref, Msg}` on the VM-owned build
+boundary before timer-wheel publication. Bare timers retain their exact
+payload. Deadline capture precedes envelope construction, and a failed
+construction publishes no timer.
+
 Direct port settlement retains the exact running process attribution through
 host-worker preparation and trap installation, then releases it before the
 scheduler handles the settlement result.

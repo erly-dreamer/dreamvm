@@ -62690,6 +62690,69 @@ impl ProcessKernel {
             return None;
         }
         let deadline = dreamvm_timer::now_ms().saturating_add(delay_ms);
+        let payload = if wrapped {
+            // OTP erl_hl_timer.c publishes {timeout, Ref, Msg}. Native
+            // receive-timeout arbitration consumes this same envelope.
+            let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
+                erly_symbols::Atom::known("timeout"),
+                timer_ref.clone(),
+                payload,
+            )) {
+                Ok(recipe) => recipe,
+                Err(failure) => {
+                    for role in failure.owned_roles {
+                        if let Some(incident) = retire_selected_send_values(role) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    if let Some(incident) = retire_selected_send_values(failure.source.2) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return None;
+                }
+            };
+            let (owned, plan) = recipe.into_parts();
+            match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.state.term_domain_lease(),
+                owned,
+                plan,
+                |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+            ) {
+                Ok((payload, retirement_incident)) => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::substrate_timer",
+                            "selected timer envelope retirement contained a panic"
+                        );
+                    }
+                    payload
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    for role in owned {
+                        if let Some(incident) = retire_selected_send_values(role) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    if let Some(incident) = retire_selected_send_values(plan) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return None;
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                }) => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::substrate_timer",
+                            "selected timer envelope publication contained a panic"
+                        );
+                    }
+                    return None;
+                }
+            }
+        } else {
+            payload
+        };
         let kind = if wrapped {
             dreamvm_timer::DeliveryKind::Wrapped
         } else {
