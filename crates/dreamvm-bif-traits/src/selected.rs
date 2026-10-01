@@ -1373,6 +1373,9 @@ pub enum ExceptionSpec {
     /// OTP socket shutdown rejects an invalid how value with the structured
     /// reason `{invalid, {how, How}}`.
     SocketInvalidHow,
+    /// OTP socket registry control rejects invalid data with the structured
+    /// reason `{invalid, {data, Value}}`.
+    SocketInvalidData,
     /// Structured OTP crypto private-NIF reason with C source metadata.
     CryptoNifError {
         /// OTP C source basename.
@@ -2192,6 +2195,7 @@ impl<'call> NativeCall<'call> {
                 | ExceptionSpec::Badmap
                 | ExceptionSpec::PgNotLocal
                 | ExceptionSpec::SocketInvalidHow
+                | ExceptionSpec::SocketInvalidData
         ) {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
@@ -2335,6 +2339,36 @@ impl<'call> NativeCall<'call> {
         if !self
             .backend
             .install_exception(ExceptionSpec::SocketInvalidHow, Some(value))
+        {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Except(InstalledException {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Install `error:{invalid, {data, Value}}` for one lexical socket control value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
+    /// terminal, allocation exhaustion, or private backend invariant failure.
+    pub fn raise_socket_invalid_data(
+        &mut self,
+        value: TermRef<'_>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, value.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        let value = value.joined.pin().map_err(|failure| match failure {
+            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
+            _ => NativeCallInstallRejection::BackendInvariant,
+        })?;
+        if !self
+            .backend
+            .install_exception(ExceptionSpec::SocketInvalidData, Some(value))
         {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }

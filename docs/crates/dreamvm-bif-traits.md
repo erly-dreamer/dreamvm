@@ -41,6 +41,9 @@ feature or alternate owning-value callback vocabulary.
 - `SocketInvalidHow` pins the rejected lexical shutdown direction. The
   scheduler builds OTP's `{invalid, {how, How}}` reason with the original
   value in the destination process.
+- `SocketInvalidData` retains the rejected lexical registry-control value.
+  The same destination transaction builds OTP's `{invalid, {data, Value}}`
+  reason while the complete inventory retains its source.
 - `CryptoNifError` carries the pinned C source location, argument ordinal,
   and diagnostic text for a structured crypto private-NIF reason. The
   scheduler installs it with the original arguments and private-NIF frame.

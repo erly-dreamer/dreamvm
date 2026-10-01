@@ -28727,6 +28727,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             spec,
                             dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
                                 | dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
                         );
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
@@ -28754,7 +28755,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
                                 ("invalid", 0, false)
                             }
-                            dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow => {
+                            dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData => {
                                 ("invalid", 0, false)
                             }
                             dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
@@ -28824,14 +28826,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     ])?;
                                     let message = selected_static_charlist(builder, message)?;
                                     builder.tuple(&[tag, details, message])?
-                                } else if spec
-                                    == dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
-                                {
+                                } else if matches!(spec,
+                                    dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                                        | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
+                                ) {
                                     let role = case_role
-                                        .expect("invalid How terminal pins its lexical value");
-                                    let how = builder.atom(erly_symbols::Atom::known("how"))?;
+                                        .expect("invalid socket value terminal pins its lexical value");
+                                    let field = if spec == dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow { "how" } else { "data" };
+                                    let field = builder.atom(erly_symbols::Atom::known(field))?;
                                     let value = selected_existing_build_root(builder, roots, role)?;
-                                    let detail = builder.tuple(&[how, value])?;
+                                    let detail = builder.tuple(&[field, value])?;
                                     builder.tuple(&[tag, detail])?
                                 } else if is_socket_invalid {
                                     let state = builder.atom(erly_symbols::Atom::known("state"))?;
@@ -33889,6 +33893,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 spec,
                                 dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
                                     | dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
                             );
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
@@ -33922,7 +33927,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
                                     ("invalid", 0, false)
                                 }
-                                dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow => {
+                                dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData => {
                                     ("invalid", 0, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
@@ -33994,14 +34000,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         ])?;
                                         let message = selected_static_charlist(builder, message)?;
                                         builder.tuple(&[tag, details, message])?
-                                    } else if spec
-                                        == dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
-                                    {
+                                    } else if matches!(spec,
+                                        dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                                            | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
+                                    ) {
                                         let role = case_role
-                                            .expect("invalid How terminal pins its lexical value");
-                                        let how = builder.atom(erly_symbols::Atom::known("how"))?;
+                                            .expect("invalid socket value terminal pins its lexical value");
+                                        let field = if spec == dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow { "how" } else { "data" };
+                                    let field = builder.atom(erly_symbols::Atom::known(field))?;
                                         let value = selected_existing_build_root(builder, roots, role)?;
-                                        let detail = builder.tuple(&[how, value])?;
+                                        let detail = builder.tuple(&[field, value])?;
                                         builder.tuple(&[tag, detail])?
                                     } else if is_socket_invalid {
                                         let state =
