@@ -307,7 +307,6 @@ pub struct IpTracerPort {
 }
 
 /// Source-free selected IP trace held before its queue mutation.
-
 #[must_use = "an admitted encoded trace must commit or retire"]
 pub(crate) struct PreparedEncodedIpTrace {
     binary: TraceIpMessage,
@@ -395,7 +394,6 @@ impl IpTracerPort {
     }
 
     /// Build the selected IP listener with OTP's `FLAG_FILL_ALWAYS` value.
-
     pub(crate) fn listen_selected(
         listener: TcpListener,
         queue_limit: usize,
@@ -409,7 +407,6 @@ impl IpTracerPort {
     /// Reserve a complete source-free ETF frame and possible drop notice.
     ///
     /// Failure returns the original encoded bytes unchanged for retry.
-
     pub(crate) fn prepare_encoded(
         &mut self,
         payload: Vec<u8>,
@@ -422,7 +419,6 @@ impl IpTracerPort {
 
     /// Prepare arbitrary direct `port_command` bytes for the same driver
     /// callback. Only trace fanout imposes the external-term version byte.
-
     pub(crate) fn prepare_output(
         &mut self,
         payload: Vec<u8>,
@@ -438,7 +434,6 @@ impl IpTracerPort {
     }
 
     /// Reserve all queue slots needed by one frozen trace fanout.
-
     pub(crate) fn reserve_encoded_batch(&mut self, count: usize) -> Result<(), ()> {
         self.queue.try_reserve(count).map_err(|_| ())
     }

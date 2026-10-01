@@ -178,7 +178,6 @@ pub struct RamFilePort {
 }
 
 /// Predictable selected RAM-file command storage rejection.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RamFilePrepareError {
     Storage,
@@ -215,7 +214,6 @@ impl RamFilePrepareFaultKind {
 }
 
 /// Allocation-complete selected RAM-file mutation and reply.
-
 #[must_use = "a prepared RAM-file command must commit under its unchanged driver authority"]
 pub(crate) struct PreparedRamFileCommand<'command> {
     mutation: PreparedRamFileMutation<'command>,
@@ -305,7 +303,6 @@ impl RamFilePort {
     }
 
     /// Create a selected linked port with its exact OTP-visible open name.
-
     pub(crate) fn with_open_name(binary_mode: bool, name: String) -> Self {
         Self::with_name(binary_mode, name)
     }
@@ -346,7 +343,6 @@ impl RamFilePort {
     /// owned or reserved before this returns. Commit therefore changes flags,
     /// buffer bytes, cursor, valid length, and the pending queue without an
     /// allocation point between them.
-
     pub(crate) fn prepare_command<'command>(
         &mut self,
         cmd: &'command [u8],

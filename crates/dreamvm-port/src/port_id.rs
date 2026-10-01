@@ -29,7 +29,6 @@ impl Default for SelectedLivePorts {
 }
 
 /// Capacity for one unpublished port. Only its PortTable can publish it.
-
 pub(crate) struct SelectedPortLiveReservation {
     live: Option<Arc<Mutex<SelectedLivePorts>>>,
 }
@@ -91,7 +90,6 @@ impl PortIdGenerator {
 
     /// Observe the exact committed local port set across sibling tables.
     /// PortTable alone changes this index when a port becomes live or dies.
-
     #[must_use]
     pub fn selected_port_is_live(&self, id: u64) -> bool {
         self.live
@@ -103,7 +101,6 @@ impl PortIdGenerator {
 
     /// Count committed local port identities across all sibling tables.
     /// Unpublished reservations do not contribute.
-
     #[must_use]
     pub fn selected_port_count(&self) -> usize {
         self.live
@@ -136,7 +133,10 @@ impl PortIdGenerator {
     }
 
     /// Attach the VM receiver cleanup before any BEAM port can open.
-
+    ///
+    /// # Panics
+    ///
+    /// Panics if this VM already has a port close observer.
     pub fn bind_selected_port_close_observer(&self, observer: Arc<dyn Fn(u64) + Send + Sync>) {
         let mut state = self
             .live

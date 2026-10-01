@@ -40,7 +40,6 @@ use crate::table::{PortIdentityError, PortTable};
 /// sole process-term lender. Every table kind reserves its exact slot before
 /// spawning, wrapping descriptors, binding a tracer listener, or registering
 /// a RAM-file driver.
-
 #[doc(hidden)]
 pub fn open_port_selected(
     target: crate::ResidentPortOpen,
@@ -68,7 +67,6 @@ pub fn open_port_selected(
 ///
 /// Returns a typed `badarg`, `notsup`, or `system_limit` disposition for the
 /// upper resident terminal to materialize under the caller's sole term scope.
-
 #[doc(hidden)]
 pub fn port_command_owned_policy(
     port: &DreamPort,
@@ -102,7 +100,6 @@ pub fn port_command_owned_policy(
 // ---------------------------------------------------------------------------
 
 /// One selected linked-owner signal prepared from a still-live port.
-
 #[doc(hidden)]
 pub enum PreparedPortLinkExit<'exit> {
     /// The scalar `normal` reason needs no retained destination root.
@@ -119,7 +116,6 @@ pub enum PreparedPortLinkExit<'exit> {
 }
 
 /// Allocation-complete selected port exit held before destructive close.
-
 #[doc(hidden)]
 #[must_use = "a prepared selected port exit must commit or retire"]
 pub struct PreparedOwnedPortExit<'table> {
@@ -134,7 +130,6 @@ pub struct PreparedOwnedPortExit<'table> {
 /// A missing port is still a successful signal-send result, but the lexical
 /// reason remains an exact source which the upper frame must retire under its
 /// chronological containment authority.
-
 #[doc(hidden)]
 #[must_use = "a selected port-exit preparation must commit or retire"]
 pub enum SelectedPortExitPreparation<'table> {
@@ -146,13 +141,16 @@ pub enum SelectedPortExitPreparation<'table> {
 
 impl SelectedPortExitPreparation<'_> {
     /// Retire an uncommitted preparation after all upper borrows are restored.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if a retained source panics on drop.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
 }
 
 /// Source-returning selected port-exit preparation rejection.
-
 #[doc(hidden)]
 #[must_use = "the rejected exit reason must retire under containment"]
 pub struct SelectedPortExitRejection {
@@ -168,7 +166,6 @@ impl SelectedPortExitRejection {
 }
 
 /// Committed selected port exit and its remaining retirement sources.
-
 #[doc(hidden)]
 #[must_use = "close and reason sources must retire under containment"]
 pub struct SelectedCommittedPortExit {
@@ -247,7 +244,6 @@ impl PreparedOwnedPortExit<'_> {
 ///
 /// Returns the exact foreign-identity or monitor-DOWN storage rejection. No
 /// port, link, monitor, or pending notification changes on failure.
-
 #[doc(hidden)]
 pub fn prepare_port_exit_owned(
     port: DreamPort,
@@ -290,7 +286,6 @@ pub fn prepare_port_exit_owned(
 ///
 /// A dead local port is a no-op. A live link is dropped only when the caller
 /// is the current owner, matching the default Term-facing implementation.
-
 #[doc(hidden)]
 pub fn port_unlink_identity(
     port: &DreamPort,

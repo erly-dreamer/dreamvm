@@ -226,6 +226,10 @@ pub enum ResidentPortOpenError {
 impl ResidentPortOpenError {
     /// OTP's raw `erts_internal:open_port/2` result atom for this failure.
     /// Host errors use `erl_errno_id`, including its unknown-code spelling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internally generated errno name is not a valid atom.
     pub fn atom(self) -> Atom {
         match self {
             Self::Badopt => Atom::known("badopt"),
@@ -751,9 +755,9 @@ fn owned_port_open_command_string(
     }
 }
 
-fn owned_port_open_list<'value>(
-    value: &'value OwnedPortOpenValue,
-) -> Result<Vec<&'value OwnedPortOpenValue>, ResidentPortCallError> {
+fn owned_port_open_list(
+    value: &OwnedPortOpenValue,
+) -> Result<Vec<&OwnedPortOpenValue>, ResidentPortCallError> {
     let mut values = Vec::new();
     let mut cursor = value;
     loop {
@@ -1282,6 +1286,10 @@ impl ResidentPortCall {
     /// immutable term source. The upper dispatcher retains the returned panic
     /// payload in its chronological containment path instead of unwinding
     /// through process or port-table authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if a retained source panics on drop.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
@@ -1306,6 +1314,10 @@ pub enum ResidentPortBuildPlan {
 
 impl ResidentPortBuildPlan {
     /// Retire a destination plan which did not publish.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if a retained source panics on drop.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
@@ -1345,6 +1357,10 @@ pub enum ResidentPortEffectPlan {
 
 impl ResidentPortEffectPlan {
     /// Retire one prepared effect after restoring every borrowed authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if a retained source panics on drop.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
@@ -1371,6 +1387,10 @@ pub enum ResidentPortSettlementPlan {
 
 impl ResidentPortSettlementPlan {
     /// Retire a validated settlement which could not install its terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if a retained source panics on drop.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }

@@ -209,7 +209,6 @@ pub struct PortWrite {
 /// untouched. After the scheduler installs the exact pending trap and commits
 /// its continuation, [`Self::commit`] publishes the queue edge and releases
 /// the worker without another allocation point.
-
 #[doc(hidden)]
 #[must_use = "a prepared selected port write must install or retire its trap"]
 pub(crate) struct PreparedSelectedPortWrite {
@@ -279,7 +278,6 @@ impl PreparedSelectedPortWrite {
 /// One dormant NIF trace command to a generic OS port. The exact ETF source
 /// remains here until the complete trace fanout admits; dropping this value
 /// leaves the child descriptor and queue counters untouched.
-
 #[must_use = "a prepared trace write must commit or return its source"]
 pub(crate) struct PreparedSelectedTraceOsWrite {
     start: oneshot::Sender<(SelectedPortWriteTurn, Vec<u8>)>,
@@ -345,7 +343,6 @@ impl PreparedSelectedTraceOsWrite {
 /// A source-free ordering link shared by ordinary commands and NIF trace
 /// commands to the same OS port. Only the short tail swap takes the mutex;
 /// descriptor I/O happens after the predecessor has completed.
-
 #[derive(Default)]
 struct SelectedPortWriteOrder {
     tail: Mutex<Option<oneshot::Receiver<()>>>,
@@ -411,7 +408,6 @@ impl SelectedPortWriteTurn {
 /// Direct `port_command` calls observe the host completion. A port-targeted
 /// send instead returns its lexical message or fixed atom even when a busy
 /// write parks, so that exact return source moves into the trap recipe.
-
 #[doc(hidden)]
 pub enum SelectedPortWriteOutcome {
     /// `port_command` observes the child-input completion.
@@ -421,7 +417,6 @@ pub enum SelectedPortWriteOutcome {
 }
 
 /// Exact selected return source retained across a busy port write.
-
 #[doc(hidden)]
 #[derive(Clone)]
 pub enum SelectedPortWriteReturn {
@@ -466,7 +461,6 @@ impl SelectedPortWriteReturn {
 }
 
 /// Process-independent result of one selected child-input write.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum PortWriteCompletion {
@@ -947,7 +941,6 @@ pub struct Port {
 
 impl Port {
     /// Bind this selected OS port to its table's retained activity source.
-
     pub(crate) fn bind_profile_activity(
         &mut self,
         journal: Arc<crate::profile_activity::PortProfileJournal>,
@@ -961,7 +954,6 @@ impl Port {
 
     /// Shared runnable-port count for command, reader, and immediate driver
     /// callbacks on this exact OS port.
-
     pub(crate) fn profile_active_workers(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.profile_active_workers)
     }
@@ -970,7 +962,6 @@ impl Port {
     /// No process attribution or lexical trap is needed for this NIF command.
     /// The host worker stays behind a private start latch until the complete
     /// mixed Process/Port trace cohort has admitted.
-
     pub(crate) fn prepare_selected_trace_write(
         &self,
         mut payload: Vec<u8>,
@@ -1783,7 +1774,6 @@ impl Port {
     }
 
     /// Copy and write a borrowed selected payload without a legacy exception.
-
     #[doc(hidden)]
     pub fn write(&mut self, data: &[u8]) -> Result<PortWrite, SelectedPortWriteError> {
         let mut owned = Vec::new();
@@ -1795,7 +1785,6 @@ impl Port {
     }
 
     /// Write an owned selected payload without a process-local error value.
-
     pub(crate) fn write_owned(
         &mut self,
         data: Vec<u8>,
@@ -1805,13 +1794,11 @@ impl Port {
     }
 
     /// Snapshot the selected busy edge before applying `nosuspend`.
-
     pub(crate) fn selected_busy_snapshot(&self) -> bool {
         self.read_busy_flag()
     }
 
     /// Write selected bytes using one already-observed busy state.
-
     pub(crate) fn write_owned_with_busy_snapshot(
         &mut self,
         data: Vec<u8>,
@@ -1824,7 +1811,6 @@ impl Port {
     }
 
     /// Prepare an OS-port write whose worker remains dormant until commit.
-
     pub(crate) fn prepare_owned_with_busy_snapshot(
         &self,
         data: Vec<u8>,
@@ -1967,7 +1953,6 @@ impl Port {
     }
 
     /// Write owned bytes while retaining a selected return under one busy read.
-
     pub(crate) fn write_owned_return_with_busy_snapshot(
         &mut self,
         data: Vec<u8>,
@@ -2268,7 +2253,6 @@ impl Port {
     /// The final scheduler owner may be dropped without a currently entered
     /// runtime. The admitting handle remains the exact executor for the
     /// reader and writer tasks that own this port's descriptors.
-
     pub(crate) fn close_on_admitting_runtime(&mut self) {
         let handle = self.close_handle.clone();
         self.close(&handle);
@@ -2319,7 +2303,6 @@ fn selected_port_command_badarg_recipe() -> Box<dyn dreamvm_error::ResumeRecipe 
 // ---------------------------------------------------------------------------
 
 /// Prepare selected packet framing before output accounting changes.
-
 fn frame_packet_output_owned_selected(
     mode: PacketMode,
     mut payload: Vec<u8>,
@@ -2329,7 +2312,6 @@ fn frame_packet_output_owned_selected(
 }
 
 /// Fallible in-place framing retains the exact unframed source on refusal.
-
 fn frame_packet_output_in_place_selected(
     mode: PacketMode,
     payload: &mut Vec<u8>,
@@ -2378,6 +2360,8 @@ fn frame_packet_output_in_place_selected(
 /// OTP: `read_port` and `deliver_read_message`. The packet mode is applied
 /// before delivery so each `{Port, {data, Bytes}}` message carries a single
 /// framed unit.
+// Keep the reader borrowed from its existing delivery and accounting owners.
+#[allow(clippy::too_many_arguments)]
 async fn read_stdout_framed<R: AsyncRead + Unpin>(
     stdout: R,
     mode: PacketMode,
@@ -2561,6 +2545,8 @@ mod selected_profile_reader_tests {
 /// data bytes. The header is consumed and not included in the delivered data.
 ///
 /// Fires `notify.notify_one()` after each successful send.
+// Keep the reader borrowed from its existing delivery and accounting owners.
+#[allow(clippy::too_many_arguments)]
 async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
     mut stdout: R,
     tx: &mpsc::Sender<PortMessage>,
@@ -2646,6 +2632,8 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
 /// `deliver_read_message` wraps each unit as `{eol | noeol, Line}`.
 ///
 /// Fires `notify.notify_one()` after each successful send.
+// Keep the reader borrowed from its existing delivery and accounting owners.
+#[allow(clippy::too_many_arguments)]
 async fn read_lines<R: AsyncRead + Unpin>(
     mut stdout: R,
     tx: &mpsc::Sender<PortMessage>,
