@@ -1,5 +1,6 @@
 //! Final selected BIF composition retains every supported provider family.
 
+use dreamvm_bif_traits::{BifCostPole, BifVisibility};
 use dreamvm_term::{BifRef, BifResolver};
 
 fn atom(name: &str) -> erly_symbols::Atom {
@@ -136,7 +137,7 @@ fn selected_abs_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(abs.index()))
         .expect("inspect selected erlang:abs/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -153,7 +154,7 @@ fn selected_float_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(float.index()))
         .expect("inspect selected erlang:float/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -170,7 +171,7 @@ fn selected_floor_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(floor.index()))
         .expect("inspect selected erlang:floor/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -187,7 +188,7 @@ fn selected_trunc_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(trunc.index()))
         .expect("inspect selected erlang:trunc/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -204,7 +205,7 @@ fn selected_round_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(round.index()))
         .expect("inspect selected erlang:round/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -218,7 +219,7 @@ fn selected_hd_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(hd.index()))
         .expect("inspect selected erlang:hd/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -232,7 +233,7 @@ fn selected_tl_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(tl.index()))
         .expect("inspect selected erlang:tl/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -249,7 +250,7 @@ fn selected_tuple_size_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(tuple_size.index()))
         .expect("inspect selected erlang:tuple_size/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -266,7 +267,7 @@ fn selected_not_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(not.index()))
         .expect("inspect selected erlang:not/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -283,7 +284,7 @@ fn selected_and_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(and.index()))
         .expect("inspect selected erlang:and/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -297,7 +298,7 @@ fn selected_or_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(or.index()))
         .expect("inspect selected erlang:or/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -314,7 +315,7 @@ fn selected_is_integer_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_integer.index()))
         .expect("inspect selected erlang:is_integer/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -331,7 +332,7 @@ fn selected_is_number_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_number.index()))
         .expect("inspect selected erlang:is_number/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -348,7 +349,7 @@ fn selected_is_tuple_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_tuple.index()))
         .expect("inspect selected erlang:is_tuple/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -365,7 +366,7 @@ fn selected_is_list_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_list.index()))
         .expect("inspect selected erlang:is_list/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -384,7 +385,7 @@ fn selected_is_record_two_and_three_are_public_stateless_cost_one_providers() {
             .entry_view(BifRef::new(bif.index()))
             .unwrap_or_else(|| panic!("inspect selected erlang:is_record/{arity} registration"));
         assert_eq!(entry.cost_model.constant(), Some(1));
-        assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+        assert_eq!(entry.visibility, BifVisibility::Public);
         providers.push(bif);
     }
     providers.sort_unstable_by_key(|bif| bif.index());
@@ -410,7 +411,7 @@ fn selected_is_binary_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_binary.index()))
         .expect("inspect selected erlang:is_binary/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -427,7 +428,7 @@ fn selected_bit_size_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(bit_size.index()))
         .expect("inspect selected erlang:bit_size/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -451,7 +452,7 @@ fn selected_binary_part_four_mfas_are_public_stateless_cost_one_providers() {
             .entry_view(BifRef::new(bif.index()))
             .unwrap_or_else(|| panic!("inspect selected {module}:{function}/{arity} registration"));
         assert_eq!(entry.cost_model.constant(), Some(1));
-        assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+        assert_eq!(entry.visibility, BifVisibility::Public);
         providers.push(bif);
     }
     providers.sort_unstable_by_key(|bif| bif.index());
@@ -477,7 +478,7 @@ fn selected_is_function_arity_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_function.index()))
         .expect("inspect selected erlang:is_function/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -494,7 +495,7 @@ fn selected_is_integer_range_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(is_integer.index()))
         .expect("inspect selected erlang:is_integer/3 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -511,7 +512,7 @@ fn selected_is_atom_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_atom.index()))
         .expect("inspect selected erlang:is_atom/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -528,7 +529,7 @@ fn selected_is_boolean_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_boolean.index()))
         .expect("inspect selected erlang:is_boolean/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -542,7 +543,7 @@ fn selected_unary_minus_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(neg.index()))
         .expect("inspect selected erlang:'-'/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -559,7 +560,7 @@ fn selected_bnot_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(bnot.index()))
         .expect("inspect selected erlang:bnot/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -576,7 +577,7 @@ fn selected_band_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(band.index()))
         .expect("inspect selected erlang:band/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -593,7 +594,7 @@ fn selected_bor_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(bor.index()))
         .expect("inspect selected erlang:bor/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -610,7 +611,7 @@ fn selected_bsl_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(bsl.index()))
         .expect("inspect selected erlang:bsl/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -627,7 +628,7 @@ fn selected_bsr_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(bsr.index()))
         .expect("inspect selected erlang:bsr/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -644,7 +645,7 @@ fn selected_bxor_is_public_stateless_base_cost_two_provider() {
         .entry_view(BifRef::new(bxor.index()))
         .expect("inspect selected erlang:bxor/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -661,7 +662,7 @@ fn selected_div_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(div.index()))
         .expect("inspect selected erlang:div/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -678,7 +679,7 @@ fn selected_rem_is_public_stateless_cost_two_provider() {
         .entry_view(BifRef::new(rem.index()))
         .expect("inspect selected erlang:rem/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -695,7 +696,7 @@ fn selected_is_map_key_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(is_map_key.index()))
         .expect("inspect selected erlang:is_map_key/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -712,7 +713,7 @@ fn selected_map_get_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(map_get.index()))
         .expect("inspect selected erlang:map_get/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
-    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+    assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
@@ -767,7 +768,7 @@ fn selected_list_to_atom_is_public_process_qualified_cost_one_provider() {
         ("erlang", "list_to_atom", 1)
     );
     assert_eq!(entry.selected_cost_model.constant(), Some(1));
-    assert_eq!(entry.pole, dreamvm_error::BifCostPole::Process);
+    assert_eq!(entry.pole, BifCostPole::Process);
 }
 
 #[test]
@@ -802,7 +803,7 @@ fn selected_crypto_streaming_nifs_are_private_intercepts() {
                 .entry_view(BifRef::new(intercepted.index()))
                 .expect("private crypto registration has an inspectable row")
                 .visibility,
-            dreamvm_error::BifVisibility::PrivateNif,
+            BifVisibility::PrivateNif,
         );
     }
 }
