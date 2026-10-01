@@ -1,7 +1,0 @@
-error: selected Decode currently requires enum data variants to use #[term(tuple)]
- --> tests/ui-selected/unsupported_named_variant.rs:3:10
-  |
-3 | #[derive(Decode)]
-  |          ^^^^^^
-  |
-  = note: this error originates in the derive macro `Decode` (in Nightly builds, run with -Z macro-backtrace for more info)

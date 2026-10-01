@@ -20,6 +20,11 @@ Bounded decoder state has the derived type's visibility so public protocol
 types expose a valid associated state through `Decode`. The generated state
 stays hidden from the named application surface.
 
+Named enum variants decode their default `{tag, map}` shape through the same
+bounded field state as map structs. Field renames, missing optional fields,
+defaults, and ignored unknown atom keys retain those map semantics. Tuple tag
+and arity validation stays in the bounded tuple decoder.
+
 ## Scope
 
 Derive macros, each with a `Native*` twin:

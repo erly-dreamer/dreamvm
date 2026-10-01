@@ -6,5 +6,65 @@
 fn selected_derives_choose_the_dependency_owned_backend() {
     let cases = trybuild::TestCases::new();
     cases.pass("tests/ui-selected/selected_nested.rs");
-    cases.compile_fail("tests/ui-selected/unsupported_named_variant.rs");
+    cases.pass("tests/ui-selected/selected_named_variant.rs");
+}
+
+#[derive(Debug, PartialEq, dreamvm_nif::Encode, dreamvm_nif::Decode)]
+enum NamedProtocol<T> {
+    #[term(rename = "data")]
+    Data {
+        #[term(rename = "payload")]
+        value: T,
+        optional: Option<u64>,
+        #[term(default)]
+        count: u64,
+    },
+    Other { enabled: bool },
+}
+
+#[derive(dreamvm_nif::Encode)]
+struct NamedWirePayload {
+    payload: u64,
+    ignored: bool,
+}
+
+#[test]
+fn selected_named_enum_maps_retain_bounded_field_semantics() {
+    use core::convert::Infallible;
+    use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
+    use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry};
+
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().expect("one test owner");
+    let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
+        dreamvm_nif::__private::Atom::known("data"),
+        NamedWirePayload { payload: 42, ignored: true },
+    )).unwrap_or_else(|_| panic!("named-map source encodes"));
+    let (roles, plan) = recipe.into_parts();
+    assert!(roles.is_empty());
+    let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+        &lease, plan, |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+    ).expect("canonical named-map tuple builds");
+    assert!(!incident);
+    let mut session = OwnedDecodeSession::<NamedProtocol<u64>>::new(source);
+    loop {
+        match session.resume(1) {
+            OwnedDecodeProgress::Pending { session: next, work_charged } => {
+                assert!(work_charged <= 1);
+                session = next;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: next,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session = next.reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("named-map cursor capacity")),
+            OwnedDecodeProgress::Ready { value, .. } => {
+                assert_eq!(value, NamedProtocol::Data { value: 42, optional: None, count: 0 });
+                break;
+            }
+            OwnedDecodeProgress::NeedCapacity { .. } => panic!("named-map scalar output capacity"),
+            OwnedDecodeProgress::Failed { rejection, .. } => panic!("named-map decode: {rejection:?}"),
+        }
+    }
 }
