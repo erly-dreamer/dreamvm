@@ -1081,7 +1081,6 @@ pub struct ProcessBifCtx<'a> {
 pub struct ProcessBifLexicalSemantics<'a> {
     workspace: &'a mut PreparedLexicalSemanticWorkspace,
     read_used_this_lease: &'a mut bool,
-    inline_apply_depth: usize,
 }
 
 impl<'a> ProcessBifCtx<'a> {
@@ -1100,19 +1099,11 @@ impl<'a> ProcessBifCtx<'a> {
         self.lexical_semantics = Some(ProcessBifLexicalSemantics {
             workspace,
             read_used_this_lease,
-            inline_apply_depth: 0,
         });
         let result = run(self);
         self.lexical_semantics = None;
         result
     }
-
-    fn inline_apply_active(&self) -> bool {
-        self.lexical_semantics
-            .as_ref()
-            .is_some_and(|lexical| lexical.inline_apply_depth != 0)
-    }
-
 }
 
 /// Per-VM scheduler info for `erlang:system_info/1`.
@@ -45037,12 +45028,6 @@ pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
 }
 
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
-    fn inline_apply_active(&self) -> bool {
-        self.proc_ctx
-            .as_ref()
-            .is_some_and(|context| context.inline_apply_active())
-    }
-
     /// Create a new dispatcher for one scheduler slot.
     ///
     /// Performs the dispatch_loop prologue: restores `cur_module` from
@@ -45215,8 +45200,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
-        let inline_apply = self.inline_apply_active();
-
         let pending_purge_scan = self.has_pending_purge_scan();
 
         let drain_load_binary_hard_signals = self.process.has_retained_load_binary_signal_barrier();
@@ -45228,8 +45211,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Some(PendingLoadBinaryPurge::Initial(_))
                 ));
 
-        if !inline_apply
-            && !defer_load_binary_hard_signals
+        if !defer_load_binary_hard_signals
             && self
                 .proc_ctx
                 .as_ref()
@@ -45333,7 +45315,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .is_some_and(|ctx| ctx.resident_ops.has_deferred_message_builders(&fallback))
         };
 
-        let deferred_message = deferred_message && !inline_apply;
         if deferred_message {
             let caller = self.process.pid.clone();
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
@@ -54910,10 +54891,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
 
-        if self.inline_apply_active() && module_name == "erlang" && func_name == "halt" {
-            return Some(Err(InterpError::InlineApplyContinuationRequired));
-        }
-
         if module_name == "erlang" && func_name == "halt" && arity == 2 {
             let terms = self.proc_ctx.as_deref()?.term_context?;
             let options = with_selected_resident_term(terms, self.process.x_regs[1], |value| {
@@ -58623,9 +58600,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
-        if self.inline_apply_active() {
-            return Some(Err(InterpError::InlineApplyContinuationRequired));
-        }
         match dest_arity {
             0 => {
                 // OTP 28+ `erlang:hibernate/0` (`i_hibernate`, `emu/ops.tab:896`)
@@ -63052,10 +63026,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        if self.inline_apply_active() {
-            return Err(InterpError::InlineApplyContinuationRequired);
-        }
-
         {
             if self.process.resident_receive_candidate.is_some() {
                 return Err(ResidentReceiveFailure::StaleCandidate.into());
@@ -63160,9 +63130,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        if self.inline_apply_active() {
-            return Err(InterpError::InlineApplyContinuationRequired);
-        }
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Borrow (not clone) the caller pid for the signal drain: disjoint
             // Dispatcher fields let the shared `self.process` borrow coexist with
@@ -63634,9 +63601,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        if self.inline_apply_active() {
-            return Err(InterpError::InlineApplyContinuationRequired);
-        }
         let start_scans_mailbox = self.receive_start_scans_mailbox(*start)?;
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Borrow (not clone) the caller pid -- disjoint Dispatcher fields;
