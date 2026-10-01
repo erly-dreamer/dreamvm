@@ -39,7 +39,8 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedFileHost};
 use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid};
+use erly_etf::Term as EtfTerm;
 use erly_file_host_core::{FileHostConfig, FileRoot};
 use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
@@ -50,18 +51,20 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn atom_term(s: &str) -> DreamTerm {
-    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+fn atom_term(s: &str) -> EtfTerm {
+    EtfTerm::Atom(atom(s))
 }
 
-/// A charlist `DreamTerm` for a path string (cons of small ints, nil tail) --
+/// A charlist `EtfTerm` for a path string (cons of small ints, nil tail).
 /// the shape `file:read_file/1` passes for the name.
-fn charlist(s: &str) -> DreamTerm {
-    let mut term = DreamTerm::nil();
-    for &b in s.as_bytes().iter().rev() {
-        term = DreamTerm::cons(DreamTerm::int(i64::from(b)), term);
+fn charlist(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s
+            .bytes()
+            .map(|b| EtfTerm::SmallInteger(i32::from(b)))
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    term
 }
 
 /// A multi-thread runtime so the drive task makes progress while the test
@@ -139,24 +142,32 @@ fn local_gen_call_to_file_server_2_round_trips() {
 
     // The gen_server:call tag: a bare monitor Ref (local path).
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
-    let mref_identity = common::local_ref(&sched, mref.clone());
 
     // {'$gen_call', {CallerPid, Mref}, {read_file, "hello.txt"}}
-    let envelope = DreamTerm::tuple(vec![
+    let envelope = EtfTerm::Tuple(vec![
         atom_term("$gen_call"),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller_pid.clone()),
-            DreamTerm::reference(mref_identity),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(caller_pid.to_erly()),
+            EtfTerm::Reference(mref.clone()),
         ]),
-        DreamTerm::tuple(vec![atom_term("read_file"), charlist("hello.txt")]),
+        EtfTerm::Tuple(vec![atom_term("read_file"), charlist("hello.txt")]),
     ]);
 
     // Deliver the envelope into the server's mailbox (what gen_server:call does
     // after whereis).
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.send(&server_pid, envelope)),
-        "envelope must enqueue into file_server_2's mailbox"
-    );
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &envelope,
+        sched.vm_identity_domain(),
+    )
+    .expect("classify file request in the caller VM");
+    sched
+        .host_op_sender()
+        .send_selected_host_source(
+            supervisor_pid,
+            dreamvm_node_substrate::SendDest::LocalPid(server_pid),
+            source,
+        )
+        .expect("envelope must enqueue into file_server_2's mailbox");
 
     // (5) Drive the supervisor's mailbox -> handle_message forwards to the
     //     tokio task; the task reads the file and pushes HostOp::Reply.
@@ -166,29 +177,32 @@ fn local_gen_call_to_file_server_2_round_trips() {
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
 
     // The reply is {Mref, {ok, <<"BEAM lives">>}} -- the bare-Mref tag form.
-    let ReprView::Tuple(pair) = reply_term.view() else {
+    let EtfTerm::Tuple(pair) = &reply_term else {
         panic!("reply must be a 2-tuple {{Tag, Reply}}, got {reply_term:?}");
     };
     assert_eq!(pair.len(), 2, "reply tuple arity: {pair:?}");
-    match pair[0].view() {
-        ReprView::Ref(r) => assert_eq!(
-            r.to_erly(),
-            mref,
+    match &pair[0] {
+        EtfTerm::Reference(r) => assert_eq!(
+            r, &mref,
             "reply tag must be the caller's Mref (bare-ref local path)"
         ),
         other => panic!("reply tag must be the bare Mref, got {other:?}"),
     }
     // {ok, Binary("BEAM lives")}
-    match pair[1].view() {
-        ReprView::Tuple(ok_pair) if ok_pair.len() == 2 => {
+    match &pair[1] {
+        EtfTerm::Tuple(ok_pair) if ok_pair.len() == 2 => {
             assert!(
-                matches!(ok_pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                matches!(&ok_pair[0], EtfTerm::Atom(a) if a.as_str() == "ok"),
                 "expected ok tag, got {:?}",
                 ok_pair[0]
             );
-            match ok_pair[1].view() {
-                ReprView::Binary(bytes) => {
-                    assert_eq!(bytes, b"BEAM lives", "round-tripped file bytes mismatch")
+            match &ok_pair[1] {
+                EtfTerm::Binary(bytes) => {
+                    assert_eq!(
+                        bytes.as_slice(),
+                        b"BEAM lives",
+                        "round-tripped file bytes mismatch"
+                    )
                 }
                 other => panic!("expected the file bytes as a binary, got {other:?}"),
             }
@@ -202,16 +216,18 @@ fn local_gen_call_to_file_server_2_round_trips() {
 /// Each iteration runs one scheduler slot (draining any queued `HostOp`s) and
 /// then checks the mailbox; a short sleep lets the concurrent tokio drive task
 /// make progress between slots. Panics if no reply arrives within `tries`.
-fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> EtfTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(caller, |process| {
-                process.inbox.try_receive(|_| true)
-            })
-            .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
-            return msg;
+        match sched.test_take_mailbox_message(caller) {
+            Ok(Some(message)) => {
+                return dreamvm_etf::owned_to_etf(message).expect("project file reply");
+            }
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -36,7 +36,8 @@ use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{
     ChildConfig, ChildPlan, ResidentRuntimeReceiver, RootRustHostConfig, Scheduler,
 };
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid};
+use erly_etf::Term as EtfTerm;
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
 };
@@ -70,7 +71,7 @@ impl EmptyProcess {
 }
 
 impl RustProcess for EmptyProcess {
-    fn handle_message(&mut self, _msg: DreamTerm) -> Vec<DreamTerm> {
+    fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
         if let Some(mut receiver) = self.runtime.take() {
             let _ = receiver.take_if_active();
         }
@@ -97,35 +98,30 @@ fn worker_factory(name: &'static str, runtime: tokio::runtime::Handle) -> ChildF
 }
 
 struct MonitorProbe {
-    messages: Arc<std::sync::Mutex<Vec<OffHeapTerm>>>,
+    messages: Arc<std::sync::Mutex<Vec<OwnedTerm>>>,
 }
 
 impl RustProcess for MonitorProbe {
-    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        self.messages
-            .lock()
-            .expect("monitor probe lock")
-            .push(OffHeapTerm::detach(&msg));
+    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+        self.messages.lock().expect("monitor probe lock").push(msg);
         Vec::new()
     }
 }
 
-fn down_pid_and_reason(term: &OffHeapTerm) -> Option<(Pid, String)> {
-    let ReprView::Tuple(fields) = term.as_term().view() else {
+fn down_pid_and_reason(term: &OwnedTerm) -> Option<(erly_symbols::Pid, String)> {
+    let EtfTerm::Tuple(fields) = dreamvm_etf::owned_to_etf(term.clone()).ok()? else {
         return None;
     };
-    if fields.len() != 5
-        || !matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
-    {
+    if fields.len() != 5 || !matches!(&fields[0], EtfTerm::Atom(a) if a.as_str() == "DOWN") {
         return None;
     }
-    let ReprView::Pid(pid) = fields[3].view() else {
+    let EtfTerm::Pid(pid) = &fields[3] else {
         return None;
     };
-    let ReprView::Atom(reason) = fields[4].view() else {
+    let EtfTerm::Atom(reason) = &fields[4] else {
         return None;
     };
-    Some((pid.clone(), reason.atom().as_str().to_owned()))
+    Some((pid.clone(), reason.as_str().to_owned()))
 }
 
 /// Resolve `name` to its pid, or `None`.
@@ -671,10 +667,10 @@ fn auto_shutdown_terminates_surviving_children() {
     assert_eq!(
         downs,
         vec![
-            (trigger_pid, "normal".to_owned()),
-            (second_pid, "killed".to_owned()),
-            (stable_pid, "shutdown".to_owned()),
-            (sup_pid, "shutdown".to_owned()),
+            (trigger_pid.to_erly(), "normal".to_owned()),
+            (second_pid.to_erly(), "killed".to_owned()),
+            (stable_pid.to_erly(), "shutdown".to_owned()),
+            (sup_pid.to_erly(), "shutdown".to_owned()),
         ],
         "OTP shutdown is sequential in reverse start order and preserves child and supervisor reasons"
     );

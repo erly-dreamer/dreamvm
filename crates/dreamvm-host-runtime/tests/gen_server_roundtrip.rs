@@ -19,9 +19,9 @@ use dreamvm_host_runtime::raw_gen_server::{
     Call, CallReply, CastReply, Context, ContinueReply, GenServer, InfoReply, Timeout,
 };
 use dreamvm_host_runtime::spawn_gen_server;
-use dreamvm_process::{ExitReason, ProcessStatus, RegName, Signal, SpawnOpts};
+use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
@@ -33,8 +33,8 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn atom_term(s: &str) -> DreamTerm {
-    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+fn atom_term(s: &str) -> EtfTerm {
+    EtfTerm::Atom(atom(s))
 }
 
 /// A multi-thread runtime so the drive task makes progress while the test thread
@@ -374,51 +374,80 @@ fn send_gen_call(
     server: &Pid,
     caller: &Pid,
     mref: &ErlRef,
-    request: DreamTerm,
+    request: EtfTerm,
 ) {
-    let mref_identity = common::local_ref(sched, mref.clone());
-    let call = DreamTerm::tuple(vec![
+    let call = EtfTerm::Tuple(vec![
         atom_term("$gen_call"),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller.clone()),
-            DreamTerm::reference(mref_identity),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(caller.to_erly()),
+            EtfTerm::Reference(mref.clone()),
         ]),
         request,
     ]);
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.send(server, call)),
-        "gen_call must enqueue into the server's mailbox"
-    );
+    send_host_message(sched, server, call);
 }
 
 /// Enqueue `{'$gen_cast', Msg}` into the server's mailbox (fire-and-forget).
-fn send_gen_cast(sched: &mut Scheduler, server: &Pid, msg: DreamTerm) {
-    let call = DreamTerm::tuple(vec![atom_term("$gen_cast"), msg]);
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.send(server, call)),
-        "gen_cast must enqueue into the server's mailbox"
-    );
+fn send_gen_cast(sched: &mut Scheduler, server: &Pid, msg: EtfTerm) {
+    let call = EtfTerm::Tuple(vec![atom_term("$gen_cast"), msg]);
+    send_host_message(sched, server, call);
+}
+
+// The installed server provides the host attachment; protocol From remains
+// the observer caller whose mailbox receives the exact tagged reply.
+fn send_host_message(sched: &mut Scheduler, server: &Pid, message: EtfTerm) {
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &message,
+        sched.vm_identity_domain(),
+    )
+    .expect("classify gen_server request in this VM");
+    sched
+        .host_op_sender()
+        .send_selected_host_source(
+            server.clone(),
+            dreamvm_node_substrate::SendDest::LocalPid(server.clone()),
+            source,
+        )
+        .expect("gen_server request must enqueue into its mailbox");
+}
+
+fn send_exit_reason(sched: &mut Scheduler, source_pid: &Pid, target: &Pid, reason: &str) {
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &atom_term(reason),
+        sched.vm_identity_domain(),
+    )
+    .expect("classify exit reason in this VM");
+    sched
+        .host_op_sender()
+        .send_selected_exit_source(source_pid.clone(), target.clone(), source, None)
+        .expect("exit reason enters the selected resident signal lane");
 }
 
 /// Poll `run_one` until the caller's mailbox holds the `{Mref, Reply}` reply,
 /// returning the `Reply` element. `run_one` drives the installed host, drains the
 /// reply `HostOp`, and expires timers each slot.
-fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usize) -> EtfTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(caller, |process| {
-                process.inbox.try_receive(|term| {
-                    matches!(term.view(), ReprView::Tuple(parts) if parts.len() == 2
-                        && matches!(parts[0].view(), ReprView::Ref(reference) if reference.to_erly() == *mref))
-                })
-            })
-            .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
-            let ReprView::Tuple(pair) = msg.view() else {
-                unreachable!("matched a 2-tuple")
-            };
-            return pair[1].clone();
+        match sched.test_take_mailbox_message(caller) {
+            Ok(Some(message)) => {
+                let EtfTerm::Tuple(pair) =
+                    dreamvm_etf::owned_to_etf(message).expect("project gen_call reply")
+                else {
+                    panic!("reply must be a tagged pair");
+                };
+                assert_eq!(pair.len(), 2, "reply must be a tagged pair");
+                assert!(
+                    matches!(&pair[0], EtfTerm::Reference(reference) if reference == mref),
+                    "reply must retain its exact call reference"
+                );
+                return pair[1].clone();
+            }
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -426,13 +455,14 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, mref: &ErlRef, tries: usi
 }
 
 /// A `gen_server:call(server, request)` round trip: returns the integer reply.
-fn call_int(sched: &mut Scheduler, server: &Pid, request: DreamTerm, seq: u32) -> i64 {
+fn call_int(sched: &mut Scheduler, server: &Pid, request: EtfTerm, seq: u32) -> i64 {
     let caller = spawn_caller(sched);
     let mref = ErlRef::new(atom(NODE), 0, &[seq, 0, 0]).expect("ref");
     send_gen_call(sched, server, &caller, &mref, request);
     let reply = poll_for_reply(sched, &caller, &mref, 400);
-    match reply.view() {
-        ReprView::Int(n) => n,
+    match reply {
+        EtfTerm::SmallInteger(n) => i64::from(n),
+        EtfTerm::Integer(n) => i64::from(n),
         other => panic!("expected an integer reply, got {other:?}"),
     }
 }
@@ -454,10 +484,7 @@ fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
         sched.test_with_resident_ops(|residents| residents.link(&default_pid, &default_peer)),
         "default-policy server and peer must link"
     );
-    sched.terminate_process(
-        &default_peer,
-        ExitReason::Abnormal(atom_term("peer_failed")),
-    );
+    send_exit_reason(&mut sched, &default_pid, &default_peer, "peer_failed");
 
     // Signal delivery marks a hosted server Exiting synchronously, but its
     // Tokio-owned terminate callback queues the final removal. Yield between
@@ -485,10 +512,7 @@ fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
         sched.test_with_resident_ops(|residents| residents.link(&trapping_pid, &trapping_peer)),
         "trapping server and peer must link"
     );
-    sched.terminate_process(
-        &trapping_peer,
-        ExitReason::Abnormal(atom_term("peer_failed")),
-    );
+    send_exit_reason(&mut sched, &trapping_pid, &trapping_peer, "peer_failed");
 
     let deadline = Instant::now() + Duration::from_secs(1);
     while sched
@@ -527,20 +551,7 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
         rt.handle(),
     )
     .expect("spawn exit-reason probe");
-    let from = spawn_caller(&mut sched);
-
-    sched
-        .test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.push_signal(Signal::Exit {
-                from,
-                reason: ExitReason::Abnormal(atom_term("vm_fault")),
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        })
-        .expect("probe alive");
+    send_exit_reason(&mut sched, &pid, &pid, "vm_fault");
 
     for _ in 0..200 {
         let _ = sched.run_one();
@@ -607,7 +618,7 @@ fn call_and_cast_reach_a_supervised_rust_gen_server() {
         call_int(
             &mut sched,
             &pid,
-            DreamTerm::tuple(vec![atom_term("add"), DreamTerm::from(5_i64)]),
+            EtfTerm::Tuple(vec![atom_term("add"), EtfTerm::SmallInteger(5)]),
             1,
         ),
         5
@@ -616,7 +627,7 @@ fn call_and_cast_reach_a_supervised_rust_gen_server() {
         call_int(
             &mut sched,
             &pid,
-            DreamTerm::tuple(vec![atom_term("add"), DreamTerm::from(7_i64)]),
+            EtfTerm::Tuple(vec![atom_term("add"), EtfTerm::SmallInteger(7)]),
             2,
         ),
         12
@@ -627,7 +638,7 @@ fn call_and_cast_reach_a_supervised_rust_gen_server() {
     send_gen_cast(
         &mut sched,
         &pid,
-        DreamTerm::tuple(vec![atom_term("set"), DreamTerm::from(100_i64)]),
+        EtfTerm::Tuple(vec![atom_term("set"), EtfTerm::SmallInteger(100)]),
     );
     // Drive a few slots so the cast is processed before the observing call.
     for _ in 0..20 {

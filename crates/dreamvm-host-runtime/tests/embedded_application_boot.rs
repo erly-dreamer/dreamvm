@@ -96,11 +96,19 @@ fn application_boot_preserves_the_executor_and_beam_failure_reason() {
     assert_eq!(module, "application_controller");
     assert_eq!(function, "start");
 
-    let (class, exception, _stack): (Atom, Atom, Vec<OwnedTerm>) = reason
-        .decode()
-        .expect("the caught BEAM exception remains structurally decodable");
-    assert_eq!(class.as_str(), "error");
-    assert_eq!(exception.as_str(), "undef");
+    let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(reason.clone())
+        .expect("caught exception remains structurally decodable")
+    else {
+        panic!("caught exception is a tuple");
+    };
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0], erly_etf::Term::Atom(Atom::known("error")));
+    assert_eq!(fields[1], erly_etf::Term::Atom(Atom::known("undef")));
+    assert!(match &fields[2] {
+        erly_etf::Term::List { tail, .. } => **tail == erly_etf::Term::Nil,
+        erly_etf::Term::Nil => true,
+        _ => false,
+    });
 }
 
 fn embedded_otp_profile(root: &Path) -> RuntimeBundle {
@@ -283,10 +291,10 @@ fn compile_probe(vm: &Vm, module: &str, value: i64) {
     let source = format!("defmodule {module} do\n  def answer, do: {value}\nend");
     let _: OwnedTerm = vm
         .node()
-        .eval_blocking(
+        .eval_selected_sources_blocking(
             "Elixir.Code",
             "compile_string",
-            &[source],
+            vec![dreamvm_nif::SelectedEncodeSource::from_owned(source)],
             EMBEDDED_COMPILE_TIMEOUT,
         )
         .expect("Code.compile_string/1 runs with the Elixir application started");
@@ -385,10 +393,10 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
         .expect("shutdown-order application callback compiles");
     let _: OwnedTerm = vm
         .node()
-        .eval_blocking(
+        .eval_selected_sources_blocking(
             "dreamvm_shutdown_order_probe",
             "setup",
-            &[ordered_path],
+            vec![dreamvm_nif::SelectedEncodeSource::from_owned(ordered_path)],
             Duration::from_secs(10),
         )
         .expect("both probe applications start");
@@ -413,10 +421,10 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
         .expect("blocking shutdown application callback compiles");
     let _: OwnedTerm = vm
         .node()
-        .eval_blocking(
+        .eval_selected_sources_blocking(
             "dreamvm_shutdown_order_probe",
             "setup_blocking",
-            &[bounded_path],
+            vec![dreamvm_nif::SelectedEncodeSource::from_owned(bounded_path)],
             Duration::from_secs(10),
         )
         .expect("the blocking probe application starts");

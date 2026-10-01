@@ -17,11 +17,14 @@ use dreamvm_host_runtime::{
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::{ThreadTierPool, runtime_assembly};
 use dreamvm_messaging::Delivery;
-use dreamvm_nif::{Bytes, OwnedTerm};
+use dreamvm_nif::{
+    Bytes, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    OwnedTerm,
+};
 use dreamvm_resources::Resource;
 use dreamvm_sched::Scheduler;
+use dreamvm_term::MagicPayload;
 use dreamvm_term::Ref as DreamRef;
-use dreamvm_term::{MagicPayload, Term, TermTransferError};
 use erly_symbols::Atom;
 #[cfg(feature = "beam")]
 use erly_symbols::Ref as ErlRef;
@@ -55,8 +58,8 @@ fn receiver(
         .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             let mut messages = Vec::with_capacity(count);
             for _ in 0..count {
-                match ctx.recv::<OwnedTerm>().await {
-                    Some(Delivery::Info(message)) => messages.push(message),
+                match ctx.recv::<()>().await {
+                    Some(Delivery::Foreign(message)) => messages.push(message),
                     other => panic!("expected retained info message, got {other:?}"),
                 }
             }
@@ -73,6 +76,35 @@ fn recv_messages(rx: std::sync::mpsc::Receiver<Vec<OwnedTerm>>, count: usize) ->
         .expect("receiver returns retained messages");
     assert_eq!(messages.len(), count);
     messages
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve decode cursor")),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode retained payload"),
+        };
+    }
+}
+
+fn retain_encoded<T: Encode + Send + 'static>(node: &Node, value: T) -> OwnedTerm {
+    let (process, rx) = receiver(node, 1);
+    node.send_blocking(&process, value)
+        .expect("encode through the destination owner");
+    let mut messages = recv_messages(rx, 1);
+    process
+        .wait_timeout_blocking(Duration::from_secs(3))
+        .expect("encoding process releases its roots");
+    messages.pop().expect("one canonical owner")
 }
 
 fn wait_for_drop(counter: &AtomicUsize, expected: usize, what: &str) {
@@ -130,10 +162,13 @@ fn retained_binary(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> OwnedTerm {
             .expect("test native resource allocation")
             .bytes
     });
-    let raw = Term::native_resource_binary(lease);
-    let owned = OwnedTerm::from_raw(&raw);
-    drop(raw);
+    let vm = runtime();
+    let owned = retain_encoded(
+        vm.node(),
+        Arc::new(dreamvm_bif_traits::NifCallTermDocument::NativeResourceBinary(lease)),
+    );
     drop(owner);
+    drop(vm);
     owned
 }
 
@@ -189,14 +224,8 @@ async fn make_ref_is_unique_vm_owned_encodable_and_terminal_aware() {
         .expect("send fresh reference from a blocking caller");
 
     let messages = recv_messages(rx, 2);
-    assert_eq!(
-        messages[0].decode::<DreamRef>().expect("first reference"),
-        first
-    );
-    assert_eq!(
-        messages[1].decode::<DreamRef>().expect("second reference"),
-        second
-    );
+    assert_eq!(decode_owned::<DreamRef>(messages[0].clone()), first);
+    assert_eq!(decode_owned::<DreamRef>(messages[1].clone()), second);
 
     drop(vm);
     assert_eq!(node.make_ref(), Err(ReferenceMintError::VmStopped));
@@ -208,12 +237,8 @@ async fn async_and_blocking_owned_sends_preserve_large_and_deep_terms() {
     let node = vm.node().clone();
     let (process, rx) = receiver(&node, 4);
 
-    let mut deep = Term::nil();
-    for value in 0..4_096 {
-        deep = Term::cons(Term::int(value), deep);
-    }
-    let deep = OwnedTerm::from_raw(&deep);
-    let binary = OwnedTerm::encode_owned(Bytes::from(vec![0xA5; 64 * 1024]));
+    let deep = retain_encoded(&node, (0_i64..4_096).rev().collect::<Vec<_>>());
+    let binary = retain_encoded(&node, Bytes::from(vec![0xA5; 64 * 1024]));
     let expected_deep = deep.clone();
     let expected_binary = binary.clone();
 
@@ -248,7 +273,7 @@ fn same_vm_send_retains_native_binary_allocation_and_magic_payload() {
         value: 41,
         drops: Arc::clone(&resource_drops),
     });
-    let resource_message = OwnedTerm::encode(&resource);
+    let resource_message = retain_encoded(&node, resource.clone());
     drop(resource);
 
     let binary_drops = Arc::new(AtomicUsize::new(0));
@@ -260,9 +285,14 @@ fn same_vm_send_retains_native_binary_allocation_and_magic_payload() {
         value: 73,
         drops: Arc::clone(&magic_drops),
     });
-    let magic_raw = Term::magic_reference(reference, MagicPayload::new(Arc::clone(&magic_owner)));
-    let magic_message = OwnedTerm::from_raw(&magic_raw);
-    drop(magic_raw);
+    let magic_observer = Arc::downgrade(&magic_owner);
+    let magic_message = retain_encoded(
+        &node,
+        Arc::new(dreamvm_bif_traits::NifCallTermDocument::MagicReference {
+            identity: reference,
+            payload: MagicPayload::new(Arc::clone(&magic_owner)),
+        }),
+    );
     drop(magic_owner);
 
     process
@@ -276,9 +306,7 @@ fn same_vm_send_retains_native_binary_allocation_and_magic_payload() {
         .expect("send magic payload");
 
     let mut messages = recv_messages(rx, 3);
-    let received_resource = messages[0]
-        .decode::<Resource<ResourceProbe>>()
-        .expect("resource identity survives");
+    let received_resource = decode_owned::<Resource<ResourceProbe>>(messages[0].clone());
     assert_eq!(
         received_resource
             .with_value(|probe| probe.value)
@@ -286,29 +314,11 @@ fn same_vm_send_retains_native_binary_allocation_and_magic_payload() {
         41
     );
     assert_eq!(
-        messages[1]
-            .decode::<Bytes>()
-            .expect("retained binary remains a binary")
-            .as_ref(),
+        decode_owned::<Bytes>(messages[1].clone()).as_ref(),
         &[0xBC; 4_096]
     );
-    assert_eq!(
-        messages[2]
-            .borrow()
-            .raw()
-            .magic_payload()
-            .and_then(|payload| payload.downcast_ref::<MagicProbe>())
-            .map(|probe| probe.value),
-        Some(73)
-    );
-    assert!(
-        messages[2]
-            .borrow()
-            .raw()
-            .as_reference()
-            .expect("magic reference")
-            .is_internal()
-    );
+    assert_eq!(magic_observer.upgrade().map(|probe| probe.value), Some(73));
+    assert!(decode_owned::<DreamRef>(messages[2].clone()).is_internal());
     assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
     assert_eq!(binary_drops.load(Ordering::SeqCst), 0);
     assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
@@ -332,31 +342,32 @@ async fn cross_vm_send_admits_portable_values_and_rejects_local_authority() {
     node_b
         .send_owned(
             &receiver_b,
-            OwnedTerm::encode_owned(("portable".to_owned(), 7_u64)),
+            retain_encoded(&node_a, ("portable".to_owned(), 7_u64)),
         )
         .await
         .expect("portable retained term crosses VMs");
     assert_eq!(
-        recv_messages(rx, 1)[0]
-            .decode::<(String, u64)>()
-            .expect("portable payload"),
+        decode_owned::<(String, u64)>(recv_messages(rx, 1).pop().unwrap()),
         ("portable".to_owned(), 7)
     );
 
     let local_reference = node_a.make_ref().expect("source reference");
+    let local_reference = retain_encoded(&node_a, local_reference);
     assert!(matches!(
-        node_b.send(&receiver_b, local_reference.clone()).await,
-        Err(SendError::Transfer(TermTransferError::NonPortableSource))
+        node_b
+            .send_owned(&receiver_b, local_reference.clone())
+            .await,
+        Err(SendError::Transfer)
     ));
     assert!(matches!(
-        node_b.send(&receiver_b, local_reference).await,
-        Err(SendError::Transfer(TermTransferError::NonPortableSource))
+        node_b.send_owned(&receiver_b, local_reference).await,
+        Err(SendError::Transfer)
     ));
 
     let (receiver_a, _) = receiver(&node_a, 0);
     assert!(matches!(
         node_b
-            .send_owned(&receiver_a, OwnedTerm::encode(&99_u64))
+            .send_owned(&receiver_a, retain_encoded(&node_a, 99_u64))
             .await,
         Err(SendError::Destination(
             NodeDestError::ForeignProcessHandle { .. }
@@ -392,18 +403,10 @@ async fn distributed_source_identity_externalizes_once_and_external_stays_extern
         .expect("external identity remains portable");
 
     let messages = recv_messages(rx, 2);
-    let moved = messages[0]
-        .borrow()
-        .raw()
-        .as_reference()
-        .expect("moved reference");
+    let moved = decode_owned::<DreamRef>(messages[0].clone());
     assert!(!moved.is_internal());
     assert_eq!(moved.to_erly(), expected);
-    let unchanged = messages[1]
-        .borrow()
-        .raw()
-        .as_reference()
-        .expect("external reference");
+    let unchanged = decode_owned::<DreamRef>(messages[1].clone());
     assert!(!unchanged.is_internal());
     assert_eq!(unchanged.to_erly(), expected_external);
 }
@@ -470,7 +473,7 @@ async fn dead_pid_send_still_reports_queue_success() {
         .expect("spawn short-lived process");
     process.wait().await.expect("observe process exit");
     process
-        .send_owned(OwnedTerm::encode_owned("dropped".to_owned()))
+        .send_owned(retain_encoded(vm.node(), "dropped".to_owned()))
         .await
         .expect("BEAM send to a dead pid succeeds");
 }
