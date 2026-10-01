@@ -434,14 +434,6 @@ fn pending_spawn_activation_failpoint(
     });
 }
 
-/// Build the BEAM atom used for a validated node identity at the scheduler
-/// term/transport boundary.
-fn node_name_atom(node: &NodeName) -> Atom {
-    node.as_str()
-        .parse()
-        .expect("a validated node name always fits in a BEAM atom")
-}
-
 /// How an off-slot signal fold for a parked resident ended.
 ///
 /// See [`Scheduler::fold_parked_signals`].
@@ -2158,51 +2150,6 @@ impl Scheduler {
     ) -> Option<dreamvm_process::PendingWorkLimit> {
         self.claim_test_resident_home();
         self.taskless_queue_limit_reached(pid, kind)
-    }
-
-    /// Route one selected sibling-control acknowledgement without a target
-    /// process word or detached legacy term.
-
-    fn route_introspect_reply_back(
-        &mut self,
-        requester: &dreamvm_term::Pid,
-        req_ref: &dreamvm_term::Ref,
-        result: dreamvm_term::OwnedTerm,
-    ) {
-        if !self
-            .kernel
-            .with_resident_ops(|residents| residents.target_is_home_local(requester))
-        {
-            let signal = CrossSchedSignal::IntrospectReply {
-                target: requester.clone(),
-                req_ref: req_ref.clone(),
-                result,
-            };
-            let _ = self.kernel.try_route_cross_sched(signal);
-            return;
-        }
-        if requester
-            .local_parts(self.kernel.state().identity_domain())
-            .is_none()
-            || req_ref
-                .local_parts(self.kernel.state().identity_domain())
-                .is_none()
-        {
-            return;
-        }
-        let slot = self
-            .kernel
-            .with_resident_mut(requester, |proc| {
-                proc.rare_opt_mut()
-                    .and_then(|r| r.introspect_reply_waiters.remove(req_ref))
-            })
-            .flatten();
-        if let Some(slot) = slot
-            && let Ok(mut guard) = slot.lock()
-        {
-            *guard = Some(result);
-            let _ = self.kernel.publish_pending_trap(requester);
-        }
     }
 
     fn apply_routed_pid_signal(&mut self, routed: RoutedPidSignal) {
@@ -9109,42 +9056,6 @@ impl Scheduler {
             );
         }
         Ok(())
-    }
-
-    /// Route an inbound named-monitor cancellation to the process selected at
-    /// monitor time.
-    fn route_inbound_dist_name_demonitor(&mut self, target: DreamPid, mref: DreamRef) {
-        if target
-            .local_parts(self.kernel.state().identity_domain())
-            .is_none()
-        {
-            return;
-        }
-        let routed_demonitor = CrossSchedSignal::Demonitor {
-            target: target.clone(),
-            mref: mref.clone(),
-        };
-        let routed = self.kernel.try_route_cross_sched(routed_demonitor);
-        if routed {
-            return;
-        }
-        if self
-            .kernel
-            .with_rescheduled_resident_mut(&target, |proc| {
-                proc.push_signal(Signal::Demonitor { ref_id: mref });
-                if proc.wake_eligible() {
-                    proc.status = ProcessStatus::Runnable;
-                }
-            })
-            .is_some()
-        {}
-    }
-
-    fn forward_dist_event_to_current_owner(&self, event: &DistEvent) -> bool {
-        let Some(target) = event.target_pid() else {
-            return false;
-        };
-        self.forward_dist_event_to_owner(event, target)
     }
 
     /// Re-resolve one known target after registered-name or alias lookup.

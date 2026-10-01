@@ -1792,27 +1792,6 @@ impl BeamSlotDriver<'_> {
             .cancel_caller(pid);
     }
 
-    fn apply_application_controller_exit_policy(
-        &self,
-        active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        exited_pid: &DreamPid,
-        reason: &OwnedTerm,
-    ) -> Option<OwnedTerm> {
-        if active
-            .services()
-            .name_of_pid(exited_pid)
-            .is_some_and(|name| name.atom().as_str() == "application_controller")
-        {
-            let clean = reason
-                .as_portable_atom()
-                .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
-            if !clean {
-                return Some(reason.clone());
-            }
-        }
-        None
-    }
-
     /// Build one exact pending-work overflow reason under the running owner.
     ///
     /// A failure installs the reusable resident `system_limit` exception and
@@ -1892,17 +1871,6 @@ impl BeamSlotDriver<'_> {
     ) {
         if let Some(key) = pid.local_parts(active.identity_domain()) {
             self.pending_fiber_bootstraps.remove(&key);
-        }
-    }
-
-    fn fmt_pid(
-        &self,
-        active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        pid: &DreamPid,
-    ) -> String {
-        match active.services().name_of_pid(pid) {
-            Some(name) => format!("{pid:?}:{}", name.atom().as_str()),
-            None => format!("{pid:?}"),
         }
     }
 
