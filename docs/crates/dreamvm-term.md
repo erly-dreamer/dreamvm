@@ -35,6 +35,13 @@ payload, and no borrowed projection survives owner mutation.
 Callable metadata reuses one complete checked directory view for external-word
 validation, descriptor qualification, and its typed payload projection.
 
+An activated literal batch retains its source VM qualification. Immediate-only
+batches consume that receipt under the exact destination lease and mint their
+small, atom, and nil outputs without changing owner storage or scope epoch.
+Refusal retains the original batch. Compound batches retain their ordinary
+complete-root import path and contained source retirement. Both paths share
+the same output encoding and output-scratch fault check.
+
 A stopped root admission borrows one lazy direct-layout view of its exact
 resident owner. Each word still checks the scan stamp and its own direct or
 cold locus. Immediate-only scans need no layout projection. The view retains

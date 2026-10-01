@@ -25953,6 +25953,113 @@ impl RegionSetOwner {
         }
     }
 
+    fn prepare_module_literal_batch_outputs(
+        &self,
+        roles: &[PreparedModuleLiteralValueBatchRole],
+    ) -> Result<Box<[ExecutionWord]>, FragmentHeapCopyRejection> {
+        let mut outputs = Vec::new();
+        if outputs.try_reserve_exact(roles.len()).is_err()
+            || !has_exact_capacity(&outputs, roles.len())
+        {
+            return Err(FragmentHeapCopyRejection::Allocation);
+        }
+        for role in roles {
+            let word = match match role {
+                PreparedModuleLiteralValueBatchRole::Inline(
+                    ActivatedModuleLiteralInline::Small(value),
+                ) => self.small_word(*value),
+                PreparedModuleLiteralValueBatchRole::Inline(
+                    ActivatedModuleLiteralInline::Atom(atom),
+                ) => self.atom_word(atom),
+                PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::Nil) => {
+                    Ok(self.nil_word())
+                }
+                PreparedModuleLiteralValueBatchRole::SharedRoot { .. } => Ok(self.nil_word()),
+            } {
+                Ok(word) => word,
+                Err(_) => {
+                    return Err(FragmentHeapCopyRejection::Destination);
+                }
+            };
+            outputs.push(word);
+        }
+        let outputs = match finish_exact_box(outputs, roles.len()) {
+            Ok(outputs) => outputs,
+            Err(_) => {
+                return Err(FragmentHeapCopyRejection::Allocation);
+            }
+        };
+        Ok(outputs)
+    }
+
+    /// Consume an immediate-only activated batch without changing the owner.
+    ///
+    /// `Ok(Ok(words))` returns qualified immediate outputs. `Ok(Err(batch))`
+    /// retains a compound batch for the ordinary complete-inventory install.
+    /// No existing word, heap policy, owner generation, or scope epoch changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original batch with a typed source, destination, encoding,
+    /// or scratch refusal. No source enters transit or retires in this call.
+    #[doc(hidden)]
+    pub fn try_install_prepared_inline_module_literal_batch(
+        &self,
+        lease: &SchedulerTermLease,
+        prepared: PreparedModuleLiteralValueBatch,
+    ) -> Result<
+        Result<Box<[ExecutionWord]>, PreparedModuleLiteralValueBatch>,
+        (
+            PreparedModuleLiteralValueBatch,
+            RegionSetFragmentInstallFailure,
+        ),
+    > {
+        self.try_install_prepared_inline_module_literal_batch_inner(
+            lease,
+            prepared,
+            OwnedTermImportBatchFaultSelector::default(),
+        )
+    }
+
+    fn try_install_prepared_inline_module_literal_batch_inner(
+        &self,
+        lease: &SchedulerTermLease,
+        prepared: PreparedModuleLiteralValueBatch,
+        faults: OwnedTermImportBatchFaultSelector,
+    ) -> Result<
+        Result<Box<[ExecutionWord]>, PreparedModuleLiteralValueBatch>,
+        (
+            PreparedModuleLiteralValueBatch,
+            RegionSetFragmentInstallFailure,
+        ),
+    > {
+        if prepared.has_shared_sources() {
+            return Ok(Err(prepared));
+        }
+        let outputs = (|| {
+            if !prepared.matches_source_lease(lease) {
+                return Err(RegionSetFragmentInstallRejection::SourceVmMismatch);
+            }
+            self.root_scan_identity(lease)
+                .map_err(RegionSetFragmentInstallRejection::TermDomain)?;
+            faults
+                .check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch)
+                .map_err(map_fragment_install_rejection)?;
+            self.prepare_module_literal_batch_outputs(prepared.roles())
+                .map_err(map_fragment_install_rejection)
+        })();
+        match outputs {
+            Ok(outputs) => Ok(Ok(outputs)),
+            Err(rejection) => Err((
+                prepared,
+                RegionSetFragmentInstallFailure {
+                    rejection,
+                    retirement_incident: false,
+                },
+            )),
+        }
+    }
+
     /// Import one ordered activated-module value batch atomically.
     ///
     /// Exact activated backings enter the existing multi-source Fragment
@@ -26030,47 +26137,14 @@ impl RegionSetOwner {
                 rejection,
             ));
         }
-        let mut outputs = Vec::new();
-        if outputs.try_reserve_exact(roles.len()).is_err()
-            || !has_exact_capacity(&outputs, roles.len())
-        {
-            return Err(reject_sources(
-                shared.take().expect("prepared sources remain live"),
-                FragmentHeapCopyRejection::Allocation,
-            ));
-        }
-        for role in &roles {
-            let word = match match role {
-                PreparedModuleLiteralValueBatchRole::Inline(
-                    ActivatedModuleLiteralInline::Small(value),
-                ) => self.small_word(*value),
-                PreparedModuleLiteralValueBatchRole::Inline(
-                    ActivatedModuleLiteralInline::Atom(atom),
-                ) => self.atom_word(atom),
-                PreparedModuleLiteralValueBatchRole::Inline(ActivatedModuleLiteralInline::Nil) => {
-                    Ok(self.nil_word())
-                }
-                PreparedModuleLiteralValueBatchRole::SharedRoot { .. } => Ok(self.nil_word()),
-            } {
-                Ok(word) => word,
-                Err(_) => {
-                    return Err(reject_sources(
+        let mut outputs =
+            self.prepare_module_literal_batch_outputs(&roles)
+                .map_err(|rejection| {
+                    reject_sources(
                         shared.take().expect("prepared sources remain live"),
-                        FragmentHeapCopyRejection::Destination,
-                    ));
-                }
-            };
-            outputs.push(word);
-        }
-        let mut outputs = match finish_exact_box(outputs, roles.len()) {
-            Ok(outputs) => outputs,
-            Err(_) => {
-                return Err(reject_sources(
-                    shared.take().expect("prepared sources remain live"),
-                    FragmentHeapCopyRejection::Allocation,
-                ));
-            }
-        };
+                        rejection,
+                    )
+                })?;
         if shared
             .as_ref()
             .expect("prepared sources remain live")
@@ -60133,6 +60207,123 @@ mod tests {
             drop(survivor);
         }
         owner.close();
+    }
+
+    #[test]
+    fn qualified_inline_literal_batch_is_nonmoving_and_retains_refused_inputs() {
+        let domain = Domain::new();
+        let other = Domain::new();
+        let small = EtfTerm::SmallInteger(7);
+        let atom = EtfTerm::Atom(Atom::known("inline_literal_atom"));
+        let nil = EtfTerm::Nil;
+        let tuple = EtfTerm::Tuple(vec![small.clone()]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[
+                    ModuleLiteralInput::etf(&small),
+                    ModuleLiteralInput::etf(&atom),
+                    ModuleLiteralInput::etf(&nil),
+                    ModuleLiteralInput::etf(&tuple),
+                ],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let before = owner_projection_state(&owner);
+        let prepared = prepare_module_literal_batch(&cohort, &[0, 1, 2], &domain.lease);
+        let (prepared, failure) =
+            match owner.try_install_prepared_inline_module_literal_batch(&other.lease, prepared) {
+                Err(refusal) => refusal,
+                _ => panic!("a foreign source lease must refuse the immediate batch"),
+            };
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::SourceVmMismatch
+        );
+        assert!(!failure.retirement_incident);
+        assert_eq!(owner_projection_state(&owner), before);
+        let (prepared, failure) = match owner
+            .try_install_prepared_inline_module_literal_batch_inner(
+                &domain.lease,
+                prepared,
+                OwnedTermImportBatchFaultSelector::selected(
+                    OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+                ),
+            ) {
+            Err(refusal) => refusal,
+            _ => panic!("output scratch refusal must retain the immediate batch"),
+        };
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::AllocationFailure
+        );
+        assert!(!failure.retirement_incident);
+        assert_eq!(prepared.len(), 3);
+        assert_eq!(owner_projection_state(&owner), before);
+        let foreign_owner = RegionSetOwner::build_empty(&other.lease).unwrap();
+        let (prepared, failure) = match foreign_owner
+            .try_install_prepared_inline_module_literal_batch(&domain.lease, prepared)
+        {
+            Err(refusal) => refusal,
+            _ => panic!("a foreign destination must refuse the immediate batch"),
+        };
+        assert!(matches!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::TermDomain(TermDomainClockRejection::DomainMismatch)
+        ));
+        let outputs =
+            match owner.try_install_prepared_inline_module_literal_batch(&domain.lease, prepared) {
+                Ok(Ok(outputs)) => outputs,
+                _ => panic!("the retained same-VM immediate batch must retry successfully"),
+            };
+        assert_eq!(
+            outputs.as_ref(),
+            &[
+                ExecutionWord::small(7).unwrap(),
+                ExecutionWord::atom(
+                    atom_registry::intern_atom(&Atom::known("inline_literal_atom")).index()
+                )
+                .unwrap(),
+                ExecutionWord::nil(),
+            ]
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        let mixed = prepare_module_literal_batch(&cohort, &[0, 3], &domain.lease);
+        let lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+        let mixed =
+            match owner.try_install_prepared_inline_module_literal_batch(&domain.lease, mixed) {
+                Ok(Err(mixed)) => mixed,
+                _ => panic!("a mixed batch must retain the ordinary inventory path"),
+            };
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(
+            domain.lease.fragment_lifecycle_snapshot_for_test(),
+            lifecycle
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        let mut destination = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = destination
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                mixed,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(installed.exported_roots.len(), 2);
+        assert_eq!(
+            installed.exported_roots[0],
+            ExecutionWord::small(7).unwrap()
+        );
+        assert_eq!(
+            destination
+                .with_owner_term_ref(installed.exported_roots[1], |term| term.tuple_arity())
+                .unwrap()
+                .unwrap(),
+            Some(1)
+        );
     }
 
     #[test]

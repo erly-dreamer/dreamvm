@@ -26261,6 +26261,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let transaction = (|| {
             let prepared_target = task.interp.prepare_resident_select_val_target(&request)?;
 
+            let term_lease = self.context.state.term_domain_lease();
+            let literals = request
+                .prepare_literal_batch(term_lease)
+                .map_err(|rejection| match rejection {
+                    dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                        SelectValMaterializationFailure::RootInventory
+                    }
+                    _ => SelectValMaterializationFailure::ActivatedLiteralUnavailable,
+                })?;
+            let literals =
+                match heap_scope.try_install_inline_module_literal_batch(term_lease, literals) {
+                    Ok(Ok(built)) => return Ok((prepared_target, built)),
+                    Ok(Err(literals)) => literals,
+                    Err((literals, _failure)) => {
+                        // This refusal retains only immediate roles, with no source to retire.
+                        drop(literals);
+                        return Err(SelectValMaterializationFailure::HeapInstall);
+                    }
+                };
+
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -26271,14 +26291,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     y_extent,
                     root_plan,
                     |term_lease, inventory| {
-                        let literals = request.prepare_literal_batch(term_lease).map_err(
-                            |rejection| match rejection {
-                                dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
-                                    SelectValMaterializationFailure::RootInventory
-                                }
-                                _ => SelectValMaterializationFailure::ActivatedLiteralUnavailable,
-                            },
-                        )?;
                         let mut retained_zero_roots = None;
                         let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
                             term_lease,

@@ -68,7 +68,8 @@
     bignum_fconv_arith/1,
     fconv_bits/1,
     select_float/1,
-    select_dense/1
+    select_dense/1,
+    select_atom/1
 ]).
 
 %% 1.5 + 2.5 = 4.0
@@ -250,5 +251,13 @@ select_dense(X) ->
         13 -> thirteen;
         14 -> fourteen;
         15 -> fifteen;
+        _ -> other
+    end.
+
+%% Atom cases have no dense integer index and import only immediate literals.
+select_atom(X) ->
+    case X of
+        first -> first_match;
+        second -> second_match;
         _ -> other
     end.

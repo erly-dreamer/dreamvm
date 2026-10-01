@@ -399,6 +399,7 @@ pub(in crate::execution_word) enum PreparedModuleLiteralValueBatchRole {
 pub struct PreparedModuleLiteralValueBatch {
     roles: Box<[PreparedModuleLiteralValueBatchRole]>,
     shared: Box<[PreparedSharedModuleLiteralImport]>,
+    source_vm: Option<VmIdentityDomain>,
 }
 
 /// Why an ordered activated-literal batch could not enter destination prep.
@@ -1241,6 +1242,7 @@ impl ActivatedModuleLiteralSelection<'_> {
         Ok(PreparedModuleLiteralValueBatch {
             roles: roles.into_boxed_slice(),
             shared: exact_shared.into_boxed_slice(),
+            source_vm: Some(lease.vm_identity_domain()),
         })
     }
 }
@@ -1253,7 +1255,25 @@ impl PreparedModuleLiteralValueBatch {
         Self {
             roles: Box::new([]),
             shared: Box::new([]),
+            source_vm: None,
         }
+    }
+
+    pub(in crate::execution_word) fn has_shared_sources(&self) -> bool {
+        !self.shared.is_empty()
+    }
+
+    pub(in crate::execution_word) fn matches_source_lease(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> bool {
+        self.source_vm
+            .as_ref()
+            .is_none_or(|vm| lease.belongs_to_vm(vm))
+    }
+
+    pub(in crate::execution_word) fn roles(&self) -> &[PreparedModuleLiteralValueBatchRole] {
+        &self.roles
     }
 
     /// Number of ordered activated roles retained by this batch.

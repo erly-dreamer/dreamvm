@@ -40,6 +40,13 @@ words from the mutable `Rootset` because they cannot contain process heap
 pointers or require rewriting. Reducing examined storage needs an exact
 liveness source; guessing from a resume instruction has omitted roots before.
 
+Qualified immediate-only module literal batches return an opaque process
+cohort without constructing an inventory. The source VM receipt and exact
+destination lease are checked before conversion; owner storage, scope epoch,
+binary accounting, and all existing roots remain unchanged. Compound batches
+return intact for the complete-inventory installer. Refused immediate batches
+remain available to the caller beside the typed failure.
+
 Full physical Y-stack scanning does not make a source-proven dead frame live.
 The lowerer records the paired instructions produced by `call_last` and
 `call_ext_last`; as the logical deallocation executes, before any scheduler

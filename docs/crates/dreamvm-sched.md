@@ -18,6 +18,13 @@ a late descriptor is retired rather than published. The socket provider's
 completion must validate its exact retained writer before installing the
 descriptor. No file duplication runs synchronously in a scheduler slot.
 
+Selected `select_val` materialization validates its exact holder generation
+before preparing activated literals. Immediate-only cohorts use the heap's
+qualified nonmoving conversion and publish through that same holder partition
+without counting or admitting unrelated roots. Compound cohorts retain the
+complete running inventory and ordinary import transaction. Both routes
+complete the same scalar comparison and same-instruction replay.
+
 The crate has two build shapes:
 
 - The default `beam` feature provides the full BEAM scheduler, interpreter

@@ -5134,6 +5134,38 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Consume qualified immediate literals without constructing a root inventory.
+    ///
+    /// `Ok(Ok(cohort))` retains only nonmoving immediate results. A compound
+    /// batch returns as `Ok(Err(batch))` for the complete-inventory installer.
+    /// Heap storage, binary accounting, and every existing root stay unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original immediate batch beside its typed refusal.
+    #[doc(hidden)]
+    pub fn try_install_inline_module_literal_batch(
+        &self,
+        lease: &SchedulerTermLease,
+        prepared: PreparedModuleLiteralValueBatch,
+    ) -> Result<
+        Result<ProcessBuiltTermCohort, PreparedModuleLiteralValueBatch>,
+        (
+            PreparedModuleLiteralValueBatch,
+            RegionSetFragmentInstallFailure,
+        ),
+    > {
+        self.heap
+            .region_set
+            .try_install_prepared_inline_module_literal_batch(lease, prepared)
+            .map(|result| {
+                result.map(|words| ProcessBuiltTermCohort {
+                    words,
+                    _thread_bound: core::marker::PhantomData,
+                })
+            })
+    }
+
     /// Prepare one ordered activated-module value batch and the complete
     /// destination root inventory.
     ///

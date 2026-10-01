@@ -57,12 +57,13 @@ fn real_float_select_val_matches_the_pinned_otp_table() {
 }
 
 #[test]
-fn real_dense_select_val_matches_pinned_otp_hits_misses_and_float() {
+fn real_dense_and_atom_select_val_match_pinned_otp_hits_misses_and_float() {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP installation");
     let fixture = dreamvm_test_fixtures::fixture_path("float_arith");
     let eval = format!(
         "{{module,float_arith}}=code:load_abs(\"{}\"), \
-         io:format(\"~0p~n\", [[float_arith:select_dense(X) || X <- [0,15,16,1.0]]]), halt().",
+         io:format(\"~0p~n\", [[float_arith:select_dense(X) || X <- [0,15,16,1.0]] ++ \
+         [float_arith:select_atom(X) || X <- [second,missing]]]), halt().",
         fixture.with_extension("").display()
     );
     let oracle = std::process::Command::new("timeout")
@@ -94,18 +95,29 @@ fn real_dense_select_val_matches_pinned_otp_hits_misses_and_float() {
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate dense selector fixture");
-    let function = scheduler
-        .atom_table()
-        .intern("select_dense")
-        .expect("fixture function");
     let inputs = [
-        erly_etf::Term::SmallInteger(0),
-        erly_etf::Term::SmallInteger(15),
-        erly_etf::Term::SmallInteger(16),
-        erly_etf::Term::Float(erly_etf::EtfFloat::try_from(1.0).unwrap()),
+        ("select_dense", erly_etf::Term::SmallInteger(0)),
+        ("select_dense", erly_etf::Term::SmallInteger(15)),
+        ("select_dense", erly_etf::Term::SmallInteger(16)),
+        (
+            "select_dense",
+            erly_etf::Term::Float(erly_etf::EtfFloat::try_from(1.0).unwrap()),
+        ),
+        (
+            "select_atom",
+            erly_etf::Term::Atom(erly_symbols::Atom::known("second")),
+        ),
+        (
+            "select_atom",
+            erly_etf::Term::Atom(erly_symbols::Atom::known("missing")),
+        ),
     ];
     let mut results = Vec::new();
-    for input in inputs {
+    for (function, input) in inputs {
+        let function = scheduler
+            .atom_table()
+            .intern(function)
+            .expect("fixture function");
         let entry = scheduler
             .prepare_selected_direct_entry(function.clone(), &[input])
             .expect("canonical selector input");
