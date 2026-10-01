@@ -2,7 +2,7 @@
 //!
 //! [`TimerWheel`] orders deadlines and owns detached payloads. Its scheduler
 //! supplies monotonic milliseconds, reserves storage before a selected build,
-//! then commits an [`OwnedTerm`](dreamvm_term::OwnedTerm) payload. Expiry
+//! then commits an [`OwnedTerm`] payload. Expiry
 //! yields a [`FiredTimer`] whose route and payload remain separate until the
 //! scheduler installs the message under the destination root inventory.
 //!
@@ -661,7 +661,7 @@ impl TimerWheel {
     /// not a live timer (already fired / cancelled / never existed).
     ///
     /// Non-destructive: backs `read_timer`. Saturates at 0 for a past-due
-    /// timer that has not yet been swept by [`TimerWheel::expire`].
+    /// timer that has not yet been swept by [`TimerWheel::take_next_expired`].
     pub fn read(&self, r: &Ref, now: u64) -> Option<u64> {
         r.local_parts(&self.identity_domain)?;
         self.entries
