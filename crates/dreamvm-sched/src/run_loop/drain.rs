@@ -31,8 +31,6 @@ use dreamvm_process::{
 
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
-#[cfg(test)]
-use dreamvm_term::VmIdentityDomain;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Port as DreamPort, Ref as DreamRef};
 
 use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection};

@@ -4413,7 +4413,6 @@ impl Scheduler {
 mod tests {
     use std::future::Future;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Barrier, Mutex as StdMutex};
     use std::task::Poll;
 
     use super::*;
