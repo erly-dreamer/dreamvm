@@ -59,7 +59,7 @@ fn atom_term(s: &str) -> EtfTerm {
 /// the shape `file:read_file/1` passes for the name.
 fn charlist(s: &str) -> EtfTerm {
     EtfTerm::List {
-        elements: s.bytes().map(|b| EtfTerm::SmallInteger(b)).collect(),
+        elements: s.bytes().map(EtfTerm::SmallInteger).collect(),
         tail: Box::new(EtfTerm::Nil),
     }
 }
