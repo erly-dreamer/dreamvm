@@ -9710,6 +9710,15 @@ enum PreparedLexicalSemanticScalarCursor {
     },
 }
 
+type PreparedHybridBaseChild = (
+    usize,
+    usize,
+    PersistentMapSnapshotCheckpoint,
+    PreparedMapUpdateHybridEntrySide,
+    PreparedSemanticObject,
+    usize,
+);
+
 impl PreparedLexicalSemanticWorkspace {
     /// Create empty reusable scratch without allocating.
     #[must_use]
@@ -9810,14 +9819,7 @@ impl PreparedLexicalSemanticWorkspace {
 
     fn pending_hybrid_base_children(
         &self,
-    ) -> [Option<(
-        usize,
-        usize,
-        PersistentMapSnapshotCheckpoint,
-        PreparedMapUpdateHybridEntrySide,
-        PreparedSemanticObject,
-        usize,
-    )>; 3] {
+    ) -> [Option<PreparedHybridBaseChild>; 3] {
         let pair = match self.pair_tasks.last().copied() {
             Some(PreparedLexicalSemanticPairTask::Values { left, right, .. }) => {
                 [Some(left), Some(right)]
@@ -9929,6 +9931,10 @@ impl PreparedLexicalSemanticWorkspace {
     /// This method retains no owner-relative borrow and changes no semantic
     /// traversal state. Allocation refusal therefore leaves the current task
     /// and every admitted holder coordinate available for an exact retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if either requested scratch collection cannot grow.
     pub fn try_reserve_pair_capacity(
         &mut self,
         required_tasks: usize,
@@ -9954,6 +9960,11 @@ impl PreparedLexicalSemanticWorkspace {
     }
 
     /// Retry the retained source-free pair reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if the retained pair-task reservation fails. An
+    /// absent pending request succeeds without changing traversal state.
     pub fn try_reserve_pending_pair_capacity(
         &mut self,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
@@ -9966,6 +9977,10 @@ impl PreparedLexicalSemanticWorkspace {
     }
 
     /// Grow exact-hash scratch after the lexical source read has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if either requested scratch collection cannot grow.
     pub fn try_reserve_hash_capacity(
         &mut self,
         required_tasks: usize,
@@ -9991,6 +10006,11 @@ impl PreparedLexicalSemanticWorkspace {
     }
 
     /// Retry the exact source-free hash reservation requested by one task.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PurposeMismatch` if no hash reservation is pending, or
+    /// `Allocation` if its exact scratch reservation fails.
     pub fn try_reserve_pending_hash_capacity(
         &mut self,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
@@ -10009,6 +10029,11 @@ impl PreparedLexicalSemanticWorkspace {
     }
 
     /// Arm or revalidate one same-IP scheduler Service barrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PurposeMismatch` if a different instruction or purpose already
+    /// owns the active barrier.
     pub fn begin_instruction_barrier(
         &mut self,
         ip: usize,
@@ -10041,6 +10066,11 @@ impl PreparedLexicalSemanticWorkspace {
     /// The cursor is host-only scalar state. Every operand is re-resolved from
     /// the instruction and current owners when its bounded semantic operation
     /// begins, so this retains no term or module coordinate across leases.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PurposeMismatch` if no barrier is active, the sequence is empty,
+    /// or an existing sequence has a different length or is exhausted.
     pub fn begin_operand_sequence(
         &mut self,
         total: usize,
@@ -10060,6 +10090,12 @@ impl PreparedLexicalSemanticWorkspace {
     }
 
     /// Reserve the current GetMapElements pair before its lexical read.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PurposeMismatch` unless the current barrier and operand count
+    /// describe the exact selection, or `Allocation` if its value and match
+    /// storage cannot be reserved with the required capacity.
     pub fn begin_get_map_elements_selection(
         &mut self,
         total: usize,
@@ -10183,6 +10219,11 @@ impl PreparedLexicalSemanticWorkspace {
     }
 
     /// Commit one successful operand and report whether the sequence ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PurposeMismatch` if no sequence is active or its end is passed,
+    /// or `Capacity` if the next ordinal overflows.
     pub fn advance_operand_sequence(
         &mut self,
     ) -> Result<bool, PreparedLexicalSemanticWorkspaceRejection> {
@@ -10684,6 +10725,11 @@ impl RegionSetTermRef<'_> {
     /// This is the physical identity predicate used by
     /// `erts_debug:same/2`, not semantic term equality. The words remain
     /// private and both views must belong to the same resident owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the two views belong to different
+    /// resident owners.
     pub fn same_tagged_word(
         &self,
         other: &RegionSetTermRef<'_>,
@@ -10860,6 +10906,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Project the BEAM-visible family without exposing resident storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
@@ -10868,6 +10919,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Project the exact OTP lexical role used by UTF construction sizing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn otp_utf_sizing_role(
         &self,
     ) -> Result<super::super::OtpUtfSizingRole, RegionSetTermProjectionRejection> {
@@ -10882,6 +10938,11 @@ impl RegionSetTermRef<'_> {
     /// `pair_limit` is checked before any key is inspected. The nested option
     /// distinguishes a missing key (`None`) from an existing non-atom,
     /// non-small value (`Some((None, None))`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn atom_map_scalar(
         &self,
         key: &Atom,
@@ -10900,6 +10961,12 @@ impl RegionSetTermRef<'_> {
     /// Tuple fields are retained only when every element is a small integer
     /// and the arity fits `tuple_small_limit`. All other values become `Other`.
     /// No word, Fragment root, or owner reference leaves this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the map or a selected field is
+    /// malformed for this owner, or bounded projection storage cannot be
+    /// allocated. Exceeding the pair limit returns `Limit` instead.
     pub fn bounded_map_pairs(
         &self,
         pair_limit: usize,
@@ -11079,6 +11146,11 @@ impl RegionSetTermRef<'_> {
     ///
     /// A non-record or absent field returns `None`. The child execution word
     /// stays inside the lexical callback and is validated before the read.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the record descriptor or selected
+    /// child word is invalid for this exact owner.
     pub fn with_native_record_field<R>(
         &self,
         field: &Atom,
@@ -11106,6 +11178,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Test one tuple's exact arity and leading canonical atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn is_tagged_tuple(
         &self,
         arity: usize,
@@ -11118,6 +11195,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Project only an exact finite floating-point value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn exact_f64(&self) -> Result<Option<f64>, RegionSetTermProjectionRejection> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
@@ -11130,6 +11212,11 @@ impl RegionSetTermRef<'_> {
     /// keeps an immutable typed lease, while the returned cursor and end are
     /// source-relative scalars. No execution word or owner coordinate escapes.
     #[doc(hidden)]
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the source, binary window, or match
+    /// cursor does not satisfy this owner's checked projection contract.
     pub fn prepare_binary_match_source(
         &self,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
@@ -11265,6 +11352,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Apply OTP's numeric to floating-point conversion without allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn fconv_f64(&self) -> Result<LexicalFconvF64, RegionSetTermProjectionRejection> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
@@ -11272,6 +11364,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Project the callable arity of one function value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn callable_arity(&self) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
@@ -11283,6 +11380,11 @@ impl RegionSetTermRef<'_> {
     /// Captured values remain owner-internal. Callers that need to enter the
     /// closure copy them into already inventoried roots through the owning
     /// RegionSet transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the callable descriptor is invalid
+    /// for this exact owner.
     pub fn fun_metadata(
         &self,
     ) -> Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection> {
@@ -11327,6 +11429,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Classify one `is_function/2` arity operand without retaining its source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
     pub fn function_arity_argument(
         &self,
     ) -> Result<LexicalFunctionArityArgument, RegionSetTermProjectionRejection> {
