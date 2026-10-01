@@ -4649,6 +4649,29 @@ impl PreparedSelectedOwnerExit {
             .is_some_and(|claim| claim.matches(directory, pid, generation))
     }
 
+    /// Whether an unconsumed captured caller retains this exact alias.
+    #[doc(hidden)]
+    pub fn has_closed_caller_alias(&self, alias: &dreamvm_term::Ref) -> bool {
+        self.close
+            .off_vm_callers
+            .iter()
+            .any(|seat| &seat.alias == alias && seat.sender.is_some())
+    }
+
+    /// Consume the sole sender for an exact captured caller alias.
+    /// The reason slot remains present for ordered terminal retirement.
+    #[doc(hidden)]
+    pub fn take_closed_caller_alias(
+        &mut self,
+        alias: &dreamvm_term::Ref,
+    ) -> Option<CompletionSender> {
+        self.close
+            .off_vm_callers
+            .iter_mut()
+            .find(|seat| &seat.alias == alias)
+            .and_then(|seat| seat.sender.take())
+    }
+
     /// Replace every prepared owner before startup or host selection.
     ///
     /// A rootless scheduler watcher first prepares a portable scalar reason so
@@ -4785,6 +4808,13 @@ impl PreparedSelectedOwnerExit {
     }
 }
 
+/// One captured caller retains its original alias and sole completion sender.
+#[doc(hidden)]
+pub struct SelectedClosedCaller {
+    pub(crate) alias: dreamvm_term::Ref,
+    pub(crate) sender: Option<CompletionSender>,
+}
+
 /// Detached-state half of one exact resident close transaction.
 ///
 /// The scheduler obtains this only after it has prevalidated its resident and
@@ -4795,7 +4825,7 @@ impl PreparedSelectedOwnerExit {
 #[doc(hidden)]
 pub struct ResidentStateClose {
     directory: Option<ResidentCloseClaim>,
-    off_vm_callers: Vec<CompletionSender>,
+    off_vm_callers: Vec<SelectedClosedCaller>,
 }
 
 impl ResidentStateClose {
@@ -4831,7 +4861,11 @@ impl ResidentStateClose {
                 .pop()
                 .expect("the exact off-VM reason census remains complete");
             let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                caller.server_down_owned(reason);
+                if let Some(sender) = caller.sender {
+                    sender.server_down_owned(reason);
+                } else {
+                    drop(reason);
+                }
             }));
             retain_first_selected_incident(notified, &mut first);
         }
@@ -7738,7 +7772,7 @@ impl ProcessState {
         prepare: impl FnOnce(
             &SchedulerTermLease,
             usize,
-        ) -> Result<(Prepared, Vec<CompletionSender>), PrepareError>,
+        ) -> Result<(Prepared, Vec<SelectedClosedCaller>), PrepareError>,
     ) -> Result<(ResidentStateClose, Prepared), PrepareError> {
         let mut aliases = self
             .alias_table
@@ -7761,7 +7795,7 @@ impl ProcessState {
             self.pid_directory.claim_resident_close(pid, generation)
         }
         .expect("a prevalidated selected resident retains exact close authority");
-        aliases.take_channel_monitors_into(pid, &mut off_vm_callers);
+        aliases.take_selected_channel_monitors_into(pid, &mut off_vm_callers);
         aliases.remove_owned_by(pid);
         drop(aliases);
         self.name_registry
@@ -15435,7 +15469,7 @@ mod selected_tests {
                 &pid,
                 generation,
                 false,
-                |_, _| -> Result<((), Vec<CompletionSender>), &'static str> { Err(refusal) },
+                |_, _| -> Result<((), Vec<SelectedClosedCaller>), &'static str> { Err(refusal) },
             );
             let Err(observed) = result else {
                 panic!("the injected preparation must refuse");

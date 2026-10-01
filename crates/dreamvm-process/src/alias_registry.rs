@@ -845,6 +845,37 @@ impl AliasRegistry {
         }
     }
 
+    pub(crate) fn take_selected_channel_monitors_into(
+        &mut self,
+        target: &Pid,
+        seats: &mut Vec<crate::table::SelectedClosedCaller>,
+    ) {
+        let Some(target_key) = self.pid_key(target) else {
+            return;
+        };
+        let aliases = self
+            .channel_monitors_by_target
+            .remove(&target_key)
+            .map(|(_, aliases)| aliases)
+            .unwrap_or_default();
+        for key in aliases {
+            let Some((alias, target)) = self.alias_to_target.remove(&key) else {
+                continue;
+            };
+            let sender = match target {
+                AliasTarget::Channel(sender) => Some(sender),
+                AliasTarget::ChannelReserved { sender, .. } => sender,
+                AliasTarget::Pid(_) | AliasTarget::PidReserved { .. } => None,
+            };
+            if let Some(sender) = sender {
+                seats.push(crate::table::SelectedClosedCaller {
+                    alias,
+                    sender: Some(sender),
+                });
+            }
+        }
+    }
+
     fn channel_monitor_count_unchecked(&self, target: &Pid) -> usize {
         let Some(target_key) = self.pid_key(target) else {
             return 0;
