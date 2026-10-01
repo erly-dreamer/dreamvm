@@ -11476,6 +11476,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Compare an immediate atom name without cloning canonical identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the atom immediate names no canonical
+    /// registry entry.
     pub fn atom_name_is(&self, expected: &str) -> Result<bool, RegionSetTermProjectionRejection> {
         let Some(index) = self.atom_registry_index() else {
             return Ok(false);
@@ -11865,6 +11870,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Compare one resident root with one activated value using BEAM `=:=`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if either graph is malformed or the
+    /// bounded semantic workspace cannot be prepared.
     pub fn exact_equal_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -11886,6 +11896,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Compare one resident root with one activated value using BEAM `==`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if either graph is malformed or the
+    /// bounded semantic workspace cannot be prepared.
     pub fn equivalent_equal_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -11916,6 +11931,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Compare one resident root with one activated value under BEAM order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if either graph is malformed or the
+    /// bounded semantic workspace cannot be prepared.
     pub fn total_cmp_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -11930,6 +11950,11 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Compare numeric equivalence before the BEAM total-term tie-break.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if either graph is malformed or the
+    /// bounded semantic workspace cannot be prepared.
     pub fn arithmetic_cmp_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -12163,6 +12188,11 @@ impl RegionSetTermRef<'_> {
     ///
     /// The backing bit offset may be unaligned. Partial-byte and non-bitstring
     /// values return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the source window is malformed, or
+    /// an allocation rejection if the aligned byte buffer cannot be prepared.
     pub fn copy_aligned_bitstring_bytes(
         &self,
     ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
@@ -12177,6 +12207,11 @@ impl RegionSetTermRef<'_> {
     ///
     /// This sizing-only projection copies no payload and exposes no owner or
     /// storage coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the binary or match-context source is
+    /// malformed for this owner, or semantic projection preparation fails.
     pub fn bitstring_bit_len(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
         if let DecodedExecutionWord::External(reference) = self
             .word
@@ -12222,6 +12257,11 @@ impl RegionSetTermRef<'_> {
     /// The result contains no resident word, lease, or backing coordinate.
     /// A non-bitstring value returns `None`. Allocation refusal leaves the
     /// original source intact for a yielding caller to retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the binary or match-context source is
+    /// malformed for this owner, or semantic projection preparation fails.
     pub fn etf_iovec_scattered_payload(
         &self,
     ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
@@ -12242,6 +12282,11 @@ impl RegionSetTermRef<'_> {
     /// when its visible slice is shorter. An inline bitstring has no BinRef,
     /// so its complete-byte count excludes a partial final byte. The result
     /// carries no lease or owner coordinate outside this lexical borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the binary window, match context, or
+    /// retained lease does not satisfy this owner's projection contract.
     pub fn bitstring_referenced_byte_size(
         &self,
     ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
@@ -12337,6 +12382,12 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Stream one selected resident bitstring prefix into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outer projection rejection if the source is malformed or
+    /// semantic scratch cannot be prepared. The inner result reports binary
+    /// builder input and capacity errors.
     pub fn push_bitstring_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -12349,6 +12400,12 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Stream one selected resident integer into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outer projection rejection if the source is malformed or
+    /// semantic scratch cannot be prepared. The inner result reports binary
+    /// builder input and capacity errors.
     pub fn push_integer_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -12361,6 +12418,12 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Stream one selected resident number as a float into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outer projection rejection if the source is malformed or
+    /// semantic scratch cannot be prepared. The inner result reports binary
+    /// builder input and capacity errors.
     pub fn push_float_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -15304,7 +15367,6 @@ impl<'build> TermBuilder<'build> {
             write += 1;
             read = last + 1;
         }
-        drop(compare);
         indices.truncate(write);
 
         let child_count = indices
@@ -17308,6 +17370,12 @@ impl SelectedTermBuildSession {
     /// Advance final reachability and placement sealing without publishing a
     /// destination term. A rejected partial seal leaves the caller's immutable
     /// ETF recipe available for a complete source-free retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection if the value stack is incomplete or result
+    /// selection, reachability, capacity, allocation, or placement sealing
+    /// cannot complete.
     pub fn finish_bounded(
         &mut self,
         budget: usize,
@@ -22899,6 +22967,10 @@ impl RegionSetOwner {
                 Ok(pair) => pair,
                 Err(rejection) => {
                     let terminal = source.reject_heap_copy_destination(rejection);
+                    #[allow(
+                        clippy::unnecessary_fold,
+                        reason = "every rejected source must retire even after an earlier retirement panic"
+                    )]
                     let retirement_incident = remaining.fold(false, |incident, source| {
                         source
                             .reject_heap_copy_destination(rejection)
@@ -23561,7 +23633,7 @@ impl RegionSetOwner {
                 // The existing borrow-only shape projection reads lengths in
                 // constant work without copying or visiting payload elements.
                 let shape =
-                    detach_descriptor_plan(&source, index, slot.generation, &mut manifest_count)
+                    detach_descriptor_plan(source, index, slot.generation, &mut manifest_count)
                         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                 payload = payload.saturating_add(shape.fragment_span);
             } else if record.kind == DescriptorRecordKind::ResidentMapOrigin {
@@ -28501,9 +28573,7 @@ impl RegionSetOwner {
             }
             *slot = rank;
         }
-        if ranks[..replacement_pair_count]
-            .iter()
-            .any(|rank| *rank == usize::MAX)
+        if ranks[..replacement_pair_count].contains(&usize::MAX)
         {
             return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
         }
@@ -39839,7 +39909,7 @@ impl RegionSetOwner {
                             exact_prefix,
                             relation,
                         } => {
-                            if workspace.pair_seen.get(&(left, right, relation)).is_none() {
+                            if !workspace.pair_seen.contains_key(&(left, right, relation)) {
                                 let required_tasks = workspace
                                     .pair_tasks
                                     .len()
@@ -45664,7 +45734,7 @@ fn advance_detach_hybrid_materializer(
             })
         }
         PreparedResidentMapSnapshotProgress::End { work_charged } => {
-            if !current.workspace.pending_resident_root.is_none()
+            if current.workspace.pending_resident_root.is_some()
                 || current.pending_need.is_some()
                 || current.entry.is_some()
             {

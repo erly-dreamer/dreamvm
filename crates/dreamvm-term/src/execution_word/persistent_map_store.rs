@@ -21119,8 +21119,6 @@ mod tests {
                 _ => panic!("borrowed mixed comparison exceeded its one-step budget"),
             }
         }
-        drop(left);
-        drop(right);
         drop(pair);
         drop(store_root);
         drop(schedule);
