@@ -67,6 +67,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
+#[cfg(test)]
 use std::time::Duration;
 
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
@@ -79,7 +80,6 @@ use dreamvm_bif_traits::{
 
 #[cfg(test)]
 use dreamvm_resources::OwnedMessagePayload;
-use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::native_message_inbox::{self, NativeMessageInbox};
 use dreamvm_resources::socket_delivery;
@@ -105,7 +105,6 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixDatagram, UnixListener, 
 use tokio::task::AbortHandle;
 
 use crate::socket_ioctl::{self, IoctlShape};
-use crate::trap::trap_io;
 
 // ---------------------------------------------------------------------------
 // Term helpers
@@ -1962,76 +1961,6 @@ fn native_name_encoding() -> dreamvm_resources::vm_settings::NativeNameEncoding 
     })
 }
 
-/// A destination address for the message-oriented send syscalls.
-///
-/// `nix` types the two families separately -- `SockaddrStorage` has no
-/// `From<UnixAddr>` -- and its `sendto` / `sendmsg` are generic over one
-/// `SockaddrLike`, so the family is resolved once here and dispatched at the
-/// syscall.
-enum SendAddr {
-    Inet(nix::sys::socket::SockaddrStorage),
-    Unix(nix::sys::socket::UnixAddr),
-}
-
-impl SendAddr {
-    /// Resolve a parsed endpoint to its kernel address.
-    ///
-    /// The `AF_UNIX` split is the kernel's own `sun_path` split, the same one
-    /// `resource::unix_sockaddr` applies for the classic entry points: an empty
-    /// address is unnamed, a leading NUL is a Linux abstract name, anything
-    /// else is a filesystem pathname.
-    fn resolve(endpoint: &SocketEndpoint) -> io::Result<Self> {
-        use nix::sys::socket::{SockaddrStorage, UnixAddr};
-        Ok(match endpoint {
-            SocketEndpoint::Inet(address) => Self::Inet(SockaddrStorage::from(*address)),
-            SocketEndpoint::Local(path) if path.is_empty() => Self::Unix(UnixAddr::new_unnamed()),
-            SocketEndpoint::Local(path) if path[0] == 0 => {
-                Self::Unix(UnixAddr::new_abstract(&path[1..]).map_err(nix_io_error)?)
-            }
-            SocketEndpoint::Local(path) => {
-                use std::os::unix::ffi::OsStrExt;
-                Self::Unix(UnixAddr::new(std::ffi::OsStr::from_bytes(path)).map_err(nix_io_error)?)
-            }
-        })
-    }
-
-    /// `sendto(2)` to this address.
-    fn sendto(
-        &self,
-        fd: std::os::fd::RawFd,
-        data: &[u8],
-        flags: nix::sys::socket::MsgFlags,
-    ) -> io::Result<usize> {
-        match self {
-            Self::Inet(address) => nix::sys::socket::sendto(fd, data, address, flags),
-            Self::Unix(address) => nix::sys::socket::sendto(fd, data, address, flags),
-        }
-        .map_err(nix_io_error)
-    }
-}
-
-/// `sendmsg(2)` to `dest` (or to the connected peer when it is `None`).
-fn sendmsg_to(
-    fd: std::os::fd::RawFd,
-    iov: &[std::io::IoSlice<'_>],
-    cmsgs: &[nix::sys::socket::ControlMessage<'_>],
-    flags: nix::sys::socket::MsgFlags,
-    dest: Option<&SendAddr>,
-) -> io::Result<usize> {
-    match dest {
-        None => nix::sys::socket::sendmsg::<nix::sys::socket::SockaddrStorage>(
-            fd, iov, cmsgs, flags, None,
-        ),
-        Some(SendAddr::Inet(address)) => {
-            nix::sys::socket::sendmsg(fd, iov, cmsgs, flags, Some(address))
-        }
-        Some(SendAddr::Unix(address)) => {
-            nix::sys::socket::sendmsg(fd, iov, cmsgs, flags, Some(address))
-        }
-    }
-    .map_err(nix_io_error)
-}
-
 // ---------------------------------------------------------------------------
 // socket2 helpers
 // ---------------------------------------------------------------------------
@@ -2589,135 +2518,11 @@ fn try_read_now(
     }
 }
 
-// ---------------------------------------------------------------------------
-// prim_socket:sendto/4,5  (UDP, select protocol)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// prim_socket:sendmsg/4,5  (UDP, select protocol + ancillary control messages)
-// ---------------------------------------------------------------------------
-
-/// An outbound control-message value, owned so the borrowed `nix`
-/// `ControlMessage` can reference it across the `sendmsg(2)` call.
-enum SendCmsg {
-    TClass(libc::c_int),
-    HopLimit(libc::c_int),
-    PktInfo(libc::in6_pktinfo),
-    Tos(u8),
-    Ttl(libc::c_int),
-    Ipv4PktInfo(libc::in_pktinfo),
-}
-
-/// Build an `in6_pktinfo` from an IPv6 address and interface index.
-fn make_in6_pktinfo(addr: Ipv6Addr, ifindex: u32) -> libc::in6_pktinfo {
-    libc::in6_pktinfo {
-        ipi6_addr: libc::in6_addr {
-            s6_addr: addr.octets(),
-        },
-        ipi6_ifindex: ifindex,
-    }
-}
-
-/// Borrow an owned outbound control value as the `nix` control message the
-/// `sendmsg(2)` call takes.
-fn send_cmsg(value: &SendCmsg) -> nix::sys::socket::ControlMessage<'_> {
-    match value {
-        SendCmsg::TClass(tc) => nix::sys::socket::ControlMessage::Ipv6TClass(tc),
-        SendCmsg::HopLimit(hops) => nix::sys::socket::ControlMessage::Ipv6HopLimit(hops),
-        SendCmsg::PktInfo(info) => nix::sys::socket::ControlMessage::Ipv6PacketInfo(info),
-        SendCmsg::Tos(tos) => nix::sys::socket::ControlMessage::Ipv4Tos(tos),
-        SendCmsg::Ttl(ttl) => nix::sys::socket::ControlMessage::Ipv4Ttl(ttl),
-        SendCmsg::Ipv4PktInfo(info) => nix::sys::socket::ControlMessage::Ipv4PacketInfo(info),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_socket:sendv/3 and sendmmsg/4  (vectored and multi-message sends)
-// ---------------------------------------------------------------------------
-
-/// A validated `erlang:iovec()`: the flattened payload plus the per-element
-/// sizes needed to rebuild the unsent tail.
-struct SendIov {
-    data: Vec<u8>,
-    sizes: Vec<usize>,
-}
-
-// ---------------------------------------------------------------------------
-// prim_socket:recvfrom/4  (UDP, select protocol)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// prim_socket:recvmsg/5  (UDP, select protocol + ancillary control messages)
-// ---------------------------------------------------------------------------
-
 /// Convert a `nix` errno into a `std::io::Error` (companion to `udp.rs`'s
 /// helper of the same purpose; kept local to avoid a cross-module export).
 fn nix_io_error(error: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(error as i32)
 }
-
-/// Read a native `c_int` from the front of a cmsg payload, mirroring OTP's
-/// `esock_cmsg_encode_int` (`value = *(int *) data`).
-fn read_c_int(data: &[u8]) -> Option<i32> {
-    let width = size_of::<libc::c_int>();
-    (data.len() >= width).then(|| {
-        let mut buf = [0u8; 4];
-        buf.copy_from_slice(&data[..width]);
-        i32::from_ne_bytes(buf)
-    })
-}
-
-// ---------------------------------------------------------------------------
-// {ip, pktoptions}: ancillary data read back through getsockopt(2)
-// ---------------------------------------------------------------------------
-
-/// `CMSG_ALIGN`: round a control-message length up to the platform's
-/// `size_t` alignment.
-const fn cmsg_align(len: usize) -> usize {
-    let step = size_of::<usize>();
-    (len + step - 1) & !(step - 1)
-}
-
-/// Where a control message's data starts, relative to its header.
-///
-/// `CMSG_DATA` skips `CMSG_ALIGN(sizeof(struct cmsghdr))` bytes. Linux lays
-/// the header out as `{ size_t cmsg_len; int cmsg_level; int cmsg_type; }`
-/// (`include/linux/socket.h`), which is what the field offsets below read.
-const CMSG_DATA_OFFSET: usize = cmsg_align(size_of::<libc::cmsghdr>());
-const CMSG_LEVEL_OFFSET: usize = size_of::<usize>();
-const CMSG_TYPE_OFFSET: usize = size_of::<usize>() + size_of::<libc::c_int>();
-
-/// Decode the inet `msg_name` a `recvmsg(2)` filled in.
-fn recv_inet_source(address: &nix::sys::socket::SockaddrStorage) -> Option<SocketEndpoint> {
-    if let Some(v4) = address.as_sockaddr_in() {
-        return Some(SocketEndpoint::Inet(SocketAddr::from(v4.to_owned())));
-    }
-    let v6 = address.as_sockaddr_in6()?;
-    Some(SocketEndpoint::Inet(SocketAddr::from(v6.to_owned())))
-}
-
-/// Decode the `AF_UNIX` `msg_name` a `recvmsg(2)` filled in.
-///
-/// The sender's bound address is a pathname, a Linux abstract name (reported
-/// with the leading NUL that names it, as OTP does), or nothing at all for a
-/// sender that never bound -- which OTP reports as the empty path.
-fn recv_unix_source(address: &nix::sys::socket::UnixAddr) -> Option<SocketEndpoint> {
-    if let Some(name) = address.as_abstract() {
-        let mut path = Vec::with_capacity(name.len() + 1);
-        path.push(0);
-        path.extend_from_slice(name);
-        return Some(SocketEndpoint::Local(path));
-    }
-    if let Some(path) = address.path() {
-        use std::os::unix::ffi::OsStrExt;
-        return Some(SocketEndpoint::Local(path.as_os_str().as_bytes().to_vec()));
-    }
-    Some(SocketEndpoint::Local(Vec::new()))
-}
-
-// ---------------------------------------------------------------------------
-// prim_socket:recvmmsg/6  (UDP, receive multiple datagrams in one call)
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // prim_socket:close/1, finalize_close/1, shutdown/2
