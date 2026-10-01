@@ -9424,6 +9424,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum SocketTestReply {
         Atom(String),
+        Boolean(bool),
         Data(Vec<u8>),
         Ref(dreamvm_term::Ref),
         Error(String, Option<Vec<u8>>),
@@ -9530,6 +9531,13 @@ mod tests {
             }
             assert_eq!(tag.as_str(), "ok");
             value.with_tuple_element(1, |data| {
+                if let Some(atom) = data.as_atom().unwrap() {
+                    return SocketTestReply::Boolean(match atom.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => panic!("unexpected socket boolean result"),
+                    });
+                }
                 if let Some(reference) = data.with_ordinary_ref(Clone::clone).unwrap() {
                     return SocketTestReply::Ref(reference);
                 }
@@ -11631,41 +11639,41 @@ mod tests {
             dreamvm_term::VmIdentityDomain::new(),
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
 
-        let opts = Term::map_from_pairs(vec![(atom("use_registry"), atom("false"))]);
-        let socket = opened_ref(
-            &open_for_test(atom("inet"), atom("stream"), atom("tcp"), opts)
-                .expect("open hidden socket"),
-        );
+        let socket = selected_test_open(&registry, false);
         assert!(inbox.is_empty(), "disabled open is not registered");
+        let option = || PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(1010)?;
+            builder.select_result(value)
+        }).expect("registry option plan");
+        let native = || PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(0)?;
+            builder.select_result(value)
+        }).expect("native flag plan");
         assert_eq!(
-            bif_ps_getopt_2_inner(socket.clone(), socket_option("otp", "use_registry"))
-                .expect("get disabled state"),
-            ok_tuple(atom("false"))
+            selected_socket_test_call(&registry, vec![socket_test_plan(socket.clone()),
+                socket_test_atom("otp"), option()], bif_ps_nif_getopt_3_selected_shim),
+            SocketTestReply::Boolean(false)
         );
 
         assert_eq!(
-            returned_term(bif_ps_setopt_3_inner(
-                socket.clone(),
-                socket_option("otp", "use_registry"),
-                atom("true"),
-            )),
-            ok()
+            selected_socket_test_call(&registry, vec![socket_test_plan(socket.clone()),
+                socket_test_atom("otp"), option(), socket_test_atom("true"), native()],
+                bif_ps_nif_setopt_5_selected_shim),
+            SocketTestReply::Atom("ok".to_owned())
         );
         assert_eq!(inbox.len(), 1, "activation emits one add");
         assert_eq!(
-            returned_term(bif_ps_setopt_3_inner(
-                socket.clone(),
-                socket_option("otp", "use_registry"),
-                atom("true"),
-            )),
-            ok()
+            selected_socket_test_call(&registry, vec![socket_test_plan(socket.clone()),
+                socket_test_atom("otp"), option(), socket_test_atom("true"), native()],
+                bif_ps_nif_setopt_5_selected_shim),
+            SocketTestReply::Atom("ok".to_owned())
         );
         assert_eq!(inbox.len(), 1, "repeat activation emits no duplicate");
 
-        assert_eq!(returned_term(bif_ps_close_1_inner(socket)), ok());
+        assert_eq!(selected_test_close(&registry, socket), SocketTestReply::Atom("ok".to_owned()));
         assert_eq!(inbox.len(), 2, "close emits the matching delete");
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
