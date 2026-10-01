@@ -1267,34 +1267,6 @@ pub(crate) struct SocketStats {
     pub(crate) send_max: std::sync::atomic::AtomicU64,
 }
 
-/// An immutable snapshot of a socket's [`SocketStats`] counters, taken for one
-/// `inet:getstat` call. Derived fields (`*_avg`) are computed from the raw
-/// counters at snapshot time; `recv_dvi` / `send_pend` are reported as `0`
-/// (DREAM does not model the inet driver's mean-deviation estimator or a
-/// userspace send queue -- `write_all` flushes synchronously, so nothing pends).
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct StatsSnapshot {
-    pub(crate) recv_oct: u64,
-    pub(crate) recv_cnt: u64,
-    pub(crate) recv_max: u64,
-    pub(crate) send_oct: u64,
-    pub(crate) send_cnt: u64,
-    pub(crate) send_max: u64,
-}
-
-impl StatsSnapshot {
-    /// `recv_avg` = `recv_oct / recv_cnt` (integer division, 0 when no receives),
-    /// matching OTP's running-average rounding closely enough for the snapshot.
-    pub(crate) fn recv_avg(&self) -> u64 {
-        self.recv_oct.checked_div(self.recv_cnt).unwrap_or(0)
-    }
-
-    /// `send_avg` = `send_oct / send_cnt` (integer division, 0 when no sends).
-    pub(crate) fn send_avg(&self) -> u64 {
-        self.send_oct.checked_div(self.send_cnt).unwrap_or(0)
-    }
-}
-
 impl SocketStats {
     pub(crate) fn new(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
         Self {
@@ -1305,19 +1277,6 @@ impl SocketStats {
             send_oct: std::sync::atomic::AtomicU64::new(0),
             send_cnt: std::sync::atomic::AtomicU64::new(0),
             send_max: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    /// Take an immutable snapshot of every counter for one `getstat` call.
-    pub(crate) fn snapshot(&self) -> StatsSnapshot {
-        use std::sync::atomic::Ordering::Relaxed;
-        StatsSnapshot {
-            recv_oct: self.recv_oct.load(Relaxed),
-            recv_cnt: self.recv_cnt.load(Relaxed),
-            recv_max: self.recv_max.load(Relaxed),
-            send_oct: self.send_oct.load(Relaxed),
-            send_cnt: self.send_cnt.load(Relaxed),
-            send_max: self.send_max.load(Relaxed),
         }
     }
 

@@ -368,7 +368,6 @@ fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
 enum TcpTrapReply {
     Atom(erly_symbols::Atom),
     Error(erly_symbols::Atom),
-    Resource(dreamvm_term::ResourceRef),
 }
 
 fn build_tcp_trap_reply(
@@ -378,9 +377,6 @@ fn build_tcp_trap_reply(
     match reply {
         TcpTrapReply::Atom(atom) => crate::selected_build::atom_result(builder, atom),
         TcpTrapReply::Error(reason) => crate::selected_build::error_result(builder, reason),
-        TcpTrapReply::Resource(resource) => {
-            crate::selected_build::resource_result(builder, resource)
-        }
     }
 }
 
@@ -549,32 +545,6 @@ pub(crate) enum ConnectKernelOpt {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum ConnectKernelOptName {
-    NoDelay,
-    KeepAlive,
-    RecvBuffer,
-    SendBuffer,
-    ReuseAddr,
-    Linger,
-    Tos,
-    Priority,
-    DontRoute,
-    Broadcast,
-    ReusePort,
-    Ipv6Only,
-    RecvTos,
-    RecvTclass,
-    RecvTtl,
-    NoPush,
-    Ttl,
-    Tclass,
-    KeepIdle,
-    KeepInterval,
-    KeepCount,
-    UserTimeout,
-}
-
 impl ConnectKernelOpt {
     /// `inet_drv.c::inet_set_opts` starts each option with `propagate = 0`
     /// and opts into a returned driver error only for these cases.
@@ -590,34 +560,6 @@ impl ConnectKernelOpt {
                 | Self::RecvTtl(_)
                 | Self::Ipv6Only(_)
         )
-    }
-
-    fn name(&self) -> Option<ConnectKernelOptName> {
-        Some(match self {
-            Self::NoDelay(_) => ConnectKernelOptName::NoDelay,
-            Self::KeepAlive(_) => ConnectKernelOptName::KeepAlive,
-            Self::RecvBuffer(_) => ConnectKernelOptName::RecvBuffer,
-            Self::SendBuffer(_) => ConnectKernelOptName::SendBuffer,
-            Self::ReuseAddr(_) => ConnectKernelOptName::ReuseAddr,
-            Self::Linger(_, _) => ConnectKernelOptName::Linger,
-            Self::Tos(_) => ConnectKernelOptName::Tos,
-            Self::Priority(_) => ConnectKernelOptName::Priority,
-            Self::DontRoute(_) => ConnectKernelOptName::DontRoute,
-            Self::Broadcast(_) => ConnectKernelOptName::Broadcast,
-            Self::ReusePort(_) => ConnectKernelOptName::ReusePort,
-            Self::Ipv6Only(_) => ConnectKernelOptName::Ipv6Only,
-            Self::RecvTos(_) => ConnectKernelOptName::RecvTos,
-            Self::RecvTclass(_) => ConnectKernelOptName::RecvTclass,
-            Self::RecvTtl(_) => ConnectKernelOptName::RecvTtl,
-            Self::NoPush(_) => ConnectKernelOptName::NoPush,
-            Self::Ttl(_) => ConnectKernelOptName::Ttl,
-            Self::Tclass(_) => ConnectKernelOptName::Tclass,
-            Self::KeepIdle(_) => ConnectKernelOptName::KeepIdle,
-            Self::KeepInterval(_) => ConnectKernelOptName::KeepInterval,
-            Self::KeepCount(_) => ConnectKernelOptName::KeepCount,
-            Self::UserTimeout(_) => ConnectKernelOptName::UserTimeout,
-            Self::Raw { .. } => return None,
-        })
     }
 
     pub(crate) fn apply(&self, fd: impl std::os::fd::AsFd) -> Result<(), std::io::Error> {
@@ -2329,7 +2271,6 @@ fn selected_tcp_send_terminal<'call>(
             selected_tcp_raise(call, selected_tcp_install_exception(failure))
         }),
         TcpTrapReply::Error(reason) => selected_tcp_error(call, args, reason),
-        TcpTrapReply::Resource(_) => selected_tcp_raise(call, ExceptionSpec::RustPanic),
     }
 }
 
@@ -3936,96 +3877,6 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
     }
 }
 
-/// Whether `name` is an option `prim_inet:type_opt(set, _)` recognises (the
-/// `type_opt_1` clause set). An
-/// unrecognised name reaches `type_opt_1(O) -> undefined`, which drives
-/// `enc_opt_val` to `throw(einval)`, so `inet:setopts` rejects it. This mirror
-/// keeps DREAM's accept/reject boundary identical to OTP without modelling each
-/// option: names DREAM does not act on (e.g. `tclass`, `ipv6_v6only`, `ttl`)
-/// are still *valid* and accepted, while a typo like `some_bogus_opt` rejects.
-///
-/// The entries DREAM parses explicitly above (`active`, `mode`, `packet`,
-/// `buffer`, `recbuf`, `priority`, `nodelay`, `linger`, the watermarks, ...) are
-/// intentionally also listed for completeness; the catch-all only consults this
-/// for names that fell through the explicit arms.
-pub(crate) fn otp_known_set_opt(name: &str) -> bool {
-    matches!(
-        name,
-        // SOL_SOCKET / IP / TCP kernel options (prim_inet type_opt_1).
-        "reuseaddr"
-            | "reuseport"
-            | "reuseport_lb"
-            | "exclusiveaddruse"
-            | "keepalive"
-            | "dontroute"
-            | "linger"
-            | "broadcast"
-            | "sndbuf"
-            | "recbuf"
-            | "priority"
-            | "tos"
-            | "tclass"
-            | "recvtos"
-            | "recvtclass"
-            | "pktoptions"
-            | "ttl"
-            | "recvttl"
-            | "nodelay"
-            | "nopush"
-            | "ipv6_v6only"
-            | "multicast_ttl"
-            | "multicast_loop"
-            | "multicast_if"
-            | "add_membership"
-            | "drop_membership"
-            | "bind_to_device"
-            // inet-driver local (INET_LOPT_*) options.
-            | "header"
-            | "buffer"
-            | "active"
-            | "packet"
-            | "line_delimiter"
-            | "mode"
-            | "deliver"
-            | "exit_on_close"
-            | "low_watermark"
-            | "high_watermark"
-            | "low_msgq_watermark"
-            | "high_msgq_watermark"
-            | "send_timeout"
-            | "send_timeout_close"
-            | "delay_send"
-            | "packet_size"
-            | "read_packets"
-            | "netns"
-            | "show_econnreset"
-            | "read_ahead"
-            | "non_block_send"
-            | "keepcnt"
-            | "keepidle"
-            | "keepintvl"
-            | "user_timeout"
-            | "debug"
-            | "raw"
-            // SCTP options (prim_inet type_opt_1, SCTP block).
-            | "sctp_rtoinfo"
-            | "sctp_associnfo"
-            | "sctp_initmsg"
-            | "sctp_autoclose"
-            | "sctp_nodelay"
-            | "sctp_disable_fragments"
-            | "sctp_i_want_mapped_v4_addr"
-            | "sctp_maxseg"
-            | "sctp_primary_addr"
-            | "sctp_set_peer_primary_addr"
-            | "sctp_adaptation_layer"
-            | "sctp_peer_addr_params"
-            | "sctp_default_send_param"
-            | "sctp_events"
-            | "sctp_delayed_ack_time"
-    )
-}
-
 // ---------------------------------------------------------------------------
 // inet:getopts/2
 // ---------------------------------------------------------------------------
@@ -4033,23 +3884,6 @@ pub(crate) fn otp_known_set_opt(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 // inet:getstat/1,2
 // ---------------------------------------------------------------------------
-
-/// The default stat key set `inet:getstat/1` reports, in OTP's order.
-///
-/// OTP: `inet:stats/0` (`lib/kernel/src/inet.erl`) -> the `?INET_REQ_GETSTAT`
-/// reply decoded by `prim_inet:decode_stats/1`.
-const DEFAULT_STAT_KEYS: &[&str] = &[
-    "recv_oct",
-    "recv_cnt",
-    "recv_max",
-    "recv_avg",
-    "recv_dvi",
-    "send_oct",
-    "send_cnt",
-    "send_max",
-    "send_avg",
-    "send_pend",
-];
 
 // ---------------------------------------------------------------------------
 // inet:peername/1

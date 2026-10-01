@@ -656,14 +656,6 @@ impl UdpSocketState {
         }
     }
 
-    /// Snapshot the soft-option store (for `inet:getopts`).
-    pub(crate) fn soft_opts(&self) -> crate::resource::SoftOpts {
-        self.soft_opts
-            .lock()
-            .expect("udp soft_opts poisoned")
-            .clone()
-    }
-
     /// Mutate the soft-option store under the lock.
     pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut crate::resource::SoftOpts)) {
         let mut opts = self.soft_opts.lock().expect("udp soft_opts poisoned");
@@ -685,10 +677,6 @@ impl UdpSocketState {
 
     pub(crate) fn owner(&self) -> Option<Pid> {
         self.owner.lock().expect("owner mutex poisoned").clone()
-    }
-
-    pub(crate) fn stats_snapshot(&self) -> crate::resource::StatsSnapshot {
-        self.inner.stats.snapshot()
     }
 
     pub(crate) fn set_owner(&self, pid: Pid) {
@@ -873,74 +861,6 @@ pub(crate) fn try_udp_local_addr(rref: &dreamvm_term::ResourceRef) -> Option<End
 pub(crate) fn try_udp_peer_addr(rref: &dreamvm_term::ResourceRef) -> Option<Endpoint> {
     let res = lookup_udp(rref)?;
     res.with_value(|us| us.connected_peer()).ok().flatten()
-}
-
-/// Return the live active-mode value for a UDP resource ref, or `None` if the
-/// ref does not identify a live UDP socket.
-///
-/// Used by `bif_getopts_2` in `tcp.rs` so that `{active, _}` getopts on a UDP
-/// socket returns the real delivery-registry state.
-pub(crate) fn try_udp_active_mode(rref: &dreamvm_term::ResourceRef) -> Option<ActiveMode> {
-    let res = lookup_udp(rref)?;
-    let delivery_id = res.with_value(|us| us.delivery_id()).ok().flatten()?;
-    socket_delivery::active_mode(delivery_id)
-}
-
-/// Return the live `{mode, binary | list}` flag for a UDP resource ref
-/// (`true` = binary), or `None` if the ref does not identify a live UDP socket.
-///
-/// Used by `bif_getopts_2` in `tcp.rs` so that `{mode, _}` getopts on a UDP
-/// socket returns the socket's real payload mode (the TCP `soft_opts` path
-/// reports nothing for a UDP socket).
-pub(crate) fn try_udp_binary_mode(rref: &dreamvm_term::ResourceRef) -> Option<bool> {
-    let res = lookup_udp(rref)?;
-    res.with_value(|us| us.binary_mode()).ok()
-}
-
-/// Snapshot the UDP socket's soft-option store for `inet:getopts`, or `None` if
-/// the ref does not identify a live UDP socket. Carries `buffer`, `priority`,
-/// the watermarks, and `{mode, _}`.
-pub(crate) fn try_udp_soft_opts(
-    rref: &dreamvm_term::ResourceRef,
-) -> Option<crate::resource::SoftOpts> {
-    let res = lookup_udp(rref)?;
-    res.with_value(|us| us.soft_opts()).ok()
-}
-
-/// Read the live kernel options off a UDP socket's fd, or `None` if the ref does
-/// not identify a live UDP socket. Reads the fd through the lock-free
-/// [`UdpInner::sock_handle`], so a concurrent passive receive or active-mode
-/// reader never makes `getopts` observe fewer options than the socket carries.
-pub(crate) fn try_udp_kernel_opts(
-    rref: &dreamvm_term::ResourceRef,
-) -> Option<crate::resource::KernelOptSnapshot> {
-    let res = lookup_udp(rref)?;
-    let inner = res.with_value(|us| us.clone_inner()).ok()?;
-    Some(crate::resource::read_kernel_opts(&*inner.sock_handle))
-}
-
-/// Snapshot the owner and wire counters for a live UDP socket.
-pub(crate) fn try_udp_info(
-    rref: &dreamvm_term::ResourceRef,
-) -> Option<(Option<Pid>, crate::resource::StatsSnapshot)> {
-    let res = lookup_udp(rref)?;
-    res.with_value(|us| (us.owner(), us.stats_snapshot())).ok()
-}
-
-/// Run a raw `getsockopt(2)` on a live UDP socket's fd.
-///
-/// Returns `None` if the rref does not identify a live UDP socket. Reads the fd
-/// through the lock-free [`UdpInner::sock_handle`]; used by `inet:getopts/2` for
-/// `{raw, P, O, Size}` entries.
-pub(crate) fn try_raw_getsockopt(
-    rref: &dreamvm_term::ResourceRef,
-    level: i32,
-    optname: i32,
-    size: usize,
-) -> Option<Vec<u8>> {
-    let res = lookup_udp(rref)?;
-    let inner = res.with_value(|us| us.clone_inner()).ok()?;
-    crate::raw_sockopt::raw_getsockopt(&*inner.sock_handle, level, optname, size).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -4038,18 +3958,6 @@ pub(crate) fn apply_selected_udp_setopt(
         },
     }
     Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UdpMembership {
-    V4 {
-        group: Ipv4Addr,
-        interface: Ipv4Addr,
-    },
-    V6 {
-        group: Ipv6Addr,
-        interface: u32,
-    },
 }
 
 // ---------------------------------------------------------------------------
