@@ -15,8 +15,6 @@
 #[cfg(feature = "test-observability")]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-#[cfg(feature = "unsafe-jit")]
-use std::path::Path;
 use std::path::PathBuf;
 #[cfg(feature = "test-observability")]
 use std::rc::Rc;
@@ -6577,8 +6575,6 @@ fn assert_material_addresses_are_not_embedded(
 }
 
 const JIT_DUMP_ENV: &str = "DREAM_JIT_DUMP_DIR";
-#[cfg(feature = "unsafe-jit")]
-const JIT_DUMP_FALLBACK_MAX: usize = 64 * 1024;
 
 fn jit_dump_dir() -> Option<PathBuf> {
     std::env::var_os(JIT_DUMP_ENV).map(PathBuf::from)
@@ -6637,16 +6633,6 @@ fn maybe_dump_clif(module: &DreamModule, func_ir: &FunctionIr, func_id: FuncId, 
         func.display()
     );
     let _ = std::fs::write(path, text);
-}
-
-#[cfg(feature = "unsafe-jit")]
-#[derive(Debug)]
-struct JitDumpCodeInfo {
-    addr: usize,
-    size: usize,
-    source: &'static str,
-    symbol: Option<String>,
-    truncated: bool,
 }
 
 /// Artifact-local value identity for one closed object definition graph.
@@ -15686,7 +15672,7 @@ mod tests {
     use dreamvm_ir::{PortableModuleAtomImage, lower};
     use dreamvm_loader::parse_beam;
     #[cfg(feature = "unsafe-jit")]
-    use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement};
+    use dreamvm_native_code::AbiLayout;
     use dreamvm_native_code::{
         ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactMaterialKind,
         ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, CpuProfile, Endianness,
@@ -19152,83 +19138,6 @@ mod tests {
                 }
             );
         }
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn constant_module(module_name: &str, function_name: &str, value: i64) -> DreamModule {
-        let (atom_image, [module_name, function_name]) =
-            portable_atom_image([module_name, function_name]);
-        let instructions = vec![
-            Instruction::Label { n: 1 },
-            Instruction::FuncInfo {
-                module: module_name,
-                function: function_name,
-                arity: 0,
-            },
-            Instruction::Label { n: 2 },
-            Instruction::Move {
-                src: Operand::Literal(lit(value)),
-                dst: Register::X(0),
-            },
-            Instruction::Return,
-        ];
-        let mut offsets = dreamvm_ir::LabelOffsets::new();
-        offsets.insert(Label(1), 0);
-        offsets.insert(Label(2), 2);
-        DreamModule::with_defaults(
-            atom_image,
-            module_name,
-            vec![FunctionIr {
-                name: function_name,
-                arity: 0,
-                entry: Label(2),
-            }],
-            instructions,
-            offsets,
-        )
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn ext_tail_caller_module(
-        module_name: &str,
-        function_name: &str,
-        target_module: &str,
-        target_function: &str,
-    ) -> DreamModule {
-        let (atom_image, [module_name, function_name, target_module, target_function]) =
-            portable_atom_image([module_name, function_name, target_module, target_function]);
-        let instructions = vec![
-            Instruction::Label { n: 1 },
-            Instruction::FuncInfo {
-                module: module_name,
-                function: function_name,
-                arity: 0,
-            },
-            Instruction::Label { n: 2 },
-            Instruction::CallExtOnly {
-                arity: 0,
-                dest: dreamvm_ir::ExtFunc {
-                    module: target_module,
-                    function: target_function,
-                    arity: 0,
-                    bif_slot: None,
-                },
-            },
-        ];
-        let mut offsets = dreamvm_ir::LabelOffsets::new();
-        offsets.insert(Label(1), 0);
-        offsets.insert(Label(2), 2);
-        DreamModule::with_defaults(
-            atom_image,
-            module_name,
-            vec![FunctionIr {
-                name: function_name,
-                arity: 0,
-                entry: Label(2),
-            }],
-            instructions,
-            offsets,
-        )
     }
 
     #[test]
