@@ -1040,8 +1040,9 @@ pub struct ProcessBifCtx<'a> {
     /// installing a scheduler service.
     #[doc(hidden)]
     pub code_service_observation: Option<Arc<code_service_observation::CodeServiceObservation>>,
-    /// The parsed command-line flag table read back by
-    /// `init:get_argument/1` and `init:get_arguments/0`.
+    /// The parsed command-line flags and plain arguments read back by
+    /// `init:get_argument/1`, `init:get_arguments/0`, and
+    /// `init:get_plain_arguments/0`.
     ///
     /// `None` for unit-test call paths that never set flags; the dispatcher
     /// then sees only the substrate-owned entries (`root -> [<otp_root>]` when
@@ -14019,13 +14020,13 @@ impl Default for InitStartedGate {
 ///
 /// In C BEAM `init` is the very first process: started by the runtime
 /// before kernel, registered under its own atom, and serving requests like
-/// `get_argument`, `get_arguments`, `script_id`, `boot/restart/stop`
+/// `get_argument`, `get_arguments`, `get_plain_arguments`, `script_id`,
+/// `boot/restart/stop`
 /// through `init ! {self(),Req}, receive {init,Rep} -> Rep end`
-/// (`init.erl`). DREAM has no init process: the
-/// Rust scheduler drives boot directly, and there is no place for that
-/// registered name to point at, so any call that auto-loaded `init.beam`
-/// and tried to run its request loop would hang or crash on the unregistered
-/// name. We intercept here at the dispatch level, the same shape used for
+/// (`init.erl`). DREAM's Rust scheduler drives boot directly. The registered
+/// init sink relays I/O but does not serve OTP's init request protocol, so
+/// argument queries are answered here before entering that request loop.
+/// We intercept at the dispatch level, the same shape used for
 /// `application_controller:set_env/4` and `unset_env/3`.
 ///
 /// `get_argument/1` is the first request the OTP boot trips on (from
@@ -53691,6 +53692,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             init,
                             domain,
                             func_name == "set_configfd",
+                        )
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
+            if func_name == "get_plain_arguments" && arity == 0 {
+                // OTP init:get_plain_arguments/0 returns ordered charlists.
+                // The registered init sink does not own OTP's request loop;
+                // retain the VM's parsed arguments in the selected build.
+                let arguments: Arc<[String]> = self
+                    .proc_ctx
+                    .as_deref()?
+                    .init_args
+                    .as_deref()
+                    .map_or_else(
+                        || Arc::from([]),
+                        |args| Arc::from(args.plain_arguments.clone()),
+                    );
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                let site = if is_tail {
+                    ResidentStatelessBifSite::CallExtOnly
+                } else {
+                    ResidentStatelessBifSite::CallExt
+                };
+                return Some(
+                    self.process
+                        .prepare_selected_compatibility_build(
+                            site,
+                            is_tail,
+                            self.cur_module.owner().dispatch_borrow(),
+                            ResidentCompatibilityBuildAnswer::StringList(arguments),
                         )
                         .and_then(|()| self.finish_resident_stateless_bif_replay()),
                 );
