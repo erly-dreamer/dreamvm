@@ -394,12 +394,12 @@ where
     }
 
     {
-        let document = term.selected().expect("lexical Rustler term");
+        let document = term.selected();
         let crate::SelectedCallTerm::NativeResourceBinary(binary) = document.as_ref() else {
             return None;
         };
         let (lease, value) = ErasedNativeResource::borrow_selected_binary::<T>(binary)?;
-        return expected.same_type(lease).then_some(value);
+        expected.same_type(lease).then_some(value)
     }
 }
 
@@ -410,14 +410,11 @@ where
     let expected = expected_resource_lease::<T>()?;
     let allocation = magic_resource(term)
         .cloned()
-        .or_else(|| match term.selected() {
-            Some(document) => match document.as_ref() {
-                crate::SelectedCallTerm::NativeResourceBinary(binary) => {
-                    ErasedNativeResource::from_selected_binary_lease(binary)
-                }
-                _ => None,
-            },
-            None => unreachable!("lexical Rustler term"),
+        .or_else(|| match term.selected().as_ref() {
+            crate::SelectedCallTerm::NativeResourceBinary(binary) => {
+                ErasedNativeResource::from_selected_binary_lease(binary)
+            }
+            _ => None,
         })?;
     expected.same_type(allocation.lease()).then_some(allocation)
 }

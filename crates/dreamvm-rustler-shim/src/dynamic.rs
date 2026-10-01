@@ -30,23 +30,20 @@ pub enum TermType {
 /// resource representations map to [`TermType::Ref`].
 #[inline]
 pub fn get_type(term: Term<'_>) -> TermType {
-    if let Some(selected) = term.selected() {
-        return match selected.kind_name() {
-            "atom" => TermType::Atom,
-            "binary" => TermType::Binary,
-            "fun" => TermType::Fun,
-            "nil" | "cons" => TermType::List,
-            "map" => TermType::Map,
-            "integer" => TermType::Integer,
-            "float" => TermType::Float,
-            "pid" => TermType::Pid,
-            "port" => TermType::Port,
-            "reference" => TermType::Ref,
-            "tuple" => TermType::Tuple,
-            _ => TermType::Unknown,
-        };
+    match term.selected().kind_name() {
+        "atom" => TermType::Atom,
+        "binary" => TermType::Binary,
+        "fun" => TermType::Fun,
+        "nil" | "cons" => TermType::List,
+        "map" => TermType::Map,
+        "integer" => TermType::Integer,
+        "float" => TermType::Float,
+        "pid" => TermType::Pid,
+        "port" => TermType::Port,
+        "reference" => TermType::Ref,
+        "tuple" => TermType::Tuple,
+        _ => TermType::Unknown,
     }
-    unreachable!("every Rustler term belongs to the lexical document arena")
 }
 
 impl Term<'_> {
@@ -62,15 +59,12 @@ impl Term<'_> {
 
     #[inline]
     pub fn is_binary(self) -> bool {
-        self.selected()
-            .expect("lexical Rustler term")
-            .binary_bytes()
-            .is_some()
+        self.selected().binary_bytes().is_some()
     }
 
     #[inline]
     pub fn is_empty_list(self) -> bool {
-        self.selected().expect("lexical Rustler term").kind_name() == "nil"
+        self.selected().kind_name() == "nil"
     }
 
     #[inline]

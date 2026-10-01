@@ -461,9 +461,7 @@ impl<'call> Term<'call> {
     pub fn hash_internal(&self, salt: u32) -> u32 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         hasher.write_u32(salt);
-        self.selected()
-            .expect("lexical Rustler term")
-            .hash(&mut hasher);
+        self.selected().hash(&mut hasher);
         hasher.finish() as u32
     }
 
@@ -504,7 +502,7 @@ impl<'call> Term<'call> {
     /// Retain an exact-VM recovered magic payload in this call's existing arena.
     /// Ordinary, expired, foreign, and unrelated references remain ordinary.
     fn retained_magic_payload(self) -> Option<&'call dreamvm_term::MagicPayload> {
-        let document = self.selected()?;
+        let document = self.selected();
         if let SelectedCallTerm::MagicReference { payload, .. } = document.as_ref() {
             return Some(payload);
         }
@@ -517,16 +515,16 @@ impl<'call> Term<'call> {
             self.env,
             Arc::new(SelectedCallTerm::MagicReference { identity, payload }),
         );
-        let SelectedCallTerm::MagicReference { payload, .. } = retained.selected()?.as_ref() else {
+        let SelectedCallTerm::MagicReference { payload, .. } = retained.selected().as_ref() else {
             unreachable!("the exact recovered payload was rooted as a magic reference")
         };
         Some(payload)
     }
 
     #[inline]
-    fn selected(self) -> Option<&'call Arc<SelectedCallTerm>> {
+    fn selected(self) -> &'call Arc<SelectedCallTerm> {
         match self.root.get() {
-            CallTerm::Selected(selected) => Some(selected),
+            CallTerm::Selected(selected) => selected,
         }
     }
 }
@@ -1494,11 +1492,7 @@ impl<'a> Binary<'a> {
     /// Returns `Error::BadArg` when `term` is not a binary.
     #[inline]
     pub fn from_term(term: Term<'a>) -> Result<Self, Error> {
-        let bytes = term
-            .selected()
-            .expect("lexical Rustler term")
-            .binary_bytes()
-            .ok_or(Error::BadArg)?;
+        let bytes = term.selected().binary_bytes().ok_or(Error::BadArg)?;
         Ok(Binary { bytes, term })
     }
 
@@ -1506,16 +1500,19 @@ impl<'a> Binary<'a> {
     ///
     /// Nested proper lists and binary tails are accepted. Integer tails and
     /// integers outside the byte range return `BadArg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::BadArg` for invalid byte iodata, or raises
+    /// `system_limit` if flattening scratch cannot be reserved.
+    ///
     pub fn from_iolist(term: Term<'a>) -> NifResult<Self> {
         let env = term.get_env();
         let mut pending = Vec::new();
         pending
             .try_reserve(1)
             .map_err(|_| Error::RaiseAtom("system_limit"))?;
-        pending.push((
-            term.selected().expect("lexical Rustler term").clone(),
-            false,
-        ));
+        pending.push((term.selected().clone(), false));
         let mut bytes = Vec::new();
         while let Some((value, head)) = pending.pop() {
             if let Some(binary) = value.binary_bytes() {
@@ -1562,6 +1559,11 @@ impl<'a> Binary<'a> {
     }
 
     /// Request a checked subbinary of `length` bytes at `offset`.
+    ///
+    /// # Errors
+    ///
+    /// This unsupported operation does not return an error; it panics as
+    /// described below.
     ///
     /// # Panics
     ///
@@ -1872,8 +1874,8 @@ impl PartialEq<Term<'_>> for Atom {
     #[inline]
     fn eq(&self, other: &Term<'_>) -> bool {
         {
-            let selected = other.selected().expect("lexical Rustler term");
-            return selected.atom() == Some(&self.0);
+            let selected = other.selected();
+            selected.atom() == Some(&self.0)
         }
     }
 }
@@ -2032,9 +2034,9 @@ pub mod __private {
 
         pub use dreamvm_bif_traits::{
             BifArgs, BifCostFn, BifCostMetadata, BifCostModel, BifDeclaration, BifRegistration,
-            BifSchedule, BifVisibility, DeclaredBifCostKind, DeclaredBifCostProvenance, ExceptionSpec,
-            NativeAuthoringSurface, NativeCall, NativeCallInstallRejection, NativeOutcome,
-            ReductionChargeOwner, bif_cost_arg_len,
+            BifSchedule, BifVisibility, DeclaredBifCostKind, DeclaredBifCostProvenance,
+            ExceptionSpec, NativeAuthoringSurface, NativeCall, NativeCallInstallRejection,
+            NativeOutcome, ReductionChargeOwner, bif_cost_arg_len,
         };
         pub use dreamvm_bif_traits::{
             NifCallTermDocument, NifLoadProcessEnv, NifLoadTermDocument, NifResourceCallbackEnv,
@@ -2078,7 +2080,6 @@ pub mod __private {
 
     /// Exact process registration vocabulary emitted by `#[bif]`.
     #[doc(hidden)]
-
     pub mod process {
         pub use dreamvm_process::__dreamvm_selected_process_bif;
         pub use dreamvm_process::process_bif::SelectedRustlerCall;
@@ -4123,19 +4124,19 @@ mod tests {
             |env, load_info| {
                 assert!(thread::is_scheduler_thread());
                 assert_eq!(
-                    load_info.selected().unwrap(),
+                    load_info.selected(),
                     &Arc::new(SelectedCallTerm::Integer((42).into()))
                 );
                 let (safe_term, safe_used) = env.binary_to_term(&[131, 97, 42, 0]).unwrap();
                 assert_eq!(
-                    safe_term.selected().unwrap(),
+                    safe_term.selected(),
                     &Arc::new(SelectedCallTerm::Integer((42).into()))
                 );
                 assert_eq!(safe_used, 3);
                 let (trusted_term, trusted_used) =
                     unsafe { env.binary_to_term_trusted(&[131, 97, 42, 0]) }.unwrap();
                 assert_eq!(
-                    trusted_term.selected().unwrap(),
+                    trusted_term.selected(),
                     &Arc::new(SelectedCallTerm::Integer((42).into()))
                 );
                 assert_eq!(trusted_used, 3);
@@ -4223,7 +4224,7 @@ mod tests {
         let returned = with_term_call_capabilities(&capability, None, |env| {
             let (safe_term, safe_used) = env.binary_to_term(&[131, 97, 42, 0]).unwrap();
             assert_eq!(
-                safe_term.selected().unwrap(),
+                safe_term.selected(),
                 &Arc::new(SelectedCallTerm::Integer((42).into()))
             );
             assert_eq!(safe_used, 3);

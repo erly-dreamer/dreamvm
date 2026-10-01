@@ -288,7 +288,7 @@ macro_rules! impl_base_integer {
             #[inline]
             fn decode(term: Term<'a>) -> NifResult<Self> {
                 {
-                    let selected = term.selected().expect("lexical Rustler term");
+                    let selected = term.selected();
                     return match selected.as_ref() {
                         crate::SelectedCallTerm::Integer(value) => value.$to().ok_or(Error::BadArg),
                         crate::SelectedCallTerm::Bounded { document, node } => match document
@@ -369,8 +369,8 @@ impl Encoder for f64 {
 impl<'a> Decoder<'a> for f64 {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         {
-            let selected = term.selected().expect("lexical Rustler term");
-            return match selected.as_ref() {
+            let selected = term.selected();
+            match selected.as_ref() {
                 crate::SelectedCallTerm::Float(bits) => Ok(f64::from_bits(*bits)),
                 crate::SelectedCallTerm::Bounded { document, node } => match document.kind(*node) {
                     Some(dreamvm_bif_traits::NifLoadTermNodeKind::Float(bits)) => {
@@ -387,7 +387,7 @@ impl<'a> Decoder<'a> for f64 {
                     .and_then(|value| value.to_i64())
                     .map(|value| value as f64)
                     .ok_or(Error::BadArg),
-            };
+            }
         }
     }
 }
@@ -421,12 +421,12 @@ impl Encoder for bool {
 impl<'a> Decoder<'a> for bool {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         {
-            let selected = term.selected().expect("lexical Rustler term");
-            return match selected.atom().map(erly_symbols::Atom::as_str) {
+            let selected = term.selected();
+            match selected.atom().map(erly_symbols::Atom::as_str) {
                 Some("true") => Ok(true),
                 Some("false") => Ok(false),
                 _ => Err(Error::BadArg),
-            };
+            }
         }
     }
 }
@@ -457,11 +457,7 @@ impl Encoder for String {
 
 impl<'a> Decoder<'a> for &'a str {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        let bytes = term
-            .selected()
-            .expect("lexical Rustler term")
-            .binary_bytes()
-            .ok_or(Error::BadArg)?;
+        let bytes = term.selected().binary_bytes().ok_or(Error::BadArg)?;
         std::str::from_utf8(bytes).map_err(|_| Error::BadArg)
     }
 }
@@ -492,20 +488,17 @@ where
             .iter()
             .map(|value| {
                 std::sync::Arc::clone(
-                    value
-                        .encode(env)
-                        .selected()
-                        .expect("a selected encoder must return a selected document"),
+                    value.encode(env).selected(),
                 )
             })
             .collect();
-        return root_selected(
+        root_selected(
             env,
             crate::SelectedCallTerm::flat_list(
                 heads,
                 std::sync::Arc::new(crate::SelectedCallTerm::Nil),
             ),
-        );
+        )
     }
 }
 
@@ -524,11 +517,8 @@ where
     T: Decoder<'a>,
 {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        if term.selected().is_some() {
-            let iter: crate::ListIterator<'a> = term.decode()?;
-            return iter.map(T::decode).collect();
-        }
-        term.into_list_iterator()?.map(T::decode).collect()
+        let iter: crate::ListIterator<'a> = term.decode()?;
+        iter.map(T::decode).collect()
     }
 }
 
@@ -542,10 +532,10 @@ impl Encoder for () {
 impl<'a> Decoder<'a> for () {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         {
-            let selected = term.selected().expect("lexical Rustler term");
-            return (selected.tuple_arity() == Some(0))
+            let selected = term.selected();
+            (selected.tuple_arity() == Some(0))
                 .then_some(())
-                .ok_or(Error::BadArg);
+                .ok_or(Error::BadArg)
         }
     }
 }
@@ -559,8 +549,7 @@ macro_rules! impl_tuple {
                             std::sync::Arc::clone(
                                 self.$index
                                     .encode(env)
-                                    .selected()
-                                    .expect("selected tuple field must use the selected call backend"),
+                                    .selected(),
                             ),
                         )+];
                         root_selected(env, crate::SelectedCallTerm::Tuple(fields))
@@ -570,7 +559,7 @@ macro_rules! impl_tuple {
 
         impl<'a, $($ty: Decoder<'a>),+> Decoder<'a> for ($($ty,)+) {
             fn decode(term: Term<'a>) -> NifResult<Self> {
-                { let selected = term.selected().expect("lexical Rustler term");
+                { let selected = term.selected();
                     if selected.tuple_arity() != Some($len) {
                         return Err(Error::BadArg);
                     }
@@ -608,8 +597,8 @@ impl Encoder for Atom {
 impl<'a> Decoder<'a> for Atom {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         {
-            let selected = term.selected().expect("lexical Rustler term");
-            return selected.atom().cloned().map(Atom).ok_or(Error::BadArg);
+            let selected = term.selected();
+            selected.atom().cloned().map(Atom).ok_or(Error::BadArg)
         }
     }
 }
@@ -641,7 +630,7 @@ impl Encoder for LocalPid {
 impl<'a> Decoder<'a> for LocalPid {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         {
-            let selected = term.selected().expect("lexical Rustler term");
+            let selected = term.selected();
             return term
                 .get_env()
                 .canonical_local_pid(selected.pid().ok_or(Error::BadArg)?)
@@ -680,7 +669,7 @@ impl Encoder for BigInt {
 impl<'a> Decoder<'a> for BigInt {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         {
-            let selected = term.selected().expect("lexical Rustler term");
+            let selected = term.selected();
             return selected.integer_value().ok_or(Error::BadArg);
         }
     }
@@ -1191,7 +1180,7 @@ mod tests {
             let term = 42_i64.encode(env);
             assert_eq!(term.encode(env).decode::<i64>().expect_ok(), 42);
             let decoded = term.decode::<Term<'_>>().expect_ok();
-            assert_eq!(decoded.selected().unwrap(), term.selected().unwrap());
+            assert_eq!(decoded.selected(), term.selected());
         });
     }
 
@@ -1293,8 +1282,8 @@ mod tests {
             assert_eq!(changed.map_size().expect_ok(), 2);
             assert!(matches!(changed.map_get(1_i64), Err(Error::BadArg)));
             assert_eq!(
-                changed.map_remove(99_i64).expect_ok().selected().unwrap(),
-                changed.selected().unwrap()
+                changed.map_remove(99_i64).expect_ok().selected(),
+                changed.selected()
             );
 
             assert_eq!(Term::map_new(env).map_size().expect_ok(), 0);
@@ -1309,12 +1298,12 @@ mod tests {
                 20
             );
             let pairs = Term::map_from_pairs(env, &[(1_i64, 10_i64), (2, 20)]).expect_ok();
-            assert_eq!(pairs.selected().unwrap(), arrays.selected().unwrap());
+            assert_eq!(pairs.selected(), arrays.selected());
 
             let keys = [1_i64.encode(env), 2_i64.encode(env)];
             let values = [10_i64.encode(env), 20_i64.encode(env)];
             let term_arrays = Term::map_from_term_arrays(env, &keys, &values).expect_ok();
-            assert_eq!(term_arrays.selected().unwrap(), arrays.selected().unwrap());
+            assert_eq!(term_arrays.selected(), arrays.selected());
 
             assert!(matches!(
                 Term::map_from_arrays(env, &[1_i64, 1], &[10_i64, 20]),
@@ -1532,10 +1521,8 @@ mod tests {
             assert_eq!(parts[0].decode::<i64>().expect_ok(), 1);
             assert_eq!(parts[1].decode::<String>().expect_ok(), "two");
             assert_eq!(
-                crate::types::tuple::make_tuple(env, &parts)
-                    .selected()
-                    .unwrap(),
-                tuple.selected().unwrap()
+                crate::types::tuple::make_tuple(env, &parts).selected(),
+                tuple.selected()
             );
 
             let iolist = root_selected(
@@ -1551,14 +1538,8 @@ mod tests {
             let flattened = Binary::from_iolist(iolist).expect_ok();
             assert_eq!(flattened.as_slice(), b"abcde");
             let flattened_term = SelectedCallTerm::Binary(Arc::from(b"abcde".to_vec()));
-            assert_eq!(
-                flattened.to_term(env).selected().unwrap().as_ref(),
-                &flattened_term
-            );
-            assert_eq!(
-                Term::from(flattened).selected().unwrap().as_ref(),
-                &flattened_term
-            );
+            assert_eq!(flattened.to_term(env).selected().as_ref(), &flattened_term);
+            assert_eq!(Term::from(flattened).selected().as_ref(), &flattened_term);
             assert_eq!(iolist.decode_as_binary().expect_ok().as_slice(), b"abcde");
             assert_eq!(
                 iolist
@@ -1566,7 +1547,6 @@ mod tests {
                     .expect_ok()
                     .to_term(env)
                     .selected()
-                    .unwrap()
                     .as_ref(),
                 &flattened_term
             );

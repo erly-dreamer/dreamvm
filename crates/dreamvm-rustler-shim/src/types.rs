@@ -137,7 +137,7 @@ impl<'a> Iterator for ListIterator<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let env = self.term.get_env();
         {
-            let selected = self.term.selected().expect("lexical Rustler term");
+            let selected = self.term.selected();
             if let Some((head, tail)) = selected.cons_head_tail() {
                 let head = Term::from_selected(env, head);
                 self.term = Term::from_selected(env, tail);
@@ -167,7 +167,7 @@ fn selected_map_pairs(
         std::sync::Arc<crate::SelectedCallTerm>,
     )>,
 > {
-    let document = term.selected()?;
+    let document = term.selected();
     (0..document.map_pair_count()?)
         .map(|index| document.map_pair(index))
         .collect()
@@ -255,6 +255,10 @@ fn selected_map_get(
 }
 
 #[inline]
+#[allow(
+    clippy::mutable_key_type,
+    reason = "exact term hash and equality use immutable document values; VM identity lifecycle atomics do not change BEAM keys"
+)]
 fn map_from_exact_pairs<'a>(
     env: Env<'a>,
     pairs: Vec<(
@@ -341,7 +345,7 @@ impl<'a> Term<'a> {
     #[inline]
     pub fn list_length(self) -> NifResult<usize> {
         {
-            let selected = self.selected().expect("lexical Rustler term");
+            let selected = self.selected();
             let mut cursor = std::sync::Arc::clone(selected);
             let mut length = 0_usize;
             loop {
@@ -365,13 +369,13 @@ impl<'a> Term<'a> {
     #[inline]
     pub fn list_get_cell(self) -> NifResult<(Term<'a>, Term<'a>)> {
         {
-            let selected = self.selected().expect("lexical Rustler term");
+            let selected = self.selected();
             let (head, tail) = selected.cons_head_tail().ok_or(Error::BadArg)?;
             let env = self.get_env();
-            return Ok((
+            Ok((
                 Term::from_selected(env, head),
                 Term::from_selected(env, tail),
-            ));
+            ))
         }
     }
 
@@ -391,7 +395,7 @@ impl<'a> Term<'a> {
             heads
                 .try_reserve(1)
                 .map_err(|_| Error::RaiseAtom("system_limit"))?;
-            heads.push(head.selected().expect("lexical Rustler term").clone());
+            heads.push(head.selected().clone());
             cursor = tail;
         }
         heads.reverse();
@@ -413,8 +417,8 @@ impl<'a> Term<'a> {
         Term::from_selected(
             env,
             std::sync::Arc::new(crate::SelectedCallTerm::cons(
-                head.selected().expect("lexical Rustler term").clone(),
-                self.selected().expect("lexical Rustler term").clone(),
+                head.selected().clone(),
+                self.selected().clone(),
             )),
         )
     }
@@ -449,22 +453,11 @@ impl<'a> Term<'a> {
         }
         let keys: Vec<_> = keys
             .iter()
-            .map(|key| {
-                key.encode(env)
-                    .selected()
-                    .expect("lexical Rustler term")
-                    .clone()
-            })
+            .map(|key| key.encode(env).selected().clone())
             .collect();
         let values: Vec<_> = values
             .iter()
-            .map(|value| {
-                value
-                    .encode(env)
-                    .selected()
-                    .expect("lexical Rustler term")
-                    .clone()
-            })
+            .map(|value| value.encode(env).selected().clone())
             .collect();
         map_from_exact_pairs(env, keys.into_iter().zip(values).collect())
     }
@@ -490,12 +483,7 @@ impl<'a> Term<'a> {
             env,
             keys.iter()
                 .zip(values)
-                .map(|(key, value)| {
-                    (
-                        key.selected().expect("lexical Rustler term").clone(),
-                        value.selected().expect("lexical Rustler term").clone(),
-                    )
-                })
+                .map(|(key, value)| (key.selected().clone(), value.selected().clone()))
                 .collect(),
         )
     }
@@ -516,15 +504,8 @@ impl<'a> Term<'a> {
             .iter()
             .map(|(key, value)| {
                 (
-                    key.encode(env)
-                        .selected()
-                        .expect("lexical Rustler term")
-                        .clone(),
-                    value
-                        .encode(env)
-                        .selected()
-                        .expect("lexical Rustler term")
-                        .clone(),
+                    key.encode(env).selected().clone(),
+                    value.encode(env).selected().clone(),
                 )
             })
             .collect();
@@ -542,12 +523,9 @@ impl<'a> Term<'a> {
     pub fn map_get(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
         let key = key.encode(env);
-        selected_map_get(
-            self.selected().expect("lexical Rustler term"),
-            key.selected().expect("lexical Rustler term"),
-        )
-        .map(|value| Term::from_selected(env, value))
-        .ok_or(Error::BadArg)
+        selected_map_get(self.selected(), key.selected())
+            .map(|value| Term::from_selected(env, value))
+            .ok_or(Error::BadArg)
     }
 
     /// Return this map's number of entries.
@@ -558,10 +536,7 @@ impl<'a> Term<'a> {
     ///
     #[inline]
     pub fn map_size(self) -> NifResult<usize> {
-        self.selected()
-            .expect("lexical Rustler term")
-            .map_pair_count()
-            .ok_or(Error::BadArg)
+        self.selected().map_pair_count().ok_or(Error::BadArg)
     }
 
     /// Return a map with `key` inserted or replaced.
@@ -573,16 +548,8 @@ impl<'a> Term<'a> {
     #[inline]
     pub fn map_put(self, key: impl Encoder, value: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
-        let key = key
-            .encode(env)
-            .selected()
-            .expect("lexical Rustler term")
-            .clone();
-        let value = value
-            .encode(env)
-            .selected()
-            .expect("lexical Rustler term")
-            .clone();
+        let key = key.encode(env).selected().clone();
+        let value = value.encode(env).selected().clone();
         let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         pairs.retain(|(candidate, _)| candidate != &key);
         pairs.push((key, value));
@@ -601,11 +568,7 @@ impl<'a> Term<'a> {
     #[inline]
     pub fn map_remove(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
-        let key = key
-            .encode(env)
-            .selected()
-            .expect("lexical Rustler term")
-            .clone();
+        let key = key.encode(env).selected().clone();
         let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         pairs.retain(|(candidate, _)| candidate != &key);
         Ok(Term::from_selected(
@@ -624,16 +587,8 @@ impl<'a> Term<'a> {
     #[inline]
     pub fn map_update(self, key: impl Encoder, new_value: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
-        let key = key
-            .encode(env)
-            .selected()
-            .expect("lexical Rustler term")
-            .clone();
-        let value = new_value
-            .encode(env)
-            .selected()
-            .expect("lexical Rustler term")
-            .clone();
+        let key = key.encode(env).selected().clone();
+        let value = new_value.encode(env).selected().clone();
         let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         let Some((_, current)) = pairs.iter_mut().find(|(candidate, _)| candidate == &key) else {
             return Err(Error::BadArg);
@@ -689,7 +644,6 @@ pub mod atom {
     pub fn is_truthy(term: Term<'_>) -> bool {
         !term
             .selected()
-            .expect("lexical Rustler term")
             .atom()
             .is_some_and(|atom| matches!(atom.as_str(), "false" | "nil"))
     }
@@ -767,7 +721,7 @@ pub mod tuple {
     /// Returns `Error::BadArg` when `term` is not a tuple.
     ///
     pub fn get_tuple(term: Term<'_>) -> Result<Vec<Term<'_>>, Error> {
-        let document = term.selected().expect("lexical Rustler term");
+        let document = term.selected();
         let count = document.tuple_arity().ok_or(Error::BadArg)?;
         (0..count)
             .map(|index| {
@@ -785,10 +739,7 @@ pub mod tuple {
         Term::from_selected(
             env,
             std::sync::Arc::new(crate::SelectedCallTerm::Tuple(
-                terms
-                    .iter()
-                    .map(|term| term.selected().expect("lexical Rustler term").clone())
-                    .collect(),
+                terms.iter().map(|term| term.selected().clone()).collect(),
             )),
         )
     }
