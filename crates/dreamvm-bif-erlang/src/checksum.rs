@@ -1427,9 +1427,8 @@ mod selected_checksum_tests {
             ]
         );
 
-        let updated = super::Md5Context::from_bytes(&initial)
-            .unwrap()
-            .update(b"abc");
+        let mut updated = super::Md5Context::from_bytes(&initial).unwrap();
+        updated.feed(b"abc");
         let bytes = updated.to_bytes();
         assert_eq!(
             super::Md5Context::from_bytes(&bytes).unwrap().finalize(),
@@ -1444,7 +1443,9 @@ mod selected_checksum_tests {
 
     #[test]
     fn md5_state_retains_exactly_filled_buffer_until_next_update() {
-        let context = super::Md5Context::new().update(&[0; 63]).update(&[0]);
+        let mut context = super::Md5Context::new();
+        context.feed(&[0; 63]);
+        context.feed(&[0]);
         assert_eq!(context.count, 0);
         assert_eq!(context.buf_len, 64);
         assert_eq!(
@@ -1459,7 +1460,9 @@ mod selected_checksum_tests {
     #[test]
     fn scoped_md5_update_resumes_from_the_retained_binary() {
         let bytes = vec![b'x'; 16_001];
-        let expected = super::Md5Context::new().update(&bytes).to_bytes();
+        let mut expected = super::Md5Context::new();
+        expected.feed(&bytes);
+        let expected = expected.to_bytes();
         let mut destination = Destination {
             bytes,
             released: false,

@@ -322,9 +322,7 @@ mod tests {
     #[test]
     fn bounded_steps_keep_exact_cursors_and_clear_borrowed_pointers() {
         let input: Vec<u8> = (0..200).map(|index| (index * 31) as u8).collect();
-        let mut encoder =
-            RawDeflate::new(6, DEFAULT_WINDOW_BITS, DEFAULT_MEM_LEVEL, STRATEGY_DEFAULT)
-                .expect("valid zlib stream");
+        let mut encoder = RawDeflate::new(6, 15, 8, 0).expect("valid zlib stream");
         let mut compressed = Vec::new();
         let mut offset = 0;
         let mut finished = false;
@@ -373,9 +371,7 @@ mod tests {
 
     #[test]
     fn explicit_end_reports_unfinished_stream_without_a_second_drop_end() {
-        let mut encoder =
-            RawDeflate::new(6, DEFAULT_WINDOW_BITS, DEFAULT_MEM_LEVEL, STRATEGY_DEFAULT)
-                .expect("valid zlib stream");
+        let mut encoder = RawDeflate::new(6, 15, 8, 0).expect("valid zlib stream");
         let mut output = [0u8; 64];
         let step = encoder
             .step(b"unfinished", &mut output, DeflateFlush::None)
@@ -386,14 +382,9 @@ mod tests {
 
     #[test]
     fn params_preserves_status_and_clears_dummy_pointer() {
-        let mut encoder =
-            RawDeflate::new(6, DEFAULT_WINDOW_BITS, DEFAULT_MEM_LEVEL, STRATEGY_DEFAULT)
-                .expect("valid zlib stream");
-        assert_eq!(encoder.params(1, STRATEGY_DEFAULT), DeflateStepStatus::Ok);
-        assert_eq!(
-            encoder.params(99, STRATEGY_DEFAULT),
-            DeflateStepStatus::StreamError
-        );
+        let mut encoder = RawDeflate::new(6, 15, 8, 0).expect("valid zlib stream");
+        assert_eq!(encoder.params(1, 0), DeflateStepStatus::Ok);
+        assert_eq!(encoder.params(99, 0), DeflateStepStatus::StreamError);
         // SAFETY: this audited test reads only pointer and extent fields after
         // the FFI call returned and released its stack-owned dummy buffer.
         unsafe {
