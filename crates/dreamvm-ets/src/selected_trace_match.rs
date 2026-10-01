@@ -2680,6 +2680,11 @@ impl SelectedTraceMatchCompileWorkspace {
     }
 
     /// Reserve every requested host-only capacity between source reads.
+    ///
+    /// # Errors
+    ///
+    /// Reports storage refusal or a terminal workspace or source cursor.
+    /// Shrinking source-cursor capacity is also rejected as terminal.
     pub fn reserve_capacity(
         &mut self,
         required: SelectedTraceMatchCompileCapacity,
@@ -2754,6 +2759,17 @@ impl SelectedTraceMatchCompileWorkspace {
     }
 
     /// Resume compilation under a positive deterministic work budget.
+    ///
+    /// # Errors
+    ///
+    /// Reports an empty budget, terminal workspace, storage or source
+    /// projection failure, invalid syntax, or the syntax-node limit, with
+    /// the work already charged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the validation state loses its retained source cursor,
+    /// violating the compiler's internal state invariant.
     pub fn resume(
         &mut self,
         work_budget: usize,
@@ -3346,6 +3362,10 @@ impl SelectedTraceMatchEvaluationWorkspace {
 
     /// Grow only rootless host scratch. No program source or trace input is
     /// observed while capacity is acquired.
+    ///
+    /// # Errors
+    ///
+    /// Reports a terminal evaluator or refused host scratch allocation.
     pub fn reserve_capacity(
         &mut self,
         required: SelectedTraceMatchEvaluationCapacity,
@@ -3362,6 +3382,12 @@ impl SelectedTraceMatchEvaluationWorkspace {
     }
 
     /// Accept one move-only semantic reply exactly once.
+    ///
+    /// # Errors
+    ///
+    /// Rejects terminal state, foreign or stale request generations,
+    /// duplicate replies, and a reply kind that differs from the pending
+    /// semantic operation. A rejection leaves the pending reply unchanged.
     pub fn accept_reply(
         &mut self,
         reply: SelectedTraceSemanticReply,
@@ -3464,6 +3490,10 @@ impl SelectedTraceMatchEvaluationWorkspace {
 
     /// Open a qualified literal cursor from the evaluator's retained program.
     /// The canonical program source remains owned by this workspace.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a foreign program identity or an absent literal node ordinal.
     pub fn literal_cursor(
         &self,
         node: SelectedTraceProgramNode,
@@ -4017,6 +4047,17 @@ impl SelectedTraceMatchEvaluationWorkspace {
     /// Resume under one positive deterministic work budget. Each task,
     /// semantic reply, path collision probe, container edge, and recipe/action
     /// build charges one unit before the continuation advances.
+    ///
+    /// # Errors
+    ///
+    /// Reports an empty budget, terminal evaluator, malformed program,
+    /// rejected semantic operation or reply kind, storage refusal, or the
+    /// evaluator's correctness limit, with work already charged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a checked pending semantic request disappears before its
+    /// reply is consumed, violating the evaluator's internal state invariant.
     pub fn resume(
         &mut self,
         work_budget: usize,
@@ -4282,6 +4323,10 @@ fn ets_exact_event_equal(
 
 impl SelectedEtsPatternMatchWorkspace {
     /// Join one validated pattern and one fully indexed snapshot object.
+    ///
+    /// # Errors
+    ///
+    /// Rejects programs that are not respectively an ETS pattern and object.
     pub fn new(
         pattern: Arc<SelectedTraceMatchProgram>,
         object: Arc<SelectedTraceMatchProgram>,
@@ -4331,6 +4376,10 @@ impl SelectedEtsPatternMatchWorkspace {
     }
 
     /// Reserve only host scratch before advancing another comparison step.
+    ///
+    /// # Errors
+    ///
+    /// Reports terminal state or refused task or binding scratch allocation.
     pub fn reserve_capacity(
         &mut self,
         required: SelectedEtsPatternMatchCapacity,
@@ -4407,6 +4456,11 @@ impl SelectedEtsPatternMatchWorkspace {
     /// Match at most `work_budget` syntax nodes, map keys, or exact event
     /// tokens. A large Hybrid map key therefore cannot monopolize a scheduler
     /// reduction slice.
+    ///
+    /// # Errors
+    ///
+    /// Rejects terminal state, an empty budget, or an invalid node, edge,
+    /// event, or binding projection in either retained program.
     pub fn resume(
         &mut self,
         work_budget: usize,
