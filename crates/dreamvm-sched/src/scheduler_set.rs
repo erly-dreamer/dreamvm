@@ -890,27 +890,29 @@ mod tests {
         }));
 
         for scheduler in set.schedulers.iter_mut().take(2) {
-            scheduler.apply_dist_events(vec![dreamvm_resources::DistEvent::NodeDown {
+            scheduler.dist_inbox_sender().push(dreamvm_resources::DistEvent::NodeDown {
                 node: peer.clone(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                 is_hidden: false,
                 notify_node_observers: false,
                 link_pairs: vec![],
                 local_monitors: vec![],
-            }]);
+            });
+            let _ = scheduler.run_one();
             assert!(
                 scheduler.dist_spawn_cleanup_peer_quarantined(&peer),
                 "a fresh connection must wait for the remaining scheduler shard"
             );
         }
-        set.schedulers[2].apply_dist_events(vec![dreamvm_resources::DistEvent::NodeDown {
+        set.schedulers[2].dist_inbox_sender().push(dreamvm_resources::DistEvent::NodeDown {
             node: peer.clone(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
             notify_node_observers: false,
             link_pairs: vec![],
             local_monitors: vec![],
-        }]);
+        });
+        let _ = set.schedulers[2].run_one();
         assert!(!set.schedulers[0].dist_spawn_cleanup_peer_quarantined(&peer));
     }
 
