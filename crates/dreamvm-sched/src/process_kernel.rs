@@ -74465,6 +74465,14 @@ mod tests {
         assert_eq!(kernel.prepared_selected_native_timers.len(), 1);
 
         kernel.exit_process(&owner, ExitReason::Kill);
+        let due = kernel.pending_owner_exit_retry_deadline()
+            .expect("the selected kill reason retains its owner terminal");
+        let terminal = match kernel.drive_due_pending_owner_exit(due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(terminal)) => terminal,
+            _ => panic!("the rootless timer owner completes its selected kill terminal"),
+        };
+        kernel.finish_prepared_selected_resident_terminal(terminal);
+
 
         assert!(!kernel.contains_resident(&owner));
         assert!(kernel.selected_native_timer_owners.is_empty());
