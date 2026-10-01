@@ -883,8 +883,8 @@ impl ProcessCapacityWait {
 
 /// A pending `DOP_MONITOR_P_EXIT` reply with reason `noproc`.
 ///
-/// Produced by [`Scheduler::apply_dist_events`] when a `DistEvent::MonitorP`
-/// arrives targeting a local pid that is absent.  OTP replies immediately with
+/// Produced while draining an inbound distribution monitor event targeting
+/// an absent local pid. OTP replies immediately with
 /// `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`).  The scheduler
 /// cannot reach the wire directly (no socket handle at layer 7); instead it
 /// parks the reply here and the distribution runtime drains it via
@@ -3501,10 +3501,9 @@ impl Scheduler {
     /// The caller must hold the stopped scheduler exclusively. Resident facts
     /// become owned values before task rendering begins, so the live
     /// diagnostic never joins raw resident and execution authority.
-    /// The default representation captures the broad owned
-    /// [`dreamvm_process::ResidentInfoSnapshot`] needed for mailbox previews.
-    /// The selected representation uses its existing scalar-only
-    /// [`dreamvm_bif_traits::ProcessSummary`]. It reports exact queue depth and
+    /// Resident facts use the existing scalar-only
+    /// [`dreamvm_bif_traits::ProcessSummary`]. The snapshot reports exact queue
+    /// depth and
     /// pending-work counts but does not detach arbitrary message graphs merely
     /// for a terminal diagnostic.
     ///

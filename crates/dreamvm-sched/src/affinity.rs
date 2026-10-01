@@ -91,9 +91,13 @@ pub fn plan_bindings(num_schedulers: usize, ordered_cores: &[u32]) -> Vec<Option
 /// Apply or restore affinity only on the owning scheduler thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingApplyFailure {
+    /// Affinity probing or restoration is unavailable for this thread or platform.
     Unsupported,
+    /// The operating system rejected applying the requested affinity mask.
     Os,
+    /// Owner storage or the scheduler binding transaction could not be admitted.
     Owner,
+    /// The binding generation changed before the applied mask could commit.
     Stale,
 }
 

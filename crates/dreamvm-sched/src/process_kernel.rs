@@ -42306,6 +42306,10 @@ impl Drop for PendingSelectedHostRelationship {
     }
 }
 
+/// Own resident lifecycle, scheduler-local services, and ordered host ingress.
+///
+/// Scheduler adapters drive this kernel on its owning thread and retain exact
+/// resident capabilities across parked work and asynchronous completions.
 pub struct ProcessKernel {
     pub(crate) state: ProcessState,
     pub(crate) residents: ResidentStore,
