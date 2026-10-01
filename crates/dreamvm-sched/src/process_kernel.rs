@@ -42969,6 +42969,18 @@ impl ProcessKernel {
         };
 
         if let Some(PreparedBeamTerminal::Selected(mut selected)) = terminal {
+            if selected.halted {
+                // VM halt suppresses ordinary owner-exit fanout and owns no
+                // retry reservation. Restore the withdrawn seat before the
+                // existing halt closer claims that exact selected resident.
+                lease.finish_parked();
+                self.finish_selected_halt_terminal(selected);
+                return Ok(Some(DrivenBeam {
+                    value,
+                    prepared_terminal: None,
+                    owner_exit_retry_delay_ms: None,
+                }));
+            }
             if !selected.prepared.selected_prefix_drained {
                 let attempt = 1;
                 let delay = selected_owner_exit_retry_delay_ms(attempt);
