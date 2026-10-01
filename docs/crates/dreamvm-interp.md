@@ -20,6 +20,16 @@ inspection and compiler lowering remain available, but generated code does
 not enter the runtime. `fconv` delegates bignum coercion to `dreamvm-term`'s
 shared OTP-compatible machine-word limb conversion.
 
+Local `call` and `call_only` to a function entry select its registered public
+process BIF after preparing ordinary local tracing and return frames.
+The lowered `call_last` uses the same tail path after deallocation. Argument
+lending and parked completion use the existing native entry holder under the
+callee's exact module generation and instruction position. This also covers
+OTP wrappers such as `prim_file:write_file/3` calling local `open/2`, without
+running a second native file implementation or constructing OTP's native
+descriptor representation. Private NIF registrations remain available only
+through the loader's binding of actual `nif_start` instructions.
+
 
 ## Runtime boundary
 

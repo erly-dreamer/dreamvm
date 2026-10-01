@@ -51562,8 +51562,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             resident_ets_fold: None,
         });
         self.process.ip = target_ip;
-        let _ = arity;
+        if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
+            return self.op_nif_start_bif_intercept(bif, *arity);
+        }
         Ok(DispatchStep::Continue)
+    }
+
+    /// Local entry calls reach the same registered public process provider as
+    /// external calls. Private NIF providers remain confined to the loader's
+    /// actual nif_start binding. Enter the callee before lending its arguments
+    /// so exceptions and parked completions retain the exact callee identity.
+    fn local_public_bif(&self, arity: u32, label: Label, target_ip: usize) -> Option<BifRef> {
+        let module = self.cur_module.owner().dispatch_borrow();
+        let function = module.function_at_ip(target_ip)?;
+        if function.entry != label || function.arity != arity {
+            return None;
+        }
+        let bif = dreamvm_term::BifResolver::resolve_bif(
+            self.bif_table,
+            module.atom(module.name).atom(),
+            module.atom(function.name).atom(),
+            arity,
+        )?;
+        self.bif_table.process_bif_index(bif).map(|_| bif)
     }
 
     /// Repair the active call frame's return module before a cross-module
@@ -51629,7 +51650,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         self.push_tail_trace_return_frame(mark);
         self.process.ip = target_ip;
-        let _ = arity;
+        if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
+            return self.op_nif_start_bif_intercept(bif, *arity);
+        }
         Ok(DispatchStep::Continue)
     }
 
