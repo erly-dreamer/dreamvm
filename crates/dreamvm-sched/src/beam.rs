@@ -9772,7 +9772,7 @@ mod tests {
         assert!(sched.test_take_mailbox_message(&target).unwrap().is_none());
     }
 
-    /// The op-37 TOKEN flag reaches the delivered `Signal::Exit` for a
+    /// The op-37 TOKEN flag reaches the trapped EXIT mailbox message for a
     /// name-targeted and an alias-targeted exit, not only the pid-targeted one.
     ///
     /// OTP reads `token` once for the whole `DOP_ALTACT_SIG_SEND` opcode and
@@ -9780,75 +9780,61 @@ mod tests {
     /// form the flag bits select, so all three arms install it.
     #[test]
     fn apply_altact_exits_install_the_wire_trace_token() {
-        use dreamvm_process::SeqTraceToken;
-        use dreamvm_process::signal_queue::Signal;
-        use dreamvm_term::Pid as DreamPid;
-
         let atom_table = AtomTable::default();
         let name_idx = atom_table.intern("token_exit_target").unwrap();
         let mut sched = make_scheduler_with_atom_table(atom_table);
-
         let named = spawn_waiting_pid(&mut sched);
-        let registered = resident_pid(&sched, &named);
-        sched
-            .test_with_resident_ops(|residents| residents.register_name(name_idx, registered))
-            .unwrap();
-
+        sched.test_with_resident_ops(|residents| residents.register_name(name_idx, named.clone())).unwrap();
         let owner = spawn_waiting_pid(&mut sched);
         let alias_ref = make_local_ref(&sched, 91);
-        sched.test_with_resident_ops(|residents| {
-            residents.insert_alias(alias_ref.clone(), owner.clone())
-        });
+        sched.test_with_resident_ops(|residents| residents.insert_alias(alias_ref.clone(), owner.clone()));
+        for pid in [&named, &owner] {
+            sched.test_with_resident_mut_preserving_membership(pid, |process| process.flags.trap_exit = true).unwrap();
+        }
 
         let from = DreamPid::external(make_erl_pid_remote("remote@host"));
-        let reason = || Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
-        let wire_token = || {
-            off(SeqTraceToken {
-                label: Term::int(77),
-                serial_curr: 4,
-                ..Default::default()
-            }
-            .to_token_tuple(&from))
-        };
-
-        sched.apply_dist_events(vec![
-            DistEvent::RegExit {
-                name: "token_exit_target".to_string(),
-                from: from.clone(),
-                reason: off(reason()),
-                trace_token: Some(wire_token()),
-            },
-            DistEvent::AliasExit {
-                alias: local_fixture_ref(&sched, &alias_ref),
-                from: from.clone(),
-                reason: off(reason()),
-                priority: false,
-                trace_token: Some(wire_token()),
-            },
-        ]);
+        let limits = dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024);
+        let reason = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+            &erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")), sched.vm_identity_domain(), limits,
+        ).expect("the exit reason compiles before ingress");
+        let label = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+            &erly_etf::Term::Integer(77), sched.vm_identity_domain(), limits,
+        ).expect("the exact wire label compiles before ingress");
+        let token = dreamvm_resources::SelectedEtfSeqTraceToken::new(
+            Arc::new(label), 0, 4, false, false, false, false, false, false, Some(from.clone()),
+        );
+        let envelope = dreamvm_resources::SelectedEtfExitEnvelope::new(
+            dreamvm_resources::SelectedEtfExitReason::abnormal(reason), Some(token),
+        );
+        sched.dist_inbox_sender().push(DistEvent::RegExit {
+            name: "token_exit_target".to_string(), from: from.clone(), envelope: envelope.clone(),
+        });
+        sched.dist_inbox_sender().push(DistEvent::AliasExit {
+            alias: alias_ref, from: from.clone(), envelope, priority: false,
+        });
+        let _ = sched.run_one();
 
         for (pid, what) in [(&named, "RegExit"), (&owner, "AliasExit")] {
-            let sig = sched
-                .test_with_resident_mut_preserving_membership(pid, |process| {
-                    process
-                        .next_signal()
-                        .unwrap_or_else(|| panic!("{what} must queue an Exit signal"))
-                })
-                .expect("target resident");
-            match sig {
-                Signal::Exit {
-                    trace_token: Some(token),
-                    ..
-                } => assert_eq!(
-                    token.label,
-                    Term::int(77),
-                    "{what} must install the decoded wire token"
-                ),
-                other => panic!("{what} must carry the wire token; got {other:?}"),
-            }
+            let message = sched.test_take_mailbox_message(pid).unwrap()
+                .unwrap_or_else(|| panic!("{what} must deliver its trapped EXIT"));
+            assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+                erly_etf::Term::Pid(from.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
+            ]));
+            let mut lease = sched.kernel.residents.lease_pid(pid).unwrap().expect("the trapping target survives");
+            let observed = lease.with_taskless_gc_scope(|process, mut heap, _| {
+                let (label, metadata) = process.selected_seq_trace_snapshot(&mut heap)
+                    .unwrap().unwrap().unwrap_or_else(|| panic!("{what} must retain its nonempty wire token"));
+                let nil = heap.nil();
+                let label = heap.with_pinned_term_ref_pair(&label, nil, |label, _| label.as_small()).unwrap();
+                (label, metadata.selected_flag_bits(), metadata.selected_serial_pair(), metadata.selected_sender(pid))
+            }).unwrap();
+            assert_eq!(observed, (Some(77), 0, (0, 4), from.clone()), "{what} installs the exact token");
+            lease.finish_parked();
+            assert!(sched.test_take_mailbox_message(pid).unwrap().is_none());
         }
     }
-
     /// `apply_dist_events` with `DistEvent::RegExit` to an unregistered name is
     /// a silent no-op -- OTP drops an ALTACT name-exit when whereis does not
     /// resolve to an internal pid (NO noproc reply, unlike a monitor).
@@ -9882,53 +9868,43 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with `DistEvent::AliasExit` to a live alias resolves
-    /// the alias to its owning pid and pushes a direct (not link-propagated)
-    /// `Signal::Exit`.
+    /// A distribution alias kill resolves the owning pid and terminates even
+    /// a trapping owner, publishing the killed reason to its monitor.
     ///
     /// OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag ->
     /// erts_proc_sig_send_dist_exit resolves the alias owner).
     #[test]
     fn apply_alias_exit_live_alias_pushes_direct_exit_to_owner() {
-        use dreamvm_process::signal_queue::Signal;
-        let atom_table = AtomTable::default();
-        let mut sched = make_scheduler_with_atom_table(atom_table);
-
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let owner = spawn_waiting_pid(&mut sched);
+        let observer = spawn_waiting_pid(&mut sched);
         let alias_ref = make_local_ref(&sched, 81);
+        let monitor_ref = make_local_ref(&sched, 82);
+        sched.test_with_resident_mut_preserving_membership(&owner, |process| process.flags.trap_exit = true).unwrap();
         sched.test_with_resident_ops(|residents| {
-            residents.insert_alias(alias_ref.clone(), owner.clone())
+            residents.insert_alias(alias_ref.clone(), owner.clone());
+            residents.monitor(&observer, &owner, monitor_ref.clone()).expect("the alias owner is monitored");
         });
-        let from = make_erl_pid_remote("remote@host");
-        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
-
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::AliasExit {
-            alias: local_fixture_ref(&sched, &alias_ref),
-            from: DreamPid::external(from),
-            reason: off(reason_term),
+        sched.dist_inbox_sender().push(DistEvent::AliasExit {
+            alias: alias_ref.clone(),
+            from: DreamPid::external(make_erl_pid_remote("remote@host")),
+            envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                dreamvm_resources::SelectedEtfExitReason::Kill, None),
             priority: false,
-            trace_token: None,
-        }]);
-
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&owner, |process| {
-                process.next_signal().expect("Exit signal must be queued")
-            })
-            .unwrap();
-        assert!(
-            matches!(
-                sig,
-                Signal::Exit {
-                    link_exit: false,
-                    ..
-                }
-            ),
-            "ALTACT alias-exit must push a direct (not linked) exit; got {sig:?}"
-        );
+        });
+        let _ = sched.run_one();
+        assert!(!sched.is_alive(&owner), "direct alias kill remains untrappable");
+        assert!(sched.test_with_resident_ops(|residents| residents.resolve_alias(&alias_ref)).is_none());
+        let down = sched.test_take_mailbox_message(&observer).unwrap().expect("the monitor observes the killed owner");
+        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+            erly_etf::Term::Reference(monitor_ref.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+            erly_etf::Term::Pid(owner.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("killed")),
+        ]));
+        assert!(sched.test_take_mailbox_message(&observer).unwrap().is_none());
     }
-
     /// `apply_dist_events` with `DistEvent::AliasExit` for a deregistered alias
     /// is a silent no-op.
     #[test]
