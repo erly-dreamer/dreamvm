@@ -479,6 +479,33 @@ impl<'view> TermRef<'view> {
         self.joined.atom_map_iodata(key)
     }
 
+    /// Project a socket send message's optional destination into host facts.
+    ///
+    /// Absent and invalid fields remain distinct; no nested owner is lent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or manifest
+    /// joins, or failure to allocate output and traversal scratch.
+    pub fn socket_message_address(self)
+        -> Result<dreamvm_term::LexicalSocketField<dreamvm_term::LexicalSocketAddress>, RegionSetTermProjectionRejection> {
+        self.joined.socket_message_address()
+    }
+
+    /// Project a socket send message's ordered control list into host facts.
+    ///
+    /// Invalid list grammar and active cycles remain distinct from absence.
+    /// No nested owner is lent, and signed integers retain all 64 bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or manifest
+    /// joins, or failure to allocate output and traversal scratch.
+    pub fn socket_message_controls(self)
+        -> Result<dreamvm_term::LexicalSocketField<Vec<dreamvm_term::LexicalSocketControlMessage>>, RegionSetTermProjectionRejection> {
+        self.joined.socket_message_controls()
+    }
+
     /// Project a signed small integer.
     #[must_use]
     pub fn as_small(self) -> Option<i64> {

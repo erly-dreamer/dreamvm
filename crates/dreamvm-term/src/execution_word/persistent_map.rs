@@ -605,6 +605,15 @@ impl PersistentRoot {
         matches!(&self.repr, PersistentRootRepr::NestedMap(_))
     }
 
+    pub(super) fn borrow_joined_persistent_map_for_lexical(
+        &self, resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<&PersistentMapStore>, FragmentBuildRejection> {
+        match &self.repr {
+            PersistentRootRepr::Fragment(root) => root.borrow_persistent_map_for_lexical(resolved),
+            PersistentRootRepr::Inline(_) | PersistentRootRepr::NestedMap(_) => Ok(None),
+        }
+    }
+
     pub(super) fn nested_store_edge(&self) -> Option<&PersistentNestedStoreEdge> {
         match &self.repr {
             PersistentRootRepr::NestedMap(edge) => Some(edge),

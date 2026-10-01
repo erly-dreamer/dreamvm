@@ -86,6 +86,7 @@ pub use execution_word::{
     FragmentResourcePayloadRejection, FragmentRootLocation, FragmentRootShape,
     FragmentShareRejection, FragmentStorageSealCandidate, FragmentStorageWord,
     FragmentStorageWordError, FragmentVmDomain, FragmentVmOwner, LexicalBoundedMapField,
+    LexicalSocketField, LexicalSocketAddress, LexicalSocketScalar, LexicalSocketControlData, LexicalSocketControlValue, LexicalSocketControlMessage,
     LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass, LocalFragmentBuilding,
     LocalFragmentManifest, MAX_DEFERRED_MAGIC_REFERENCE_SAVES, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
     MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,

@@ -123,6 +123,8 @@ use super::super::persistent_map_store::{
     lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
     lexical_visit_projected_list, lexical_visit_persistent_list,
     lexical_project_iodata, lexical_project_persistent_iodata,
+    SocketPersistentObject, socket_persistent_root_value, socket_persistent_header, socket_persistent_field, socket_persistent_native_field,
+    LexicalSocketField, LexicalSocketAddress, LexicalSocketControlMessage, lexical_socket_address, lexical_socket_controls,
     lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
     lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, scalar_equal_with, scalar_rank,
     semantic_compare_prepared_operation, semantic_equal_prepared_operation,
@@ -11125,6 +11127,36 @@ impl RegionSetTermRef<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// Project the optional address of a socket send message into host facts.
+    ///
+    /// The result distinguishes an absent address from invalid grammar. No
+    /// nested owner, word, or source coordinate leaves this borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner or manifest joins,
+    /// or failure to allocate output and traversal scratch.
+    pub fn socket_message_address(&self)
+        -> Result<LexicalSocketField<LexicalSocketAddress>, RegionSetTermProjectionRejection> {
+        let source = SocketMessageSource { live: LiveRegionSemanticSource::new(self.owner, self.word).map_err(map_live_semantic_rejection)? };
+        lexical_socket_address(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project a socket send message's optional control list into host facts.
+    ///
+    /// Proper lists preserve their order; invalid grammar and active cycles
+    /// report `Invalid`. Values retain the complete signed 64-bit range.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner or manifest joins,
+    /// or failure to allocate output and traversal scratch.
+    pub fn socket_message_controls(&self)
+        -> Result<LexicalSocketField<Vec<LexicalSocketControlMessage>>, RegionSetTermProjectionRejection> {
+        let source = SocketMessageSource { live: LiveRegionSemanticSource::new(self.owner, self.word).map_err(map_live_semantic_rejection)? };
+        lexical_socket_controls(&source).map_err(map_live_semantic_rejection)
     }
 
     /// Project at most `pair_limit` map pairs into source-free scalar roles.
@@ -37444,6 +37476,108 @@ impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
             chunk |= bit << (63 - offset);
         }
         Some((chunk, width))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SocketMessageObject<'source> {
+    Live(LiveSemanticObject),
+    Persistent(SocketPersistentObject<'source>),
+}
+
+/// A lexical, borrow-only graph join for the socket message grammar. Unlike
+/// the yielding semantic workspace, it never constructs a forest or root set.
+struct SocketMessageSource<'source> {
+    live: LiveRegionSemanticSource<'source>,
+}
+
+impl<'source> SocketMessageSource<'source> {
+    fn word_value(&self, word: ExecutionWord)
+        -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {
+        if let DecodedExecutionWord::External(reference) = word.decode().map_err(|_| PersistentMapRejection::InvalidFragmentWord)? {
+            let qualified = LiveRegionSemanticSource::qualified_descriptor(self.live.owner, &self.live.source, reference)?;
+            if qualified.kind == DescriptorRecordKind::HamtMap {
+                self.live.owner.project_hamt_descriptor(qualified).map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                return Ok(SemanticValue::Object(SocketMessageObject::Live(LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(qualified)))));
+            }
+        }
+        Ok(match self.live.word_value(word)? {
+            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+            SemanticValue::Object(object) => SemanticValue::Object(SocketMessageObject::Live(object)),
+        })
+    }
+
+    fn persistent_value(&self, root: &'source PersistentRoot)
+        -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {
+        Ok(match socket_persistent_root_value(root)? {
+            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+            SemanticValue::Object(object) => SemanticValue::Object(SocketMessageObject::Persistent(object)),
+        })
+    }
+}
+
+impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
+    type Object = SocketMessageObject<'source>;
+
+    fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.word_value(self.live.root)
+    }
+
+    fn object_header(&self, object: Self::Object) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+        match object {
+            SocketMessageObject::Live(object) => self.live.object_header(object),
+            SocketMessageObject::Persistent(object) => socket_persistent_header(object),
+        }
+    }
+
+    fn native_record_field_name(&self, object: Self::Object, index: usize) -> Result<&str, PersistentMapRejection> {
+        match object {
+            SocketMessageObject::Live(object) => self.live.native_record_field_name(object, index),
+            SocketMessageObject::Persistent(object) => socket_persistent_native_field(object, index),
+        }
+    }
+
+    fn object_field_value(&self, object: Self::Object, index: usize)
+        -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        match object {
+            SocketMessageObject::Persistent(object) => Ok(match socket_persistent_field(object, index)? {
+                SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                SemanticValue::Object(object) => SemanticValue::Object(SocketMessageObject::Persistent(object)),
+            }),
+            SocketMessageObject::Live(LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)))
+                if reference.kind == DescriptorRecordKind::HamtMap => {
+                let descriptor = self.live.owner.project_hamt_descriptor(reference)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let count = descriptor.logical_len()?;
+                if index >= count.checked_mul(2).ok_or(PersistentMapRejection::CounterOverflow)? { return Err(PersistentMapRejection::InvalidFragmentProjection); }
+                let pair = index % count;
+                let base_count = descriptor.store.len();
+                if pair < base_count {
+                    let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+                    for selected_pair in 0..=pair {
+                        match descriptor.store.representation_snapshot_borrowed_entry(checkpoint, PersistentMapSnapshotDirection::Forward)? {
+                            PersistentMapSnapshotBorrowedSelection::Selected { key, value, next_checkpoint, .. } => {
+                                if selected_pair == pair { return self.persistent_value(if index < count { key } else { value }); }
+                                checkpoint = next_checkpoint;
+                            }
+                            PersistentMapSnapshotBorrowedSelection::End { .. } => return Err(PersistentMapRejection::InvalidFragmentProjection),
+                        }
+                    }
+                    Err(PersistentMapRejection::InvalidFragmentProjection)
+                } else {
+                    let entry = descriptor.origins.entries().nth(pair - base_count).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let (token, role) = if index < count { (*entry.key(), ResidentMapOriginRole::Key) } else { (*entry.value(), ResidentMapOriginRole::Value) };
+                    let qualified = self.live.source.qualify_resident_map_origin(descriptor, token, role, RelocationWordLocation::Root(0))
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                    self.word_value(qualified.descriptor.child(qualified.offset).ok_or(PersistentMapRejection::InvalidFragmentProjection)?)
+                }
+            }
+            SocketMessageObject::Live(LiveSemanticObject::Resident(object)) => self.word_value(self.live.resident_field_word(object, index)?),
+            SocketMessageObject::Live(object) => Ok(match self.live.object_field_value(object, index)? {
+                SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                SemanticValue::Object(object) => SemanticValue::Object(SocketMessageObject::Live(object)),
+            }),
+        }
     }
 }
 

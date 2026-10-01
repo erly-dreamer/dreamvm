@@ -5553,6 +5553,12 @@ impl SharedFragmentRoot {
         self.fragment.backing.joined_magic_projection(resolved)
     }
 
+    pub(super) fn borrow_persistent_map_for_lexical(
+        &self, resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<&PersistentMapStore>, FragmentBuildRejection> {
+        self.fragment.backing.persistent_map_owner(resolved).map(|owner| owner.map(Arc::as_ref))
+    }
+
     pub(super) fn clone_persistent_map_for_portable(
         &self,
         resolved: ResolvedFragmentRoot,
