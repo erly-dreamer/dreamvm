@@ -26129,7 +26129,20 @@ impl RegionSetOwner {
             }
         }
 
+        let source_matches = prepared.matches_source_lease(lease);
         let (roles, shared) = prepared.into_module_literal_batch_parts();
+        if !source_matches {
+            return Err(reject_sources(
+                shared,
+                FragmentHeapCopyRejection::SourceVmMismatch,
+            ));
+        }
+        if let Err(rejection) = self.root_scan_identity(lease) {
+            return Err(reject_sources(
+                shared,
+                FragmentHeapCopyRejection::TermDomain(rejection),
+            ));
+        }
         let mut shared = Some(shared);
         if let Err(rejection) = faults.check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch) {
             return Err(reject_sources(
@@ -60290,6 +60303,52 @@ mod tests {
             ]
         );
         assert_eq!(owner_projection_state(&owner), before);
+        let mut foreign_destination = RegionSetOwner::build_empty(&other.lease).unwrap();
+        let foreign_before = owner_projection_state(&foreign_destination);
+        for roles in [&[0, 1, 2][..], &[0, 3][..]] {
+            let lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+            let prepared = prepare_module_literal_batch(&cohort, roles, &domain.lease);
+            let failure = foreign_destination
+                .install_prepared_same_vm_module_literal_batch(
+                    &other.lease,
+                    Box::new([]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap_err();
+            assert_eq!(
+                failure.rejection,
+                RegionSetFragmentInstallRejection::SourceVmMismatch
+            );
+            assert!(!failure.retirement_incident);
+            assert_eq!(owner_projection_state(&foreign_destination), foreign_before);
+            assert_eq!(
+                domain.lease.fragment_lifecycle_snapshot_for_test(),
+                lifecycle
+            );
+
+            let prepared = prepare_module_literal_batch(&cohort, roles, &domain.lease);
+            let failure = foreign_destination
+                .install_prepared_same_vm_module_literal_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap_err();
+            assert_eq!(
+                failure.rejection,
+                RegionSetFragmentInstallRejection::TermDomain(
+                    TermDomainClockRejection::DomainMismatch
+                )
+            );
+            assert!(!failure.retirement_incident);
+            assert_eq!(owner_projection_state(&foreign_destination), foreign_before);
+            assert_eq!(
+                domain.lease.fragment_lifecycle_snapshot_for_test(),
+                lifecycle
+            );
+        }
         let mixed = prepare_module_literal_batch(&cohort, &[0, 3], &domain.lease);
         let lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
         let mixed =
