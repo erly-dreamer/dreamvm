@@ -1510,6 +1510,7 @@ pub enum HibernateContinuation {
 
 impl HibernateContinuation {
     /// Instruction at which the process resumes after wake.
+    #[must_use]
     pub fn resume_ip(self) -> usize {
         match self {
             Self::ResumeCaller { resume_ip } | Self::ResumeMfa { resume_ip, .. } => resume_ip,
@@ -1517,6 +1518,7 @@ impl HibernateContinuation {
     }
 
     /// Exact live X-register prefix required by this continuation.
+    #[must_use]
     pub fn live_x(self) -> usize {
         match self {
             Self::ResumeCaller { .. } => 1,
@@ -1793,6 +1795,7 @@ impl core::fmt::Debug for OwnedUncaughtException {
 
 impl OwnedUncaughtException {
     /// Join the exact detached public exception roles selected by unwind.
+    #[must_use]
     pub fn new(
         class: dreamvm_error::Class,
         flags: ExceptionFlags,
@@ -1808,6 +1811,7 @@ impl OwnedUncaughtException {
     }
 
     /// Exception class observed at the process boundary.
+    #[must_use]
     pub fn class(&self) -> dreamvm_error::Class {
         self.class
     }
@@ -5027,7 +5031,6 @@ impl ResidentExceptionUncaughtTerminal {
     ///
     /// Panics if the validated terminal does not retain its reason, stacktrace,
     /// and exit reason cohort, violating its constructor invariant.
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (
@@ -5724,7 +5727,6 @@ pub struct ResidentNifInitTerminal {
 
 impl ResidentNifInitTerminal {
     /// Split the move-only finalization authorities exactly once.
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (
@@ -5921,7 +5923,6 @@ impl ResidentStatelessBifRequest {
     ///
     /// Reports storage refusal or rejected activated-image coordinates under
     /// the supplied term-domain lease.
-    #[must_use]
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -8195,7 +8196,6 @@ impl PreparedResidentProcessDictionary {
     }
 
     /// Consume the prepared semantic plan while preserving its commit credit.
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (
