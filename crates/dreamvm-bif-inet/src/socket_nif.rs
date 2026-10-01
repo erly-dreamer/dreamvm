@@ -4953,12 +4953,16 @@ enum SelectedOptionValue {
 }
 
 fn selected_option_string(value: TermRef<'_>, max: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
-    if let Some(length) = value.binary_len().map_err(selected_option_projection_failure)? {
-        let length = length.min(max.saturating_sub(1));
+    if let dreamvm_term::LexicalTermClass::Binary { bit_len } =
+        value.class().map_err(selected_option_projection_failure)?
+        && bit_len % 8 == 0 {
+        let length = usize::try_from(bit_len / 8).unwrap_or(usize::MAX)
+            .min(max.saturating_sub(1));
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length).map_err(|_| ExceptionSpec::SystemLimit)?;
         bytes.resize(length, 0);
-        if !value.copy_binary_window(0, &mut bytes).map_err(selected_option_projection_failure)? {
+        if value.with_binary_window(0, length, |window| bytes.copy_from_slice(window))
+            .map_err(selected_option_projection_failure)?.is_none() {
             return Err(ExceptionSpec::RustPanic);
         }
         if let Some(nul) = bytes.iter().position(|byte| *byte == 0) { bytes.truncate(nul); }

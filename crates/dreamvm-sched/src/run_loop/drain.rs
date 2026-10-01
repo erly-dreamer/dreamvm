@@ -880,8 +880,7 @@ impl Scheduler {
             // materialization settles. Preserve that exact run-lane receipt:
             // parking it here would strand the effect, and publishing the
             // body trap could resume the coroutine before its result exists.
-            // The Task turn retains and folds any arriving signals before
-            // publishing the body trap with the completed effect.
+            // Arriving signals remain retained for their ordinary owner turn.
             return true;
         }
 
