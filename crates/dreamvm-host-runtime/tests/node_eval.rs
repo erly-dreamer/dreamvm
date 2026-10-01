@@ -32,7 +32,9 @@ use erly_symbols::{AtomError, Mfa};
 /// Build a scheduler with the committed probe loaded and boot it persistently
 /// via `SchedulerRuntime`, the same off-VM embedding shape used by the facade.
 fn scheduler() -> Scheduler {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
     for name in [
         "node_eval_probe",
         "native_spawn_contract",
@@ -41,7 +43,7 @@ fn scheduler() -> Scheduler {
     ] {
         let bytes = dreamvm_test_fixtures::fixture_bytes(name);
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
-        let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
+        let module: DreamModule = lower(&repr, &bifs).expect("lower");
         sched
             .activate_portable_module(Arc::new(module))
             .expect("activate eval probe through the canonical module owner");

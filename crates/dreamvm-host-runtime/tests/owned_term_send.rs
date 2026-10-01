@@ -421,8 +421,8 @@ async fn cancellation_drops_the_consumed_owner_once() {
             name: atom("saturate"),
         }) {
             Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            Err(error) if error.is_full() => break,
+            Err(_) => {
                 panic!("ingress closed before saturation")
             }
         }
