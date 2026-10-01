@@ -16,10 +16,13 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, ProcessSpec, RecvTimeout, SchedulerRuntime, SpawnError, TryRecvError,
+    ProcessSpec, RecvTimeout, SchedulerRuntime, SelectedNativeExitSource, SpawnError, TryRecvError,
 };
 use dreamvm_messaging::{Delivery, Request, Sig};
-use dreamvm_nif::{Bytes, Decode, Encode, OwnedTerm};
+use dreamvm_nif::{
+    Bytes, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    OwnedTerm,
+};
 #[cfg(not(feature = "beam"))]
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Pid as DreamPid;
@@ -32,6 +35,24 @@ const NODE: &str = "nonode@nohost";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve exact owned reason cursor")),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode the exact owned process reason"),
+        };
+    }
 }
 
 fn vm_with_ceiling(ceiling: usize) -> SchedulerRuntime {
@@ -137,7 +158,7 @@ fn thread_context_exit_delivers_exact_reason_and_ignores_absent_pid() {
                 match ctx.recv::<i64>() {
                     Some(Delivery::Exit { reason, .. }) => {
                         reason_tx
-                            .send(reason.decode::<i64>().expect("decode exact exit reason"))
+                            .send(decode_owned::<i64>(reason))
                             .expect("report exit reason");
                     }
                     other => panic!("expected direct EXIT delivery, got {other:?}"),
@@ -211,24 +232,12 @@ fn thread_context_reports_remote_exit_capability() {
 #[test]
 fn thread_self_exit_is_terminal_and_monitors_receive_exact_reasons() {
     let cases = [
-        (
-            "normal",
-            OwnedTerm::encode(&atom("normal")),
-            OwnedTerm::encode(&atom("normal")),
-        ),
-        (
-            "arbitrary",
-            OwnedTerm::encode(&77_i64),
-            OwnedTerm::encode(&77_i64),
-        ),
-        (
-            "kill",
-            OwnedTerm::encode(&atom("kill")),
-            OwnedTerm::encode(&atom("killed")),
-        ),
+        ("normal", OwnedTerm::portable_atom(atom("normal"))),
+        ("arbitrary", OwnedTerm::portable_small(77).expect("portable reason")),
+        ("kill", OwnedTerm::portable_atom(atom("killed"))),
     ];
 
-    for (label, reason, expected) in cases {
+    for (label, expected) in cases {
         let vm = vm_with_ceiling(2);
         let node = vm.node().clone();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -239,7 +248,13 @@ fn thread_self_exit_is_terminal_and_monitors_receive_exact_reasons() {
                 ctx.ready();
                 release_rx.recv().expect("release self exit");
                 let own = ctx.self_pid();
-                ctx.exit(own, reason).expect("self exit is accepted");
+                let exit = match label {
+                    "normal" => ctx.exit(own, atom("normal")),
+                    "arbitrary" => ctx.exit(own, 77_i64),
+                    "kill" => ctx.exit(own, atom("kill")),
+                    _ => unreachable!("the fixture enumerates its self-exit cases"),
+                };
+                exit.expect("self exit is accepted");
                 resumed_in_body.store(true, Ordering::SeqCst);
                 Ok(())
             }))
@@ -271,8 +286,8 @@ fn thread_self_exit_is_terminal_and_monitors_receive_exact_reasons() {
             .recv_timeout(Duration::from_secs(5))
             .expect("monitor receives self exit");
         assert_eq!(
-            observed.borrow().raw(),
-            expected.borrow().raw(),
+            dreamvm_etf::owned_to_etf(observed).expect("project observed DOWN reason"),
+            dreamvm_etf::owned_to_etf(expected).expect("project expected DOWN reason"),
             "wrong monitor reason for {label} self exit"
         );
         assert!(
@@ -297,7 +312,7 @@ fn trapping_thread_self_exit_returns_and_delivers_exit() {
             match ctx.recv::<i64>() {
                 Some(Delivery::Exit { pid, reason }) => {
                     assert_eq!(pid, own);
-                    let reason: Atom = reason.decode().expect("decode normal reason");
+                    let reason: Atom = decode_owned(reason);
                     seen_tx
                         .send(reason.as_str().to_owned())
                         .expect("report trapped self exit");
@@ -480,7 +495,7 @@ fn thread_context_can_link_to_a_live_process() {
             ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 let _ = cancel_release_rx.recv();
-                Err(ExitReason::shutdown("thread_monitor_done".to_owned()))
+                Err(SelectedNativeExitSource::shutdown("thread_monitor_done".to_owned()))
             })
             .registered(atom("thread_monitor_target")),
         )
@@ -491,7 +506,7 @@ fn thread_context_can_link_to_a_live_process() {
             ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 let _ = target_release_rx.recv();
-                Err(ExitReason::shutdown("thread_target_done".to_owned()))
+                Err(SelectedNativeExitSource::shutdown("thread_target_done".to_owned()))
             })
             .registered(atom("thread_link_target")),
         )
@@ -552,7 +567,7 @@ fn thread_context_unlink_is_idempotent_and_stops_exit_delivery() {
             ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 release_rx.recv().ok();
-                Err(ExitReason::shutdown("unlinked".to_owned()))
+                Err(SelectedNativeExitSource::shutdown("unlinked".to_owned()))
             })
             .registered(atom("thread_unlink_target")),
         )
@@ -706,11 +721,11 @@ fn thread_body_err_before_ack_is_a_typed_init_failure() {
 
     // The exit contract holds on the thread tier too: an Err before ack is a
     // typed InitFailed (P3), and the permit is returned.
-    let spec = ProcessSpec::thread(|_ctx| Err(ExitReason::stop(InitFailure { code: 42 })))
+    let spec = ProcessSpec::thread(|_ctx| Err(SelectedNativeExitSource::stop(InitFailure { code: 42 })))
         .registered(atom("bad_thread_init"));
     match node.spawn_process_blocking(spec) {
         Err(SpawnError::InitFailed { reason }) => {
-            assert_eq!(reason.decode::<InitFailure>(), Ok(InitFailure { code: 42 }))
+            assert_eq!(decode_owned::<InitFailure>(reason), InitFailure { code: 42 })
         }
         other => panic!("a thread body Err before ack must be InitFailed, got {other:?}"),
     }
@@ -729,10 +744,10 @@ fn thread_body_panic_before_ack_preserves_the_rust_panic_reason() {
     .registered(atom("panic_thread_init"));
     match node.spawn_process_blocking(spec) {
         Err(SpawnError::InitFailed { reason }) => assert_eq!(
-            reason.decode::<RustPanic>(),
-            Ok(RustPanic {
+            decode_owned::<RustPanic>(reason),
+            RustPanic {
                 message: Bytes::from(b"kaboom in thread init".to_vec())
-            })
+            }
         ),
         other => panic!("a pre-ack thread panic must be InitFailed, got {other:?}"),
     }
