@@ -1100,7 +1100,6 @@ pub struct ResidentEtsCreateRequest {
 
 impl ResidentEtsCreateRequest {
     /// Retain the exact creation name, process owner, and parsed options.
-    #[must_use]
     pub fn new(name: Atom, owner: Pid, options: ResidentEtsCreateOptions) -> Self {
         Self {
             name,
@@ -1110,7 +1109,6 @@ impl ResidentEtsCreateRequest {
     }
 
     /// Recover every owned part after a prepublication refusal.
-    #[must_use]
     pub fn into_parts(self) -> (Atom, Pid, ResidentEtsCreateOptions) {
         (self.name, self.owner, self.options)
     }
@@ -1151,7 +1149,6 @@ pub struct ResidentEtsCreatePreparationFailure {
 
 impl ResidentEtsCreatePreparationFailure {
     /// Recover the request and typed refusal.
-    #[must_use]
     pub fn into_parts(self) -> (ResidentEtsCreateRequest, ResidentEtsCreateFailure) {
         (self.request, self.reason)
     }
@@ -1219,7 +1216,6 @@ pub struct ResidentEtsCreateCommitFailure {
 
 impl ResidentEtsCreateCommitFailure {
     /// Recover the draft and typed refusal.
-    #[must_use]
     pub fn into_parts(self) -> (ResidentEtsPreparedCreate, ResidentEtsCreateFailure) {
         (self.prepared, self.reason)
     }
@@ -1248,7 +1244,6 @@ pub struct ResidentEtsDeleteFailure {
 
 impl ResidentEtsDeleteFailure {
     /// Recover the receipt and typed refusal.
-    #[must_use]
     pub fn into_parts(self) -> (ResidentEtsDeleteReceipt, ResidentEtsTableLookup) {
         (self.receipt, self.reason)
     }
@@ -1348,7 +1343,6 @@ impl ResidentEtsTable {
     /// value. Their table-owned traversals are driven separately so neither
     /// can monopolize a scheduler slice. No selected fixation producer exists
     /// yet, therefore all three fixation observations are truthfully `false`.
-    #[must_use]
     pub fn snapshot_info(&self, item: ResidentEtsInfoItem) -> ResidentEtsInfoSnapshot {
         let object_count = || match &self.storage {
             ResidentEtsTableStorage::Hash(table) => table.snapshot().object_count(),
@@ -1456,6 +1450,11 @@ impl ResidentEtsTable {
 
     /// Freeze this exact storage publication for a bounded `info/2` binary
     /// lease walk.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if the frozen backend cursor cannot reserve storage,
+    /// or `Projection` if the immutable backend cannot supply its object cursor.
     pub fn begin_binary_info(
         &self,
     ) -> Result<ResidentEtsBinaryInfoCursor, ResidentEtsBinaryInfoRejection> {
@@ -1491,6 +1490,11 @@ impl ResidentEtsTable {
     /// Freeze one backend-order traversal for `erts_internal:ets_raw_first/1`
     /// and `ets_raw_next/2`. Access and live-table checks belong to the
     /// caller before this snapshot is taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if the frozen backend cursor cannot reserve storage,
+    /// or `Projection` if the immutable backend cannot supply its object cursor.
     pub fn begin_raw_keys(&self) -> Result<ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection> {
         let source = match &self.storage {
             ResidentEtsTableStorage::Hash(table) => {
@@ -1623,6 +1627,11 @@ impl ResidentEtsRegistry {
     /// OTP leaves `ets:all/0` order unspecified. The selected owner uses
     /// ascending internal table identity as a deterministic refinement, which
     /// is creation order among surviving tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if an exact-capacity directory snapshot cannot be
+    /// reserved. No directory entry or generation changes.
     pub fn snapshot_all(
         &self,
     ) -> Result<ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure> {
@@ -1655,6 +1664,11 @@ impl ResidentEtsRegistry {
     /// The directory read keeps table identities stable while each row is
     /// copied. The objects remain in their independent immutable versions;
     /// no process or table-owned term enters this host snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if table-order or output metadata storage cannot
+    /// be reserved. The live directory remains unchanged.
     pub fn snapshot_host_table_infos(
         &self,
     ) -> Result<Vec<ResidentEtsHostTableInfo>, ResidentEtsDirectorySnapshotFailure> {
@@ -1688,6 +1702,13 @@ impl ResidentEtsRegistry {
     /// The panic hook uses this separately from the ordinary blocking break
     /// observation. If any table is mutating, the entire ETS section is
     /// omitted rather than reporting a misleading partial table list.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Deadline` if the supplied deadline expires, `Busy` if a
+    /// directory, metadata, or store lock is unavailable or poisoned, or
+    /// `Allocation` if snapshot storage cannot be reserved. No partial list
+    /// is returned and the directory remains unchanged.
     pub fn try_snapshot_host_table_infos(
         &self,
         deadline: Option<Instant>,
@@ -1772,6 +1793,16 @@ impl ResidentEtsRegistry {
     /// returned process term from this draft before calling
     /// [`commit_create`](Self::commit_create), so no heap allocation follows
     /// directory publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact request with `InvalidOptions`, `ForeignVm`, or
+    /// `NameExists` when its options, identities, or name fail validation.
+    /// `SystemLimit` reports exhausted table or reference identities, and
+    /// `Invariant` reports a terminal VM identity domain. No table publishes.
+    // Rejection retains the exact move-only request, including arbitrary heir
+    // data. Boxing would add an allocation to this refusal path.
+    #[allow(clippy::result_large_err)]
     pub fn prepare_create(
         &self,
         request: ResidentEtsCreateRequest,
@@ -1885,6 +1916,13 @@ impl ResidentEtsRegistry {
     }
 
     /// Atomically publish one exact prepared table in every directory index.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact unpublished table with `SystemLimit` if the table or
+    /// directory-generation bound is exhausted, `NameExists` if its name was
+    /// taken, `Invariant` if an identity is already indexed, or `Allocation`
+    /// if directory capacity cannot be reserved. Rejection publishes no index.
     pub fn commit_create(
         &self,
         prepared: ResidentEtsPreparedCreate,
