@@ -89,6 +89,51 @@ pub(crate) struct SendControl {
     pub data: Vec<u8>,
 }
 
+/// Initialized source-address bytes reported by one receive syscall.
+pub(crate) struct ReceivedAddress {
+    pub family: i32,
+    pub reported_len: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// Receive one message on an owned or nonowning descriptor ordinal.
+/// Address scratch is reserved before consuming data. The returned facts
+/// contain no descriptor or Erlang owner and require no further syscall.
+pub(crate) fn recvfrom_ordinal(
+    fd: i32, data: &mut [u8], flags: i32,
+) -> io::Result<(usize, ReceivedAddress)> {
+    let capacity = std::mem::size_of::<libc::sockaddr_storage>();
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    bytes.resize(capacity, 0);
+    // Keep the aligned ABI storage as MaybeUninit so reading initialized
+    // bytes never moves a Rust struct whose padding could become uninitialized.
+    let mut address = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut length = libc::socklen_t::try_from(capacity)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: data is exclusive initialized output storage. The aligned
+    // address allocation is completely initialized, with an exclusive length
+    // pointer describing its capacity. The kernel validates fd and retains
+    // no pointer after this synchronous call.
+    let received = unsafe { libc::recvfrom(fd, data.as_mut_ptr().cast(), data.len(), flags,
+        address.as_mut_ptr().cast(), &mut length) };
+    if received < 0 { return Err(io::Error::last_os_error()); }
+    let reported_len = length as usize;
+    // SAFETY: every source byte was initialized before the syscall, including
+    // bytes the kernel left untouched. Both allocations cover capacity bytes.
+    unsafe { std::ptr::copy_nonoverlapping(address.as_ptr().cast::<u8>(),
+        bytes.as_mut_ptr(), capacity); }
+    let family_offset = std::mem::offset_of!(libc::sockaddr, sa_family);
+    // SAFETY: the entire address allocation remains initialized. Reading one
+    // integer at its ABI field offset is in bounds, even for a zero-length
+    // source address, for which the initial family remains AF_UNSPEC.
+    let family = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(family_offset)
+        .cast::<libc::sa_family_t>()) };
+    bytes.truncate(reported_len.min(capacity));
+    Ok((received as usize, ReceivedAddress { family: i32::from(family), reported_len, bytes }))
+}
+
 /// Encode the host control ABI inside OTP's configured write-control capacity.
 /// Each header and padding byte is initialized before the synchronous syscall.
 pub(crate) fn sendmsg_control(
