@@ -3354,7 +3354,6 @@ impl DreamNode {
     ///
     /// Returns [`NodeCoordError::Transport`] when conversion or the wire send
     /// fails after a live peer is resolved.
-
     #[doc(hidden)]
     pub async fn send_spawn_link_exit_owned(
         &mut self,
@@ -3382,7 +3381,6 @@ impl DreamNode {
     ///
     /// Returns [`NodeCoordError::Transport`] when conversion or the wire send
     /// fails after a live peer is resolved.
-
     #[doc(hidden)]
     pub async fn send_exit2_owned(
         &mut self,
@@ -3396,7 +3394,6 @@ impl DreamNode {
     }
 
     /// Consume one selected exit reason and its exact sender token.
-
     #[doc(hidden)]
     pub async fn send_exit2_owned_with_token(
         &mut self,
@@ -3433,7 +3430,6 @@ impl DreamNode {
     ///
     /// An unavailable peer is a successful best-effort no-op to the issuing
     /// BIF, as specified by OTP's `erts_internal_group_leader_2`.
-
     #[doc(hidden)]
     pub(crate) fn send_group_leader(
         &mut self,
@@ -3453,7 +3449,6 @@ impl DreamNode {
     ///
     /// Returns [`NodeCoordError::Transport`] when conversion or the wire send
     /// fails after a live peer is resolved.
-
     #[doc(hidden)]
     pub async fn send_exit2_alias_owned(
         &mut self,
@@ -3468,7 +3463,6 @@ impl DreamNode {
     }
 
     /// Consume one selected alias-exit reason and its exact sender token.
-
     #[doc(hidden)]
     pub async fn send_exit2_alias_owned_with_token(
         &mut self,
@@ -4007,7 +4001,6 @@ impl DreamNode {
     /// Returns [`NodeCoordError::Transport`] for owned conversion before
     /// fanout. Per-peer transport failures are returned as an exact batch and
     /// do not stop the remaining fanout.
-
     #[doc(hidden)]
     pub(crate) async fn flush_local_link_exit_owned(
         &mut self,

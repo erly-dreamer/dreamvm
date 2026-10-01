@@ -394,6 +394,8 @@ impl LocalCluster {
     ///
     /// Cancelling startup does not leak a partial cluster. Construction
     /// finishes on Tokio's blocking pool and the unobserved cluster is dropped.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn start(config: LocalClusterConfig) -> Result<Self, LocalClusterStartError> {
         tokio::task::spawn_blocking(move || Self::start_blocking(config))
             .await
@@ -423,10 +425,14 @@ impl LocalCluster {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while startup runs.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub fn start_blocking(config: LocalClusterConfig) -> Result<Self, LocalClusterStartError> {
         dreamvm_host_runtime::blocking::run(|| Self::start_blocking_inner(config))
     }
 
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     fn start_blocking_inner(config: LocalClusterConfig) -> Result<Self, LocalClusterStartError> {
         validate_config(&config)?;
 
@@ -589,6 +595,8 @@ impl LocalCluster {
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub fn kill_blocking(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
         let (vm, _control) = self.take_member_vm(name)?;
         dreamvm_host_runtime::blocking::run(move || {
@@ -612,6 +620,8 @@ impl LocalCluster {
     /// up, [`LocalClusterMemberError::Restart`] for a boot, connection, or
     /// convergence failure, and the task variants for a cancelled or panicked
     /// blocking boot task.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn restart(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
         let index = self.prepare_restart(name)?;
         let member = &self.members[index];
@@ -655,6 +665,8 @@ impl LocalCluster {
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub fn restart_blocking(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
         let index = self.prepare_restart(name)?;
         let boot_name = self.members[index].name.clone();
@@ -746,6 +758,8 @@ impl LocalCluster {
     ///
     /// [`LocalClusterMemberError::Heal`] for a connection or convergence
     /// failure. The severed set is left intact on failure so a retry is precise.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn heal(&mut self) -> Result<(), LocalClusterMemberError> {
         let mut reconnects = Vec::new();
         for (a, b) in &self.severed {
@@ -881,6 +895,8 @@ impl LocalCluster {
             .map(|(_, control)| control)
     }
 
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     fn running_control(
         &self,
         name: &NodeName,
@@ -896,6 +912,8 @@ impl LocalCluster {
             .ok_or_else(|| LocalClusterMemberError::MemberDown { node: name.clone() })
     }
 
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     fn require_running(&self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
         self.running_control(name).map(|_| ())
     }
@@ -956,6 +974,8 @@ impl LocalCluster {
 
     /// Validate that `name` is a member that can be restarted and return its
     /// index. Does not mutate state.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     fn prepare_restart(&self, name: &NodeName) -> Result<usize, LocalClusterMemberError> {
         let index = self
             .members
@@ -969,6 +989,8 @@ impl LocalCluster {
     }
 
     /// Move a running member's VM out and mark it down.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     fn take_member_vm(
         &mut self,
         name: &NodeName,
@@ -1027,6 +1049,8 @@ impl Drop for LocalCluster {
 /// `base_config` is the caller's declared config; the cluster's shared Tokio
 /// handle and a fresh named-distribution service pointing at the shared EPMD
 /// lease are appended here so every incarnation is composed identically.
+// Preserve the exact typed boot/source failure without allocating to report it.
+#[allow(clippy::result_large_err)]
 fn boot_member(
     name: &NodeName,
     base_config: VmConfig,
@@ -1060,6 +1084,8 @@ fn boot_member(
 /// Boot a member and re-establish its edges to every surviving peer, blocking
 /// until the full mesh is visible again. Runs entirely off the caller's async
 /// thread (Tokio blocking pool or `blocking::run`).
+// Preserve the exact typed boot/source failure without allocating to report it.
+#[allow(clippy::result_large_err)]
 fn restart_member_blocking(
     name: &NodeName,
     base_config: VmConfig,
@@ -1084,6 +1110,8 @@ fn restart_member_blocking(
 }
 
 /// Dial every unordered pair of members once, in deterministic order.
+// Preserve the exact typed boot/source failure without allocating to report it.
+#[allow(clippy::result_large_err)]
 fn connect_full_mesh(
     members: &[(NodeName, DistributionControl)],
 ) -> Result<(), LocalClusterStartError> {
@@ -1096,6 +1124,8 @@ fn connect_full_mesh(
 }
 
 /// Dial `from` -> each peer once.
+// Preserve the exact typed boot/source failure without allocating to report it.
+#[allow(clippy::result_large_err)]
 fn connect_to_peers(
     from: &(NodeName, DistributionControl),
     peers: &[(NodeName, DistributionControl)],
@@ -1106,6 +1136,8 @@ fn connect_to_peers(
     Ok(())
 }
 
+// Preserve the exact typed boot/source failure without allocating to report it.
+#[allow(clippy::result_large_err)]
 fn connect_edge(
     from: &(NodeName, DistributionControl),
     to: &NodeName,
@@ -1135,6 +1167,8 @@ fn connect_edge(
 
 /// Poll each member's BEAM-visible peer view until every member observes every
 /// other member, or the topology deadline elapses.
+// Preserve the exact typed boot/source failure without allocating to report it.
+#[allow(clippy::result_large_err)]
 fn await_full_mesh(
     members: &[(NodeName, DistributionControl)],
 ) -> Result<(), LocalClusterStartError> {
@@ -1185,6 +1219,8 @@ fn await_full_mesh(
     }
 }
 
+// Preserve the exact typed boot/source failure without allocating to report it.
+#[allow(clippy::result_large_err)]
 fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartError> {
     if config.cookie.is_empty() {
         return Err(LocalClusterStartError::EmptyCookie);
