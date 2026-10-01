@@ -7,6 +7,13 @@ process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning
 ProcessState and resident Store, and coordinates sibling scheduler threads.
 
+Selected sendfile duplication is submitted when its admitted trap is polled,
+through the existing VM-accounted blocking workers. Only that worker acquires
+the file resource mutex. It checks cancellation before and after duplication;
+a late descriptor is retired rather than published. The socket provider's
+completion must validate its exact retained writer before installing the
+descriptor. No file duplication runs synchronously in a scheduler slot.
+
 The crate has two build shapes:
 
 - The default `beam` feature provides the full BEAM scheduler, interpreter

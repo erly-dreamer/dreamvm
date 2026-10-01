@@ -17,6 +17,13 @@ The crate has two related jobs:
 - provide low-level queues, registries, counters, and policy stores whose
   producers and consumers live in different higher-level crates.
 
+`sendfile_duplication` transports one admitted writer's actual file resource
+and the existing bounded blocking task result. It owns neither the socket
+writer nor file operations. The issuing wait owns cooperative cancellation;
+an abandoned result retires its duplicated descriptor through ordinary drop.
+The socket provider must retain and revalidate its exact writer reservation
+before publishing that descriptor into its continuation state.
+
 `net_ticktime` is one such shared queue. It carries no socket or scheduler:
 the BIF and native-host surfaces publish requests, while the node coordinator
 owns OTP rounding, transition timing, and live transport mutation. Its snapshot

@@ -672,6 +672,10 @@ pub enum SelectedStatisticsQuery {
 /// inventory. Rootless scalar effects require no carrier preparation.
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
+    /// Duplicate an admitted socket writer's actual file resource off scheduler.
+    SocketSendfileDuplication(
+        dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationRequest,
+    ),
     /// Observe every actual normal home before completing an allocator request.
     Allocator(SelectedAllocatorRequest),
     /// End the caller's current scheduler slot after publishing `true`.
@@ -2585,6 +2589,30 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Select worker duplication for an already admitted socket writer.
+    ///
+    /// This operation is selected only after the socket provider reserves its
+    /// exact writer. The provider retains that reservation in its trap.
+    ///
+    /// # Errors
+    ///
+    /// Returns the source unchanged when another effect owns the call or no
+    /// current process exists.
+    pub fn select_sendfile_duplication(
+        &mut self,
+        source: dreamvm_term::ResourceRef,
+    ) -> Result<dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationWait, dreamvm_term::ResourceRef> {
+        if self.effect.is_some() {
+            return Err(source);
+        }
+        let Some(caller) = self.residents.current_pid() else {
+            return Err(source);
+        };
+        let (request, wait) = dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationRequest::channel(source, caller.clone());
+        self.effect = Some(SelectedProcessBifEffect::SocketSendfileDuplication(request));
+        Ok(wait)
+    }
+
     /// Take the sole effect after the selected terminal passed validation.
     #[doc(hidden)]
     pub fn take_effect(&mut self) -> Option<SelectedProcessBifEffect> {
@@ -2628,6 +2656,7 @@ impl<'resident> ProcessBifContext<'resident> {
             (
                 Some(
                     SelectedProcessBifEffect::PgHost { .. }
+                    | SelectedProcessBifEffect::SocketSendfileDuplication(_)
                     | SelectedProcessBifEffect::ProcessLiveness { .. }
                     | SelectedProcessBifEffect::ProcessSuspension { .. }
                     | SelectedProcessBifEffect::Introspection { .. }

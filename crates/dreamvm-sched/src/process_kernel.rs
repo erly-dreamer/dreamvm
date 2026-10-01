@@ -33655,6 +33655,50 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
+            (
+                ResidentStatelessBifInvocation::Trap(future),
+                Some(dreamvm_process::SelectedProcessBifEffect::SocketSendfileDuplication(request)),
+            ) => {
+                if request.caller != self.process().pid {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+                let accounting = dreamvm_resources::blocking_pool::current();
+                // Submission occurs on the first poll after the ordinary trap
+                // is durable. The file mutex is acquired only by the worker.
+                let future = Box::pin(async move {
+                    use dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationFailure as Failure;
+                    let (source, caller, cancel, ack) = request.into_parts();
+                    let task = dreamvm_resources::native_trap::submit_blocking_with(
+                        accounting,
+                        cancel,
+                        move |token| {
+                            if token.is_cancelled() {
+                                return Err(Failure::Cancelled);
+                            }
+                            let result = dreamvm_bif_file::duplicate_selected_sendfile_resource(
+                                &source, &caller,
+                            ).map_err(|failure| match failure {
+                                dreamvm_bif_file::SelectedSendfileSourceFailure::InvalidResource => Failure::InvalidResource,
+                                dreamvm_bif_file::SelectedSendfileSourceFailure::NotController => Failure::NotController,
+                                dreamvm_bif_file::SelectedSendfileSourceFailure::Host(error) => Failure::Host(error),
+                            });
+                            if token.is_cancelled() {
+                                drop(result);
+                                Err(Failure::Cancelled)
+                            } else {
+                                result
+                            }
+                        },
+                    );
+                    ack.complete(task);
+                    future.await
+                });
+                return Ok(RunningSelectedProcessBifSettlement::Trap {
+                    call,
+                    future,
+                    publication: None,
+                });
+            }
             pair => pair,
         };
 
@@ -38180,6 +38224,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::AsyncTimerAccess { .. } => {
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
+            dreamvm_process::SelectedProcessBifEffect::SocketSendfileDuplication(_) => {
+                // Consumed by the direct trap settlement before generic effects.
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::RemoteTimerAccess {

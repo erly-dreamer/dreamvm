@@ -34,6 +34,12 @@ This separation keeps process semantics usable by both the BEAM scheduler and
 the native-process runtime without pulling an interpreter or async runtime into
 the process layer.
 
+The selected socket sendfile duplication effect carries the actual file
+resource and current caller identity after the socket provider admits its
+writer. It pairs only with an owned trap future. The process layer does not
+duplicate the descriptor or own the socket reservation; the scheduler uses
+the existing bounded worker path and the provider retains reservation cleanup.
+
 ## Ownership model
 
 Production schedulers do not own `ProcessTable`. Each `ProcessKernel` owns one
