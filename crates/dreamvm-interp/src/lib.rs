@@ -7757,7 +7757,11 @@ impl core::fmt::Debug for OperandMaterializationRequest {
 
 impl OperandMaterializationRequest {
     /// Prepare the one exact-generation operand under the withdrawn run lease.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage refusal or rejects activated-image coordinates that
+    /// do not belong to the supplied term-domain lease.
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -7875,7 +7879,11 @@ impl core::fmt::Debug for ListDeconstructionRequest {
 
 impl ListDeconstructionRequest {
     /// Prepare the sole exact activated root under the withdrawn run lease.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage refusal or rejects activated-image coordinates that
+    /// do not belong to the supplied term-domain lease.
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -7931,7 +7939,11 @@ impl core::fmt::Debug for TupleElementProjectionRequest {
 
 impl TupleElementProjectionRequest {
     /// Prepare the sole exact activated tuple root under the withdrawn lease.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage refusal or rejects activated-image coordinates that
+    /// do not belong to the supplied term-domain lease.
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -8040,7 +8052,11 @@ impl UpdateRecordMaterializationRequest {
     }
 
     /// Prepare every exact-owner activated source under the withdrawn lease.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage refusal or rejects activated-image coordinates that
+    /// do not belong to the supplied term-domain lease.
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -8049,6 +8065,11 @@ impl UpdateRecordMaterializationRequest {
     }
 
     /// Rebuild the sealed shallow-copy plan without consuming retry state.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BuildPlan` if storage cannot be reserved or the retained source
+    /// and update coordinates cannot form the tuple-update plan.
     pub fn prepare_plan(
         &self,
     ) -> Result<PreparedTermBuildPlan, UpdateRecordMaterializationFailure> {
@@ -22864,7 +22885,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for (_, value) in updates {
             push_coordinate(value);
         }
-        drop(push_coordinate);
 
         let ordinal = |coordinate: Coordinate| match coordinate {
             Coordinate::Register(register) => registers
@@ -22910,7 +22930,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             updates: recipe_updates.into_boxed_slice(),
             local_root_count,
         };
-        recipe.prepare_plan()?;
+        drop(recipe.prepare_plan()?);
 
         let source_matches =
             with_lexical_operand(source, self, owner.activated_module(), terms, |term| {
@@ -32260,6 +32280,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    // Keep both exact generation owners and their prepared input cohorts
+    // explicit at the single record-materialization admission boundary.
+    #[allow(clippy::too_many_arguments)]
     fn request_put_record_materialization(
         &mut self,
         destination: Register,
@@ -33207,6 +33230,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             _ => return Err(SelectedCallTraceEmissionFailure::Publication),
         };
+        // End the callback's exclusive backend borrow before terminal extraction.
+        #[allow(clippy::drop_non_drop)]
         drop(call);
         Ok(Some(match asynchronous {
             Some(invocation) => invocation,
@@ -35099,6 +35124,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             Err(_) => return Err(ResidentStatelessBifFailure::Dispatch),
         };
+        // End the callback's exclusive backend borrow before terminal extraction.
+        #[allow(clippy::drop_non_drop)]
         drop(call);
         let invocation = match asynchronous {
             Some(invocation) => invocation,
@@ -38656,7 +38683,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 target_call_depth,
                 target_y_depth,
                 target_stack_words,
-                abandoned_apply_fun,
+                abandoned_apply_fun: _,
             } => {
                 let exception_from =
                     caught_exception_value.map(|value| ResidentCaughtExceptionFromTerminal {
@@ -39246,7 +39273,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         request: ListDeconstructionRequest,
     ) -> Result<(), ListDeconstructionFailure> {
-        self.prepare_list_deconstruction_target(&request)?;
+        let _prepared = self.prepare_list_deconstruction_target(&request)?;
         drop(request);
         Ok(())
     }
@@ -39295,7 +39322,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         request: TupleElementProjectionRequest,
     ) -> Result<(), TupleElementProjectionFailure> {
-        self.prepare_tuple_element_projection_target(&request)?;
+        let _prepared = self.prepare_tuple_element_projection_target(&request)?;
         drop(request);
         Ok(())
     }
@@ -39343,7 +39370,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         request: UpdateRecordMaterializationRequest,
     ) -> Result<(), UpdateRecordMaterializationFailure> {
-        self.prepare_update_record_materialization_target(&request)?;
+        let _prepared = self.prepare_update_record_materialization_target(&request)?;
         drop(request);
         Ok(())
     }
@@ -39908,6 +39935,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend two exact retained binary windows to one object-safe visitor.
+    // Each source retains its own root and window offset under the same scope.
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn visit_resident_yielding_binary_window_pair(
         &mut self,
@@ -42379,9 +42408,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Lend every interpreter slot to the complete scheduler RootInventory.
     ///
-    /// The visitor is the sole mutable projection of the private migration
+    /// The visitor is the sole mutable projection of the retained interpreter
     /// holders. It validates the lifecycle before lending any slot and keeps
     /// all disjoint field borrows inside this owner.
+    // Each callback lends one distinct semantic workspace to the complete
+    // inventory; keep those disjoint borrow roles explicit in this boundary.
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn visit_execution_roots_mut<'roots>(
         &'roots mut self,
@@ -43697,6 +43729,8 @@ enum SelectedApplyListShape {
     SystemLimit,
 }
 
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn classify_selected_apply_list(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     list: ExecutionWord,
@@ -46647,9 +46681,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         work_budget,
                     )
                 })
-                .map_err(|error| {
+                .inspect_err(|_error| {
                     process.finish_resident_lexical_semantic();
-                    error
                 })?;
             return match progress {
                 Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
@@ -47716,6 +47749,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
+    // Preserve the bytecode and BIF call coordinates at their shared admission.
+    #[allow(clippy::too_many_arguments)]
     fn admit_selected_map_update(
         &mut self,
         operation: ResidentMapUpdateOperation,
@@ -49303,7 +49338,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // the callee, fired now) and `return_to` (for the caller, fired
                 // after the module switch below). Bound once so both consumers
                 // share it.
-                let return_mark = frame.return_trace;
+                let _return_mark = frame.return_trace;
 
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
@@ -49571,6 +49606,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Capture the caller CP and live dump once, before callee entry changes
     /// the stack. The selected call holder retains only canonical identities
     /// and bytes; allocation refusal precedes event publication.
+    // Return the captured caller MFA and dump bytes together to their holder.
+    #[allow(clippy::type_complexity)]
     fn capture_selected_call_context(
         &self,
         tail_call: bool,
@@ -54608,7 +54645,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn finish_selected_trace_pattern(
         &mut self,
         module: &'static str,
-        arity: u32,
+        _arity: u32,
         dispatch: SelectedTracePatternDispatch,
         count: usize,
     ) -> Result<DispatchStep, InterpError> {
@@ -55699,9 +55736,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if func_name != "controlling_process" || arity != 2 {
             return None;
         }
-        let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context) else {
-            return None;
-        };
+        let terms = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)?;
         let socket = match decode_selected_resource_ref(terms, self.process.x_regs[0]) {
             Ok(socket) => socket,
             Err(()) => return None,
@@ -60351,7 +60386,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 *dst,
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
-                &[a.clone()],
+                core::slice::from_ref(a),
             )?;
             let call = self.process.materialized_inline_process_bif_call(
                 process_index,
@@ -60360,7 +60395,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             return self.dispatch_direct_process_bif(call);
         }
-        self.dispatch_resident_stateless_opcode(*bif, &[a.clone()], *dst, *fail, true, *live)
+        self.dispatch_resident_stateless_opcode(
+            *bif, core::slice::from_ref(a), *dst, *fail, true, *live,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -60458,7 +60495,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 *dst,
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
-                &[a.clone()],
+                core::slice::from_ref(a),
             )?;
             let call = self.process.materialized_inline_process_bif_call(
                 process_index,
@@ -60467,7 +60504,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             return self.dispatch_direct_process_bif(call);
         }
-        self.dispatch_resident_stateless_opcode(*bif, &[a.clone()], *dst, *fail, false, 0)
+        self.dispatch_resident_stateless_opcode(
+            *bif, core::slice::from_ref(a), *dst, *fail, false, 0,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -61624,6 +61663,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         )
     }
 
+    // Keep record identity, destination and both generation owners together
+    // at the one exception admission boundary.
+    #[allow(clippy::too_many_arguments)]
     fn request_resident_record_field_exception(
         &mut self,
         tag: &'static str,
@@ -62477,7 +62519,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         size: &u32,
         src: &Operand,
         dst: &Register,
-        updates: &Vec<(u32, Operand)>,
+        updates: &[(u32, Operand)],
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
@@ -63028,7 +63070,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fun_label: &u32,
         num_free: &u32,
         dst: &Register,
-        env: &Vec<Operand>,
+        env: &[Operand],
         index: &u32,
         old_index: &i32,
         old_uniq: &u32,
@@ -64174,7 +64216,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// construct a binary from a typed segment list (OTP 25+ opcode).
     /// Opcode helper for [`Instruction::BsCreateBin`].
     #[allow(clippy::ptr_arg)]
-
     fn selected_admit_writable_construction(
         &mut self,
         fail: Label,
@@ -65279,6 +65320,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 /// [`InterpError`] variants signal an interpreter or bytecode consistency
 /// fault; see the enum's own docs, and [`Dispatcher::run`] for the full
 /// variant breakdown this shares.
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 pub fn run(
     process: &mut Process,
     module: &ActivatedExecutionModule,
@@ -65299,6 +65342,8 @@ pub fn run(
 // drain_signals -- shared signal-queue drain (A.15)
 // ---------------------------------------------------------------------------
 
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn drain_signals(
     ctx: &mut ProcessBifCtx<'_>,
     caller_erl_pid: &dreamvm_term::Pid,
@@ -65342,6 +65387,8 @@ fn drain_signals(
 /// it would surface a `Yielded`/`WaitingForMessage` as an interpreter fault.
 /// So a long HO-BIF callback runs to completion within the slot, which is the
 /// BEAM behaviour (a BIF may overrun the reduction boundary).
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn dispatch_loop<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &ActivatedExecutionModule,
@@ -65376,6 +65423,8 @@ enum LexicalSemanticOperand<'module> {
     Activated(ActivatedModuleOperandRef<'module>),
 }
 
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn resolve_lexical_semantic_operand<'module, P: SchedulingPolicy>(
     operand: &Operand,
     process: &ProcessImpl<P>,
@@ -65409,6 +65458,8 @@ fn resolve_lexical_semantic_operand<'module, P: SchedulingPolicy>(
     }
 }
 
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn start_or_resume_lexical_semantic_hash_operand(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     workspace: &mut PreparedLexicalSemanticWorkspace,
@@ -65442,6 +65493,8 @@ fn start_or_resume_lexical_semantic_hash_operand(
     }
 }
 
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn start_or_resume_lexical_semantic_operands(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     workspace: &mut PreparedLexicalSemanticWorkspace,
@@ -65511,6 +65564,8 @@ fn start_or_resume_lexical_semantic_operands(
 }
 
 #[allow(clippy::too_many_arguments)]
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn start_or_resume_rooted_lexical_semantic_operands(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     lease: &SchedulerTermLease,
@@ -65693,6 +65748,8 @@ fn map_map_update_semantic_plan_rejection_to_lexical(
     }
 }
 
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn classify_resident_lexical_capacity_reservation(
     result: Result<(), PreparedMapUpdateSemanticPlanRejection>,
     resume_ip: usize,
@@ -65793,6 +65850,8 @@ impl LexicalOperandRef<'_> {
 /// Classification and scalar child projection allocate nothing. Complex
 /// comparison runs only through the Task-cold operand-local semantic workspace,
 /// never by broadening this view into `Term`, `OffHeapTerm`, or a raw word.
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn with_lexical_operand<P: SchedulingPolicy, R>(
     op: &Operand,
     process: &ProcessImpl<P>,
@@ -65895,6 +65954,8 @@ fn write_freg<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, fr: FReg, value
 ///
 /// Returns `InterpError::InvalidLabel` if the label is not in the module's
 /// offset table.
+// Keep the canonical move-only interpreter handoff inline on the Err path.
+#[allow(clippy::result_large_err)]
 fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpError> {
     module
         .label_offsets
