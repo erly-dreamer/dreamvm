@@ -18,6 +18,9 @@ pub(super) struct ResidentRustlerCallHolder {
     stage: ResidentRustlerCallStage,
 }
 
+// Keep the move-only detach transaction inline across stage changes, without a
+// new allocation refusal after callback effects or during retry restoration.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ResidentRustlerCallStage {
     AwaitingDetach,
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),

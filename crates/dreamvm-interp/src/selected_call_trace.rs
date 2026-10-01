@@ -109,6 +109,9 @@ pub(super) enum Progress {
     },
 }
 
+// Preserve the prepared literal transaction inline through retry and terminal
+// transfer, without introducing a boxing allocation at a phase boundary.
+#[allow(clippy::large_enum_variant)]
 enum LiteralSource {
     Building(Option<literal::LiteralBuild>),
     Prepared(Option<PreparedTermBuildPlan>),

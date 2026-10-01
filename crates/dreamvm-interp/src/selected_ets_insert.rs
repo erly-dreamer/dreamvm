@@ -129,6 +129,13 @@ pub(super) fn advance_noop(holder: &mut ResidentEtsHolder) -> Result<(), Residen
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Reserve the next admitted list member before projecting any words.
+    ///
+    /// # Errors
+    /// Returns a stale-request refusal for a mismatched request, stage, or missing
+    /// insert batch, or an allocation refusal without advancing the batch.
+    ///
+    /// # Panics
+    /// Panics if successful request validation leaves no resident ETS holder.
     pub fn reserve_ets_insert_member(
         &mut self,
         request: &ResidentEtsRequest,

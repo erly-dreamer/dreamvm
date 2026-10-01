@@ -31,9 +31,12 @@ pub(crate) fn selected_code_visibility(
             names
                 .try_reserve_exact(server.len())
                 .map_err(|_| ExceptionSpec::SystemLimit)?;
-            names.extend(server.iter().filter_map(|(name, _)| {
-                (server.is_curr_loaded(name) || server.has_old_code(name)).then(|| name.clone())
-            }));
+            names.extend(
+                server
+                    .iter()
+                    .filter(|(name, _)| server.is_curr_loaded(name) || server.has_old_code(name))
+                    .map(|(name, _)| name.clone()),
+            );
             names.sort_unstable();
             Snapshot::Modules(names)
         }

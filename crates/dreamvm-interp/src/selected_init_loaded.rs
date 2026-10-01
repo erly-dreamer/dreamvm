@@ -95,6 +95,10 @@ impl Drop for FetchLoaded {
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Whether this exact request owns the bootstrap cohort result transaction.
+    ///
+    /// # Errors
+    /// Returns a stale-request refusal if the retained holder is absent or its
+    /// generation, resume position, or dispatch owner differs from the request.
     pub fn resident_init_fetch_loaded(
         &self,
         request: &ResidentStatelessBifRequest,

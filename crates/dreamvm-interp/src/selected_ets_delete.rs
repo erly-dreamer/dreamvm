@@ -517,6 +517,9 @@ impl Publication {
 }
 
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+    // InterpError transports move-only terminal owners inline; error propagation
+    // must not allocate or lose the exact refused/completed transaction.
+    #[allow(clippy::result_large_err)]
     pub(super) fn selected_ets_predicate_entry_replay(
         &self,
         module: &str,
@@ -556,6 +559,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(true)
     }
 
+    // Preserve move-only terminal owners in the existing error transport without
+    // adding an allocation after predicate effects or during retry restoration.
+    #[allow(clippy::result_large_err)]
     pub(super) fn advance_selected_ets_predicate(&mut self) -> Result<(), InterpError> {
         let ets = self
             .process

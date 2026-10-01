@@ -41,6 +41,9 @@ struct Projection {
     ready: bool,
 }
 
+// Inline stages transfer exact projection and construction owners without an
+// additional allocation when suspended expression work changes phase.
+#[allow(clippy::large_enum_variant)]
 enum Leaf {
     Literal {
         node: dreamvm_ets::SelectedTraceProgramNode,

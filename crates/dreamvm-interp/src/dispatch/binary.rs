@@ -139,15 +139,6 @@ fn build_flags(f: BsFieldFlags) -> BuildFlags {
     }
 }
 
-/// Resolve a fixed combined-command field width without truncation.
-///
-/// Lowered BEAM commands have already passed this bound. The checked runtime
-/// path also keeps hand-built IR and decoded internal artifacts from turning
-/// an impossible positive field into a debug panic or a wrapped release read.
-fn fixed_bs_match_field_bits(size: u64, unit: u32) -> Option<usize> {
-    usize::try_from(u128::from(size) * u128::from(unit)).ok()
-}
-
 /// Frozen OTP ptab geometry used only by the UTF-16 sizing pass.
 ///
 /// OTP's JIT compares an unvalidated UTF-16 operand's unsigned `Eterm` word
@@ -269,6 +260,7 @@ pub(crate) const fn writable_initial_capacity(small: Option<i64>) -> usize {
 }
 
 /// Whether a byte hint fits the selected and raw binary construction bound.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn writable_initial_capacity_within_system_limit(capacity: usize) -> bool {
     u64::try_from(capacity)
@@ -709,22 +701,6 @@ fn selected_writable_size_bits(
             true,
         )),
     })
-}
-
-fn selected_writable_build_failure(
-    segment: usize,
-    type_atom: &'static str,
-    offender: crate::ResidentWritableFailureOffender,
-    error: BuildError,
-) -> crate::ResidentWritableBuildFailure {
-    match error {
-        BuildError::Badarg(value) => {
-            selected_writable_failure(segment, type_atom, value_fail_atom(value), offender, false)
-        }
-        BuildError::SystemLimit => {
-            selected_writable_failure(segment, type_atom, "size", offender, true)
-        }
-    }
 }
 
 fn selected_writable_zero_payload(

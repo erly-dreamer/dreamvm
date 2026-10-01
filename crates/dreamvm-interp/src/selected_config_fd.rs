@@ -484,10 +484,10 @@ impl ConfigFdCall {
 
     pub(super) fn visit_roots_mut<'roots>(
         &'roots mut self,
-        mut visit: impl FnMut(&'roots mut dreamvm_term::ExecutionWord),
+        visit: impl FnMut(&'roots mut dreamvm_term::ExecutionWord),
     ) {
         if let Some(detach) = self.detach.as_mut() {
-            detach.visit_roots_mut(|root| visit(root));
+            detach.visit_roots_mut(visit);
         }
     }
 }
@@ -563,10 +563,10 @@ impl ConfigFdCache {
         domain: &VmIdentityDomain,
         mutating: bool,
     ) -> Result<Option<ConfigFdPublicationCredit<'_>>, ConfigFdCacheFailure> {
-        if let ConfigFdCacheState::Canonical { domain: owner, .. } = &self.state {
-            if !owner.same_vm(domain) {
-                return Err(ConfigFdCacheFailure::ForeignVm);
-            }
+        if let ConfigFdCacheState::Canonical { domain: owner, .. } = &self.state
+            && !owner.same_vm(domain)
+        {
+            return Err(ConfigFdCacheFailure::ForeignVm);
         }
         if self.version != version {
             return Ok(None);
