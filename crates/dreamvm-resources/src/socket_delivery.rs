@@ -596,6 +596,13 @@ impl SocketOwnerTransferPause {
     /// Failure leaves any surviving registration passive. It indicates a
     /// concurrent close or owner replacement rather than a retryable capacity
     /// failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Missing` if the new owner is outside this VM or the registration
+    /// is gone, `SocketMismatch` if its resource changed, `NotOwner` if its
+    /// owner changed, or `ProviderClosed` if the provider rejects the update.
+    /// Each rejection leaves any surviving registration passive.
     pub fn commit_with_owner(
         self,
         new_owner: Pid,
@@ -1549,6 +1556,13 @@ impl SelectedDeferredSocketDataBuilder {
     ///
     /// Allocation refusal leaves the caller's [`PendingDelivery`] unchanged,
     /// so the scheduler can retain and retry the exact FIFO head.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the delivery is not raw data or copying its
+    /// bytes cannot reserve storage. The supplied delivery remains unchanged for
+    /// the caller to retain or retry.
+    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::Data(source) = &delivery.message else {
             return Err(());
@@ -1652,6 +1666,12 @@ pub struct SelectedDeferredSocketPassiveBuilder {
 
 impl SelectedDeferredSocketPassiveBuilder {
     /// Copy one passive notice without mutating the scheduler FIFO head.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the delivery is not a passive notice. The
+    /// supplied delivery remains unchanged for the caller to retain or retry.
+    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         if !matches!(delivery.message, SocketMessage::Passive) {
             return Err(());
@@ -1734,6 +1754,13 @@ pub struct SelectedDeferredSocketPortDataBuilder {
 
 impl SelectedDeferredSocketPortDataBuilder {
     /// Copy one typed port-data source while its scheduler FIFO head remains.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the delivery is not port data or copying its
+    /// bytes cannot reserve storage. The supplied delivery remains unchanged for
+    /// the caller to retain or retry.
+    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::PortData {
             data: source,
@@ -1897,6 +1924,13 @@ pub struct SelectedDeferredSocketDatagramBuilder {
 
 impl SelectedDeferredSocketDatagramBuilder {
     /// Copy one typed datagram while its exact scheduler FIFO head remains.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the delivery is not a datagram or copying its
+    /// address, payload, or ancillary values cannot reserve storage. The supplied
+    /// delivery remains unchanged for the caller to retain or retry.
+    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::Datagram {
             from: source_from,
@@ -2294,6 +2328,14 @@ pub struct SelectedDeferredSocketSctpBuilder {
 
 impl SelectedDeferredSocketSctpBuilder {
     /// Copy one typed SCTP delivery while its exact scheduler FIFO head remains.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the delivery is not an SCTP message for an
+    /// SCTP socket, or copying its payload, ancillary values, or event fields
+    /// cannot reserve storage. The supplied delivery remains unchanged for the
+    /// caller to retain or retry.
+    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::Sctp {
             from,
@@ -3000,6 +3042,13 @@ pub struct SelectedDeferredSocketFramedBuilder {
 
 impl SelectedDeferredSocketFramedBuilder {
     /// Copy one typed frame while the exact scheduler FIFO head remains live.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the delivery is not a framed binary message
+    /// or copying its bytes cannot reserve storage. The supplied delivery remains
+    /// unchanged for the caller to retain or retry.
+    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::Framed {
             data: source,
@@ -3171,6 +3220,13 @@ pub struct SelectedDeferredSocketListBuilder {
 
 impl SelectedDeferredSocketListBuilder {
     /// Copy one list delivery while the exact scheduler FIFO head remains live.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the delivery is not a framed list message or
+    /// copying its bytes cannot reserve storage. The supplied delivery remains
+    /// unchanged for the caller to retain or retry.
+    #[allow(clippy::result_unit_err, reason = "destination preparation exposes refusal without mutating the retained delivery source")]
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
         let SocketMessage::FramedList(source) = &delivery.message else {
             return Err(());
