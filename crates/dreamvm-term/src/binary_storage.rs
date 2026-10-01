@@ -13,7 +13,6 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::cell::Cell;
 
-#[cfg(test)]
 use bytes::Bytes;
 use triomphe::ThinArc;
 
@@ -296,7 +295,7 @@ pub(crate) enum RetainedBinaryStorage {
     /// with the other retained shapes so [`BinaryStorage`] keeps two variants
     /// and its sixteen-byte layout.
     Writable(WritableBinaryAlloc),
-    #[cfg(test)]
+    #[allow(dead_code, reason = "the cold binary schema retains its checked 64-byte layout; constructors are fixture-only")]
     Repacked {
         /// Canonical bytes read by value operations.
         bytes: Bytes,
@@ -311,7 +310,6 @@ impl RetainedBinaryStorage {
         match self {
             Self::NativeResource(lease) => lease.as_slice(),
             Self::Writable(alloc) => &alloc.bytes,
-            #[cfg(test)]
             Self::Repacked { bytes, .. } => bytes,
         }
     }
@@ -325,7 +323,6 @@ impl RetainedBinaryStorage {
         match self {
             Self::Writable(alloc) => &alloc.bytes[..alloc.logical_byte_size()],
             Self::NativeResource(lease) => lease.as_slice(),
-            #[cfg(test)]
             Self::Repacked { bytes, .. } => bytes,
         }
     }
@@ -337,7 +334,6 @@ impl RetainedBinaryStorage {
             Self::NativeResource(_) => {
                 u64::try_from(self.accessible_bytes().len()).ok()?.checked_mul(8)
             }
-            #[cfg(test)]
             Self::Repacked { .. } => {
                 u64::try_from(self.accessible_bytes().len()).ok()?.checked_mul(8)
             }
@@ -349,7 +345,6 @@ impl RetainedBinaryStorage {
         match self {
             Self::NativeResource(lease) => lease.retained_byte_size(),
             Self::Writable(alloc) => writable_retained_byte_size(alloc, storage_refcount),
-            #[cfg(test)]
             Self::Repacked { root, .. } => root.retained_byte_size(),
         }
     }
@@ -374,7 +369,6 @@ impl RetainedBinaryStorage {
                 size: writable_retained_byte_size(alloc, storage_refcount),
                 refcount: storage_refcount,
             },
-            #[cfg(test)]
             Self::Repacked { root, .. } => root.refc_info(storage_refcount),
         }
     }
@@ -470,7 +464,6 @@ impl BinaryOwnerLease {
                 RetainedBinaryStorage::Writable(alloc) => {
                     (alloc.logical_bits(), true, writable_pin_byte_charge(alloc))
                 }
-                #[cfg(test)]
                 RetainedBinaryStorage::Repacked { bytes, root } => (
                     u64::try_from(bytes.len())
                         .ok()
@@ -1174,7 +1167,6 @@ impl BinaryStorage {
                     root: Arc::clone(&alloc.bytes),
                     retained_byte_charge: writable_pin_byte_charge(alloc),
                 },
-                #[cfg(test)]
                 RetainedBinaryStorage::Repacked { root, .. } => root.clone(),
             },
         }
