@@ -152,8 +152,10 @@ use dreamvm_process::{
 };
 
 use dreamvm_resources::RustPanicMessage;
+#[cfg(test)]
+use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::cross_sched::{
-    CrossSchedSignal, MigrationOverride, MigrationOverrideReservationError,
+    MigrationOverride, MigrationOverrideReservationError,
 };
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 #[cfg(feature = "beam")]
@@ -10228,6 +10230,7 @@ impl PreparedResidentTerminal {
     /// Their startup runtime must already have won readiness; a non-ready
     /// startup and a live Rust host require the supplemental owned-reason
     /// fanout and are rejected before either status or terminal state changes.
+    #[cfg(test)]
     fn select_exit_selected(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -19203,7 +19206,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_prepared_selected_send_traces_in(
         context: &mut ResidentCallbackContext<'_, '_>,
-        mut port_table: Option<&mut dreamvm_port::PortTable>,
+        port_table: Option<&mut dreamvm_port::PortTable>,
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     ) -> std::thread::Result<()> {
@@ -19389,7 +19392,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     #[allow(clippy::too_many_arguments)]
-
     fn finish_prepared_selected_port_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -31246,8 +31248,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Admit every canonical reply before any normal scheduler observes it.
     fn settle_running_selected_allocator(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _task: &mut crate::Task<crate::LatencyPolicy>,
+        _heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::process_bif::SelectedAllocatorRequest,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
@@ -43187,7 +43189,7 @@ impl ProcessKernel {
             host_attachments,
             fibers,
             #[cfg(feature = "beam")]
-            vm_registries,
+            vm_registries: _,
             ..
         } = self;
         let seat = residents
@@ -50398,7 +50400,7 @@ impl ProcessKernel {
 
         let mut preclose_panic = preclose_panic;
         let Self {
-            state,
+            state: _,
             residents,
             host_attachments,
             fibers,
@@ -50543,7 +50545,6 @@ impl ProcessKernel {
             lease
                 .process_mut()
                 .transition_to_exiting(ExitStatusReason { is_normal: false });
-            let pending_pid = prepared.pid.clone();
             park_selected_owner_exit_on_lease(
                 lease,
                 SelectedResidentTerminal {
@@ -50748,7 +50749,7 @@ impl ProcessKernel {
                 else {
                     return Ok(ResidentTerminalStart::Missing);
                 };
-                let pid = claim.park_override(retry, message, 0, dreamvm_timer::now_ms());
+                claim.park_override(retry, message, 0, dreamvm_timer::now_ms());
                 Ok(ResidentTerminalStart::Deferred)
             }
             SelectedSupervisedHostStop::LivePanicked { message } => {
@@ -50899,7 +50900,7 @@ impl ProcessKernel {
             SelectedOwnerExitPrepareDisposition::Retry => {
                 let next_attempt = attempt.saturating_add(1);
                 let delay = selected_owner_exit_retry_delay_ms(next_attempt);
-                let pid = self.park_live_panic_owner_exit_retry(
+                self.park_live_panic_owner_exit_retry(
                     selected,
                     payload,
                     next_attempt,
@@ -50942,7 +50943,7 @@ impl ProcessKernel {
                 let selected = failure.into_terminal();
                 let next_attempt = attempt.saturating_add(1);
                 let delay = selected_owner_exit_retry_delay_ms(next_attempt);
-                let pid = self.park_live_panic_owner_exit_retry(
+                self.park_live_panic_owner_exit_retry(
                     selected,
                     payload,
                     next_attempt,
@@ -51322,7 +51323,7 @@ impl ProcessKernel {
         }
 
         let now_ms = dreamvm_timer::now_ms();
-        let pending_pid = if let Some(reason) = preselection_replacement {
+        let _pending_pid = if let Some(reason) = preselection_replacement {
             self.park_live_panic_owner_exit_retry(
                 selected,
                 LivePanicOwnerExitPayload::Owned {
@@ -51660,7 +51661,7 @@ impl ProcessKernel {
         let SelectedResidentTerminal {
             prepared,
             reason,
-            halted,
+            halted: _,
             retry,
         } = selected;
         let retry = retry.expect("the prevalidated live panic retains its retry index");
@@ -59136,7 +59137,7 @@ impl ProcessKernel {
                 let outcome = match kind {
                     ResidentExecutionKind::Beam => lease
                         .with_active_beam(|scope| {
-                            let (task, mut heap_scope, mut store_roots, mut resident) =
+                            let (task, mut heap_scope, store_roots, mut resident) =
                                 scope.into_parts();
                             let Some((index, id)) =
                                 resident.process().inbox.next_deferred_message_signal()
@@ -60296,11 +60297,6 @@ impl ProcessKernel {
             return false;
         };
         let pid = &pid_key;
-        // One handle for the whole drain: the exit-signal and port-exit arms
-        // need the atom table inside a scoped resident visit, and a visit holds
-        // the owner for its duration. One refcount bump per drain call, not per
-        // signal.
-        let atom_table = Arc::clone(&self.atom_table);
         let mut progressed = false;
         loop {
             // A socket can be handed to a Rust host, lifecycle-only process, or
