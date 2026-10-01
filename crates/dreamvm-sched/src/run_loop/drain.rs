@@ -11205,7 +11205,7 @@ impl Scheduler {
                 msg,
                 wrapped,
             } => {
-                self.apply_selected_fiber_timer(pid, dest, when, msg, wrapped);
+                return self.apply_selected_fiber_timer(pid, dest, when, msg, wrapped);
             }
             Desire::AccessTimer { ref_, cancel } => {
                 let remaining = self.kernel.state_mut().access_native_timer(&ref_, cancel);
@@ -11270,7 +11270,7 @@ impl Scheduler {
         when: TimerDeadline,
         message: dreamvm_nif::SelectedEncodeRecipe,
         wrapped: bool,
-    ) {
+    ) -> bool {
         use crate::task::{PendingResidentFiberTimerArm, PendingResidentMaterialization};
 
         fn retire_rejected(
@@ -11310,7 +11310,7 @@ impl Scheduler {
                     process
                         .set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectRemoteUnsupported));
                 });
-                return;
+                return true;
             }
         };
         let now = dreamvm_timer::now_ms();
@@ -11335,16 +11335,16 @@ impl Scheduler {
                 Some(PendingResidentMaterialization::FiberTimerArm(pending));
         });
         if installed.is_none() {
-            return;
+            return false;
         }
         self.schedule_timer_wake(wake_in_ms);
         self.kernel.with_rescheduled_resident_mut(pid, |process| {
             process.status = ProcessStatus::Runnable;
         });
-        let fiber = self
-            .kernel
-            .resident_pid(pid)
-            .expect("an admitted selected timer arm retains its fiber resident");
+        // The Task owns the issued arm until it publishes TimerArmed. A
+        // body-trap notification here would resume the suspended caller before
+        // the retained timer payload and wheel entry have committed.
+        false
     }
 
     /// Admit one selected gen-call without exposing a mailbox or term
