@@ -9495,14 +9495,47 @@ mod tests {
         Info { pairs: usize, owner_undefined: bool },
     }
 
+    struct SocketTestTermDomain {
+        domain: dreamvm_term::VmIdentityDomain,
+        lease: dreamvm_term::SchedulerTermLease,
+        _owner: dreamvm_term::TermDomainOwner,
+        _runtime: VmIdentityRuntimeOwner,
+    }
+
+    thread_local! {
+        // A runtime claims its term domain once. Keep that owner alive across
+        // every callback in this test thread, including calls in another VM.
+        static SOCKET_TEST_TERM_DOMAINS: std::cell::RefCell<Vec<SocketTestTermDomain>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     fn selected_socket_test_call(
         registry: &PrimSocketRegistry,
         plans: Vec<PreparedTermBuildPlan>,
         body: impl for<'call> FnOnce(&mut NativeCall<'call>, BifArgs<'call>)
             -> dreamvm_bif_traits::NativeOutcome<'call>,
     ) -> SocketTestReply {
-        let runtime = VmIdentityRuntimeOwner::new(registry.identity_domain.clone());
-        let (_owner, lease) = runtime.claim_term_domain_owner().expect("test term domain");
+        SOCKET_TEST_TERM_DOMAINS.with(|domains| {
+            let mut domains = domains.borrow_mut();
+            let index = domains.iter().position(|fixture|
+                fixture.domain.same_vm(&registry.identity_domain)).unwrap_or_else(|| {
+                    let runtime = VmIdentityRuntimeOwner::new(registry.identity_domain.clone());
+                    let (owner, lease) = runtime.claim_term_domain_owner().expect("test term domain");
+                    let index = domains.len();
+                    domains.push(SocketTestTermDomain { domain: registry.identity_domain.clone(),
+                        lease, _owner: owner, _runtime: runtime });
+                    index
+                });
+            selected_socket_test_call_in_domain(&domains[index].lease, plans, body)
+        })
+    }
+
+    fn selected_socket_test_call_in_domain(
+        lease: &dreamvm_term::SchedulerTermLease,
+        plans: Vec<PreparedTermBuildPlan>,
+        body: impl for<'call> FnOnce(&mut NativeCall<'call>, BifArgs<'call>)
+            -> dreamvm_bif_traits::NativeOutcome<'call>,
+    ) -> SocketTestReply {
         let mut heap = ProcessHeap::new_in_term_domain(&lease).expect("test heap");
         let mut words: Vec<ExecutionWord> = Vec::new();
         for plan in plans {
