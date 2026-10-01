@@ -223,6 +223,10 @@ impl SelectedMailboxAwaitState {
         dead_code,
         reason = "This exhaustive ownership contract is checked by compilation, not execution."
     )]
+    #[allow(
+        clippy::borrowed_box,
+        reason = "the exhaustive field contract verifies the exact boxed physical schema"
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Scanning {
@@ -2173,7 +2177,6 @@ pub struct ResidentIoReply {
 
 impl ResidentIoReply {
     /// Consume the classified body into its closed scalar shape and owner.
-    #[must_use]
     pub fn into_parts(self) -> (bool, DetachedTerm) {
         (
             self.shape == ProcessDetachedIoReplyShape::PositiveInteger,
@@ -2687,6 +2690,11 @@ impl SpawnDefaultsStore {
     /// Preparation may allocate or reenter this store. An intervening writer
     /// retries against its current generation. Installation only publishes the
     /// prepared terminal; refusal leaves the snapshot and generation unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the preparation or installation callback's error without
+    /// publishing the candidate defaults.
     pub fn commit_system_flag_after<C, R, E>(
         &self,
         mut update: impl FnMut(&mut SpawnDefaults),
@@ -5106,6 +5114,10 @@ impl Process {
     /// visitor, so signal payloads and per-message trace labels cannot leak
     /// into the OTP `messages` result.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn selected_process_info_pins(
         &mut self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -5179,6 +5191,10 @@ impl Process {
 
     /// Install the pre-counted nil placeholder for one taskless request role.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn begin_selected_taskless_introspect_source(
         &mut self,
         nil: ExecutionWord,
@@ -5201,6 +5217,10 @@ impl Process {
 
     /// Mint the sole postcommit partition for the taskless source holder.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn selected_taskless_introspect_source_partition(
         &mut self,
     ) -> Result<SelectedTasklessIntrospectSourcePartition<'_>, ()> {
@@ -5246,6 +5266,10 @@ impl Process {
 
     /// Publish one prevalidated rootless native arrival front.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns exact move-only publication owners without another allocation"
+    )]
     pub fn publish_running_rootless_resident_inbox<'drain>(
         &mut self,
         publication: crate::GuardedResidentRootlessStagedPublication<'drain>,
@@ -5404,6 +5428,10 @@ impl Process {
     /// construct the complete root inventory and install the candidate's
     /// payload and optional live label in the exact process heap.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns exact move-only publication owners without another allocation"
+    )]
     pub fn prepare_resident_message_publication(
         &mut self,
         placeholder: ExecutionWord,
@@ -5415,6 +5443,10 @@ impl Process {
 
     /// Reserve one exact resident signal publication and its inert role slots.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns exact move-only publication owners without another allocation"
+    )]
     pub fn prepare_resident_signal_publication(
         &mut self,
         placeholder: ExecutionWord,
@@ -5623,6 +5655,10 @@ impl Process {
 
     /// Admit the cold counter holder and prepare a fresh exact-VM token snapshot.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn prepare_selected_seq_trace_default(
         &mut self,
     ) -> Result<crate::inbox::ResidentSeqTraceMetadata, ()> {
@@ -5754,6 +5790,10 @@ impl Process {
     /// process. A later source-preparation refusal therefore returns that
     /// source to its upper holder without needing to roll back allocation.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn prepare_resident_send_source_detach_slot(
         &mut self,
     ) -> Result<crate::ResidentSendSourceDetachRequest, ()> {
@@ -5816,6 +5856,10 @@ impl Process {
 
     /// Borrow the exact process-owned bounded send detach for one operation.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn with_resident_send_source_detach_mut<R>(
         &mut self,
         request: crate::ResidentSendSourceDetachRequest,
@@ -5834,6 +5878,10 @@ impl Process {
 
     /// Take the exact process-owned bounded send detach for one terminal.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn take_resident_send_source_detach(
         &mut self,
         request: crate::ResidentSendSourceDetachRequest,
@@ -6088,6 +6136,10 @@ impl Process {
 
     /// Borrow the original signal retained by one exact fold generation.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn with_resident_signal_fold<R>(
         &self,
         request: ResidentSignalFoldRequest,
@@ -6103,6 +6155,10 @@ impl Process {
 
     /// Project the identity-only decision data of one retained signal.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn resident_signal_fold_snapshot(
         &self,
         request: ResidentSignalFoldRequest,
@@ -6163,6 +6219,10 @@ impl Process {
 
     /// Prepare the canonical mailbox tuple for one converting signal.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn prepare_resident_signal_fold_message(
         &self,
         request: ResidentSignalFoldRequest,
@@ -6324,6 +6384,10 @@ impl Process {
 
     /// Reserve one exact message terminal for the retained signal fold.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn reserve_resident_signal_fold_publication(
         &mut self,
         request: ResidentSignalFoldRequest,
@@ -6404,6 +6468,10 @@ impl Process {
 
     /// Remove one non-converting signal-fold marker and return its source.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn take_discarded_resident_signal_fold(
         &mut self,
         request: ResidentSignalFoldRequest,
@@ -6853,7 +6921,7 @@ impl Process {
             rare,
         };
 
-        { Ok(ProcessAdmission { process, heap }) }
+        Ok(ProcessAdmission { process, heap })
     }
 
     /// Materialise the cold-state cluster on first access and return a mutable
@@ -6868,6 +6936,10 @@ impl Process {
     /// that only need to check emptiness use [`Process::rare_opt`] instead so a
     /// never-touched process pays nothing.
     #[inline]
+    ///
+    /// # Panics
+    ///
+    /// Panics if allocating the cold process state fails.
     pub fn rare_mut(&mut self) -> &mut ProcessRareState {
         let identity_domain = self.identity_domain.clone();
 
@@ -7489,6 +7561,10 @@ impl Process {
     /// Reserve one selected distributed-spawn reply-state entry without a
     /// panic-on-allocation cold-state fallback.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn try_reserve_selected_dist_spawn_reply_state(&mut self) -> Result<(), ()> {
         if self.rare.is_none() {
             let rare =
@@ -7509,6 +7585,10 @@ impl Process {
     /// commit can therefore replace the prepared ring without a fallible cold
     /// box allocation after the new flag becomes visible.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn try_prepare_selected_save_calls(&mut self) -> Result<(), ()> {
         if self.rare.is_none() {
             let rare =
@@ -7520,6 +7600,10 @@ impl Process {
 
     /// Reserve one custom selected monitor tag before publishing its origin.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn try_reserve_selected_monitor_tag(&mut self) -> Result<(), ()> {
         if self.rare.is_none() {
             let rare =
@@ -7639,6 +7723,10 @@ impl Process {
     /// bridges. Selected callers observe accepted but not yet folded arrivals
     /// through the process's arrival-owner claim under its exact lease.
     /// [`Inbox::message_len`] remains the BEAM-compatible mailbox depth.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resident and accepted-arrival message counts overflow.
     pub fn pending_message_len(&self) -> usize {
         let resident = self.inbox.pending_message_len();
 
@@ -7661,17 +7749,20 @@ impl Process {
     /// The default profile also includes producer staging. Selected callers
     /// observe accepted but not yet folded signals through the arrival-owner
     /// claim under the process's exact lease.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resident and accepted-arrival signal counts overflow.
     pub fn pending_signal_len(&self) -> usize {
         let resident = self.inbox.pending_signal_len();
 
-        let resident = resident
+        resident
             .checked_add(
                 self.arrival_owner
                     .as_ref()
                     .map_or(0, crate::ArrivalOwnerClaim::pending_signal_len),
             )
-            .expect("resident and accepted arrival signal counts fit usize");
-        resident
+            .expect("resident and accepted arrival signal counts fit usize")
     }
 
     /// Install one selected deferred builder only after its exact placeholder
@@ -8224,6 +8315,10 @@ impl Process {
     /// installed. Spare capacity may remain on rejection; semantics do not
     /// change until the caller's exact publication tail commits.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn try_reserve_selected_local_spawn_parent(
         &mut self,
         link: bool,
@@ -9042,6 +9137,10 @@ impl Process {
     /// ordinary mailbox installation.
 
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns exact move-only publication owners without another allocation"
+    )]
     pub fn try_admit_resident_io_reply_batch(
         &mut self,
         batch: ProcessDetachedMessageRootBatch,

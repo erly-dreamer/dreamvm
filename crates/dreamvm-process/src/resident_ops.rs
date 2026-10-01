@@ -29,7 +29,6 @@ use std::sync::Arc;
 
 use dreamvm_bif_traits::{ExportLookup, TraceCodeBarrier};
 
-use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{AtomIndex, Pid, Port as DreamPort, Ref as DreamRef, VmIdentityDomain};
 
 use dreamvm_term::{
@@ -2587,6 +2586,10 @@ impl<'scope> ProcessTermContext<'scope> {
     }
 
     /// Lend one execution word through a non-escaping resident term view.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if the word cannot be projected by this resident owner.
     pub fn with_term_ref(
         &self,
         word: ExecutionWord,
@@ -2646,6 +2649,10 @@ impl<'scope> ProcessTermContext<'scope> {
     }
 
     /// Lend two execution words through one non-escaping owner borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if either word cannot be projected by this resident owner.
     pub fn with_term_ref_pair(
         &self,
         left: ExecutionWord,
@@ -2887,6 +2894,10 @@ impl<'scope> ProcessTermContext<'scope> {
 
     /// Resume one bounded rooted map-update operand hash.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the coordinator keeps exact owner, activation, root geometry, workspace, and budget explicit"
+    )]
     pub fn start_or_resume_map_update_rooted_hash(
         &self,
         lease: &SchedulerTermLease,
@@ -3068,6 +3079,10 @@ impl<'scope> ProcessTermContext<'scope> {
 
     /// Resume one bounded activated map-update operand hash.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the coordinator keeps exact owner, activation, root geometry, workspace, and budget explicit"
+    )]
     pub fn start_or_resume_map_update_activated_hash(
         &self,
         lease: &SchedulerTermLease,
@@ -6038,6 +6053,10 @@ impl<'a> ResidentOps<'a> {
     /// The returned transaction exposes no word or slot. Its only fill
     /// terminal consumes a prepared GC installer for this same process.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns exact move-only publication owners without another allocation"
+    )]
     pub fn prepare_exact_current_resident_message(
         &mut self,
         message: ResidentStagedMessage,
@@ -6175,6 +6194,10 @@ impl<'a> ResidentOps<'a> {
     /// role slots. The scheduler must next supply the complete RootInventory
     /// cohort install; this process facade exposes no mutable slot.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns exact move-only publication owners without another allocation"
+    )]
     pub fn prepare_exact_current_resident_signal(
         &mut self,
         recipe: ResidentSignalPublicationRecipe,
@@ -6994,6 +7017,10 @@ impl<'a> ResidentOps<'a> {
 
     /// Publish one canonical internal code check and retain its caller wait.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn request_internal_system_code_check(
         &mut self,
         requester: &Pid,
@@ -7006,6 +7033,10 @@ impl<'a> ResidentOps<'a> {
 
     /// Publish one allocation-complete batch of selected hard-purge kills.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
     pub fn publish_hard_purge_kills(&mut self, residents: &[Pid]) -> Result<bool, ()> {
         self.backend.publish_hard_purge_kills(residents)
     }
@@ -7440,6 +7471,10 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Publish a preadmitted scalar snapshot through the caller's ordered ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained publication panic if the destination ingress fails to publish.
     pub fn publish_native_info_reply(
         &mut self,
         reply: crate::PreparedResidentSignalDelivery,
@@ -7499,6 +7534,10 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Return aggregate process memory statistics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if adding the current resident heap words overflows the aggregate.
     #[must_use]
     pub fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
         let stats = self.backend.memory_stats();
@@ -7949,6 +7988,10 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Replace the full-sweep threshold and return its prior effective value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the checked current-heap authority disappears before mutation.
     pub fn set_fullsweep_after(&mut self, pid: &Pid, value: u32) -> Option<u32> {
         if self.addresses_current(pid) && self.current_heap.is_some() {
             let prior = self.write_process(pid, |process| {

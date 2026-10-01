@@ -8449,6 +8449,11 @@ impl ArrivalWakeNotice {
     }
 
     /// Accept this exact posted generation for its resident owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the validated notice loses its prepared action proof before
+    /// transferring the posted generation to its resident owner.
     pub fn into_owner_claim(mut self) -> Option<RoutedArrivalOwnerClaim> {
         let claim = self.claim.as_ref()?;
         let action = self.action.as_ref()?;
@@ -9349,6 +9354,11 @@ impl GuardedResidentStagedFront<'_> {
     }
 
     /// Restore this exact FIFO front and return its resident owner claim.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the active front loses its source batch or owner claim, or
+    /// restoring it violates arrival accounting.
     #[must_use]
     pub fn restore_and_take_owner_claim(mut self) -> ArrivalOwnerClaim {
         self.restore_current();
@@ -9438,6 +9448,16 @@ impl GuardedResidentStagedFront<'_> {
     }
 
     /// Retire one exact introspection request and return its owner claim.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the active front loses its entry or owner claim, or committing
+    /// the front violates arrival accounting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged guarded front if its entry is not the requested
+    /// request kind. Dropping that front restores the entry for retry.
     pub fn retire_selected_introspect_request_and_take_owner(
         mut self,
     ) -> Result<(RetiredSelectedIntrospectRequest, ArrivalOwnerClaim), Self> {
@@ -9458,6 +9478,16 @@ impl GuardedResidentStagedFront<'_> {
     }
 
     /// Retire one exact system-task request and return its owner claim.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the active front loses its entry or owner claim, or committing
+    /// the front violates arrival accounting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged guarded front if its entry is not the requested
+    /// request kind. Dropping that front restores the entry for retry.
     pub fn retire_selected_system_task_request_and_take_owner(
         mut self,
     ) -> Result<(RetiredSelectedSystemTaskRequest, ArrivalOwnerClaim), Self> {
@@ -9553,6 +9583,11 @@ impl GuardedResidentStagedFront<'_> {
     }
 
     /// Commit this exact front and return the claim for a later owner slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source has not entered transit, the owner claim is absent,
+    /// or the observed frontier and borrowed-front counters cannot advance.
     #[must_use]
     pub fn commit_and_take_owner_claim(mut self) -> ArrivalOwnerClaim {
         self.commit_state();
@@ -9563,6 +9598,10 @@ impl GuardedResidentStagedFront<'_> {
     }
 
     /// Seal admission and retire the current source plus untouched suffix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the guarded current source or its owner claim is absent.
     pub fn seal_admission_and_retire(mut self) -> Vec<StagedEntry> {
         let current = self
             .entry
@@ -9573,6 +9612,11 @@ impl GuardedResidentStagedFront<'_> {
     }
 
     /// Seal admission after the installer has irreversibly retired the source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source has not moved out of the front or its owner claim
+    /// is absent.
     pub fn seal_admission_after_source_transit(self) -> Vec<StagedEntry> {
         assert!(
             self.entry.is_none(),
@@ -9587,6 +9631,16 @@ impl GuardedResidentRootlessStagedPublication<'_> {
     ///
     /// A rejected postcommit conversion returns the still-armed transaction.
     /// Dropping that transaction restores the source at the producer front.
+    ///
+    /// # Errors
+    ///
+    /// Returns the still-armed transaction if its identity publication cannot
+    /// become a rootless postcommit carrier. Drop restores the original front.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the armed transaction loses its publication or source claim,
+    /// or the prevalidated destination and arrival accounting disagree.
     pub fn publish_into(mut self, inbox: &mut Inbox) -> Result<bool, Self> {
         #[cfg(test)]
         if self.reject_postcommit {
@@ -9614,6 +9668,11 @@ impl GuardedResidentRootlessStagedPublication<'_> {
     }
 
     /// Seal admission after a postcommit conversion rejects the exact source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the transaction loses its publication or source claim, or
+    /// restoring that source would replace an already retained entry.
     pub fn seal_admission_and_retire(mut self) -> Vec<StagedEntry> {
         let publication = self
             .publication
@@ -9636,6 +9695,10 @@ impl GuardedResidentRootlessStagedPublication<'_> {
 
 impl GuardedResidentStagedPublication<'_> {
     /// Lend the prevalidated carrier to the one destination installer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this transaction no longer owns an unconsumed publication.
     pub fn take_publication(&mut self) -> PrevalidatedResidentStagedPublication {
         self.publication
             .take()
@@ -9643,6 +9706,10 @@ impl GuardedResidentStagedPublication<'_> {
     }
 
     /// Restore a retryable installer result to the still-guarded FIFO front.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source claim is absent or already holds a restored entry.
     pub fn restore_retry(&mut self, entry: StagedEntry) {
         let front = self
             .front
@@ -9655,6 +9722,11 @@ impl GuardedResidentStagedPublication<'_> {
     }
 
     /// Commit a successfully installed source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the publication has not been consumed, its source claim is
+    /// absent, or committing the front violates arrival accounting.
     pub fn commit(mut self) {
         assert!(
             self.publication.is_none(),
@@ -9667,6 +9739,11 @@ impl GuardedResidentStagedPublication<'_> {
     }
 
     /// Commit one installed front and return the owner claim for a later slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if installation has not consumed the publication or the source
+    /// and owner claims no longer satisfy the front-commit contract.
     #[must_use]
     pub fn commit_and_take_owner_claim(mut self) -> ArrivalOwnerClaim {
         assert!(
@@ -9680,6 +9757,11 @@ impl GuardedResidentStagedPublication<'_> {
     }
 
     /// Restore an uncommitted front and return the owner claim for retry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source claim is absent or restoring the publication
+    /// would replace an already retained entry.
     #[must_use]
     pub fn restore_and_take_owner_claim(mut self) -> ArrivalOwnerClaim {
         if let Some(publication) = self.publication.take() {
@@ -9697,6 +9779,11 @@ impl GuardedResidentStagedPublication<'_> {
     }
 
     /// Seal admission after one-way source transit rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the installer has not consumed the publication or its source
+    /// claim and owner claim are absent.
     pub fn seal_admission_after_source_transit(mut self) -> Vec<StagedEntry> {
         assert!(
             self.publication.is_none(),
@@ -9757,6 +9844,10 @@ impl GuardedResidentStagedDrain {
     /// complete holder inventory. A later producer therefore observes closure,
     /// while unwind still restores every unconsumed source through this
     /// guard's ordinary drop path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this active drain has lost its owner claim.
     pub fn seal_admission(&mut self) {
         let owner = self
             .owner
@@ -9766,6 +9857,11 @@ impl GuardedResidentStagedDrain {
     }
 
     /// Claim the next exact FIFO entry while retaining unwind restoration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the owner claim or its wake generation no longer matches the
+    /// active drain, or arrival borrowed-front accounting overflows.
     pub fn claim_front<'drain>(&'drain mut self) -> Option<GuardedResidentStagedFront<'drain>> {
         let owner = self
             .owner
@@ -9885,6 +9981,10 @@ impl GuardedResidentStagedDrain {
     }
 
     /// Return the exact owner claim when destination work must retry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the unfinished drain no longer retains its owner claim.
     #[must_use]
     pub fn into_owner_claim(mut self) -> ArrivalOwnerClaim {
         self.owner

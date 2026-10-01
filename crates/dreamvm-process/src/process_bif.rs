@@ -1380,14 +1380,16 @@ fn selected_intern_atom_name(
         .map_err(|_| SelectedAtomInternRejection::SystemLimit)
 }
 
+type SelectedVirtualFileReader = dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync;
+type SelectedVirtualDirectoryReader = dyn Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync;
+
 /// Rootless code-path state transferred from a selected loader call into its
 /// yielding file continuation.
-
 #[derive(Clone)]
 pub struct SelectedLoaderFileSource {
     paths: Arc<[PathBuf]>,
-    read_virtual: Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>,
-    list_virtual: Arc<dyn Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync>,
+    read_virtual: Arc<SelectedVirtualFileReader>,
+    list_virtual: Arc<SelectedVirtualDirectoryReader>,
 }
 
 impl SelectedLoaderFileSource {
@@ -1468,6 +1470,10 @@ pub enum SelectedEtsSystemInfoQuery {
 /// identity and typed effect capabilities, so a body cannot recover a process
 /// word, raw heap, or owning term carrier. Later root-bearing effects join this
 /// boundary through closed staged recipes.
+#[allow(
+    clippy::type_complexity,
+    reason = "the borrowed callbacks retain the exact selected provider signatures and resident lifetime"
+)]
 pub struct ProcessBifContext<'resident> {
     ets_system_info: Option<
         &'resident dyn Fn(
