@@ -102,7 +102,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_fiber::{Desire, TimerDeadline};
 use dreamvm_fiber::{FiberFuture, Resume};
 
-#[cfg(any(not(feature = "beam"), test))]
+#[cfg(not(feature = "beam"))]
 use dreamvm_node_substrate::HostMonitorTarget;
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::{
@@ -124,8 +124,6 @@ use dreamvm_node_substrate::{
 use dreamvm_process::DirectoryGeneration;
 
 use dreamvm_process::ProcessStateRootAuthorities;
-#[cfg(test)]
-use dreamvm_process::ProcessTable;
 #[cfg(feature = "beam")]
 use dreamvm_process::ResidentCallbackBackend;
 
@@ -67596,12 +67594,15 @@ mod tests {
     #[cfg(not(feature = "beam"))]
     use dreamvm_fiber::{CallError, Timeout};
     use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild};
+    #[cfg(not(feature = "beam"))]
     use dreamvm_messaging::ProcessEffectError;
     #[cfg(not(feature = "beam"))]
     use dreamvm_messaging::Request;
     #[cfg(not(feature = "beam"))]
     use dreamvm_nif::{Decode, Encode};
-    use dreamvm_node_substrate::{ProcessEffectAck, ResidentHostOp};
+    use dreamvm_node_substrate::ProcessEffectAck;
+    #[cfg(not(feature = "beam"))]
+    use dreamvm_node_substrate::ResidentHostOp;
     use dreamvm_process::SpawnOpts;
     use dreamvm_process::signal_queue::MonitorObject;
     use dreamvm_term::{ErasedResource, ResourceRef};
@@ -71936,6 +71937,7 @@ mod tests {
                 // used by the point producer, then promote the 32-pair map.
                 let mut hashes = Vec::new();
                 for key in 0..=32 {
+                    let key_word = heap_scope.small(key).unwrap();
                     let mut workspace = dreamvm_term::PreparedLexicalSemanticWorkspace::new();
                     let mut completed = None;
                     for _ in 0..64 {
@@ -71943,7 +71945,7 @@ mod tests {
                             &mut workspace,
                             &capability,
                             dreamvm_term::PreparedLexicalSemanticOperandRef::Resident(
-                                ExecutionWord::small(key).unwrap(),
+                                key_word,
                             ),
                             64,
                         ).unwrap() {
@@ -72004,7 +72006,8 @@ mod tests {
                     first + 3, Box::new([first]),
                 ).unwrap();
                 let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-                    let map = builder.existing(roots[0])?;
+                    let root = roots.first().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let map = builder.existing(root)?;
                     builder.select_result(map)
                 }).unwrap();
                 let authorities = RustHostResidentRootAuthorities {
