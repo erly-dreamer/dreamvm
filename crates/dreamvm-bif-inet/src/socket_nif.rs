@@ -689,6 +689,7 @@ enum SockState {
         descriptor: socket_descriptor::Nonowning,
         connected: bool,
         connecting: bool,
+        listening: bool,
     },
     /// Freshly `open`ed or `bind`ed: still owns the raw `socket2` handle, from
     /// which `listen` builds a `TcpListener` and `connect` builds a `TcpStream`.
@@ -2471,6 +2472,32 @@ fn prepare_stream_read(want: usize, zero_plan: (u32, usize)) -> Result<PreparedS
     Ok(PreparedStreamRead { output, scratch })
 }
 
+/// Message sockets consume one message per recv, even for an empty payload or
+/// a short buffer. OTP's stream rNum loop does not apply to this boundary.
+fn prepare_message_read(want: usize, default_size: usize) -> Result<PreparedStreamRead, ()> {
+    let size = if want == 0 { default_size } else { want };
+    if size > isize::MAX as usize { return Err(()); }
+    let mut output = Vec::new();
+    output.try_reserve_exact(size).map_err(|_| ())?;
+    output.resize(size, 0);
+    Ok(PreparedStreamRead { output, scratch: Vec::new() })
+}
+
+fn try_message_read(fd: i32, flags: i32, mut buffers: PreparedStreamRead) -> ReadNow {
+    let attempt = nix::sys::socket::recv(fd, &mut buffers.output,
+        nix::sys::socket::MsgFlags::from_bits_retain(flags)).map_err(nix_io_error);
+    match attempt {
+        Ok(count) => {
+            // MSG_TRUNC may report the original message length. Only the
+            // initialized destination bytes belong to the returned binary.
+            buffers.output.truncate(count.min(buffers.output.len()));
+            ReadNow::Data(buffers.output)
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => ReadNow::WouldBlock(Vec::new()),
+        Err(error) => ReadNow::Error(io_reason(&error), Vec::new()),
+    }
+}
+
 /// Attempt one non-blocking read on the stream's read half.
 ///
 /// `Length == 0` returns whatever is available, sized by the descriptor's
@@ -3340,7 +3367,7 @@ pub fn bif_ps_nif_open_2_selected<'call>(
         .ok().or(protocol_option).unwrap_or(0);
     let listening = socket_descriptor::integer_option(fd, libc::SO_ACCEPTCONN).ok()
         .is_some_and(|value| value != 0);
-    let (state, bound) = if duplicate {
+    let state = if duplicate {
         let descriptor = match socket_descriptor::duplicate(fd) {
             Ok(descriptor) => descriptor,
             Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
@@ -3349,22 +3376,18 @@ pub fn bif_ps_nif_open_2_selected<'call>(
         if let Err(error) = socket.set_nonblocking(true) {
             return selected_open_result(call, args, "error", io_reason(&error));
         }
-        let bound = socket.local_addr().ok()
-            .and_then(|address| endpoint_from_sockaddr(&address)).is_some();
         let state = match adopted_socket_state(socket, domain, typ, listening) {
             Ok(state) => state,
             Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
         };
-        (state, bound)
+        state
     } else {
         let descriptor = socket_descriptor::Nonowning(fd);
         if let Err(error) = descriptor.nonblocking() {
             return selected_open_result(call, args, "error", io_reason(&error));
         }
-        let bound = descriptor.address(false).ok()
-            .and_then(|address| endpoint_from_sockaddr(&address)).is_some();
         let connected = descriptor.address(true).is_ok();
-        (SockState::Nonowning { descriptor, connected, connecting: false }, bound)
+        SockState::Nonowning { descriptor, connected, connecting: false, listening }
     };
     let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
     let reference = registry.identity_domain.mint_ref(words)
@@ -3377,8 +3400,9 @@ pub fn bif_ps_nif_open_2_selected<'call>(
         domain, typ, protocol, owner, state,
     );
     slot.origin = if duplicate { SocketOrigin::Duplicated(fd) } else { SocketOrigin::Adopted(fd) };
-    slot.bound.store(bound, Ordering::Release);
-    slot.listening.store(listening, Ordering::Release);
+    // OTP open_with_fd restores CONNECTED only. Kernel classification still
+    // selects the correct I/O shape, but BOUND/LISTENING are logical history
+    // established by this handle's later bind/listen calls.
     let returned = reference.clone();
     let outcome = match call.return_built(args, &[], move |builder| {
         let ok = builder.atom(Atom::known("ok"))?;
@@ -3472,8 +3496,15 @@ pub fn bif_ps_nif_finalize_close_1_selected<'call>(
 
 fn selected_listen_host(slot: &Slot, backlog: i32) -> Result<(), &'static str> {
     let mut state = slot.state.lock().expect("slot lock");
-    if let SockState::Nonowning { descriptor, .. } = &*state {
+    if let SockState::Nonowning { descriptor, listening, .. } = &mut *state {
         descriptor.listen(backlog).map_err(|error| io_reason(&error))?;
+        *listening = true;
+        slot.listening.store(true, Ordering::Release);
+        return Ok(());
+    }
+    if let SockState::Listener(listener) = &*state {
+        socket2::SockRef::from(listener.as_ref()).listen(backlog)
+            .map_err(|error| io_reason(&error))?;
         slot.listening.store(true, Ordering::Release);
         return Ok(());
     }
@@ -3702,8 +3733,7 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
         let state = slot.state.lock().expect("socket slot poisoned");
         match &*state {
             SockState::Listener(listener) => SelectedListener::Owned(Arc::clone(listener)),
-            SockState::Nonowning { descriptor, .. }
-                if slot.listening.load(Ordering::Acquire) =>
+            SockState::Nonowning { descriptor, listening: true, .. } =>
                     SelectedListener::Nonowning(*descriptor, slot.domain),
             SockState::Closed => return selected_open_result(call, args, "error", "closed"),
             _ if slot.typ.is_message_oriented() => {
@@ -4164,7 +4194,7 @@ fn selected_connect_finalize<'call>(
         return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
     }
     let mut state = slot.state.lock().expect("socket slot poisoned");
-    if let SockState::Nonowning { descriptor, connected, connecting } = &mut *state {
+    if let SockState::Nonowning { descriptor, connected, connecting, .. } = &mut *state {
         if !*connecting {
             return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
         }
@@ -4306,7 +4336,7 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
     if matches!(&*state, SockState::Closed) {
         return selected_open_result(call, args, "error", "closed");
     }
-    if let SockState::Nonowning { descriptor, connected, connecting } = &mut *state {
+    if let SockState::Nonowning { descriptor, connected, connecting, .. } = &mut *state {
         let descriptor = *descriptor;
         if slot.pending_connect.lock().expect("pending connect poisoned").try_reserve(1).is_err() {
             return selected_open_result(call, args, "error", "system_limit");
@@ -5807,7 +5837,11 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
         }
     };
     let zero_plan = slot.zero_length_read_plan();
-    let buffers = match prepare_stream_read(length, zero_plan) {
+    let buffers = match if slot.typ.is_message_oriented() {
+        prepare_message_read(length, zero_plan.1)
+    } else {
+        prepare_stream_read(length, zero_plan)
+    } {
         Ok(buffers) => buffers,
         Err(()) => return selected_open_result(call, args, "error", "system_limit"),
     };
@@ -5872,6 +5906,8 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
         (
             match &rd {
                 Some(rd) => try_read_now(rd, length, zero_plan, flags, buffers),
+                None if slot.typ.is_message_oriented() =>
+                    try_message_read(slot.primary_fd, flags, buffers),
                 None => try_read_fd(slot.primary_fd, length, zero_plan, flags, buffers),
             },
             otp.select_read,
@@ -6727,7 +6763,8 @@ fn selected_info_states(slot: &Slot) -> (u8, u8) {
     let state = slot.state.lock().expect("socket slot poisoned");
     let mut read = u8::from(slot.bound.load(Ordering::Acquire));
     let mut write = 0;
-    if matches!(&*state, SockState::Listener(_)) || slot.listening.load(Ordering::Acquire) {
+    if (matches!(slot.origin, SocketOrigin::Created) && matches!(&*state, SockState::Listener(_)))
+        || slot.listening.load(Ordering::Acquire) {
         read |= 2;
     }
     if !slot.pending_accept.lock().expect("pending accept poisoned").is_empty() { read |= 4; }
