@@ -8260,6 +8260,7 @@ mod tests {
         ] {
             let atom_table = AtomTable::default();
             let (module, function) = trivial_module(&atom_table, "reserved_direct", 42);
+            let module = Arc::new(module);
             let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
             let mut schedulers = set.into_schedulers();
             let mut scheduler = schedulers.remove(0);
@@ -8276,8 +8277,8 @@ mod tests {
 
             arm_direct_admission_failpoint(stage);
             let error = scheduler
-                .try_spawn(
-                    module,
+                .try_spawn_module_arc(
+                    Arc::clone(&module),
                     EntryPoint {
                         function: function.clone(),
                         args: vec![],
@@ -8327,7 +8328,7 @@ mod tests {
             // failed private candidate returned capacity. Its pid number may
             // advance past an abandoned number and is deliberately not reused.
             let admitted = scheduler
-                .try_spawn(
+                .try_spawn_module_arc(
                     module,
                     EntryPoint {
                         function,
@@ -8382,7 +8383,7 @@ mod tests {
         let (module, function) = trivial_module(&atom_table, "reserved_boot_driver", 42);
         let mut scheduler = make_scheduler_with_atom_table(atom_table);
         let module = scheduler
-            .activate_direct_execution_owner(Arc::new(module))
+            .activate_portable_module(Arc::new(module))
             .expect("the boot fixture activates in the scheduler VM");
         let baseline_live = scheduler.test_resident_pids();
         let baseline_admission = scheduler.test_resident_count() as u32;
