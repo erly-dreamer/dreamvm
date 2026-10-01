@@ -206,6 +206,11 @@ it is not an `EnvOps` or SDK app-env authority.
 `ProcessBifCtx` carries the resident ETS registry. Selected `ets:*` calls use
 the process-owned settlement holder; loaded `ets.beam` handles wrapper calls.
 The interpreter has no inverse ETS BIF or higher-order dispatch table.
+`ets:match/2` uses the same pattern and snapshot traversal as object matching.
+Successful rows retain canonical object-node owners in numeric variable order.
+The holder charges each slot extraction and each nested-list build slice before
+the ordinary result import publishes the list. No process-heap word enters the
+pattern matcher or survives outside the inventoried process holder.
 Exported `erts_internal:ets_raw_first/1`, `ets_raw_next/2`, and
 `ets_super_user/1` use the same process-owned holder. The super-user flag is
 caller-local and changes only after its `ok` result is installed; it permits

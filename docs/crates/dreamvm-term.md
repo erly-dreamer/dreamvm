@@ -38,6 +38,13 @@ resident selections retain their existing generation and base accounting.
 
 ## Public surface
 
+The bounded detached visitor can optionally retain canonical node sources for
+an object-pattern consumer. Inline and Fragment nodes retain their existing
+owners; nested immutable Store maps retain one opaque edge. Under the current
+scheduler lease, that edge uses the existing constant-size detached HAMT
+Fragment wrapper. This publication preserves transitive payload ownership
+without traversing the Store or changing its representation authority.
+
 - `ExecutionWord`, `RegionSetOwner`, `RegionSetTermRef`, and the typed root and
   build receipts provide the selected process-storage contract. Raw word
   constructors, owner coordinates, pointer recovery, and descriptor mutation
