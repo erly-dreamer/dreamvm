@@ -2512,7 +2512,8 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SystemTask { .. }
                     | SelectedProcessBifEffect::LocalSpawn(_)
                     | SelectedProcessBifEffect::StartTimer(_)
-                    | SelectedProcessBifEffect::LocalTimerAccess { .. },
+                    | SelectedProcessBifEffect::LocalTimerAccess { .. }
+                    | SelectedProcessBifEffect::AsyncTimerAccess { .. },
                 ),
                 SelectedNativeOutcome::Return(_),
             ) => true,

@@ -1768,6 +1768,11 @@ These are internal runtime capabilities. Application and ordinary BIF
 authoring APIs should hide them behind later scoped projection and completion
 adapters.
 
+Asynchronous timer access carries a synchronous `ok` return and a typed
+`AsyncTimerAccess` effect. The outcome validator accepts that pairing, while
+the scheduler prepares the return and optional info message before changing
+the wheel or publishing the cross-scheduler request.
+
 For `erl_prim_loader:get_file/1`, that context carries one immutable
 `SelectedLoaderFileSource` snapshot. It exposes the ordered path names and a
 read-only archive lookup, without handing the lexical BIF a code-server lock

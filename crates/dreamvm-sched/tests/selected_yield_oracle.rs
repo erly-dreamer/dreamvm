@@ -246,10 +246,11 @@ fn run_pinned_otp() -> Option<String> {
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
         "{{module,{FIXTURE}}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
          [{FIXTURE}:non_tail(), {FIXTURE}:tail(), {FIXTURE}:peer(), \
           {FIXTURE}:dynamic_non_tail(erlang,yield), \
-          {FIXTURE}:dynamic_tail(erlang,yield)]), halt().",
+          {FIXTURE}:dynamic_tail(erlang,yield), \
+          {FIXTURE}:async_cancel_no_info()]), halt().",
         fixture_stem.display(),
     );
     let output = Command::new(erl)
@@ -263,6 +264,15 @@ fn run_pinned_otp() -> Option<String> {
         String::from_utf8_lossy(&output.stderr),
     );
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
+}
+
+#[test]
+fn selected_async_cancel_without_info_preserves_the_return_and_cancels_once() {
+    let mut scenario = Scenario::new();
+    let (result, _) = scenario.run_to_exit("async_cancel_no_info", Vec::new());
+    assert_eq!(decode(result), vec![Token::Atom("ok".to_owned())]);
+    let otp = run_pinned_otp().expect("the pinned OTP timer oracle is available");
+    assert_eq!(otp.lines().last(), Some("ok"));
 }
 
 #[test]
@@ -368,6 +378,7 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
     assert_eq!(lines.next(), Some("peer_ran"));
     assert_eq!(lines.next(), Some("{dynamic_after,true}"));
     assert_eq!(lines.next(), Some("true"));
+    assert_eq!(lines.next(), Some("ok"));
     assert_eq!(lines.next(), None);
 }
 
