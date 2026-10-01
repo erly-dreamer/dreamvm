@@ -56722,7 +56722,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return Some(Err(InterpError::EtsSettlementFailed(failure)));
                         }
                     };
-                    if let Err(failure) = self.process.finish_ets_result(&request, end) {
+                    let issuing_owner = self.cur_module.owner().dispatch_borrow();
+                    if let Err(failure) = self.process.finish_ets_result_in_dispatch(
+                        &request,
+                        &issuing_owner,
+                        end,
+                    ) {
                         return Some(Err(InterpError::EtsSettlementFailed(failure)));
                     }
                 }
