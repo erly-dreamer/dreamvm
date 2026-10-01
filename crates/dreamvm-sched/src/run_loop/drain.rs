@@ -12,23 +12,19 @@ use dreamvm_error::{
 
 use dreamvm_etf::{SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession};
 use dreamvm_fiber::{Desire, Resume, TimerDeadline};
-use dreamvm_interp::{
-    InterpError, LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions,
-    scan_process_code,
-};
+use dreamvm_interp::{LatencyPolicy, SchedulingPolicy};
 #[cfg(test)]
-use dreamvm_node_substrate::ResidentHostOp;
+use dreamvm_node_substrate::{ResidentHostOp, SendDest};
 use dreamvm_node_substrate::{
     BreakInfoKind, HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError,
-    ProcessEffectOutcome, SendDest, SpawnReplyResponse, SubstrateQuery,
+    ProcessEffectOutcome, SpawnReplyResponse, SubstrateQuery,
 };
 use dreamvm_port::PortMessage;
-use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
+use dreamvm_process::signal_queue::MonitorObject;
 use dreamvm_process::{
-    DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnReplyAction, DistSpawnReplyInput,
-    DistSpawnReplyResult, ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MonitorRef,
-    OffVmRemoteAction, OffVmRemoteChannelTarget, OutgoingMonitorTarget, PendingDistDemonitor,
-    PendingDistExit, PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc,
+    DistMonitorTarget, DistSpawnReplyResult, ExitReason, FiberDeliver, FiberPark,
+    OffVmRemoteAction, OffVmRemoteChannelTarget, OutgoingMonitorTarget,
+    PendingDistLink, PendingDistMonitor,
     PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor, PidRouteRelation,
     ProcessStatus, RegName, ResolvedPidRoute, ResolvedPidRouteState, RoutedPidSignal, SpawnOpts,
 };
@@ -44,7 +40,7 @@ use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection
 use erly_symbols::Pid as ErlPid;
 use erly_symbols::{Atom, NodeName};
 
-use crate::{NoprocReply, Scheduler, Task};
+use crate::Scheduler;
 
 fn restore_routed_port_monitor_down(down: dreamvm_port::PortMonitorDown) -> CrossSchedSignal {
     CrossSchedSignal::PortMonitorDown(dreamvm_resources::CrossSchedPortMonitorDown::new(
@@ -10608,7 +10604,7 @@ impl Scheduler {
     /// vanished process.
 
     fn resolve_fiber_wake(&mut self, pid: &DreamPid) -> Option<Resume> {
-        let dream_pid = self.kernel.resident_pid(pid)?;
+        let _dream_pid = self.kernel.resident_pid(pid)?;
         let park = match self
             .kernel
             .with_resident_mut(pid, dreamvm_process::Process::take_fiber_park)?

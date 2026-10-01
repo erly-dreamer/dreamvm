@@ -48,8 +48,6 @@ use dreamvm_term::{BuiltTerm, OwnedTerm, PreparedTermBuildPlan, RegionSetTermBui
 
 use crate::process_kernel::RunningResidentMaterialization;
 use crate::resident_store::{ActiveExecution, InitialMembership, ResidentExecution};
-#[cfg(feature = "test-observability")]
-use crate::root_inventory::RootCategory;
 use crate::root_inventory::RootCountPlan;
 
 use crate::task::PendingResidentMaterialization;
@@ -4175,8 +4173,8 @@ impl Scheduler {
 
             let (
                 result,
-                mut wakeups,
-                mut signal_wakeups,
+                wakeups,
+                signal_wakeups,
                 mut deleted_modules,
                 slot_elapsed,
             ) = loop {
@@ -4757,7 +4755,7 @@ impl Scheduler {
                 }
 
                 match iteration_result {
-                    Err(InterpError::LexicalSemanticWorkspaceRequested { resume_ip }) => {
+                    Err(InterpError::LexicalSemanticWorkspaceRequested { resume_ip: _ }) => {
                         slot.restore_default_message_wakes(iteration_wakeups);
                         slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
@@ -6590,10 +6588,10 @@ impl Scheduler {
                 slot.authority_observation
                     .record_schedule_boundary(x_extent, y_extent);
             }
-            let post_slot_trace_flags = task.interp.trace_flags;
+            let _post_slot_trace_flags = task.interp.trace_flags;
             let post_slot_ip = task.interp.ip;
 
-            let mut post_long_schedule_mfa = long_schedule_timing_on.then(|| {
+            let post_long_schedule_mfa = long_schedule_timing_on.then(|| {
                 task.interp
                     .current_dispatch_activated_module()
                     .and_then(|module| selected_system_monitor_mfa_at_ip(module, post_slot_ip))
@@ -7273,7 +7271,7 @@ impl Scheduler {
                 // needs the outer slot driver, conflicting with `&mut Process`).
                 // Read trace state before, and use a Cell + plain mutables to
                 // surface GC results after the block.
-                let (gc_tracer, heap_before_gc) = {
+                let (gc_tracer, _heap_before_gc) = {
                     use dreamvm_trace::flags::TRACE_GC;
                     let tracer = if gc_snapshot.trace_flags & TRACE_GC != 0 {
                         gc_snapshot.tracer.clone()
@@ -7328,7 +7326,7 @@ impl Scheduler {
                     gc_snapshot.gc_request,
                     Some(dreamvm_process::GcRequest::Major)
                 );
-                let major_sweep =
+                let _major_sweep =
                     explicit_major || reservation_without_mature_data || gc_snapshot.minor_escalates;
 
                 // The trace delivery above is a runtime mutation. In
@@ -7867,7 +7865,7 @@ impl Scheduler {
             }
 
             let slot_result = match result {
-                Ok(return_value) => {
+                Ok(_return_value) => {
                     on_load_returned = true;
                     // Process returned normally. Capture X[0] before removing the
                     // task so callers (e.g. `Vm::run_scheduled`) can read the result.

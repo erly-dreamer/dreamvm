@@ -6,8 +6,6 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::ActivatedExecutionModule;
 
 use dreamvm_nif::{Encode, SelectedEncodeContext};
-use dreamvm_process::{DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorObject};
-use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
 
 use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 use dreamvm_term::Pid as DreamPid;
