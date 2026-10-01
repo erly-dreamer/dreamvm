@@ -1164,7 +1164,6 @@ pub struct PreparedProvidedStacktraceNormalization {
 
 impl PreparedProvidedStacktraceNormalization {
     /// Consume the prepared trace into the existing pin-aware build terminal.
-    #[must_use]
     pub fn into_parts(self) -> (PreparedTermBuildPlan, Vec<RegionSetPinnedTerm>) {
         (self.plan, self.pins)
     }
@@ -2311,6 +2310,10 @@ impl ProcessTermScope<'_> {
     }
 
     /// Resume one bounded rooted map-update operand hash.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the coordinator keeps owner, root geometry, workspace, and work budget explicit"
+    )]
     #[doc(hidden)]
     pub fn start_or_resume_map_update_rooted_hash(
         &mut self,
@@ -2488,6 +2491,10 @@ impl ProcessTermScope<'_> {
     }
 
     /// Resume one bounded activated map-update operand hash.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the coordinator keeps activation, operand, workspace, and work budget explicit"
+    )]
     #[doc(hidden)]
     pub fn start_or_resume_map_update_activated_hash(
         &mut self,
@@ -2635,6 +2642,10 @@ impl ProcessTermScope<'_> {
     /// rewritten slots and absolute binary virtual-heap totals together.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the exact move-only promotion owner without another allocation"
+    )]
     pub fn install_map_update_point<'roots, Retained, InventoryError>(
         &mut self,
         lease: &SchedulerTermLease,
@@ -2771,6 +2782,10 @@ impl ProcessTermScope<'_> {
     /// The owner prepares a point-delete receipt before the atomic install.
     /// Missing keys leave the current map word and its roots unchanged.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the shared rejection retains the exact move-only promotion owner"
+    )]
     pub fn install_map_remove_point<'roots, Retained, InventoryError>(
         &mut self,
         lease: &SchedulerTermLease,
@@ -2908,6 +2923,11 @@ impl ProcessTermScope<'_> {
     /// The pin stays opaque and remains available for the eventual atomic
     /// build. This purpose-specific read is the process-info dictionary lookup
     /// seam for list-form and direct keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if either source does not belong to this owner or
+    /// cannot be projected in its current state.
     pub fn with_pinned_term_ref_pair<R>(
         &mut self,
         pinned: &RegionSetPinnedTerm,
@@ -3018,6 +3038,10 @@ impl ProcessTermScope<'_> {
     ///
     /// A non-fun returns `Ok(false)`. Rejection and non-fun classification
     /// leave every output slot unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for an invalid source or output geometry.
     pub fn project_fun_environment_into(
         &mut self,
         fun: ExecutionWord,
@@ -3033,6 +3057,10 @@ impl ProcessTermScope<'_> {
     /// The owner validates the complete field cohort before changing any
     /// output. A non-record or missing field returns `Ok(false)` with every
     /// slot untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for an invalid source or output geometry.
     pub fn project_native_record_fields_into(
         &mut self,
         record: ExecutionWord,
@@ -3045,6 +3073,10 @@ impl ProcessTermScope<'_> {
     }
 
     /// Classify and copy one resident native-record field atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the source or field identity is invalid.
     pub fn project_native_record_field_into(
         &mut self,
         record: ExecutionWord,
@@ -3133,6 +3165,10 @@ impl ProcessTermScope<'_> {
     /// validated, every indexed child is guaranteed by the sealed tuple
     /// representation; a projection rejection is an invariant terminal, not
     /// an allocation retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a source, tuple-shape, arity, or child-projection rejection.
     pub fn unpack_built_tuple_into_slice(
         &mut self,
         built: ProcessBuiltTerm,
@@ -3280,6 +3316,11 @@ impl ProcessTermScope<'_> {
     /// Classification, immediate minting, unique Fragment construction, and
     /// exact-one root selection remain below this process scope. No raw word,
     /// storage coordinate, or shared owner crosses the boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed detach rejection if the lease, source, or immutable
+    /// destination preparation cannot be admitted.
     pub fn detach_term(
         &mut self,
         lease: &SchedulerTermLease,
@@ -4678,6 +4719,10 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns a typed pair, atom-resolution, inventory, or RegionSet
     /// transaction failure before any rejected state is published.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a successful lower install omits its validated accumulator root.
     #[allow(
         clippy::too_many_arguments,
         reason = "the destination operation keeps the exact inventory, pair roles, and atom authority explicit"
@@ -4770,6 +4815,10 @@ impl ProcessTermScope<'_> {
     /// The complete running inventory stays admitted through in-place append
     /// or geometric B5 growth. Only a committed result may fill the caller's
     /// unpublished snapshot holder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an inventory, root admission, allocation, or append-install rejection.
     #[allow(clippy::too_many_arguments)]
     pub fn install_resident_map_snapshot_cons<'roots, InventoryError>(
         &mut self,
@@ -4834,6 +4883,10 @@ impl ProcessTermScope<'_> {
     /// Commit a bounded immediate overlay-key prefix under one complete root
     /// admission. `None` leaves the owner and snapshot cursor unchanged so the
     /// ordinary per-entry terminal can handle the first non-scalar key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an inventory, root admission, allocation, or snapshot-install rejection.
     #[allow(clippy::too_many_arguments)]
     pub fn install_scalar_overlay_snapshot_batch<'roots, InventoryError>(
         &mut self,
@@ -4916,6 +4969,10 @@ impl ProcessTermScope<'_> {
     /// back to process holders. The transient suffix is retired inside this
     /// call and the result remains opaque until the opcode commits its current
     /// destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an activation, inventory, atom-resolution, or install rejection.
     #[allow(
         clippy::too_many_arguments,
         reason = "the opcode transaction keeps activation, inventory, atom resolution, and selected values explicit"
@@ -5638,6 +5695,10 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     }
 
     /// Bind one running map-update workspace to its verified category range.
+    ///
+    /// # Panics
+    ///
+    /// Panics if root counts overflow or do not match the category length.
     #[must_use]
     pub fn map_update(
         update_generation: u64,
@@ -5671,6 +5732,11 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     }
 
     /// Add one running resident map-query workspace to the collection hook.
+    ///
+    /// # Panics
+    ///
+    /// Panics if root counts overflow, category geometry disagrees, or a
+    /// map-query workspace is already bound.
     #[must_use]
     pub fn with_map_query(
         mut self,
@@ -5704,6 +5770,11 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     }
 
     /// Add one running lexical semantic workspace to the collection hook.
+    ///
+    /// # Panics
+    ///
+    /// Panics if root counts overflow, category geometry disagrees, or a
+    /// lexical semantic workspace is already bound.
     #[must_use]
     pub fn with_lexical_semantic(
         mut self,
@@ -5737,6 +5808,11 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
 
     /// Add every active yielding snapshot workspace under the verified
     /// `YieldingBif` category geometry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a snapshot lies outside its category, global ordinals overflow,
+    /// or snapshot workspaces are already bound.
     #[must_use]
     pub fn with_yielding_map_snapshots(
         mut self,
@@ -5772,6 +5848,11 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     }
 
     /// Add the active yielding semantic pair under verified category geometry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pair roots lie outside the category, global ordinals overflow,
+    /// or a semantic pair is already bound.
     #[must_use]
     pub fn with_yielding_semantic_pair(
         mut self,
@@ -6646,6 +6727,10 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
     ///
     /// Every rejection returns the exact unconsumed tail. Root slots and all
     /// binary-vheap policy words remain unchanged until the RegionSet commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact unconsumed tail with its append-install rejection.
     pub fn install(
         self,
     ) -> Result<ProcessRegionWritableAppendCommit, ProcessRegionWritableAppendFailure> {
@@ -6984,6 +7069,14 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     /// An install rejection returns the exact original roles and plan. A
     /// successful swap retires those retry copies under panic containment and
     /// folds that observation into the commit's retirement incident.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original roles and plan with the destination-install rejection.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact move-only roles and plan without allocating"
+    )]
     pub fn install_recoverable(
         self,
     ) -> Result<ProcessRegionTermBuildCommit, ProcessRecoverableOwnedTermInstallFailure> {
@@ -7054,6 +7147,10 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     ///
     /// Returns `Install` with the exact retry recipe before publication, or a
     /// postcommit `Detach`/`Publication` failure requiring fatal containment.
+    #[allow(
+        clippy::result_large_err,
+        reason = "precommit rejection retains the exact move-only roles and plan without allocating"
+    )]
     pub fn build_owned(
         self,
     ) -> Result<(OwnedTerm, usize, usize, bool), ProcessRecoverableOwnedTermBuildFailure> {
@@ -7117,6 +7214,10 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     /// Existing process-owned recipe terminals use this compatibility shape.
     /// New move-only send sources use [`Self::build_owned`] so installation
     /// capacity failures can return the exact recipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns a destination-install rejection before publishing the result.
     pub fn install(self) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
         let Self {
             heap,
@@ -7396,6 +7497,10 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
     /// This purpose-specific trap-resume terminal keeps the installed execution
     /// word below the process heap boundary. The scheduler may consume the
     /// returned [`ProcessBuiltTerm`] only through its private result partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns a detached-source or destination-install rejection before publication.
     pub fn install_prepared_detached_term_built(
         mut self,
         detached: DetachedTerm,
@@ -7834,6 +7939,10 @@ impl ProcessHeap {
     /// returns only canonical immutable ownership. No process root inventory or
     /// compatibility `Term` crosses this transaction.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry returns the exact move-only source roles and plan without allocating"
+    )]
     pub fn build_off_vm_owned_plan_recoverable<ResolveError>(
         lease: &SchedulerTermLease,
         owned: Vec<OwnedTerm>,
@@ -7850,6 +7959,10 @@ impl ProcessHeap {
     /// The caller may distinguish permanent resolver refusal from storage
     /// pressure without losing the unchanged source roles and plan.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the function and its transaction closure retain exact rejected owners without allocating"
+    )]
     pub fn build_off_vm_owned_plan_qualified_recoverable<ResolveError>(
         lease: &SchedulerTermLease,
         owned: Vec<OwnedTerm>,
