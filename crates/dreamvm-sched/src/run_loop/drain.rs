@@ -4147,6 +4147,14 @@ impl Scheduler {
 
             // Off-VM gen_call: register the reply channel alias and send
             // the '$gen_call' envelope to the server. See `apply_host_call`.
+            HostOp::MaterializeCallRequest {
+                alias,
+                from,
+                source,
+            } => {
+                self.kernel
+                    .accept_selected_off_vm_materialize(alias, from, source);
+            }
             HostOp::Call {
                 alias,
                 from,
@@ -5953,10 +5961,73 @@ impl Scheduler {
                 self.restore_selected_fiber_eval_request(fiber, request);
             }
             super::SelectedFiberEvalAdmission::Unavailable(request) => {
-                drop(request);
-                self.fail_selected_fiber_eval(fiber);
+                self.complete_selected_fiber_eval_undef(fiber, request);
             }
             super::SelectedFiberEvalAdmission::Fatal => {
+                self.terminate_process_immediately(&fiber, ExitReason::SystemLimit);
+            }
+        }
+    }
+
+    fn complete_selected_fiber_eval_undef(
+        &mut self,
+        fiber: DreamPid,
+        request: crate::task::PreparedResidentFiberEval,
+    ) {
+        // OTP error_handler:raise_undef_exception/3 retains the requested MFA
+        // and original arguments in the first frame, even without an export.
+        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(
+            &SelectedOffVmEvalUndefStack {
+                module: &request.module,
+                function: &request.function,
+                arguments: &request.arguments,
+            },
+        ) {
+            Ok(recipe) => recipe,
+            Err(failure) => {
+                drop(failure);
+                self.restore_selected_fiber_eval_request(fiber, request);
+                return;
+            }
+        };
+        let (owned, plan) = recipe.into_parts();
+        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            self.kernel.state().term_domain_lease(),
+            owned,
+            plan,
+            |atom: erly_symbols::Atom| self.kernel.state().atom_table().intern(atom.as_str()),
+        ) {
+            Ok((stacktrace, retirement_incident)) => {
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::fiber_eval",
+                        "undefined Eval stack retirement contained a panic"
+                    );
+                }
+                self.deliver_selected_fiber_eval_raise(
+                    fiber,
+                    ExceptionClass::Error,
+                    OwnedTerm::portable_atom(Atom::known("undef")),
+                    stacktrace,
+                );
+                drop(request);
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                // This fixed encoder only clones retained roles and name facts.
+                // Reconstructing it has no observable encoder side effects.
+                drop((owned, plan));
+                self.restore_selected_fiber_eval_request(fiber, request);
+            }
+            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                retirement_incident,
+            }) => {
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::fiber_eval",
+                        "undefined Eval stack publication contained a panic"
+                    );
+                }
+                drop(request);
                 self.terminate_process_immediately(&fiber, ExitReason::SystemLimit);
             }
         }

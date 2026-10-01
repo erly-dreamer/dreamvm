@@ -52,14 +52,22 @@ fn atom(s: &str) -> Atom {
 }
 
 fn semantic_debug(value: OwnedTerm) -> String {
-    format!("{:?}", dreamvm_etf::owned_to_etf(value).expect("project fixture value"))
+    format!(
+        "{:?}",
+        dreamvm_etf::owned_to_etf(value).expect("project fixture value")
+    )
 }
 
 fn eval_error_debug(error: dreamvm_fiber::EvalError) -> String {
     match error {
-        dreamvm_fiber::EvalError::Raised { class, reason, stacktrace } => format!(
+        dreamvm_fiber::EvalError::Raised {
+            class,
+            reason,
+            stacktrace,
+        } => format!(
             "Raised {{ class: {class:?}, reason: {}, stacktrace: {} }}",
-            semantic_debug(reason), semantic_debug(stacktrace),
+            semantic_debug(reason),
+            semantic_debug(stacktrace),
         ),
         other => format!("{other:?}"),
     }
@@ -67,6 +75,10 @@ fn eval_error_debug(error: dreamvm_fiber::EvalError) -> String {
 
 fn install(sched: &mut Scheduler, fixture: &str) {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
+    install_bytes(sched, bytes);
+}
+
+fn install_bytes(sched: &mut Scheduler, bytes: &[u8]) {
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse convergence fixture");
     let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower convergence fixture");
     let activated = sched
@@ -83,6 +95,11 @@ fn booted_vm() -> SchedulerRuntime {
     install(&mut sched, "convergence_apply_mailbox");
     install(&mut sched, "convergence_apply_pdict");
     install(&mut sched, "convergence_mixed_target");
+    // collect/1 calls the real OTP lists:sum/1 and lists:seq/2 exports.
+    install_bytes(
+        &mut sched,
+        dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("pinned OTP lists fixture"),
+    );
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
@@ -203,10 +220,7 @@ fn fiber_eval_target_sees_a_separate_mailbox_in_both_directions() {
             // queue, and leave it there.
             let own_pid = fiber.self_pid();
             fiber
-                .send(
-                    own_pid,
-                    (atom("pre"), 1_i64),
-                )
+                .send(own_pid, (atom("pre"), 1_i64))
                 .expect("queue {pre, 1} on the fiber itself");
 
             // Direction 1: the applied target looks for {pre, V}. Under one
@@ -314,11 +328,44 @@ fn fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber() {
                 .eval_terms(
                     "convergence_apply_identity",
                     "no_such_function_at_all",
-                    vec![],
+                    vec![OwnedTerm::portable_atom(atom("original_argument"))],
                     EVAL_TIMEOUT,
                 )
                 .err()
-                .map(eval_error_debug)
+                .map(|error| {
+                    if let dreamvm_fiber::EvalError::Raised {
+                        class,
+                        reason,
+                        stacktrace,
+                    } = error
+                    {
+                        assert_eq!(class, dreamvm_error::Class::Error);
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(reason).expect("project undef reason"),
+                            erly_etf::Term::Atom(atom("undef")),
+                        );
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(stacktrace).expect("project undef stack"),
+                            erly_etf::Term::List {
+                                elements: vec![erly_etf::Term::Tuple(vec![
+                                    erly_etf::Term::Atom(atom("convergence_apply_identity")),
+                                    erly_etf::Term::Atom(atom("no_such_function_at_all")),
+                                    erly_etf::Term::List {
+                                        elements: vec![erly_etf::Term::Atom(atom(
+                                            "original_argument"
+                                        ))],
+                                        tail: Box::new(erly_etf::Term::Nil),
+                                    },
+                                    erly_etf::Term::Nil,
+                                ])],
+                                tail: Box::new(erly_etf::Term::Nil),
+                            },
+                        );
+                        "Raised undef with the requested MFA and arguments".to_owned()
+                    } else {
+                        eval_error_debug(error)
+                    }
+                })
                 .unwrap_or_else(|| "unexpectedly returned a value".to_owned());
 
             // The decisive part: the fiber is still running afterwards and can
@@ -561,7 +608,9 @@ fn an_application_shaped_native_loop_drives_yielding_and_receiving_targets() {
                 .eval_terms(
                     "convergence_mixed_target",
                     "recv_then_reply",
-                    vec![OwnedTerm::portable_small(50).expect("fixture timeout is a small integer")],
+                    vec![
+                        OwnedTerm::portable_small(50).expect("fixture timeout is a small integer"),
+                    ],
                     EVAL_TIMEOUT,
                 )
                 .expect("apply recv_then_reply/1");
