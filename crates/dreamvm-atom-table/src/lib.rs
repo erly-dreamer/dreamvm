@@ -737,11 +737,11 @@ mod tests {
 
         assert_eq!(local.atom(), immediate.atom());
         assert_eq!(local.as_packed(), immediate.as_packed());
-        assert!(matches!(
-            dreamvm_term::Term::atom_indexed(local).view(),
-            dreamvm_term::ReprView::Atom(atom)
-                if atom.atom().as_str() == "vm_owned_dynamic_atom"
-        ));
+        let owner = dreamvm_term::OwnedTerm::portable_atom(local.atom().clone());
+        assert_eq!(
+            owner.as_portable_atom().unwrap().as_str(),
+            "vm_owned_dynamic_atom"
+        );
     }
 
     #[test]
