@@ -15,7 +15,7 @@
 //!
 //! # Exit propagation
 //!
-//! `exit_process` performs the full BEAM exit sequence:
+//! The selected owner-exit walk coordinates the BEAM exit sequence:
 //!
 //! 1. Mark the process as `Exiting`.
 //! 2. For each linked PID: deliver an exit signal (BEAM semantics per
@@ -198,7 +198,8 @@ impl std::error::Error for BadSpawnOpt {}
 
 /// A validated `DOP_SPAWN_REQUEST` option list.
 ///
-/// Produced by [`ProcessState::parse_dist_spawn_opts`]. `link` and `monitor`
+/// The scheduler validates the selected inbound request before child admission.
+/// `link` and `monitor`
 /// drive the relationship bookkeeping and the reply flag word; `spawn_opts`
 /// carries the process-creation options the child is spawned with.
 #[derive(Debug, Clone, Default)]
@@ -216,14 +217,10 @@ pub struct DistSpawnOptions {
 // DOP_SPAWN_REQUEST to the local process table.
 // ---------------------------------------------------------------------------
 
-/// The outcome of [`ProcessTable::apply_dist_spawn_request`].
+/// Transport-neutral result of local admission for a remote spawn request.
 ///
-/// Transport-neutral: the two SPAWN_REQUEST adapters (the distribution
-/// single-peer `apply_events_to_table` path and the sched inbox-drain path)
-/// each map this to their own reply shape (`DistMessage::SpawnReply` vs
-/// `PendingDistSpawnReply`). Converging the spawn-application logic here keeps
-/// the two adapters in agreement -- they previously carried duplicated handler
-/// bodies that had diverged (different error atoms for the same failure).
+/// The scheduler joins child admission, remote relationships, and reply
+/// publication before the distribution adapter writes the wire response.
 ///
 /// OTP: `erl_create_process` (the child-creation plus `SPO_LINK` dist-link
 /// insertion and the `SPO_MONITOR` dist-monitor insertion) and the
@@ -456,8 +453,8 @@ pub enum DistSendTarget {
     },
     /// A remote process alias ref: route via `DreamNode::send_alias`.
     ///
-    /// Created by `deliver_send` when the `Repr::Ref` target's node differs
-    /// from the local node -- the alias ref was minted by a process on a
+    /// Prepared when the alias target's node differs from the local node.
+    /// The alias ref was minted by a process on a
     /// remote node and sent here for later reply. The daemon resolves
     /// `alias.node()` to the peer name at drain time.
     ///
@@ -510,7 +507,7 @@ impl DistSendTarget {
     }
 }
 
-/// Reason `ProcessTable::deliver_send` could not route a message.
+/// Invalid target encountered while preparing a message send.
 ///
 /// Only one variant today (the target term wasn't a recognised shape);
 /// callers map it to BEAM's `badarg`. Kept a sum type rather than
@@ -523,32 +520,6 @@ pub enum SendError {
     BadTarget,
 }
 
-/// Structured trace for `deliver_send` resolution.
-///
-/// Enable with `DREAM_LOG=dreamvm_process::send=trace`. Emits the target
-/// shape, destination node (vs local) for pid targets, and the caller's
-/// pid -- enough to diagnose whether a remote send is routing through the
-/// dist queue.
-/// Detach a message bound for a REMOTE peer off the sending process's heap.
-///
-/// A `RemotePid ! Msg` (and the `{Name,Node}` / alias-ref variants) parks `Msg`
-/// on the table-global `pending_dist_sends` queue, which the daemon loop drains
-/// and ETF-encodes AFTER the sending process's slot returns -- and possibly
-/// after that process has EXITED (its heap dropped). Under the `unsafe-arena`
-/// copying collector `Msg` was built in the sender's young `Region`, so it would
-/// dangle into a bulk-reclaimed slab the moment the sender GCs or exits, and the
-/// daemon would encode freed memory -- the GAP-9-class use-after-free that
-/// segfaults the EPMD-hosting daemon under inbound dist-RPC churn.
-///
-/// Copying into the heap-independent off-heap `Box`-RAII form here makes the
-/// parked message survive detached from any process arena, exactly as
-/// `Process::push_with_token` copies a LOCAL message into the receiver's arena
-/// and as the message / ETS / exception escape boundaries already do. The
-/// resulting [`dreamvm_term::OffHeapTerm`] is not a process GC root: it owns
-/// heap-independent storage and can outlive both the slot and the sender.
-///
-/// With the snapshot collector, `copy_into` is behaviorally a clone of the
-/// already heap-independent term.
 /// One selected outbound distribution send with canonical owned roots.
 ///
 /// The scheduler queues this only after ordinary and sequential SEND trace
@@ -1187,8 +1158,8 @@ impl PendingDistExit {
 /// One pending reverse `DOP_EXIT` (link-death) to every remote node that
 /// linked to a now-dead local process.
 ///
-/// Produced by [`ProcessTable::exit_process`] for every dying process on a
-/// node that holds a distribution identity. `exit_process` runs at the
+/// Produced by the selected owner-exit relationship walk for a dying process on a
+/// node that holds a distribution identity. The exit walk runs at the
 /// scheduler layer (7) and cannot reach the per-connection `dist_links` table
 /// (layer 8), so it cannot tell whether this pid had a remote linker; it parks
 /// the dying pid + exit reason + trace token here and the daemon drains the
@@ -1989,11 +1960,8 @@ impl Default for DistSpawnCleanupRegistry {
 /// sent link/monitor cleanup to the
 /// VM-shared [`DistSpawnCleanupRegistry`].
 ///
-/// The `reply_tag` / `monitor_tag` `Term`s are detached off-heap on insert (the
-/// same C4 ownership-boundary discipline as [`ProcessTable::monitor_tags`]): they
-/// are retained across the request/reply round trip, so they must not share the
-/// initiating process's collectable arena. Off-heap terms are GC-independent and
-/// therefore need no rootset entry.
+/// The reply and monitor tags retain canonical `OwnedTerm` owners across the
+/// request/reply round trip. They do not borrow the initiating process heap.
 #[derive(Debug)]
 
 pub struct DistSpawnReplyState {
@@ -2144,21 +2112,12 @@ impl LocalPidKey {
     }
 }
 
-/// Classified outcome of the resident-local `Pid ! Msg` fast lane
-/// ([`ProcessTable::try_deliver_local_pid_user_fast`]).
-///
-/// The classification lets the scheduler's slot-end wake drain enqueue a woken
-/// receiver without re-entering the process table: the fast lane already holds
-/// the target `Process` borrow when it appends the message, so it resolves the
-/// wake there and hands back a resolved hint. This is the safe-Rust analog of
-/// OTP linking the message into the receiver's queue and notifying scheduling
-/// with the process pointer already in hand (`erl_message.c`), rather than
-/// re-deriving the process from a pid at drain time.
+/// Classification of local send delivery and its optional scheduling wake.
 #[derive(Debug)]
 pub enum FastSend {
     /// A less-common semantic is in play (cross-scheduler routing, route
     /// directory, active sender seq-trace token, remote target, io-reply
-    /// waiter): the caller must fall back to [`ProcessTable::deliver_send`].
+    /// waiter): the caller requires the full selected send preparation boundary.
     Fallback,
     /// The target is a local dead pid: BEAM silent drop, no wake.
     DeadDrop,
@@ -2175,18 +2134,6 @@ pub enum FastSend {
     DeliveredPreflipped(Pid, ProcessPriority),
 }
 
-/// A Rustler NIF send that has won target-liveness admission.
-///
-/// The value is intentionally opaque. The interpreter may emit the sender's
-/// ordinary process-trace event after preparation, then must pass it back to
-/// [`ProcessTable::commit_nif_send`] exactly once. Cross-scheduler preparation
-/// owns a producer reservation, so target exit waits for commit (or drop)
-/// without exposing the payload before its trace.
-///
-/// Rustler compatibility seam. DREAM-native code should use
-/// [`ProcessTable::deliver_send`] for BEAM send semantics or the public native
-/// process messaging APIs.
-#[doc(hidden)]
 /// The live-process map, keyed by a packed local-pid `u64` instead of the full
 /// `erly_symbols::Pid`.
 ///
@@ -2691,33 +2638,13 @@ pub struct ProcessState {
     /// - A target may hold at most one registered name at a time.
     name_registry: SharedNameRegistry,
 
-    /// Node-global set of live (created, not-yet-exited) local-node pids
-    /// (K-A chunk 5f query-BIF follow-up).
-    ///
-    /// `erlang:is_process_alive/1` answers a node-wide question -- does this pid
-    /// name a process that exists and has not exited? At N>1 the target may be
-    /// placed on a sibling scheduler, so the caller's per-scheduler
-    /// `processes` map has no record of it and the bare liveness read reports a
-    /// false negative for a genuinely-live process. OTP's `logger_h_common:log/2`
-    /// asserts `true = is_process_alive(OlpPid)` on every log event, so that false
-    /// negative kills the logger handler under load at the N=CPU default.
-    ///
-    /// Unlike a pid (whose home is encoded so signals route cross-scheduler), this
-    /// BIF is a synchronous query -- a node-global set serves the boolean answer
-    /// with O(1) reads (`is_alive_observed` consults it for a sibling-owned pid)
-    /// without the cross-scheduler request/reply RESUME primitive. Inserted at
-    /// spawn and removed at exit. At N=1 the single table owns its own set and
-    /// the answer is byte-identical. `Scheduler::new_sibling` installs the
-    /// primary's handle so every table reads/writes one shared set under the lock.
     /// Per-node timer wheel backing `erlang:start_timer/3,4`,
     /// `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
     ///
     /// Timer BIFs (in `dreamvm-bif-erlang`) register, cancel, and inspect
     /// timers through call-scoped [`crate::ResidentOps`]. The scheduler drives
-    /// expiry by calling [`ProcessTable::expire_timers`] each
-    /// slot with a fresh `now`; that method delivers `{timeout, Ref, Msg}` to
-    /// each fired timer's target mailbox and queues the target in
-    /// `pending_wakeups`.
+    /// expiry by taking due entries from the wheel, publishing each selected
+    /// delivery, and scheduling the target through its signal wake boundary.
     ///
     /// OTP: the C BEAM keeps a per-scheduler timer wheel and BIF-timer
     /// red-black tree. DREAM matches that sharding:
@@ -2759,8 +2686,8 @@ pub struct ProcessState {
     /// this table and [`Self::home_is_local`] only needs the node check.
     ///
     /// When present, [`Self::home_is_local`] consults it so a pid resident on a
-    /// sibling scheduler reports `false`, and [`Self::try_route_cross_sched`]
-    /// enqueues a [`CrossSchedSignal`] onto that sibling's inbox `Sender`.
+    /// sibling scheduler reports `false`. Selected publication retains the
+    /// exact sibling route before staging its control and arrival notice.
     cross_sched: Option<CrossSchedOutbox>,
 
     /// The cross-scheduler addressing facade over this table's shared live-set
@@ -7854,12 +7781,6 @@ impl ProcessState {
         ))
     }
 
-    /// Reserve one sibling-owned NIF send after the resident store proved an
-    /// exact physical miss.
-    #[doc(hidden)]
-    /// Commit the sibling half of one prepared NIF send and post its paired
-    /// exact-route wake.
-    #[doc(hidden)]
     /// Construct scheduler state with exact VM-wide runtime limits and no
     /// resident owner.
     #[doc(hidden)]
@@ -9133,8 +9054,8 @@ impl ProcessState {
     /// each entry is routed through `DreamNode::flush_local_link_exit`, which
     /// walks every peer's `dist_links` for the dead pid and emits the reverse
     /// `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (link-death op), then drops
-    /// the entries. The local link half was already torn down by
-    /// [`ProcessTable::exit_process`].
+    /// the entries. The selected owner-exit walk has already torn down the
+    /// local link half.
     pub fn take_pending_dist_link_exits(&mut self) -> PendingDistLinkExitDrain {
         PendingDistLinkExitDrain::from_owned(self.pending_dist_link_exits.drain())
     }
@@ -10443,81 +10364,6 @@ impl ProcessState {
         self.message_observation.record_receive_timer_arm();
     }
 
-    /// Arm a native one-shot timer owned by the executing process, the
-    /// substrate op backing `Env::start_timer` / `Env::send_after`.
-    ///
-    /// Validates `dest` (a local pid, or an atom naming a locally registered
-    /// process, resolved to a live process at FIRE time; a remote pid or any
-    /// other term is [`SendError::BadTarget`], which the caller maps to
-    /// `badarg` -- OTP `setup_bif_timer`'s arm-time
-    /// `is_not_internal_pid && is_not_atom` guard), detaches `dest`/`msg`
-    /// off-heap so they outlive the caller's slot GC, and registers the timer
-    /// in THIS scheduler's wheel `delay_ms` after the shared monotonic clock.
-    /// `wrapped` selects the fire-time shape: `{timeout, Ref, Msg}` (`true`,
-    /// the `erlang:start_timer/3` shape) or the bare `Msg` (`false`, the
-    /// `erlang:send_after/3` shape). Returns the freshly-minted timer `Ref`.
-    ///
-    /// A fired timer is an ORDINARY message: it flows through the same
-    /// [`Self::expire_timers`] delivery seam every send uses -- no new event
-    /// variant, no separate delivery path. This shares the wheel and the whole
-    /// fire path with the `erlang:start_timer` / `send_after` BIFs verbatim;
-    /// the only thing new here is the ARM entry point for native callers.
-    ///
-    /// The off-heap detach is unskippable: the wheel is node-wide storage
-    /// outliving this slot's GC, and a raw arena `Term` would dangle after the
-    /// caller's next minor collection.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
-    /// term that is neither a local pid nor an atom, so the caller can raise
-    /// `badarg`.
-    #[doc(hidden)]
-    /// Arm a native one-shot timer at an ABSOLUTE monotonic-millisecond
-    /// `deadline`, the substrate op behind the `{abs, true}` option of
-    /// `erlang:start_timer/4` and `erlang:send_after/4`.
-    ///
-    /// Identical destination validation, off-heap detach, and wheel semantics
-    /// as [`Self::arm_native_timer`]; only the deadline interpretation
-    /// differs. `deadline` is on the same clock [`dreamvm_timer::now_ms`]
-    /// reads, which is what `erlang:monotonic_time(millisecond)` reports. A
-    /// deadline already in the past fires at the next expiry sweep, matching
-    /// OTP's clamp of a past-due absolute timeout to "immediately."
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
-    /// term that is neither a local pid nor an atom, so the caller can raise
-    /// `badarg`.
-    #[doc(hidden)]
-    /// Arm a native one-shot timer keyed by a **caller-supplied** `timer_ref`,
-    /// rather than a freshly-minted one. This is the scheduler-side operation
-    /// used by Rust process timers and scheduler-owned fibers.
-    ///
-    /// Identical validation, off-heap detach, and wheel semantics as
-    /// [`Self::arm_native_timer`], except that the wheel is keyed by the exact
-    /// `timer_ref` the caller already retained. A later
-    /// [`Self::access_native_timer`] call uses the same key for read or
-    /// cancellation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError::BadTarget`] when `dest` is a remote pid, or any
-    /// term that is neither a local pid nor an atom, so the caller can raise
-    /// `badarg`. Also returns it when `timer_ref` does not carry this VM's
-    /// identity-domain local parts
-    /// ([`TimerRefError::ForeignIdentity`](dreamvm_timer::TimerRefError::ForeignIdentity)
-    /// from the wheel), collapsed into the same opaque `SendError` rather
-    /// than widening this function's error type for that one case.
-    #[doc(hidden)]
-    /// Validate and retain a caller-keyed timer without making it live.
-    ///
-    /// Async process homes use this as the prepare half of handle ownership
-    /// transfer. [`Self::commit_prepared_native_timer`] publishes it only after
-    /// the caller resumes and is ready to return the ref.
-    #[doc(hidden)]
-    /// Publish a prepared async timer to the live wheel.
-    #[doc(hidden)]
     /// Read or cancel one native timer.
     #[doc(hidden)]
     pub fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
@@ -11235,13 +11081,7 @@ impl RuntimeResidentCandidate {
     /// mutation has retained link capacity but changes no parent semantics
     /// until the scheduler has installed the concrete resident seat.
     #[doc(hidden)]
-    /// Consume the real process only when paired with its exact publication.
-    ///
-    /// A workspace source guard restricts this layer-boundary operation to the
-    /// concrete scheduler resident transaction.
-    #[doc(hidden)]
     /// Consume the physical process seat only when paired with its publication.
-
     #[doc(hidden)]
     pub fn into_process_parts(
         self,
@@ -13136,56 +12976,6 @@ impl ProcessTable {
             .unwrap_or_else(|_| AtomIndex::pack(atom.clone(), 0, 0))
     }
 
-    /// Reserve Rustler's normal-call `enif_send(env, pid, NULL, message)`.
-    ///
-    /// This is intentionally not the BEAM `!` path. ERTS reports failure when
-    /// the concrete local target is gone or the current sender is exiting, and
-    /// its null message-environment branch attaches `am_undefined`: preserve a
-    /// receiver's current sequence token without advancing the sender token or
-    /// emitting a sequence-trace SEND event. A successful reservation keeps a
-    /// sibling target's exit cleanup behind the later commit, allowing the
-    /// ordinary process-trace event to be emitted first without holding the
-    /// producer mutex (the tracer may equal the receiver).
-    ///
-    /// Rustler compatibility seam. Native code should use
-    /// [`Self::deliver_send`] for BEAM send semantics or the public native
-    /// process messaging APIs.
-    #[doc(hidden)]
-    /// Reserve a send from a process-independent native callback.
-    ///
-    /// OTP resource destructors run in a no-process NIF environment. Their
-    /// `enif_send` therefore has no caller-liveness check and no sender trace,
-    /// while retaining the same exact target-liveness admission as a normal
-    /// NIF send. The later [`Self::commit_nif_send`] supplies the undefined
-    /// sequence token used by both paths.
-    ///
-    /// Rustler compatibility seam. This is intentionally distinct from both
-    /// BEAM send and process-bound [`Self::prepare_nif_send`].
-    #[doc(hidden)]
-    /// Stage a prepared NIF send's process-trace event when its sibling target
-    /// is also the process tracer.
-    ///
-    /// Returns `true` only for that exact route. The reservation already won
-    /// liveness admission, so its private trace door remains valid if target
-    /// exit closes generic producer admission before the payload commit. Other
-    /// tracers must use ordinary routed delivery and remain subject to closure.
-    /// The later [`Self::commit_nif_send`] posts the single wake covering both
-    /// staged entries.
-    ///
-    /// Rustler compatibility seam. Only the Rustler send adapter and tracing
-    /// plumbing should stage this event; native callers should use ordinary
-    /// send and trace paths.
-    #[doc(hidden)]
-    /// Publish and wake a previously admitted NIF send.
-    ///
-    /// This is infallible with respect to target liveness: resident ownership
-    /// cannot change between prepare and commit on this scheduler thread, while
-    /// the sibling reservation makes exit wait until its payload is staged.
-    ///
-    /// Rustler compatibility seam. Native code should use
-    /// [`Self::deliver_send`] for BEAM send semantics or the public native
-    /// process messaging APIs.
-    #[doc(hidden)]
     /// The VM domain's current wire-visible node atom.
     pub fn local_node(&self) -> erly_symbols::Atom {
         process_services::local_node(&self.identity_domain)
@@ -13234,8 +13024,8 @@ impl ProcessTable {
     /// distribution handles them on a separate path.
     ///
     /// With no cross-scheduler outbox, the runtime has one scheduler and every
-    /// local-node pid is local. Callers use [`Self::try_route_cross_sched`] when
-    /// this method reports a sibling-owned target.
+    /// local-node pid is local. A sibling-owned target requires exact routed
+    /// publication through the selected resident delivery boundary.
     pub fn home_is_local(&self, target: &Pid) -> bool {
         if target.local_parts(&self.identity_domain).is_none() {
             return false; // remote-node pid: not owned by any local scheduler.
@@ -13615,72 +13405,6 @@ impl ProcessTable {
         Ok(())
     }
 
-    /// Apply an inbound `DOP_SPAWN_REQUEST` from a remote node: spawn the child
-    /// locally, record the MFA spawn intent + the wire-supplied group leader,
-    /// and -- when the request carried the link option -- record the remote
-    /// parent in the child's link set so the reverse `DOP_EXIT` fires on the
-    /// child's death.
-    ///
-    /// This is the transport-neutral application step shared by both
-    /// SPAWN_REQUEST adapters (the distribution single-peer path and the sched
-    /// inbox-drain path). It does **not** flush the wire reply; the caller maps
-    /// the returned [`DistSpawnOutcome`] to its own reply shape and is also
-    /// responsible for inserting the `(child, remote_parent)` pair into the
-    /// per-connection `dist_links` table when `link_setup` is `true` (that
-    /// table lives in the dist layer, which the process table cannot reach).
-    ///
-    /// # Why a remote parent is not required in the local table
-    ///
-    /// The requester pid is on the *remote* node, so it is never in this
-    /// node's process table. [`Self::try_spawn_link`] requires the parent
-    /// locally and would return `Ok(None)` for a remote pid, rejecting every
-    /// remote spawn-link. OTP instead creates the child unconditionally and
-    /// records an external (`ERTS_LNK_TYPE_DIST_PROC`) link to the remote
-    /// parent. We mirror that: spawn with no local parent, set the wire group
-    /// leader, then insert the remote pid into the child's link set.
-    ///
-    /// # OTP citation
-    ///
-    /// `erl_create_process`: on `SPO_LINK` it calls
-    /// `erts_link_external_create(ERTS_LNK_TYPE_DIST_PROC, child_id,
-    /// parent_id)`, inserts into the child's link tree (`ERTS_P_LINKS(p)`) and
-    /// the dist link table (`erts_link_dist_insert`), then replies with
-    /// `dsflags |= ERTS_DIST_SPAWN_FLAG_LINK`.
-    /// `dist.c case DOP_SPAWN_REQUEST` sets `so.parent_id = from` (the remote
-    /// pid) and `so.group_leader = gl` from the wire (~2983-2999).
-    ///
-    /// # Monitor option
-    ///
-    /// When the request carries the `monitor` option, the remote requester
-    /// monitors the new local child. OTP records this as an
-    /// `ERTS_MON_TYPE_DIST_PROC` monitor keyed on the spawn ref, inserted into
-    /// the child's `ERTS_P_MONITORS` (target side) AND the connection's monitor
-    /// table. We mirror the target side: record
-    /// `monitors_in[request_ref] = remote_watcher` so the child's exit walk
-    /// emits a DOWN for the remote watcher. The caller inserts the parallel
-    /// connection-level `dist_monitors` entry (which the process table cannot
-    /// reach) that turns that DOWN into a `DOP_MONITOR_P_EXIT` on the wire,
-    /// exactly the `dist_links` parallel for the link option.
-    ///
-    /// # Option validation
-    ///
-    /// `options` is the wire `Opts` list, validated here by
-    /// [`ProcessState::parse_dist_spawn_opts`] BEFORE any child is created. A list
-    /// outside the accepted set returns [`DistSpawnOutcome::BadOpt`] and
-    /// spawns nothing; the caller answers `badopt` and keeps the connection.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: the final re-lookup of `child` (to read back its
-    /// canonical pid) runs synchronously right after this same call spawned
-    /// it, with no intervening yield or exit path that could remove it from
-    /// this table.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
-    // NOTE: spawn_impl's return type is intentionally Result<Pid, SpawnLimitError>
-    // (not Option) because `spawn` and `spawn_link` need to distinguish the
-    // "limit hit" case from the "parent not found" case.
-
     // -----------------------------------------------------------------------
     // Process table access
     // -----------------------------------------------------------------------
@@ -13741,7 +13465,7 @@ impl ProcessTable {
     ///
     /// For each `target` the dying `suspender` was suspending, drops the
     /// suspender's entry on the target; targets whose total thereby reaches `0`
-    /// are resumed (status -> `Runnable`, pushed onto `pending_wakeups`). This
+    /// are resumed through the resident owner's scheduling wake. This
     /// mirrors OTP collapsing the dying process's origin suspend monitors and
     /// demonitoring the targets so an orphaned suspend cannot wedge a process
     /// off the run queue forever.
@@ -13757,8 +13481,8 @@ impl ProcessTable {
     /// Drops the WHOLE nested count `suspender` held on `target` (on-exit cleanup
     /// semantics -- OTP's suspend-monitor DOWN releases the dead suspender's
     /// entire count, not one level). When the target's `suspenders` map empties
-    /// and it was `Suspended`, it is transitioned back to `Runnable` and pushed
-    /// onto [`Self::pending_wakeups`] so the scheduler re-enqueues it. A no-op if
+    /// and it was `Suspended`, it transitions back to `Runnable`. This table
+    /// operation does not publish a scheduling wake. It is a no-op if
     /// the target is gone or `suspender` held no suspend on it (idempotent).
     ///
     /// Shared by the local exit path ([`Self::release_suspends_by`]), the
@@ -13798,7 +13522,7 @@ impl ProcessTable {
     /// Park `sender` on the busy distribution port `dist_port` because it drove
     /// the peer's outbound queue over `+zdbbl` (`busy_dist_port` back-pressure).
     ///
-    /// The PORT-keyed analogue of [`Self::suspend_target`]: idempotent per
+    /// The port-keyed suspend hold is idempotent per
     /// `(port, sender)` pair (a sender already parked on this port is a no-op),
     /// records the park on both the forward set (`ProcessRareState::dist_busy_ports`)
     /// and the reverse index (`ProcessTable::dist_port_suspends`), and transitions the
@@ -14083,45 +13807,6 @@ impl ProcessTable {
     // Send
     // -----------------------------------------------------------------------
 
-    /// Deliver a scheduler-admitted off-VM message to a resolved local process.
-    ///
-    /// An off-VM runtime operation has no executing BEAM process whose
-    /// seq-trace state can be read. Treat the delivery as an ordinary tokenless
-    /// user send, so it resets the receiver's seq-trace token, routes across
-    /// scheduler ownership, and wakes the target without pretending the
-    /// synthetic wire pid is resident.
-    ///
-    /// Runtime integrations must first resolve the exact local target.
-    /// Ordinary BEAM and native-process sends continue to use
-    /// [`Self::deliver_send`], which requires a resident executing sender.
-    #[doc(hidden)]
-    /// Deliver an inbound distribution message through a local process or
-    /// off-VM channel alias.
-    ///
-    /// This is the semantic door for `DOP_ALIAS_SEND` and the message arm of
-    /// `DOP_ALTACT_SIG_SEND`: it resolves the node-global alias, gates EEP-76
-    /// priority on the alias kind, classifies the receiver's seq_trace-token
-    /// action from the wire token, and routes a process alias to its current
-    /// scheduler owner. Channel aliases retain their one-shot completion
-    /// behavior. An absent alias is a silent drop.
-    ///
-    /// `wire_token` is the raw ETF token term carried by `DOP_ALIAS_SEND_TT`
-    /// (op 34, `token = tuple[4]`) or by `DOP_ALTACT_SIG_SEND` (op 37) with the
-    /// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit set, and `None` for the tokenless
-    /// forms (op 33, and op 37 without the TOKEN bit) that OTP queues with a
-    /// `NIL` token. An alias send is a USER message, so the classification is
-    /// the same three-way one [`Self::deliver_external_user`] documents:
-    /// INSTALL a decodable token, RESET otherwise -- never PRESERVE.
-    ///
-    /// Callers with no wire in front of them (a native-host or off-VM send to a
-    /// local alias) pass `None`: a tokenless local user send resets the
-    /// receiver's token exactly as a tokenless inbound one does.
-    ///
-    /// OTP reference: `dist.c` `case DOP_ALIAS_SEND_TT` and the
-    /// `DOP_ALTACT_SIG_SEND` message arm both reach
-    /// `erts_proc_sig_send_dist_altact_msg(from, to, edep, ede_hfrag, token,
-    /// prio)`, whose `token` argument is this parameter.
-    #[doc(hidden)]
     // -----------------------------------------------------------------------
     // Link / Unlink
     // -----------------------------------------------------------------------
@@ -14247,8 +13932,8 @@ impl ProcessTable {
     ///   the DOWN fires on the target's exit.
     /// - `false` -- the name is unregistered (or registered to a non-pid, or the
     ///   target raced to exit). The caller delivers a synchronous `DOWN(noproc)`
-    ///   via [`Self::deliver_immediate_named_down`] (OTP fires the noproc DOWN at
-    ///   monitor-creation time for a dead/absent name target). No table state is
+    ///   through its selected monitor reply boundary. OTP fires the noproc DOWN
+    ///   at monitor creation for a dead or absent name target. No table state is
     ///   recorded in this arm.
     ///
     /// OTP: `erts_monitor` resolves the atom name via `erts_whereis_name_to_id`;
@@ -14368,8 +14053,7 @@ impl ProcessTable {
     /// - Push `Signal::Down` to monitors-in observers.
     /// - Set `monitors_in` observer signal wakeups.
     ///
-    /// Called by the scheduler's `HaltCalled` arm (the halt-path equivalent of
-    /// the `Ok(return_value)` arm that calls `exit_process` for normal exits).
+    /// Called by the scheduler's selected halt terminal path.
     ///
     /// # Panics
     ///
@@ -15022,7 +14706,7 @@ impl ProcessTable {
     }
 
     /// Cancel (`cancel = true`) or read (`cancel = false`) a native timer armed
-    /// by [`ProcessState::arm_native_timer`] or [`ProcessState::arm_native_timer_with_ref`] in
+    /// by [`ProcessState::commit_selected_timer`] in
     /// this scheduler's wheel. Returns the
     /// milliseconds remaining until it would fire, or `None` if it already
     /// fired / was cancelled / is not a live timer of this scheduler. Reading is
@@ -15030,7 +14714,7 @@ impl ProcessTable {
     ///
     /// Synchronous and LOCAL: the BIF path above this seam validates identity
     /// provenance and performs cross-scheduler async routing. A native ref
-    /// comes straight from [`ProcessState::arm_native_timer`], retains this VM domain,
+    /// comes from selected timer reservation, retains this VM domain,
     /// and matches the wheel's stable local key directly. A ref for a timer
     /// armed on a sibling scheduler reads `None` here; the cross-scheduler BIF
     /// path must route access back to the arming wheel.
@@ -15071,7 +14755,7 @@ impl ProcessTable {
     /// Registers a [`dreamvm_timer::DeliveryKind::ReceiveTimeout`] timer at
     /// `deadline` (absolute monotonic ms) targeting `pid`, and records the
     /// timer ref plus the post-receive resume IP on the process so a later
-    /// expiry (handled in [`Self::expire_timers`]) resumes execution at the
+    /// scheduler consumption of the due timeout resumes execution at the
     /// `timeout` opcode. No-op if the pid is not in the table.
     ///
     /// OTP: `erts_set_proc_timer_*` armed from `wait.src`/`wait.int`, which
@@ -15089,7 +14773,8 @@ impl ProcessTable {
     /// [`Self::arm_receive_timer`] the ref is NOT stored on `receive_timer`
     /// (which the bytecode `receive ... after` path owns): the caller records it
     /// on the process's `mailbox_await` state's `timeout_ref`, which the
-    /// `expire_timers` `AwaitTimeout` arm consults for the stale-ref guard.
+    /// scheduler consults when consuming an `AwaitTimeout` delivery to reject
+    /// a stale timer ref.
     /// Returns `None` if the pid is not in the table.
     pub fn arm_await_timeout(&mut self, pid: &Pid, deadline: u64) -> Option<DreamRef> {
         // The body lives on the owner seam, so both physical owners run it.
@@ -15194,8 +14879,8 @@ impl ProcessTable {
 /// Prepare removal of a process during VM halt, without delivering exit or
 /// DOWN signals.
 ///
-/// The halt counterpart of [`exit_process`]: it retires the same
-/// relationships so no survivor keeps a dangling reference, but it delivers
+/// It retires the relationships tracked by the selected owner-exit walk so
+/// no survivor keeps a dangling reference, but it delivers
 /// nothing, because the VM the observers live in is going away too.
 ///
 /// Written against [`ResidentOwner`] for the same reason as the exit walk -
@@ -15207,10 +14892,8 @@ impl ProcessTable {
 ///
 /// # Panics
 ///
-/// Never in practice, and for the same reason as [`exit_process`]: it asserts
-/// same-VM invariants while unwinding `pid`'s own retained state, and every
-/// value it checks was minted by this VM and stored on a process that was, by
-/// construction, resident in this exact owner.
+/// Panics if a same-VM invariant is violated while unwinding `pid`'s retained
+/// state. The checked values must belong to this exact resident owner.
 pub fn remove_process_halted(
     owner: &mut impl ResidentOwner,
     pid: &Pid,

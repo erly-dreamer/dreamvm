@@ -13618,29 +13618,13 @@ impl Inbox {
         })
     }
 
-    /// Take the first arrival-ordered signal entry out of the deque for
-    /// draining, returning its physical `index` alongside the owned [`Signal`].
+    /// Remove the first arrival-ordered signal, returning its physical index
+    /// and exact owned signal.
     ///
-    /// The removal is a PLAIN [`VecDeque::remove`] that deliberately does NOT
-    /// adjust the save pointer. The caller drains the signal and then settles
-    /// the slot exactly once, which is what keeps the save-pointer arithmetic
-    /// trivial and free of off-by-one:
-    ///
-    /// - [`Inbox::convert_signal_in_place`] re-inserts the converted message at
-    ///   the SAME `index`. The plain remove shifted every following entry down
-    ///   by one; the insert shifts them back. The two are positionally inverse,
-    ///   so the net layout is the original with the signal replaced by its
-    ///   message in place, and the save pointer -- untouched by both -- still
-    ///   addresses the same physical slot. This mirrors OTP `convert_to_msg`'s
-    ///   `*next_sig = msg`.
-    /// - [`Inbox::discard_signal_slot`] settles a non-converting signal (the
-    ///   monitor/link/unlink mutations, or a silenced / discarded exit/down) by
-    ///   applying the removal's deferred save-pointer adjustment.
-    ///
-    /// Deferring the adjustment off the removal is what lets the convert path be
-    /// a true in-place swap while the discard path keeps the prior
-    /// `Inbox::remove_entry` save-pointer semantics, with no double-adjust to
-    /// get wrong at the `index == save_ptr - 1` boundary.
+    /// This removal leaves the save pointer unchanged. The caller either
+    /// restores that signal with [`Self::restore_signal_in_place`] or settles
+    /// the removed slot with [`Self::discard_signal_slot`]. Term-bearing
+    /// conversion uses the separate rooted resident signal-fold transaction.
     ///
     /// # Panics
     ///
