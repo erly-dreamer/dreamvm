@@ -116,7 +116,7 @@ fn selected_sockaddr<'build>(
 fn selected_hardware_family(family: u16) -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
-        return match family {
+        match family {
             libc::ARPHRD_NETROM => Some("netrom"),
             libc::ARPHRD_ETHER => Some("ether"),
             libc::ARPHRD_IEEE802 => Some("ieee802"),
@@ -126,7 +126,7 @@ fn selected_hardware_family(family: u16) -> Option<&'static str> {
             519 => Some("rawip"),
             libc::ARPHRD_NONE => Some("none"),
             _ => None,
-        };
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {

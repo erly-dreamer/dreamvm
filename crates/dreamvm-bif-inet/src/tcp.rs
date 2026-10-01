@@ -3726,8 +3726,6 @@ pub(crate) fn transition_active_mode(
 
 /// The outcome of parsing one `setopts` list entry.
 pub(crate) enum SetoptsEntry {
-    /// `{active, _}` carried a value OTP rejects (`enc_opt_val` -> einval).
-    BadActive,
     /// `{active, _}` parsed to a recognised value.
     Active(ParsedActiveOpt),
     /// `{send_timeout, N | infinity}` -- `None` means infinity (no timeout).
@@ -3750,19 +3748,7 @@ pub(crate) enum SetoptsEntry {
     /// A recognised-by-OTP but DREAM-unmodelled option entry: accepted (either
     /// kernel-applied in `inet_apply_kernel_opt` or accepted-and-ignored).
     Other,
-    /// An option name OTP's `type_opt` does not recognise: `inet:setopts`
-    /// rejects the whole call with `{error, einval}` (prim_inet.erl:2424).
-    Reject,
-    /// `{raw, Protocol, OptNum, ValueBin}` -- pass-through to `setsockopt(2)`.
-    ///
-    /// OTP's prim_inet.erl:1586 `enc_opt(raw) -> ?INET_OPT_RAW`.
-    /// `inet_drv.c` routes this directly to `setsockopt(2)` with the byte
-    /// payload. The BIF receives the 4-tuple and applies it to the live fd.
-    RawSocket {
-        level: i32,
-        optname: i32,
-        val: Vec<u8>,
-    },
+
 }
 
 /// A parsed mutation to a socket's soft inet-driver options.
@@ -3801,10 +3787,6 @@ pub(crate) enum SoftOptSet {
     /// OTP: `INET_LOPT_LINE_DELIM` (`inet_drv.c`);
     /// `prim_inet:type_opt_1(line_delimiter) -> byte` (`prim_inet.erl:1776`).
     LineDelimiter(u8),
-    /// `{exit_on_close, Bool}` -- stored for the socket kinds with no read
-    /// half; a connected TCP socket also writes `SocketInner::exit_on_close`,
-    /// which is what its FIN handler consults.
-    ExitOnClose(bool),
     /// `{high_msgq_watermark, N}`.
     HighMsgqWatermark(u32),
     /// `{low_msgq_watermark, N}`.
@@ -3821,10 +3803,7 @@ pub(crate) enum SoftOptSet {
     Debug(bool),
     /// `{nopush, Bool}`.
     Nopush(bool),
-    /// `{send_timeout, N | infinity}` -- `None` is infinity.
-    SendTimeout(Option<u64>),
-    /// `{send_timeout_close, Bool}`.
-    SendTimeoutClose(bool),
+
 }
 
 /// Apply one parsed [`SoftOptSet`] mutation to a [`SoftOpts`] store.
@@ -3871,9 +3850,6 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
         SoftOptSet::UserTimeout(n) => so.user_timeout = *n,
         SoftOptSet::Debug(b) => so.debug = *b,
         SoftOptSet::Nopush(b) => so.nopush = *b,
-        SoftOptSet::ExitOnClose(b) => so.exit_on_close = *b,
-        SoftOptSet::SendTimeout(ms) => so.send_timeout_ms = *ms,
-        SoftOptSet::SendTimeoutClose(b) => so.send_timeout_close = *b,
     }
 }
 

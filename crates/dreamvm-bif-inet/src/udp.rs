@@ -2253,30 +2253,7 @@ fn close_owned_udp_for_owner_with_retained_reason(
     victims.len()
 }
 
-// ---------------------------------------------------------------------------
-// gen_udp:send/3 -- {Socket, {IP, Port}, Data}
-// ---------------------------------------------------------------------------
-
-/// `gen_udp:send(Socket, {IP, Port}, Data) -> ok | {error, Reason}`
-///
-/// Send a datagram to the given `{IP, Port}` destination.
-///
-/// OTP: `lib/kernel/src/gen_udp.erl:send/3`
-// ---------------------------------------------------------------------------
-// gen_udp:send/4 -- (Socket, IP, Port, Data)
-// ---------------------------------------------------------------------------
-
-/// `gen_udp:send(Socket, Host, Port, Data) -> ok | {error, Reason}`
-///
-/// Send a datagram to `Host:Port`. `Host` accepts the full
-/// `gen_tcp:connect/3` address space -- IP literals (atom / binary / list /
-/// tuple) and DNS hostnames (resolved via `tokio::net::lookup_host`). `Port`
-/// accepts an integer or a service-name atom (resolved via `/etc/services`).
-/// This mirrors OTP's `gen_udp:send/4`, which resolves `Host` with
-/// `Mod:getaddr/1` and `Port` with `Mod:getserv/1` before the driver call.
-///
-/// OTP: `gen_udp:send/4`.
-
+/// Parse the `{Host, Port}` destination shared by selected UDP send requests.
 fn selected_udp_send_destination(
     value: dreamvm_bif_traits::TermRef<'_>,
 ) -> Result<(crate::tcp::ConnectHost, u16), SelectedUdpOpenParseFailure> {

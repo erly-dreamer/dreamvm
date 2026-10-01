@@ -752,7 +752,7 @@ fn selected_active(term: TermRef<'_>) -> Result<(ActiveMode, bool), ExceptionSpe
         };
     }
     match term.as_small() {
-        Some(value @ -32768..=0) => Ok((ActiveMode::Passive, true)),
+        Some(-32768..=0) => Ok((ActiveMode::Passive, true)),
         Some(value @ 1..=32767) => Ok((ActiveMode::Multi(value as u32), false)),
         _ => Err(ExceptionSpec::Badarg),
     }
@@ -902,9 +902,7 @@ pub(crate) fn selected_sndrcvinfo(term: TermRef<'_>) -> Result<sys::SndRcvInfo, 
     }
     let number = |index| {
         selected_field(term, index, |value| {
-            if value.is_nil() {
-                Ok(0)
-            } else if selected_projection(value.as_atom())?
+            if value.is_nil() || selected_projection(value.as_atom())?
                 .as_ref()
                 .is_some_and(|name| name.as_str() == "undefined")
             {
@@ -2362,7 +2360,7 @@ fn selected_sctp_sockaddr_target(
         }
     }
     let v6 = family.ok_or(ExceptionSpec::Badarg)?;
-    let address = address.unwrap_or_else(|| {
+    let address = address.unwrap_or({
         if v6 {
             IpAddr::V6(if loopback {
                 Ipv6Addr::LOCALHOST
@@ -2608,6 +2606,7 @@ async fn selected_sctp_resolve_connect_target(
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "the host future retains distinct socket ownership, delivery authority, runtime, normalized request, and wait policy across suspension")]
 async fn selected_sctp_connect_host(
     socket: Resource<UdpSocketState>,
     resource: dreamvm_term::ResourceRef,

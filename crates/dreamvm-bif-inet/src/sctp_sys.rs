@@ -25,9 +25,6 @@
 //!   data with no padding the kernel does not also have, so the byte view is
 //!   exactly the kernel ABI. Decoding checks the length first and reads from a
 //!   correctly sized, correctly aligned local before returning an owned value.
-//! * `getsockopt(2)` for `SCTP_SOCKOPT_PEELOFF`, which returns a *new
-//!   descriptor* inside the option value. The descriptor is immediately
-//!   wrapped in an `OwnedFd` so ownership is never ambiguous.
 //!
 //! OTP source: `erts/emulator/drivers/common/inet_drv.c` (`sctp_set_opts`,
 //! `sctp_get_opts`, `sctp_parse_async_event`, `sctp_parse_ancillary_data`);
@@ -37,7 +34,7 @@
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, RawFd};
 use std::os::unix::io::AsRawFd;
 
 // ---------------------------------------------------------------------------
@@ -71,8 +68,6 @@ pub const SCTP_I_WANT_MAPPED_V4_ADDR: i32 = 12;
 pub const SCTP_MAXSEG: i32 = 13;
 /// `SCTP_DELAYED_ACK_TIME` -- delayed SACK interval.
 pub const SCTP_DELAYED_ACK_TIME: i32 = 16;
-/// `SCTP_SOCKOPT_PEELOFF` -- branch one association into a new descriptor.
-pub const SCTP_SOCKOPT_PEELOFF: i32 = 102;
 
 /// `SCTP_SNDRCV`, the `cmsg_type` of the per-message send/receive info.
 const SCTP_SNDRCV: i32 = 1;
@@ -457,17 +452,6 @@ pub struct SendFailed {
 // fixed head of `struct sctp_send_failed`.
 unsafe impl Pod for SendFailed {}
 
-/// `struct sctp_getaddrs` header, used by `SCTP_SOCKOPT_PEELOFF`'s argument.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct PeeloffArg {
-    assoc_id: i32,
-    sd: i32,
-}
-
-// SAFETY: `#[repr(C)]` pair of `i32` matching `sctp_peeloff_arg_t`.
-unsafe impl Pod for PeeloffArg {}
-
 // ---------------------------------------------------------------------------
 // Typed socket options
 // ---------------------------------------------------------------------------
@@ -498,15 +482,6 @@ pub fn get_opt<T: Pod>(fd: impl AsFd, name: i32, request: &T) -> io::Result<T> {
     from_bytes::<T>(&buf[..read]).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-/// Read a `c_int`-valued SCTP option.
-///
-/// # Errors
-///
-/// Propagates the kernel's error for the option name.
-pub fn get_int(fd: impl AsFd, name: i32) -> io::Result<i32> {
-    let value: libc::c_int = 0;
-    get_opt(fd, name, &value)
-}
 
 /// Write a `c_int`-valued SCTP option.
 ///
@@ -749,34 +724,6 @@ pub fn send_message(
     }
 }
 
-/// Branch one association off a one-to-many socket into its own descriptor.
-///
-/// Linux implements `sctp_peeloff(3)` as a `getsockopt(2)` that returns the new
-/// descriptor inside the option value, so no `libsctp` linkage is required.
-///
-/// # Errors
-///
-/// Propagates the kernel's error, notably `EINVAL` for an unknown association
-/// and `EOPNOTSUPP` on a one-to-one socket.
-pub fn peeloff(fd: impl AsFd, assoc_id: i32) -> io::Result<OwnedFd> {
-    let request = PeeloffArg { assoc_id, sd: -1 };
-    let mut buf = as_bytes(&request).to_vec();
-    let read = crate::raw_sockopt::raw_getsockopt_into(
-        fd.as_fd(),
-        IPPROTO_SCTP,
-        SCTP_SOCKOPT_PEELOFF,
-        &mut buf,
-    )?;
-    let result = from_bytes::<PeeloffArg>(&buf[..read])
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    if result.sd < 0 {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    }
-    // SAFETY: `result.sd` is a descriptor the kernel just created for this
-    // process and handed over exclusively; wrapping it in `OwnedFd` takes that
-    // ownership and closes it exactly once.
-    Ok(unsafe { OwnedFd::from_raw_fd(result.sd as RawFd) })
-}
 
 /// The raw descriptor behind any `AsFd`, for the `msghdr` calls above.
 pub fn raw_fd(fd: impl AsFd) -> RawFd {
