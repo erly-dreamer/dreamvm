@@ -6505,7 +6505,7 @@ mod tests {
         DreamModule, ExtFunc, FunctionIr, Instruction, Label, ModuleAtomIndex, ModuleValue,
         Operand, PortableModuleAtomImage, Register,
     };
-    use dreamvm_process::{OffVmRemoteAction, ProcessPriority, SpawnOpts};
+    use dreamvm_process::{ProcessPriority, SpawnOpts};
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
     use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
 
@@ -6711,16 +6711,13 @@ mod tests {
             .expect("live requester")
             .prepare_introspect_reply(ack)
             .expect("prepared reply fence");
-        assert!(sched.test_with_resident_ops(|residents| {
-            residents.push_pending_introspect(
-                &child,
-                dreamvm_process::PendingIntrospect {
-                    items: IntrospectItems::CurrentFunction,
-                    reply,
-                    observed_status: None,
-                },
-            )
-        }));
+        let request = sched.kernel.state().prepare_resident_delivery_route(&child)
+            .unwrap().expect("the pending child retains its exact route")
+            .prepare_introspect_request(IntrospectItems::CurrentFunction, reply, false)
+            .unwrap();
+        assert!(sched.kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
+        }).unwrap());
         sched.wake_for_signal(child.clone());
         let mut context = Context::from_waker(Waker::noop());
         assert!(
@@ -6732,7 +6729,8 @@ mod tests {
         );
         assert!(
             sched
-                .test_with_resident(&child, |process| !process.pending_introspect_is_empty())
+                .test_with_resident(&child, |process| process.has_staged_arrival()
+                    || !process.pending_introspect_is_empty())
                 .unwrap_or(false),
             "pending child retains its frame request"
         );
@@ -8055,26 +8053,13 @@ mod tests {
         assert!(std::ptr::eq(first_lease.module(), first.as_ref()));
         assert!(!std::ptr::eq(first_lease.module(), second_lease.module()));
 
-        let stale = dreamvm_term::FunClosure {
-            module: name.clone(),
-            function: name,
-            arity: 0,
-            fun_label: 1,
-            env: Vec::new(),
-            index: 0,
-            old_index: 0,
-            old_uniq: 0,
-            new_uniq: Some(Box::new([0x5a; 16])),
-            kind: dreamvm_term::FunKind::Local,
-            creator: None,
-        };
         assert!(matches!(
             scheduler
                 .env
                 .code_server
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .admit_local_fun(&stale),
+                .admit_local_fun_identity(name.atom(), Some(&[0x5a; 16])),
             dreamvm_code_server::CallableGenerationAdmission::Unloaded
         ));
     }
@@ -10675,7 +10660,7 @@ mod tests {
             erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(name.atom().clone()), erly_etf::Term::Atom(node)]),
             erly_etf::Term::Atom(noproc.atom().clone()),
         ]));
-        assert_eq!(sched.test_with_resident(&watcher, |process| process.status),
+        assert_eq!(sched.test_with_resident(&watcher, |process| process.status.clone()),
             Some(dreamvm_process::ProcessStatus::Runnable));
         assert!(sched.has_runnable_work(), "the watcher is queued after its bounded slice");
         assert!(sched.test_take_mailbox_message(&watcher).unwrap().is_none());
@@ -11976,7 +11961,7 @@ mod tests {
 
         let _ = sched.run_one();
 
-        let name_idx = sched.atom_table().intern(name.as_str());
+        let name_idx = sched.atom_table().intern(name.as_str()).unwrap();
         let resolved = sched.test_with_resident_ops(|residents| residents.whereis_name(&name_idx));
         assert_eq!(
             resolved,
@@ -12242,7 +12227,6 @@ mod tests {
     /// the bound" a single extra op; the drain under test is the real one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn external_ingress_awaits_until_drained() {
-        use tokio::sync::mpsc::error::TrySendError;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
 
@@ -12259,7 +12243,7 @@ mod tests {
         // The bound now blocks: a non-awaiting attempt reports Full, proving a
         // further producer would have to await rather than grow VM memory.
         assert!(
-            matches!(tx.try_send(op(2)), Err(TrySendError::Full(_))),
+            tx.try_send(op(2)).is_err_and(|error| error.is_full()),
             "a full bounded lane must reject an over-bound try_send (send() would await)"
         );
 
