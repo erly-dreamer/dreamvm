@@ -99,6 +99,14 @@ impl Readiness {
 pub(super) struct Nonowning(pub(super) RawFd);
 
 impl Nonowning {
+    pub(super) fn writev(self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let count = libc::c_int::try_from(slices.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: IoSlice is ABI compatible with iovec on Unix. All slices
+        // remain readable throughout the call. The kernel validates the fd.
+        let count = unsafe { libc::writev(self.0, slices.as_ptr().cast(), count) };
+        if count < 0 { Err(io::Error::last_os_error()) } else { Ok(count as usize) }
+    }
     pub(super) fn accept(self) -> io::Result<OwnedFd> {
         // SAFETY: null address arguments request no peer address output. The
         // kernel validates the listener and returns a fresh accepted descriptor.

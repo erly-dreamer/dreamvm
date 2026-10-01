@@ -1875,6 +1875,17 @@ fn arm_selected_connect_ready(
 /// stream read-half mutex. A FIFO successor can therefore observe readiness
 /// early without preventing the active reader's retry from calling `recv(2)`.
 fn arm_selected_recv_ready(slot: &Arc<Slot>, registration: Arc<SelectRegistration>) {
+    let ordinal = {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        match &*state {
+            SockState::Nonowning { descriptor, .. } => Some(*descriptor),
+            _ => None,
+        }
+    };
+    if let Some(descriptor) = ordinal {
+        arm_ordinal_ready(slot.registry.socket_ref.clone(), registration, descriptor, false);
+        return;
+    }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -1933,11 +1944,23 @@ fn arm_selected_recv_ready(slot: &Arc<Slot>, registration: Arc<SelectRegistratio
     install_select_abort(&registration, task.abort_handle());
 }
 
+enum SelectedWriter {
+    Owned(Arc<Mutex<Option<ModernWriteHalf>>>),
+    Nonowning(socket_descriptor::Nonowning),
+}
+
 fn arm_queued_send_ready_ref(
     socket_ref: dreamvm_term::Ref,
     registration: Arc<SelectRegistration>,
-    wr: Arc<Mutex<Option<ModernWriteHalf>>>,
+    wr: SelectedWriter,
 ) {
+    let wr = match wr {
+        SelectedWriter::Owned(wr) => wr,
+        SelectedWriter::Nonowning(descriptor) => {
+            arm_ordinal_ready(socket_ref, registration, descriptor, true);
+            return;
+        }
+    };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -2354,8 +2377,19 @@ fn try_write_now(wr: &Arc<Mutex<Option<ModernWriteHalf>>>, data: &[u8], flags: i
     let Some(write) = write.as_ref() else {
         return WriteNow::Error(io::ErrorKind::NotConnected.into());
     };
+    try_write_fd(write.as_fd().as_raw_fd(), data, flags)
+}
+
+fn selected_try_write_now(wr: &SelectedWriter, data: &[u8], flags: i32) -> WriteNow {
+    match wr {
+        SelectedWriter::Owned(wr) => try_write_now(wr, data, flags),
+        SelectedWriter::Nonowning(descriptor) => try_write_fd(descriptor.0, data, flags),
+    }
+}
+
+fn try_write_fd(fd: i32, data: &[u8], flags: i32) -> WriteNow {
     match nix::sys::socket::send(
-        write.as_fd().as_raw_fd(),
+        fd,
         data,
         nix::sys::socket::MsgFlags::from_bits_retain(flags),
     )
@@ -2450,13 +2484,23 @@ fn try_read_now(
     want: usize,
     zero_plan: (u32, usize),
     flags: i32,
-    mut buffers: PreparedStreamRead,
+    buffers: PreparedStreamRead,
 ) -> ReadNow {
     use std::os::fd::AsRawFd;
 
     let Ok(g) = rd.try_lock() else {
         return ReadNow::WouldBlock(Vec::new());
     };
+    try_read_fd(g.as_fd().as_raw_fd(), want, zero_plan, flags, buffers)
+}
+
+fn try_read_fd(
+    fd: i32,
+    want: usize,
+    zero_plan: (u32, usize),
+    flags: i32,
+    mut buffers: PreparedStreamRead,
+) -> ReadNow {
     let msg_flags = nix::sys::socket::MsgFlags::from_bits_retain(flags);
     if want == 0 {
         let (reads, size) = zero_plan;
@@ -2465,7 +2509,7 @@ fn try_read_now(
             loop {
                 let take = remaining.min(buffers.scratch.len());
                 match nix::sys::socket::recv(
-                    g.as_fd().as_raw_fd(),
+                    fd,
                     &mut buffers.scratch[..take],
                     msg_flags,
                 )
@@ -2500,7 +2544,7 @@ fn try_read_now(
         let remaining = want - buffers.output.len();
         let take = remaining.min(buffers.scratch.len());
         match nix::sys::socket::recv(
-            g.as_fd().as_raw_fd(),
+            fd,
             &mut buffers.scratch[..take],
             msg_flags,
         )
@@ -5160,7 +5204,7 @@ fn selected_send_vector_arg(
 }
 
 fn try_writev_now(
-    wr: &Arc<Mutex<Option<ModernWriteHalf>>>,
+    wr: &SelectedWriter,
     vector: &SelectedSendVector,
 ) -> Result<WriteNow, ExceptionSpec> {
     let mut slices = Vec::new();
@@ -5168,12 +5212,18 @@ fn try_writev_now(
         .try_reserve_exact(vector.chunks.len())
         .map_err(|_| ExceptionSpec::SystemLimit)?;
     slices.extend(vector.chunks.iter().map(|chunk| io::IoSlice::new(chunk)));
-    let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(write) = write.as_ref() else {
-        return Ok(WriteNow::Error(io::ErrorKind::NotConnected.into()));
+    let attempt = match wr {
+        SelectedWriter::Owned(wr) => {
+            let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(write) = write.as_ref() else {
+                return Ok(WriteNow::Error(io::ErrorKind::NotConnected.into()));
+            };
+            nix::sys::uio::writev(write.as_fd(), &slices).map_err(nix_io_error)
+        }
+        SelectedWriter::Nonowning(descriptor) => descriptor.writev(&slices),
     };
     Ok(
-        match nix::sys::uio::writev(write.as_fd(), &slices).map_err(nix_io_error) {
+        match attempt {
             Ok(written) if written == vector.byte_len => WriteNow::Complete(written),
             Ok(written) => WriteNow::Partial(written),
             Err(error)
@@ -5247,7 +5297,12 @@ pub fn bif_ps_nif_sendv_3_selected<'call>(
     let wr = {
         let state = slot.state.lock().expect("socket slot poisoned");
         match &*state {
-            SockState::Stream(stream) => Arc::clone(&stream.wr),
+            SockState::Stream(stream) => SelectedWriter::Owned(Arc::clone(&stream.wr)),
+            SockState::Nonowning { descriptor, connecting: true, .. } => {
+                let _ = descriptor;
+                return selected_open_result(call, args, "invalid", "state");
+            }
+            SockState::Nonowning { descriptor, .. } => SelectedWriter::Nonowning(*descriptor),
             SockState::Closed => return selected_open_result(call, args, "error", "closed"),
             SockState::Connecting(_) => {
                 return selected_open_result(call, args, "invalid", "state");
@@ -5430,7 +5485,12 @@ pub fn bif_ps_nif_send_4_selected<'call>(
     let wr = {
         let state = slot.state.lock().expect("socket slot poisoned");
         match &*state {
-            SockState::Stream(stream) => Arc::clone(&stream.wr),
+            SockState::Stream(stream) => SelectedWriter::Owned(Arc::clone(&stream.wr)),
+            SockState::Nonowning { descriptor, connecting: true, .. } => {
+                let _ = descriptor;
+                return selected_open_result(call, args, "invalid", "state");
+            }
+            SockState::Nonowning { descriptor, .. } => SelectedWriter::Nonowning(*descriptor),
             SockState::Closed => return selected_open_result(call, args, "error", "closed"),
             SockState::Connecting(_) => {
                 return selected_open_result(call, args, "invalid", "state");
@@ -5482,7 +5542,7 @@ pub fn bif_ps_nif_send_4_selected<'call>(
         .lock()
         .expect("socket counters poisoned")
         .write_tries += 1;
-    let attempt = try_write_now(&wr, &data, flags);
+    let attempt = selected_try_write_now(&wr, &data, flags);
     match attempt {
         WriteNow::Complete(written) => {
             slot.counters
@@ -5668,7 +5728,8 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
     let rd = {
         let state = slot.state.lock().expect("socket slot poisoned");
         match &*state {
-            SockState::Stream(stream) => Arc::clone(&stream.rd),
+            SockState::Stream(stream) => Some(Arc::clone(&stream.rd)),
+            SockState::Nonowning { .. } => None,
             SockState::Closed => return selected_open_result(call, args, "error", "closed"),
             _ => return selected_open_result(call, args, "error", "enotconn"),
         }
@@ -5737,7 +5798,10 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
     let (attempt, select_read) = {
         let otp = slot.otp.lock().expect("socket otp options poisoned");
         (
-            try_read_now(&rd, length, zero_plan, flags, buffers),
+            match &rd {
+                Some(rd) => try_read_now(rd, length, zero_plan, flags, buffers),
+                None => try_read_fd(slot.primary_fd, length, zero_plan, flags, buffers),
+            },
             otp.select_read,
         )
     };
