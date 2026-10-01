@@ -436,9 +436,15 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                             .ok_or(NifLoadTermDocumentRejection::Storage)?;
                         let indices = self
                             .native_record_atom_indices
-                            .iter()
+                            .iter_mut()
                             .find(|indices| indices.node == frame.node)
                             .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                        // Ordinary cursors emit definition-order children
+                        // without value announcements. Their field indices
+                        // already describe those children exactly.
+                        if indices.values.is_empty() {
+                            indices.values.extend_from_slice(&indices.fields);
+                        }
                         if end > self.native_field_names.len()
                             || indices.fields.len() != expected_field_names
                             || indices.values.len() != expected_children
@@ -1769,6 +1775,61 @@ impl NifLoadTermDocument {
         Some((&indices.fields, &indices.values))
     }
 
+    /// Attach admitted VM atom indices to definition-order record children.
+    ///
+    /// The caller obtains these indices from the same VM that admitted the
+    /// document's field names. This records ordering evidence without
+    /// admitting atoms or changing the document's values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape rejection for a non-record, mismatched field count,
+    /// repeated indices, or repeated attachment, and `Storage` if the exact
+    /// index vectors cannot be retained.
+    #[doc(hidden)]
+    pub fn attach_native_record_atom_indices(
+        &mut self,
+        node: NifLoadTermNodeId,
+        fields: Vec<u32>,
+    ) -> Result<(), NifLoadTermDocumentRejection> {
+        let Some(NifLoadTermNodeKind::NativeRecord { field_names, .. }) = self.kind(node) else {
+            return Err(NifLoadTermDocumentRejection::Unbalanced);
+        };
+        let names = self
+            .native_field_names(*field_names)
+            .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+        let mut child_count = 0;
+        self.for_each_child(node, |_| child_count += 1);
+        if names.len() != fields.len()
+            || child_count != fields.len()
+            || self
+                .native_record_atom_indices
+                .iter()
+                .any(|indices| indices.node == node)
+            || fields
+                .iter()
+                .enumerate()
+                .any(|(ordinal, index)| fields[..ordinal].contains(index))
+        {
+            return Err(NifLoadTermDocumentRejection::ChildArity);
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(fields.len())
+            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+        values.extend_from_slice(&fields);
+        self.native_record_atom_indices
+            .try_reserve(1)
+            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+        self.native_record_atom_indices
+            .push(NativeRecordAtomIndices {
+                node,
+                fields,
+                values,
+            });
+        Ok(())
+    }
+
     /// Visit direct children in wire order without allocating.
     pub fn for_each_child(
         &self,
@@ -2504,6 +2565,43 @@ mod call_document_tests {
         assert_eq!(
             document.kind(document.child_at(inner, 0).unwrap()),
             Some(&NifLoadTermNodeKind::Small(40))
+        );
+        let mut builder = NifLoadTermDocumentBuilder::default();
+        builder.reserve_for_budget(16).unwrap();
+        for event in [
+            OwnedTermBoundedVisitEvent::BeginNativeRecord {
+                module: Atom::known("callback_record_module"),
+                name: Atom::known("ordinary_record"),
+                is_exported: true,
+                field_count: 2,
+            },
+            OwnedTermBoundedVisitEvent::NativeRecordField {
+                atom: Atom::known("a"),
+                atom_table_index: 9,
+            },
+            OwnedTermBoundedVisitEvent::NativeRecordField {
+                atom: Atom::known("b"),
+                atom_table_index: 3,
+            },
+            OwnedTermBoundedVisitEvent::Small(90),
+            OwnedTermBoundedVisitEvent::Small(30),
+            OwnedTermBoundedVisitEvent::End,
+        ] {
+            builder.visit(event).unwrap();
+        }
+        let document = builder.finish().unwrap();
+        let root = document.root();
+        assert_eq!(
+            document.native_record_atom_indices(root),
+            Some(([9, 3].as_slice(), [9, 3].as_slice()))
+        );
+        assert_eq!(
+            document.kind(document.child_at(root, 0).unwrap()),
+            Some(&NifLoadTermNodeKind::Small(90))
+        );
+        assert_eq!(
+            document.kind(document.child_at(root, 1).unwrap()),
+            Some(&NifLoadTermNodeKind::Small(30))
         );
     }
 }

@@ -2839,6 +2839,7 @@ struct SelectedDocumentBuilder {
     limbs: Vec<u64>,
     bytes: Vec<u8>,
     native_field_names: Vec<Atom>,
+    native_record_atom_indices: Vec<(SelectedNodeId, Vec<u32>)>,
 }
 
 /// Structural failure while consuming one bounded semantic event stream.
@@ -2875,6 +2876,9 @@ impl SelectedDocumentBuilder {
             .try_reserve(byte_budget)
             .map_err(|_| SelectedDocumentRejection::Storage)?;
         self.native_field_names
+            .try_reserve(work_budget)
+            .map_err(|_| SelectedDocumentRejection::Storage)?;
+        self.native_record_atom_indices
             .try_reserve(work_budget)
             .map_err(|_| SelectedDocumentRejection::Storage)
     }
@@ -2946,7 +2950,7 @@ impl SelectedDocumentBuilder {
         self.limbs.shrink_to_fit();
         self.bytes.shrink_to_fit();
         self.native_field_names.shrink_to_fit();
-        Ok(SelectedTermDocument::from_bounded_visit(
+        let mut document = SelectedTermDocument::from_bounded_visit(
             dreamvm_bif_traits::NifLoadTermDocumentParts {
                 nodes: self.nodes,
                 root,
@@ -2954,7 +2958,18 @@ impl SelectedDocumentBuilder {
                 bytes: self.bytes,
                 native_field_names: self.native_field_names,
             },
-        ))
+        );
+        for (node, indices) in self.native_record_atom_indices {
+            document
+                .attach_native_record_atom_indices(node, indices)
+                .map_err(|rejection| match rejection {
+                    dreamvm_bif_traits::NifLoadTermDocumentRejection::Storage => {
+                        SelectedDocumentRejection::Storage
+                    }
+                    _ => SelectedDocumentRejection::Unbalanced,
+                })?;
+        }
+        Ok(document)
     }
 }
 
@@ -3124,6 +3139,10 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                 field_count,
             } => {
                 let start = self.native_field_names.len();
+                let mut indices = Vec::new();
+                indices
+                    .try_reserve_exact(field_count)
+                    .map_err(|_| SelectedDocumentRejection::Storage)?;
                 self.begin(
                     SelectedNodeKind::NativeRecord {
                         module,
@@ -3136,8 +3155,18 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                         expected_children: field_count,
                     },
                 )?;
+                self.native_record_atom_indices.push((
+                    self.frames
+                        .last()
+                        .ok_or(SelectedDocumentRejection::Unbalanced)?
+                        .node,
+                    indices,
+                ));
             }
-            OwnedTermBoundedVisitEvent::NativeRecordField { atom, .. } => {
+            OwnedTermBoundedVisitEvent::NativeRecordField {
+                atom,
+                atom_table_index,
+            } => {
                 let Some(frame) = self.frames.last() else {
                     return Err(SelectedDocumentRejection::Unbalanced);
                 };
@@ -3145,6 +3174,16 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                     return Err(SelectedDocumentRejection::Unbalanced);
                 }
                 self.native_field_names.push(atom);
+                let (_, indices) = self
+                    .native_record_atom_indices
+                    .iter_mut()
+                    .rev()
+                    .find(|(node, _)| *node == frame.node)
+                    .ok_or(SelectedDocumentRejection::Unbalanced)?;
+                if indices.len() == indices.capacity() {
+                    return Err(SelectedDocumentRejection::ChildArity);
+                }
+                indices.push(atom_table_index);
             }
             OwnedTermBoundedVisitEvent::NativeRecordValue { .. } => {}
             OwnedTermBoundedVisitEvent::End => {
@@ -3158,8 +3197,11 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                         expected_field_names,
                         expected_children,
                     } => {
-                        let end = self.native_field_names.len();
-                        if end.saturating_sub(frame.scalar_start) != expected_field_names {
+                        let end = frame
+                            .scalar_start
+                            .checked_add(expected_field_names)
+                            .ok_or(SelectedDocumentRejection::Storage)?;
+                        if end > self.native_field_names.len() {
                             return Err(SelectedDocumentRejection::ChildArity);
                         }
                         let SelectedNodeKind::NativeRecord { field_names, .. } =

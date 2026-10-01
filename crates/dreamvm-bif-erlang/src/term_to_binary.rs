@@ -2768,7 +2768,9 @@ fn extend_nif_call_document_bytes(storage: &mut Vec<u8>, bytes: &[u8]) -> Option
 fn build_nif_call_document(
     source: &erly_etf::Term,
     identity_domain: &VmIdentityDomain,
+    atom_table: &dreamvm_atom_table::AtomTable,
 ) -> Option<Arc<NifCallTermDocument>> {
+    let mut native_record_atom_indices = Vec::new();
     let mut parts = NifLoadTermDocumentParts {
         nodes: Vec::new(),
         root: NifLoadTermNodeId(0),
@@ -2936,6 +2938,11 @@ fn build_nif_call_document(
                     }
                 }
                 erly_etf::Term::NativeRecord(record) => {
+                    let mut indices = Vec::new();
+                    indices.try_reserve_exact(record.fields.len()).ok()?;
+                    for (field, _) in &record.fields {
+                        indices.push(atom_table.existing(field.as_str())?.index());
+                    }
                     let field_start = parts.native_field_names.len();
                     parts
                         .native_field_names
@@ -2955,6 +2962,8 @@ fn build_nif_call_document(
                         },
                         parent,
                     )?;
+                    native_record_atom_indices.try_reserve(1).ok()?;
+                    native_record_atom_indices.push((node, indices));
                     work.try_reserve(record.fields.len()).ok()?;
                     work.extend(
                         record
@@ -3046,7 +3055,13 @@ fn build_nif_call_document(
             },
         }
     }
-    let document = Arc::new(NifLoadTermDocument::from_bounded_visit(parts));
+    let mut document = NifLoadTermDocument::from_bounded_visit(parts);
+    for (node, indices) in native_record_atom_indices {
+        document
+            .attach_native_record_atom_indices(node, indices)
+            .ok()?;
+    }
+    let document = Arc::new(document);
     Some(Arc::new(NifCallTermDocument::Bounded {
         node: document.root(),
         document,
@@ -3157,7 +3172,7 @@ pub fn decode_nif_external_term_selected(
     let prefix = &data[..prefix_len];
     admit_selected_nif_etf_prefix(prefix, safe, atom_table, export_lookup, identity_domain)?;
     let decoded = erly_etf::decode_with_prefix(prefix).ok()?;
-    let document = build_nif_call_document(&decoded, identity_domain)?;
+    let document = build_nif_call_document(&decoded, identity_domain, atom_table)?;
     Some((document, prefix_len))
 }
 
@@ -3250,6 +3265,56 @@ mod selected_tests {
         assert!(
             decode_nif_external_term_selected(&malformed, false, &atoms, None, &domain).is_none(),
             "an invalid wire creator must fail before init-pid normalization"
+        );
+        let first = Atom::known("callback_record_first");
+        let second = Atom::known("callback_record_second");
+        let second_index = atoms.intern(second.as_str()).unwrap().index();
+        let first_index = atoms.intern(first.as_str()).unwrap().index();
+        let record = erly_etf::Term::native_record(erly_etf::NativeRecord {
+            module: Atom::known("callback_record_module"),
+            name: Atom::known("callback_record"),
+            is_exported: true,
+            fields: vec![
+                (first, erly_etf::Term::Integer(7)),
+                (
+                    second,
+                    erly_etf::Term::native_record(erly_etf::NativeRecord {
+                        module: Atom::known("callback_record_module"),
+                        name: Atom::known("callback_inner_record"),
+                        is_exported: false,
+                        fields: vec![(Atom::known("inner"), erly_etf::Term::Integer(11))],
+                    }),
+                ),
+            ],
+        });
+        let encoded = erly_etf::encode_with_prefix(&record);
+        let (document, used) =
+            decode_nif_external_term_selected(&encoded, false, &atoms, None, &domain).unwrap();
+        assert_eq!(used, encoded.len());
+        let NifCallTermDocument::Bounded { document, node } = document.as_ref() else {
+            panic!("decoded record document");
+        };
+        assert!(first_index > second_index);
+        assert_eq!(
+            document.native_record_atom_indices(*node),
+            Some((
+                [first_index, second_index].as_slice(),
+                [first_index, second_index].as_slice()
+            ))
+        );
+        assert_eq!(
+            document.kind(document.child_at(*node, 0).unwrap()),
+            Some(&NifLoadTermNodeKind::Small(7))
+        );
+        let inner = document.child_at(*node, 1).unwrap();
+        let inner_index = atoms.existing("inner").unwrap().index();
+        assert_eq!(
+            document.native_record_atom_indices(inner),
+            Some(([inner_index].as_slice(), [inner_index].as_slice()))
+        );
+        assert_eq!(
+            document.kind(document.child_at(inner, 0).unwrap()),
+            Some(&NifLoadTermNodeKind::Small(11))
         );
     }
 }
