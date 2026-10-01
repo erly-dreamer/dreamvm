@@ -5730,7 +5730,9 @@ enum SelectedCallTraceInputFailure {
 #[derive(Clone, Copy)]
 enum SelectedCallTraceInput {
     ArgumentList(usize),
-    Argument(usize),
+    // Resident arguments are served by the exact source request, not this
+    // rootless semantic path. Only their exclusion matters here.
+    Argument,
     SelfPid,
     CallerMfa,
     CallerModule,
@@ -11640,6 +11642,9 @@ impl ResidentLexicalSemanticHolder {
     }
 }
 
+// InterpError transports completed, move-only scheduler handoffs inline.
+// Boxing its Err path would allocate after effects or during storage refusal.
+#[allow(clippy::result_large_err)]
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn prepare_resident_lexical_pair(
         &mut self,
@@ -16343,6 +16348,8 @@ pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
     Some(bound.min(X_REG_COUNT))
 }
 
+// Preserve inline scheduler handoffs without allocating on the Err path.
+#[allow(clippy::result_large_err)]
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Refresh this process's trace fast path after a same-slot PCB update.
     ///
@@ -16904,6 +16911,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
+// Preserve inline scheduler handoffs without allocating on the Err path.
+#[allow(clippy::result_large_err)]
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[inline]
     fn grow_stack_words(&mut self, words: usize) {
@@ -49432,7 +49441,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let mut input = match path.root() {
             Root::ArgumentList(index) => SelectedCallTraceInput::ArgumentList(index),
-            Root::Argument(index) => SelectedCallTraceInput::Argument(index),
+            Root::Argument(_) => SelectedCallTraceInput::Argument,
             Root::SelfPid => SelectedCallTraceInput::SelfPid,
             Root::CallerMfa => SelectedCallTraceInput::CallerMfa,
             Root::ProcessDump => SelectedCallTraceInput::ProcessDump,
@@ -49512,7 +49521,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .saturating_mul(8),
                         },
                         SelectedCallTraceInput::ArgumentList(_)
-                        | SelectedCallTraceInput::Argument(_) => {
+                        | SelectedCallTraceInput::Argument => {
                             return (request.reply_rejected(), charged);
                         }
                     };
