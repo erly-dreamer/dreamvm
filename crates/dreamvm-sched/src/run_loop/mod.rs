@@ -156,6 +156,10 @@ enum PendingResidentMaterializationAttempt {
     InetWaitInstalled,
     InetSignalFirst(crate::task::PendingResidentInetControl),
     ExceptionFrom(crate::task::CompletedResidentExceptionFromSequence),
+    NifInitRetry {
+        request: dreamvm_interp::ResidentNifInitRequest,
+        allocation_retry: bool,
+    },
     Retry(PendingResidentMaterialization),
     Fatal(InterpError),
 }
@@ -786,7 +790,10 @@ impl BeamSlotDriver<'_> {
         );
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the stopped interpreter, exact owner, and terminal operands join in one transaction")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the stopped interpreter, exact owner, and terminal operands join in one transaction"
+    )]
     fn select_active_uncaught_exception(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -1035,10 +1042,11 @@ fn settle_running_non_send_materialization<'scope>(
                 }
                 crate::process_kernel::RunningResidentNifInitSettlement::Retry {
                     request,
-                    allocation_retry: _,
-                } => PendingResidentMaterializationAttempt::Retry(
-                    PendingResidentMaterialization::NifInit(request),
-                ),
+                    allocation_retry,
+                } => PendingResidentMaterializationAttempt::NifInitRetry {
+                    request,
+                    allocation_retry,
+                },
                 crate::process_kernel::RunningResidentNifInitSettlement::Send(pending) => {
                     PendingResidentMaterializationAttempt::Retry(
                         PendingResidentMaterialization::Send(pending),
@@ -3645,6 +3653,7 @@ impl Scheduler {
             let (kernel, mut slot) = self.split_beam_slot_driver();
 
             let selected_system_task_retry = std::cell::RefCell::new(None);
+            let selected_nif_init_retry = std::cell::RefCell::new(None);
 
             let selected_lexical_semantic_retry = std::cell::RefCell::new(None);
 
@@ -4409,6 +4418,27 @@ impl Scheduler {
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                             }
+                        }
+                        PendingResidentMaterializationAttempt::NifInitRetry {
+                            request,
+                            allocation_retry,
+                        } => {
+                            task.pending_resident_materialization =
+                                Some(PendingResidentMaterialization::NifInit(request));
+                            if allocation_retry {
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_nif_init_retry.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            break (
+                                Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                }),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                resume_start.map(|_| operand_materialization_elapsed),
+                            );
                         }
                         PendingResidentMaterializationAttempt::Retry(request) => {
                             if matches!(
@@ -5441,10 +5471,15 @@ impl Scheduler {
                             }
                             crate::process_kernel::RunningResidentNifInitSettlement::Retry {
                                 request,
-                                allocation_retry: _,
+                                allocation_retry,
                             } => {
                                 task.pending_resident_materialization =
                                     Some(PendingResidentMaterialization::NifInit(request));
+                                if allocation_retry {
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_nif_init_retry.replace(Some(erl_pid.clone()));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -8304,6 +8339,9 @@ impl Scheduler {
             if let Some(pid) = selected_system_task_retry.borrow_mut().take() {
                 self.nominate_selected_resident_service(&pid, 0);
             }
+            if let Some(pid) = selected_nif_init_retry.borrow_mut().take() {
+                self.nominate_selected_resident_service(&pid, 1);
+            }
 
             if let Some((pid, attempt)) = selected_lexical_semantic_retry.borrow_mut().take() {
                 self.nominate_selected_lexical_semantic_service(&pid, attempt);
@@ -8910,7 +8948,10 @@ impl Scheduler {
     ///
     /// Panics if a completed terminal loses its owned value or violates
     /// an interpreter/owner authority invariant.
-    #[allow(clippy::result_large_err, reason = "return the completed move-only interpreter handoff without allocating on failure")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the completed move-only interpreter handoff without allocating on failure"
+    )]
     pub fn run_entry(
         &mut self,
         entry_pid: &DreamPid,

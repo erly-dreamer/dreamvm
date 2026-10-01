@@ -826,6 +826,9 @@ pub(crate) enum RunningResidentInetControlSettlement {
 
 /// Source-free Rust-host send preflight outcome.
 #[cfg(feature = "beam")]
+// Retain the exact admitted destination across preparation refusal without a
+// new allocation on the source-conserving return path.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RustHostResidentSendPreflightOutcome {
     Ready(crate::task::PendingResidentSendPreflight),
     Retry(crate::task::PendingResidentSendTarget),
@@ -1000,6 +1003,9 @@ pub(crate) enum RunningResidentFiberEvalSettlement {
 
 /// One bounded selected native-fiber resolver source-build pass.
 #[cfg(feature = "beam")]
+// Prepared and retry phases move the existing resolver owners directly;
+// boxing would add a refusal after source construction.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentFiberResolverSettlement {
     /// The resolver name and retained operation payload are canonical owners.
     Ready(crate::task::PreparedResidentFiberResolver),
@@ -1011,6 +1017,8 @@ pub(crate) enum RunningResidentFiberResolverSettlement {
 
 /// One bounded selected native-fiber `exit/2` pass.
 #[cfg(feature = "beam")]
+// A refused exit returns its complete admitted holder without allocating.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentFiberExitSettlement {
     /// The signal committed, the local target was absent, or distribution is
     /// unavailable and the exact application outcome may resume the fiber.
@@ -1054,6 +1062,9 @@ enum ResidentSignalFoldSliceOutcome {
     Installed { retirement_incident: bool },
 }
 
+// The sibling signal is allocation-complete before reply publication. Keep
+// its exact carrier inline rather than adding a fallible boxing step.
+#[allow(clippy::large_enum_variant)]
 enum PreparedSelectedReplyDemonitor {
     Local {
         reference: DreamRef,
@@ -1085,6 +1096,9 @@ pub(crate) enum RunningResidentFiberTimerSettlement {
 
 /// One prepublication selected fiber gen-call preparation pass.
 #[cfg(feature = "beam")]
+// The installed monitor/deadline and original send source transfer together
+// without a further allocation after those effects become visible.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentFiberGenCallSettlement {
     /// The monitor and deadline are installed and the exact common send owns
     /// the continuation.
@@ -1098,6 +1112,8 @@ pub(crate) enum RunningResidentFiberGenCallSettlement {
 }
 
 #[cfg(feature = "beam")]
+// Preserve admitted send and await-source owners across phase transitions.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentMailboxAwaitStartSettlement {
     Send(crate::task::PendingResidentSend),
     Retry(crate::task::PendingResidentMailboxAwaitSeed),
@@ -1105,6 +1121,9 @@ pub(crate) enum RunningResidentMailboxAwaitStartSettlement {
 }
 
 #[cfg(feature = "beam")]
+// Scatter continuation and common send holders remain direct move-only
+// transfers, without allocation after a prior recipient has been contacted.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentFiberMultiCallSettlement {
     Send(crate::task::PendingResidentSend),
     Retry(crate::task::PendingResidentFiberMultiCall),
@@ -1634,6 +1653,9 @@ fn prepare_selected_send_destination_in(
 
 /// Result of settling one rootless selected `exception_from` event.
 #[cfg(feature = "beam")]
+// Retry retains the exact unpublished trace event; boxing can fail while
+// returning that already admitted transaction to its owner.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentExceptionFromSettlement {
     /// The event published or became inapplicable. A contained incident, when
     /// present, must remain attached to the later owner-exit terminal.
@@ -1644,6 +1666,9 @@ pub(crate) enum RunningResidentExceptionFromSettlement {
 
 /// Result of advancing one ordered selected `exception_from` sequence.
 #[cfg(feature = "beam")]
+// Keep the original ordered trace sequence inline through retry and terminal
+// incident transfer, without another postpublication allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentExceptionFromSequenceSettlement {
     /// One bounded event was settled and the sequence is complete.
     Complete(crate::task::CompletedResidentExceptionFromSequence),
@@ -71907,9 +71932,8 @@ mod tests {
         for _ in 0..256 {
             let before = kernel.with_resident(&pid, |p| p.reductions).unwrap();
             let vm_before = vm.runtime_metrics.reductions_total();
-            let outcome = kernel.prepare_rust_host_selected_send_source(
-                &pid, directory, key, pending,
-            );
+            let outcome =
+                kernel.prepare_rust_host_selected_send_source(&pid, directory, key, pending);
             let charged = kernel.with_resident(&pid, |p| p.reductions).unwrap() - before;
             assert_eq!(vm.runtime_metrics.reductions_total() - vm_before, charged);
             match outcome {
@@ -71918,8 +71942,14 @@ mod tests {
                     pending = restored;
                 }
                 RustHostSendSourceSettlement::Ready(prepared) => {
-                    assert!(charged_retry, "the large source requires charged detach retries");
-                    assert!(charged > 0, "the final detach pass charges its reported work");
+                    assert!(
+                        charged_retry,
+                        "the large source requires charged detach retries"
+                    );
+                    assert!(
+                        charged > 0,
+                        "the final detach pass charges its reported work"
+                    );
                     drop(prepared);
                     return;
                 }
