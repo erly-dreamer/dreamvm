@@ -105,6 +105,9 @@ directly and retains its own admission checks.
 The historical fused-resume site export and its unused compiler-side snapshot
 are absent. Artifact lowering retains its actual continuation dispatch;
 observation-only register geometry is compiled with `test-observability`.
+Unused test activation and CLIF collection adapters, and the private historical
+cross-module callable check, are absent. The closed object tests inspect the
+actual artifact definitions and relocations directly.
 
 ## Historical artifact ABI
 

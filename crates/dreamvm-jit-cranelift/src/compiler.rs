@@ -69,7 +69,7 @@ use dreamvm_native_code::{
 };
 
 use dreamvm_bif_erlang::BifTable;
-#[cfg(any(test, feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_interp::{CostModel, StandardCost};
 #[cfg(feature = "test-observability")]
@@ -6759,8 +6759,7 @@ fn lower_entry_label_wrapper(
 
 /// Submit one fully constructed CLIF definition through the shared module seam.
 ///
-/// Every current JIT body and wrapper, plus every static artifact definition,
-/// crosses this seam. Backend adapters own configuration, relocations,
+/// Every static artifact definition crosses this seam. Backend adapters own configuration, relocations,
 /// finalization, and output validation; those products need not have identical
 /// machine bytes.
 fn define_shared_clif(
@@ -6769,8 +6768,6 @@ fn define_shared_clif(
     context: &mut Context,
     diagnostics: Option<&mut DiagnosticDefinitionCapture>,
 ) -> Result<(), JitError> {
-    #[cfg(test)]
-    capture_shared_clif(&context.func);
     let raw_function = diagnostics.as_ref().map(|_| context.func.clone());
     let alignment = diagnostics
         .as_ref()
@@ -6990,40 +6987,6 @@ fn diagnostic_relocation_kind(
             message: format!("schema 1 has no relocation family for {other:?}"),
         }),
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static SHARED_CLIF_CAPTURE: std::cell::RefCell<Option<Vec<String>>> = const {
-        std::cell::RefCell::new(None)
-    };
-}
-
-#[cfg(test)]
-fn capture_shared_clif(function: &Function) {
-    SHARED_CLIF_CAPTURE.with(|capture| {
-        if let Some(definitions) = capture.borrow_mut().as_mut() {
-            definitions.push(function.display().to_string());
-        }
-    });
-}
-
-#[cfg(test)]
-fn with_shared_clif_capture<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
-    SHARED_CLIF_CAPTURE.with(|capture| {
-        assert!(
-            capture.borrow_mut().replace(Vec::new()).is_none(),
-            "CLIF capture cannot be nested"
-        );
-    });
-    let result = run();
-    let definitions = SHARED_CLIF_CAPTURE.with(|capture| {
-        capture
-            .borrow_mut()
-            .take()
-            .expect("CLIF capture must remain active")
-    });
-    (result, definitions)
 }
 
 /// True iff this is the narrow static BIF call shape the JIT can lower directly.
@@ -7483,11 +7446,6 @@ fn has_self_tail_backedge(module: &DreamModule, func_ir: &FunctionIr) -> bool {
                 if label.0 == func_ir.entry.0 && *arity == func_ir.arity
         )
     })
-}
-
-#[cfg(feature = "unsafe-jit")]
-pub(super) fn static_entry_ext_callable(module: &DreamModule, func_ir: &FunctionIr) -> bool {
-    !has_self_tail_backedge(module, func_ir) && region_module_agnostic(module, func_ir)
 }
 
 fn fused_tail_cycle_admitted(module: &DreamModule, members: &[SccMember]) -> bool {
@@ -12381,24 +12339,6 @@ fn native_callable(
 // Cross-module CallExt caller admission (P1/P2)
 // ---------------------------------------------------------------------------
 
-/// True iff `instr` is a native-record opcode whose shim reads
-/// `JitFrame.module` (or, conservatively, any native-record op). Such an op is
-/// module-dependent, so a function containing one is NOT safe to native-call
-/// over a foreign caller's shared frame (the record would resolve against the
-/// CALLER's module). Excludes the whole family for robustness.
-#[cfg(feature = "unsafe-jit")]
-fn is_native_record_op(instr: &Instruction) -> bool {
-    matches!(
-        instr,
-        Instruction::IsAnyNativeRecord { .. }
-            | Instruction::IsNativeRecord { .. }
-            | Instruction::GetRecordElements { .. }
-            | Instruction::IsRecordAccessible { .. }
-            | Instruction::GetRecordField { .. }
-            | Instruction::PutRecord { .. }
-    )
-}
-
 fn raw_ext_fixnum_for_instr<'a>(
     module: &DreamModule,
     ext: &'a ExtCallCtx,
@@ -12409,62 +12349,6 @@ fn raw_ext_fixnum_for_instr<'a>(
     };
     let key = dispatch_key_for_ext(module, dest).ok()?;
     ext.raw_fixnum.get(&key)
-}
-
-/// True iff `func_ir` and its whole transitive SAME-MODULE `Call`/`CallOnly`
-/// tree are MODULE-AGNOSTIC: no native-record opcode (which reads
-/// `JitFrame.module`) and no cross-module `CallExt`/`CallExtOnly`. A
-/// module-agnostic function runs correctly over ANY caller's shared frame -- the
-/// P2 requirement for being a native cross-module `CallExt` target (combined with
-/// non-recursive + no ext calls, checked by the caller). A cycle in the tree
-/// short-circuits to `true` for that edge: a recursive function is never
-/// `ext_callable` anyway (its `recursive` flag gates it), so the walk only needs
-/// to terminate.
-#[cfg(feature = "unsafe-jit")]
-fn region_module_agnostic(module: &DreamModule, func_ir: &FunctionIr) -> bool {
-    let label_map: HashMap<u32, &FunctionIr> =
-        module.functions.iter().map(|f| (f.entry.0, f)).collect();
-    let mut stack: Vec<(ModuleAtomIndex, u32)> = Vec::new();
-    module_agnostic_walk(module, &label_map, func_ir, &mut stack)
-}
-
-#[cfg(feature = "unsafe-jit")]
-fn module_agnostic_walk(
-    module: &DreamModule,
-    label_map: &HashMap<u32, &FunctionIr>,
-    func_ir: &FunctionIr,
-    stack: &mut Vec<(ModuleAtomIndex, u32)>,
-) -> bool {
-    if stack
-        .iter()
-        .any(|(n, a)| *n == func_ir.name && *a == func_ir.arity)
-    {
-        return true; // cycle edge: terminate (recursive => not ext_callable regardless)
-    }
-    stack.push((func_ir.name, func_ir.arity));
-    let (s, e) = function_instruction_range(module, func_ir);
-    let mut ok = true;
-    for instr in &module.instructions[s..e] {
-        if is_native_record_op(instr)
-            || (!is_static_append_call_ext(module, instr)
-                && matches!(
-                    instr,
-                    Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
-                ))
-        {
-            ok = false;
-            break;
-        }
-        if let Instruction::Call { label, .. } | Instruction::CallOnly { label, .. } = instr
-            && let Some(callee) = label_map.get(&label.0).copied()
-            && !module_agnostic_walk(module, label_map, callee, stack)
-        {
-            ok = false;
-            break;
-        }
-    }
-    stack.pop();
-    ok
 }
 
 // ---------------------------------------------------------------------------
@@ -15800,8 +15684,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use dreamvm_atom_table::AtomTable;
-    use dreamvm_code_server::CodeServer;
     use dreamvm_ir::{PortableModuleAtomImage, lower};
     use dreamvm_loader::parse_beam;
     #[cfg(feature = "unsafe-jit")]
@@ -15811,9 +15693,6 @@ mod tests {
         ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, CpuProfile, Endianness,
         Fingerprint, ObjectFormat, RuntimeIdentity, TEXT_ARTIFACT_UNAVAILABLE_COSTS, TargetSpec,
     };
-    use dreamvm_term::VmIdentityDomain;
-    #[cfg(target_pointer_width = "64")]
-    use dreamvm_term::VmIdentityRuntimeOwner;
 
     fn test_bif(bif_table: &BifTable, name: &str) -> dreamvm_term::BifRef {
         bif_table
@@ -15885,47 +15764,6 @@ mod tests {
             info_label = info_label.max(entry).saturating_add(1);
         }
         DreamModule::with_defaults(atom_image, module, function_irs, lowered, offsets)
-    }
-
-    #[cfg(not(target_pointer_width = "64"))]
-    fn activate_test_module(module: DreamModule) -> Arc<ActivatedExecutionModule> {
-        let atoms = Arc::new(AtomTable::default());
-        let mut code_server = CodeServer::new(VmIdentityDomain::new(), atoms);
-        code_server
-            .activate_default_direct(Arc::new(module))
-            .expect("synthetic module activates")
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn activate_test_module(module: DreamModule) -> Arc<ActivatedExecutionModule> {
-        let vm = VmIdentityDomain::new();
-        let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
-        let (_term_owner, lease) = runtime_owner
-            .claim_term_domain_owner()
-            .expect("one test VM claims one term domain");
-        let atoms = Arc::new(AtomTable::default());
-        let mut code_server = CodeServer::new(vm, atoms);
-        let module = Arc::new(module);
-        let info = module.loaded_info();
-        let mut claim = code_server
-            .reserve_module_activation(module, info, None)
-            .expect("synthetic module activation reserves");
-        claim
-            .prepare_activation(&lease)
-            .expect("synthetic module activates in the selected term domain");
-        code_server
-            .complete_activated_direct(claim.into_prepared().expect("activation is prepared"))
-            .expect("synthetic activated module completes without publication")
-    }
-
-    fn activated_function(
-        owner: &ActivatedExecutionModule,
-        function: ModuleAtomIndex,
-    ) -> AtomIndex {
-        owner
-            .atom(function)
-            .expect("function belongs to activated module")
-            .clone()
     }
 
     fn portable_function_named<'module>(
