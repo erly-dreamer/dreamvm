@@ -6942,7 +6942,8 @@ mod tests {
         };
 
         assert!(accepted, "mailbox publication precedes the wake incident");
-        receiver.test_with_resident_ops(|residents| residents.ingest(&target));
+        assert!(matches!(receiver.kernel.drain_selected_resident_staging(&target, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
         assert_eq!(
             receiver
                 .test_with_resident(&target, |process| process.inbox.message_len())
@@ -8385,7 +8386,7 @@ mod tests {
         let scheduler = std::thread::spawn(move || {
             assert!(matches!(
                 scheduler.run_one(),
-                RunResult::Exited(_, ExitReason::Normal, ref value) if value.as_int() == Some(42)
+                RunResult::Exited(_, SchedulerExitReason::Normal, ref value) if value.as_portable_small() == Some(42)
             ));
             scheduler
                 .kernel
@@ -8682,7 +8683,7 @@ mod tests {
         // reductions, so fcalls will be positive after the slot.
         let result = sched.run_one();
         assert!(
-            matches!(result, RunResult::Exited(_, ExitReason::Normal, _)),
+            matches!(result, RunResult::Exited(_, SchedulerExitReason::Normal, _)),
             "trivial process must exit cleanly; got: {:?}",
             result
         );
@@ -8876,7 +8877,7 @@ mod tests {
                     assert_eq!(pid, spinner, "only the spinner should yield");
                     spinner_yielded = true;
                 }
-                RunResult::Exited(pid, ExitReason::Normal, _) => {
+                RunResult::Exited(pid, SchedulerExitReason::Normal, _) => {
                     assert_eq!(pid, worker, "only the worker should exit");
                     worker_exited = true;
                     break;
@@ -9061,7 +9062,7 @@ mod tests {
 
         let result = sched.run_one();
         match result {
-            RunResult::Exited(p, ExitReason::Normal, _) => {
+            RunResult::Exited(p, SchedulerExitReason::Normal, _) => {
                 assert_eq!(p, pid, "the exiting process must be reported as Exited")
             }
             other => panic!("exit(normal) must surface as Exited(Normal); got {other:?}"),
@@ -10304,7 +10305,7 @@ mod tests {
         ]);
         assert_eq!(
             sibling
-                .test_with_resident(&target, |process| (process.inbox.signal_len(), process.inbox.has_staged_arrival()))
+                .test_with_resident(&target, |process| (process.inbox.signal_len(), process.has_staged_arrival()))
                 .expect("closed target remains resident for the race"),
             (0, false),
             "failed producer admission must not install a monitor"
@@ -10387,7 +10388,7 @@ mod tests {
         );
         assert_eq!(
             sibling
-                .test_with_resident(&target, |process| (process.inbox.signal_len(), process.inbox.has_staged_arrival()))
+                .test_with_resident(&target, |process| (process.inbox.signal_len(), process.has_staged_arrival()))
                 .expect("closed target remains resident for the race"),
             (0, false),
             "failed producer admission must not install a monitor"
@@ -10827,35 +10828,21 @@ mod tests {
         sched.test_with_resident_ops(|residents| {
             residents.subscribe_signal(sub.clone(), "sigwinch")
         });
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
 
         // The OS watcher would push the signal name; inject it and run the drain.
         sched.vm_registries().os_signal_inbox.push("sigwinch");
         drain_os_signal_queue(&mut sched);
 
-        let messages = sched
-            .test_with_resident(&sub, |process| process.inbox.peek_all())
-            .unwrap();
-        assert_eq!(
-            messages.len(),
-            1,
-            "the trap_signal subscriber must receive one {{notify, sigwinch}} message"
-        );
-        match messages[0].view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                let notify_idx = sched.env.atom_table().intern("notify").unwrap();
-                let sig_idx = sched.env.atom_table().intern("sigwinch").unwrap();
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(i) if *i == notify_idx),
-                    "first element must be `notify`"
-                );
-                assert!(
-                    matches!(elems[1].view(), ReprView::Atom(i) if *i == sig_idx),
-                    "second element must be the signal atom"
-                );
-            }
-            other => panic!("expected {{notify, Sig}} 2-tuple; got {other:?}"),
-        }
+        assert!(matches!(sched.kernel.drain_selected_resident_staging(&sub, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
+        let message = sched.test_take_mailbox_message(&sub).unwrap()
+            .expect("the trap_signal subscriber receives its notification");
+        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("sigwinch")),
+            ]));
+        assert!(sched.test_take_mailbox_message(&sub).unwrap().is_none());
     }
 
     #[test]
@@ -10870,7 +10857,9 @@ mod tests {
             pid
         }
 
-        fn message_count(scheduler: &Scheduler, pid: &DreamPid) -> usize {
+        fn message_count(scheduler: &mut Scheduler, pid: &DreamPid) -> usize {
+            assert!(matches!(scheduler.kernel.drain_selected_resident_staging(pid, None),
+                crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
             scheduler
                 .test_with_resident(pid, |process| process.inbox.message_len())
                 .expect("subscriber remains live")
@@ -10888,8 +10877,8 @@ mod tests {
         vm_b.vm_registries().os_signal_inbox.push("sigwinch");
         drain_os_signal_queue(&mut vm_b);
         drain_os_signal_queue(&mut vm_a);
-        assert_eq!(message_count(&vm_a, &a), 2);
-        assert_eq!(message_count(&vm_b, &b), 2);
+        assert_eq!(message_count(&mut vm_a, &a), 2);
+        assert_eq!(message_count(&mut vm_b, &b), 2);
 
         drop(vm_a);
         let mut vm_c = make_scheduler_with_atom_table(AtomTable::default());
@@ -10898,8 +10887,8 @@ mod tests {
         vm_c.vm_registries().os_signal_inbox.push("sigwinch");
         drain_os_signal_queue(&mut vm_c);
         drain_os_signal_queue(&mut vm_b);
-        assert_eq!(message_count(&vm_c, &c), 1);
-        assert_eq!(message_count(&vm_b, &b), 3);
+        assert_eq!(message_count(&mut vm_c, &c), 1);
+        assert_eq!(message_count(&mut vm_b, &b), 3);
     }
 
     #[test]
@@ -10934,6 +10923,10 @@ mod tests {
         vm_b.vm_registries().os_signal_inbox.push("sigterm");
         drain_os_signal_queue(&mut vm_b);
         drain_os_signal_queue(&mut vm_a);
+        assert!(matches!(vm_a.kernel.drain_selected_resident_staging(&server_a, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
+        assert!(matches!(vm_b.kernel.drain_selected_resident_staging(&server_b, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
         assert_eq!(
             vm_a.test_with_resident(&server_a, |process| process.inbox.message_len())
                 .unwrap(),
@@ -10970,22 +10963,18 @@ mod tests {
         // Both messages commit before their routed wake callbacks report the
         // injected incidents. A later drive must not replay either event.
         drain_os_signal_queue(&mut sender);
-        receiver.test_with_resident_ops(|residents| residents.ingest(&subscriber));
-        let messages = receiver
-            .test_with_resident(&subscriber, |process| process.inbox.peek_all())
-            .expect("the sibling subscriber remains resident");
-        assert_eq!(messages.len(), 2);
-        let signal_names: Vec<_> = messages
-            .iter()
-            .map(|message| match message.view() {
-                ReprView::Tuple(fields) if fields.len() == 2 => match fields[1].view() {
-                    ReprView::Atom(signal) => signal.atom().as_str(),
-                    other => panic!("signal payload must be an atom: {other:?}"),
-                },
-                other => panic!("signal message must be a pair: {other:?}"),
-            })
-            .collect();
-        assert_eq!(signal_names, ["sigterm", "sigcont"]);
+        assert!(matches!(receiver.kernel.drain_selected_resident_staging(&subscriber, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
+        for signal in ["sigterm", "sigcont"] {
+            let message = receiver.test_take_mailbox_message(&subscriber).unwrap()
+                .expect("the sibling subscriber receives each ordered notification");
+            assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known(signal)),
+                ]));
+        }
+        assert!(receiver.test_take_mailbox_message(&subscriber).unwrap().is_none());
         assert!(!sender.vm_registries().os_signal_inbox.has_pending());
         assert!(sender.io.pending_selected_os_signal.is_none());
     }
@@ -11033,13 +11022,16 @@ mod tests {
         drop(first);
 
         drain_os_signal_queue(&mut survivor);
-        survivor.test_with_resident_ops(|residents| residents.ingest(&subscriber));
-        assert_eq!(
-            survivor
-                .test_with_resident(&subscriber, |process| process.inbox.message_len())
-                .expect("the subscriber remains resident"),
-            1
-        );
+        assert!(matches!(survivor.kernel.drain_selected_resident_staging(&subscriber, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
+        let message = survivor.test_take_mailbox_message(&subscriber).unwrap()
+            .expect("the surviving subscriber receives the retained notification");
+        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("sigterm")),
+            ]));
+        assert!(survivor.test_take_mailbox_message(&subscriber).unwrap().is_none());
         assert!(!survivor.vm_registries().os_signal_inbox.has_pending());
     }
 
@@ -11201,16 +11193,17 @@ mod tests {
 
     fn assert_selected_node_info_message(sched: &mut Scheduler, pid: &DreamPid, tag: &str, node: &str, info: erly_etf::Term) {
         let message = sched.test_take_mailbox_message(pid).unwrap().expect("the subscribed node notification arrives");
-        let erly_etf::Term::Tuple(mut fields) = dreamvm_etf::owned_to_etf(message).unwrap() else {
+        let message = dreamvm_etf::owned_to_etf(message).unwrap();
+        let erly_etf::Term::Tuple(fields) = &message else {
             panic!("the node notification is a tuple");
         };
         assert_eq!(fields.len(), 3);
         assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known(tag)));
         assert_eq!(fields[1], erly_etf::Term::Atom(erly_symbols::Atom::known(node)));
-        match (fields.pop().unwrap(), info) {
+        match (&fields[2], &info) {
             (erly_etf::Term::Map(actual), erly_etf::Term::Map(expected)) => {
                 assert_eq!(actual.len(), expected.len(), "Info contains exactly the requested keys");
-                for pair in expected { assert!(actual.contains(&pair), "Info retains the exact key and value: {pair:?}"); }
+                for pair in expected { assert!(actual.contains(pair), "Info retains the exact key and value: {pair:?}"); }
             }
             (actual, expected) => assert_eq!(actual, expected),
         }
@@ -11299,9 +11292,6 @@ mod tests {
             })
             .unwrap();
 
-        sched.test_with_resident_ops(|residents| {
-            residents.take_pending_wakeups();
-        });
 
         sched.dist_inbox_sender().push(DistEvent::NodeUp {
             is_hidden: false,
@@ -11397,9 +11387,6 @@ mod tests {
             })
             .unwrap();
 
-        sched.test_with_resident_ops(|residents| {
-            residents.take_pending_wakeups();
-        });
 
         // A HIDDEN peer joins.
         sched.dist_inbox_sender().push(DistEvent::NodeUp {
@@ -11474,9 +11461,6 @@ mod tests {
                 });
             })
             .unwrap();
-        sched.test_with_resident_ops(|residents| {
-            residents.take_pending_wakeups();
-        });
 
         // Fire a FORCED disconnect first, then a PASSIVE drop. A monitor_nodes
         // subscriber sees every nodedown regardless of node, so the one mailbox
@@ -11555,9 +11539,6 @@ mod tests {
             })
             .unwrap();
 
-        sched.test_with_resident_ops(|residents| {
-            residents.take_pending_wakeups();
-        });
         sched.dist_inbox_sender().push(DistEvent::NodeUp {
             is_hidden: false,
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
@@ -11761,7 +11742,7 @@ mod tests {
                 .test_take_mailbox_message(&pid)
                 .unwrap()
                 .unwrap()
-                .as_int(),
+                .as_portable_small(),
             Some(99)
         );
     }
@@ -13410,7 +13391,7 @@ mod tests {
         // With the fix, `child` is enqueued at the FRONT (before observer_b).
         let slot1 = sched.run_one();
         assert!(
-            matches!(slot1, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &observer_a),
+            matches!(slot1, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &observer_a),
             "slot 1 must be observer_a exiting normally; got {slot1:?}"
         );
 
@@ -13419,7 +13400,7 @@ mod tests {
         // observer_b's slot would not yet see any name registered by child.
         let slot2 = sched.run_one();
         assert!(
-            matches!(slot2, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &child_pid),
+            matches!(slot2, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &child_pid),
             "slot 2 must be child (front-enqueued by drain_spawn_intents); \
              got {slot2:?} -- without the fix observer_b would run here, \
              allowing it to call whereis before child registers its name"
@@ -13428,7 +13409,7 @@ mod tests {
         // Slot 3: now observer_b runs.
         let slot3 = sched.run_one();
         assert!(
-            matches!(slot3, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &observer_b),
+            matches!(slot3, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &observer_b),
             "slot 3 must be observer_b; got {slot3:?}"
         );
     }
@@ -13467,7 +13448,7 @@ mod tests {
 
         let result = sched.run_one();
         assert!(
-            matches!(result, RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &resident),
+            matches!(result, RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) if pid == &resident),
             "the resident task must run first; got {result:?}"
         );
         assert!(
@@ -13592,7 +13573,7 @@ mod tests {
         // batch is non-deterministic).
         let slot1 = sched.run_one();
         assert!(
-            matches!(slot1, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &driver),
+            matches!(slot1, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &driver),
             "slot 1 must be driver; got {slot1:?}"
         );
 
@@ -13602,7 +13583,7 @@ mod tests {
         for slot_n in 2..=11 {
             let result = sched.run_one();
             let ran_pid = match &result {
-                RunResult::Exited(p, ExitReason::Normal, _) => p.clone(),
+                RunResult::Exited(p, SchedulerExitReason::Normal, _) => p.clone(),
                 other => panic!("slot {slot_n} expected a normal exit; got {other:?}"),
             };
             assert!(
@@ -13662,7 +13643,7 @@ mod tests {
         // ahead of driver2.
         let slot12 = sched.run_one();
         assert!(
-            matches!(slot12, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &b),
+            matches!(slot12, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &b),
             "slot 12 must be B (not starved by the 10-child batch); got {slot12:?}"
         );
 
@@ -13673,7 +13654,7 @@ mod tests {
         for slot_n in 13..=22 {
             let result = sched.run_one();
             let ran_pid = match &result {
-                RunResult::Exited(p, ExitReason::Normal, _) => p.clone(),
+                RunResult::Exited(p, SchedulerExitReason::Normal, _) => p.clone(),
                 other => panic!("slot {slot_n} expected a normal exit; got {other:?}"),
             };
             assert!(
@@ -13696,7 +13677,7 @@ mod tests {
         // Slot 23: driver2 runs -- not permanently starved by the second batch.
         let slot23 = sched.run_one();
         assert!(
-            matches!(slot23, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &driver2),
+            matches!(slot23, RunResult::Exited(ref p, SchedulerExitReason::Normal, _) if p == &driver2),
             "slot 23 must be driver2 (cross-batch starvation must not occur); got {slot23:?}"
         );
     }

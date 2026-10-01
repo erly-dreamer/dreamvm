@@ -67764,7 +67764,7 @@ mod tests {
             .reason()
             .clone()
             .visit_consuming(&mut visitor)
-            .expect("the built reason has a closed semantic projection");
+            .unwrap_or_else(|_| panic!("the built reason has a closed semantic projection"));
         assert_eq!(visitor.tuple_arity, Some(2));
         assert_eq!(
             visitor.atom.as_ref().map(erly_symbols::Atom::as_str),
@@ -68159,7 +68159,7 @@ mod tests {
         );
         let (target, source) = reply
             .into_unscoped_node_reply_source(29_i64)
-            .expect("the unscoped reply retains one semantic source");
+            .unwrap_or_else(|_| panic!("the unscoped reply retains one semantic source"));
         kernel.accept_selected_rust_host_reply_source(pid.clone(), directory, target, source);
         assert!(kernel.selected_host_op_cutoff_active());
 
@@ -68271,12 +68271,12 @@ mod tests {
                 .expect("the parent retains its reserved Action seat")
         );
         assert!(kernel.resident_has_staged_ingress(&parent));
-        assert_eq!(
+        assert!(matches!(
             kernel.drain_selected_resident_staging(&parent, None),
             ResidentStagedDrainOutcome::Drained {
                 retirement_incident: false,
             }
-        );
+        ));
         assert!(!kernel.resident_has_staged_ingress(&parent));
         assert!(kernel.drain_native_process_signals(&parent));
         assert!(
@@ -68345,10 +68345,10 @@ mod tests {
         let due = kernel
             .pending_resident_service_due(20)
             .expect("the renewed Service observation becomes due");
-        assert_eq!(
+        assert!(matches!(
             kernel.complete_taskless_selected_system_tasks(&target),
             SelectedSystemTaskService::Completed
-        );
+        ));
         assert!(matches!(
             kernel.complete_pending_resident_service(&due),
             Ok(true)
@@ -68369,10 +68369,10 @@ mod tests {
             Some(1)
         );
 
-        assert_eq!(
+        assert!(matches!(
             kernel.complete_taskless_selected_system_tasks(&target),
             SelectedSystemTaskService::Completed
-        );
+        ));
         assert!(!kernel.resident_has_staged_ingress(&requester));
         assert_eq!(
             kernel.with_resident(&requester, dreamvm_process::Process::pending_message_len),
@@ -68827,29 +68827,13 @@ mod tests {
         state: &mut dreamvm_process::ProcessState,
         store: &mut crate::resident_store::ResidentStore,
     ) -> DreamPid {
-        let reserved = state
-            .reserve_direct_process(SpawnOpts::default(), store.home())
-            .expect("the fixture reserves a private active process");
-        let (candidate, mut publication) = reserved
-            .into_runtime_admission()
-            .expect("a direct reservation carries a runtime admission");
-        let pid = candidate.pid().clone();
-        let seat = store
-            .prepare_runtime_seat(
-                candidate,
-                &publication,
-                test_beam_execution(&pid, state),
-                crate::resident_store::InitialMembership::Queued,
-            )
-            .expect("the matching BEAM seat preflights");
-        let resident = seat.install();
-        assert!(publication.try_publish());
-        let _ = resident.commit();
-        store
+        let pid = seat_runtime_resident(state, store);
+        let mut lease = store
             .lease_pid(&pid)
             .expect("the fixture store remains coherent")
-            .expect("the freshly published BEAM resident is queued")
-            .finish_parked();
+            .expect("the freshly published taskless resident is parked");
+        install_test_beam_execution(&mut lease, state);
+        lease.finish_parked();
         pid
     }
 
@@ -69084,6 +69068,50 @@ mod tests {
         }
     }
 
+    // These contained-close fixtures select detached holder roles directly;
+    // the kernel fixtures exercise the complete owner-exit fanout separately.
+    fn select_composite_owned_host_exit(
+        prepared: &mut PreparedResidentTerminal,
+        lease: &mut RunLease<'_>,
+        hosts: &mut HostAttachmentStore,
+        reason: OwnedTerm,
+        kill: bool,
+    ) -> Result<ResidentTerminalSelection, ResidentTerminalPrepareError> {
+        let is_normal = reason.as_portable_atom().is_some_and(|atom| atom.as_str() == "normal");
+        if !lease.select_owned_startup_terminal(
+            dreamvm_process::SelectedStartupCloseReason::from_owned(
+                reason.clone(),
+            ),
+        ) {
+            return Err(ResidentTerminalPrepareError::StartupTerminalChanged);
+        }
+        prepared.startup_selected = true;
+        let PreparedTerminalAttachment::RustHost(host) = &prepared.attachment else {
+            return Err(ResidentTerminalPrepareError::HostTerminalNotRustHost);
+        };
+        hosts.select_terminal_exit_owned(
+            host,
+            dreamvm_process::SelectedRustHostCallbackReason::from_owned(
+                reason.clone(),
+            ),
+            dreamvm_process::SelectedRustHostAttachmentReason::from_owned(
+                reason,
+            ),
+            kill,
+            if kill {
+                crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
+            } else {
+                crate::host_attachment::HostTerminalExitPolicy::Orderly
+            },
+            || lease.process_mut().transition_to_exiting(ExitStatusReason {
+                is_normal,
+            }),
+        ).map(|selection| match selection {
+            HostTerminalSelection::Immediate => ResidentTerminalSelection::Continue,
+            HostTerminalSelection::Deferred => ResidentTerminalSelection::Deferred,
+        }).map_err(|()| ResidentTerminalPrepareError::HostTerminalChanged)
+    }
+
     fn stub_native_fiber(label: &str) -> NativeFiber {
         NativeFiber {
             future: FiberFuture::from_body(
@@ -69115,7 +69143,6 @@ mod tests {
             Some(Arc::clone(&exited)),
         );
         fixture.install_host(&pid, host);
-        let atoms = fixture.state.arc_atom_table();
         let directory = Arc::clone(&fixture.directory);
 
         let CompositeTerminalFixture {
@@ -69134,15 +69161,14 @@ mod tests {
         let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
             .expect("the complete terminal join prevalidates");
         assert_eq!(
-            prepared
-                .select_exit(&mut lease, hosts, ExitReason::Normal, false, &atoms)
+            select_composite_owned_host_exit(&mut prepared, &mut lease, hosts, OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")), false)
                 .expect("the host terminal phase remains exact"),
             ResidentTerminalSelection::Continue
         );
         assert!(matches!(lease.process().status, ProcessStatus::Exiting(_)));
         assert!(!hosts.contains(&pid));
         assert!(hosts.pids().all(|candidate| candidate != &pid));
-        let (progressed, fatal) = hosts.drive_with(
+        let (progressed, fatal) = hosts.drive_selected_with(
             |_, _| panic!("a terminal-pending host is not drivable"),
             |_, _, _| {},
         );
@@ -69174,7 +69200,6 @@ mod tests {
     fn closed_host_remains_exact_until_composite_close_releases_capacity() {
         let mut fixture = CompositeTerminalFixture::new(1);
         let pid = fixture.seat_taskless();
-        let atoms = fixture.state.arc_atom_table();
         let exited = Arc::new(AtomicBool::new(false));
         let (host, probe) = composite_host_with_closed(
             pid.clone(),
@@ -69189,17 +69214,18 @@ mod tests {
             .directory
             .directory_generation(&pid)
             .expect("the closed host resident is still live");
-        let (progressed, fatal) = fixture.hosts.drive_with(
+        let (progressed, fatal) = fixture.hosts.drive_selected_with(
             |_, _| {
-                Some(dreamvm_rust_process::DriveOutcome {
+                crate::host_attachment::SelectedHostServiceOutcome::Drive(Some(dreamvm_rust_process::DriveOutcome {
                     messages: 0,
-                    fatal_exit: Some(ExitReason::Normal),
-                })
+                    receive_trace: None,
+                    stop: dreamvm_rust_process::SelectedRustProcessDriveStop::Fatal(dreamvm_rust_process::RustHostFatalExit::Closed),
+                }))
             },
             |_, _, _| {},
         );
         assert!(!progressed);
-        assert_eq!(fatal, vec![(pid.clone(), ExitReason::Normal)]);
+        assert!(matches!(fatal.as_slice(), [(target, crate::host_attachment::SelectedHostDriveExit::RustFatal(dreamvm_rust_process::RustHostFatalExit::Closed))] if target == &pid));
         assert!(fixture.hosts.exact_terminal_matches(&pid, generation, key));
 
         {
@@ -69220,8 +69246,7 @@ mod tests {
             let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
                 .expect("the closed host still has its exact attachment");
             assert_eq!(
-                prepared
-                    .select_exit(&mut lease, hosts, ExitReason::Normal, false, &atoms)
+                select_composite_owned_host_exit(&mut prepared, &mut lease, hosts, OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")), false)
                     .expect("the exact host terminal remains installed"),
                 ResidentTerminalSelection::Continue
             );
@@ -69429,9 +69454,7 @@ mod tests {
             None,
         );
         fixture.install_host(&pid, host);
-        let atoms = fixture.state.arc_atom_table();
         let directory = Arc::clone(&fixture.directory);
-        let begin_reason = ExitReason::Abnormal(Term::int(77));
 
         {
             let CompositeTerminalFixture {
@@ -69447,8 +69470,7 @@ mod tests {
             let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
                 .expect("the live host terminal prevalidates");
             assert_eq!(
-                prepared
-                    .select_exit(&mut lease, hosts, begin_reason.clone(), false, &atoms)
+                select_composite_owned_host_exit(&mut prepared, &mut lease, hosts, OwnedTerm::portable_small(77).unwrap(), false)
                     .expect("the host terminal phase remains exact"),
                 ResidentTerminalSelection::Deferred
             );
@@ -69472,12 +69494,16 @@ mod tests {
             .expect("the deferred host resident remains seated");
         let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
             .expect("the exact deferred tombstone prevalidates");
-        assert_eq!(
-            prepared
-                .select_deferred_completion(&mut lease, hosts)
-                .expect("only a deferred tombstone reaches completion"),
-            begin_reason
-        );
+        let PreparedTerminalAttachment::RustHost(host) = &prepared.attachment else {
+            panic!("completion retains the exact host tombstone");
+        };
+        assert!(host.is_deferred());
+        assert!(matches!(lease.process().status, ProcessStatus::Exiting(_)));
+        assert!(lease.select_ready_startup_terminal());
+        prepared.startup_selected = true;
+        let reason = probe.reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop()
+            .expect("one callback retains its detached reason");
+        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Integer(77));
         assert_eq!(
             panic_label(finish_prepared_resident_terminal_with_test_claim(
                 lease, prepared, hosts, fibers, &directory, false,
@@ -69618,12 +69644,13 @@ mod tests {
         );
         assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
         assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
-        let reasons = probe
+        let mut reasons = probe
             .reasons
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(reasons.len(), 1);
-        assert_eq!(dreamvm_etf::owned_to_etf(reasons[0].clone()).unwrap(), erly_etf::Term::Tuple(vec![
+        let reason = reasons.pop().expect("one startup callback owns its reason");
+        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(erly_symbols::Atom::known("init_failed")),
             erly_etf::Term::Integer(73),
         ]));
@@ -69698,9 +69725,12 @@ mod tests {
                 .expect("the halted host resident is seated");
             let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
                 .expect("the halted host terminal prevalidates");
-            prepared
-                .select_halt(&mut lease)
-                .expect("halt selects exact startup cleanup without a callback");
+            assert!(lease.select_owned_startup_terminal(
+                dreamvm_process::SelectedStartupCloseReason::from_owned(
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+                ),
+            ));
+            prepared.startup_selected = true;
             assert!(
                 finish_prepared_resident_terminal_with_test_claim(
                     lease, prepared, hosts, fibers, &directory, true,
@@ -69731,7 +69761,6 @@ mod tests {
             Some(Arc::clone(&exited)),
         );
         let key = fixture.install_host(&pid, host);
-        let atoms = fixture.state.arc_atom_table();
         let directory = Arc::clone(&fixture.directory);
         let generation = directory
             .directory_generation(&pid)
@@ -69767,8 +69796,7 @@ mod tests {
         let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
             .expect("the faulted terminal join still prevalidates");
         assert_eq!(
-            prepared
-                .select_exit(&mut lease, hosts, ExitReason::Normal, false, &atoms)
+            select_composite_owned_host_exit(&mut prepared, &mut lease, hosts, OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")), false)
                 .expect("callback panic is retained instead of escaping selection"),
             ResidentTerminalSelection::Continue
         );
@@ -69828,7 +69856,6 @@ mod tests {
             None,
         );
         fixture.install_host(&pid, host);
-        let atoms = fixture.state.arc_atom_table();
         let directory = Arc::clone(&fixture.directory);
         let CompositeTerminalFixture {
             store,
@@ -69843,12 +69870,11 @@ mod tests {
         let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
             .expect("the killed host terminal prevalidates");
         assert_eq!(
-            prepared
-                .select_exit(&mut lease, hosts, ExitReason::Kill, false, &atoms)
+            select_composite_owned_host_exit(&mut prepared, &mut lease, hosts, OwnedTerm::portable_atom(erly_symbols::Atom::known("killed")), true)
                 .expect("kill retains the exact host terminal"),
             ResidentTerminalSelection::Continue
         );
-        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.exits.load(Ordering::SeqCst), 0);
         assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
         assert!(
             finish_prepared_resident_terminal_with_test_claim(
@@ -69856,7 +69882,7 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.exits.load(Ordering::SeqCst), 0);
         assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
     }
 
@@ -69896,7 +69922,6 @@ mod tests {
             Some("fiber"),
         );
         fixture.install_fiber(&pid, fiber);
-        let atoms = fixture.state.arc_atom_table();
         let directory = Arc::clone(&fixture.directory);
         let CompositeTerminalFixture {
             store,
@@ -69914,12 +69939,7 @@ mod tests {
         lease.body_mut().install_terminal_body_drop_panic();
         let mut prepared = prepare_resident_terminal(&lease, hosts, fibers)
             .expect("the exact fiber terminal prevalidates");
-        assert_eq!(
-            prepared
-                .select_exit(&mut lease, hosts, ExitReason::Normal, false, &atoms)
-                .expect("the fiber terminal has no host phase to change"),
-            ResidentTerminalSelection::Continue
-        );
+        assert!(matches!(prepared.select_exit_selected(&mut lease, ExitReason::Normal), Ok(ExitReason::Normal)));
         assert_eq!(
             panic_label(finish_prepared_resident_terminal_with_test_claim(
                 lease, prepared, hosts, fibers, &directory, false,
@@ -70258,23 +70278,18 @@ mod tests {
         state: &dreamvm_process::ProcessState,
     ) {
         let pid = lease.process().pid.clone();
-        lease.replace_execution_for_test(test_beam_execution(&pid, state));
-    }
-
-    #[cfg(feature = "beam")]
-    fn test_beam_execution(
-        pid: &DreamPid,
-        state: &dreamvm_process::ProcessState,
-    ) -> crate::resident_store::ResidentExecution {
         let module = crate::portable_return_test_module("lease_projection_test");
         let activated = crate::activate_test_module_for_state(state, module);
-        crate::resident_store::ResidentExecution::Active(
+        let interp = lease.with_exact_resident(|_resident, mut heap| {
+            InterpreterProcess::new_in_term_scope(pid.clone(), &mut heap)
+        });
+        lease.replace_execution_for_test(crate::resident_store::ResidentExecution::Active(
             crate::resident_store::ActiveExecution::Beam(Box::new(crate::Task::new(
-                pid.clone(),
-                InterpreterProcess::new(pid.clone()),
+                pid,
+                interp,
                 activated,
             ))),
-        )
+        ));
     }
 
     #[cfg(feature = "beam")]
@@ -70305,7 +70320,20 @@ mod tests {
         let snapshot = lease
             .with_active_beam(|scope| {
                 let (task, mut heap_scope, _store, resident) = scope.into_parts();
-                let x0 = task.interp.x_regs[0];
+                let mut x0 = None;
+                task.interp.visit_execution_roots_mut(
+                    dreamvm_interp::InterpreterExecutionRootLifecycle::Running {
+                        x_extent: 1, y_extent: 0,
+                    },
+                    |role, word| {
+                        if role == dreamvm_interp::InterpreterExecutionRootRole::XRegister {
+                            x0 = Some(*word);
+                        }
+                    },
+                    |_, _, _, _| {}, |_, _, _, _| {}, |_, _, _, _| {},
+                    |_, _, _, _, _| {}, |_, _, _, _, _, _| {},
+                );
+                let x0 = x0.expect("the parked trap retains X0 in its interpreter inventory");
                 let value = if heap_scope
                     .is_non_value(x0)
                     .expect("X0 remains in the exact resident owner")
@@ -70553,7 +70581,7 @@ mod tests {
                 &pid,
                 dreamvm_error::Class::Exit,
                 vec![
-                    OwnedTerm::portable_atom(Atom::known("shutdown")),
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown")),
                     OwnedTerm::portable_small(73).unwrap(),
                 ],
                 plan,
@@ -70594,7 +70622,7 @@ mod tests {
             .install_parked_trap_owned_fresh_exception(
                 &pid,
                 dreamvm_error::Class::Exit,
-                vec![OwnedTerm::portable_atom(Atom::known("shutdown"))],
+                vec![OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"))],
                 plan,
             )
             .expect_err("a non-trap resident rejects the owned-role raise");
@@ -70748,11 +70776,11 @@ mod tests {
             );
         });
 
-        assert!(ResidentCallbackContext::demonitor(
+        assert!(ResidentCallbackContext::commit_selected_process_demonitor(
             &mut context,
             &observer,
-            &original,
-            &MonitorRef(original_ref.clone()),
+            Some(&original),
+            &original_ref,
             false,
         ));
         context.read_process(&observer, |process| {
@@ -70822,7 +70850,7 @@ mod tests {
         install_test_beam_execution(&mut lease, &state);
         lease
             .with_active_beam(|scope| {
-                let (task, _roots, residents) = scope.into_parts();
+                let (task, _heap, _roots, residents) = scope.into_parts();
                 assert_eq!(task.pid, current);
                 task.interp.stack_words = 17;
                 let mut context = ResidentCallbackContext {
@@ -71461,10 +71489,30 @@ mod tests {
     fn taskless_collection_requires_absent_native_owners() {
         let mut kernel = claimed_kernel();
         let pid = kernel.spawn_resident(SpawnOpts::default());
-        let stats = kernel
-            .collect_taskless_process(&pid, dreamvm_process::GcRequest::Minor)
-            .expect("plain taskless process has no opaque native owner")
-            .expect("the taskless resident remains present");
+        let (state, residents, absence) = kernel.split_resident_gc_owner(&pid).unwrap();
+        let mut lease = residents.lease_pid(&pid).unwrap().unwrap();
+        let stats = lease.with_taskless_gc_scope(|process, mut heap_scope, store| {
+            let min_heap_size = process.flags.min_heap_size;
+            let plan = RootCountPlan::taskless(process);
+            let scope = RootScope::split_taskless(process, TasklessResidentRootAuthorities {
+                state: state.gc_root_authorities(), store,
+            }, TasklessNativeOwnerAuthority { absence });
+            let inventory = RunningRootInventory::new(scope, plan);
+            let mut retained_zero_roots = None;
+            let commit = heap_scope.collect_with_region_root_inventory_and_max_heap_semantics(
+                state.term_domain_lease(), dreamvm_term::RegionSetCollectionKind::Minor,
+                min_heap_size, 0, |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero_roots, refresh) = inventory.into_process_region_collection_parts();
+                    retained_zero_roots = Some(zero_roots);
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, refresh, None))
+                },
+            ).unwrap();
+            drop(retained_zero_roots);
+            assert!(!commit.retirement_incident);
+            commit.stats
+        }).unwrap();
+        lease.finish_parked();
         assert_eq!(stats.total_dropped(), 0);
     }
 
@@ -71485,7 +71533,7 @@ mod tests {
         let pid = kernel.spawn_fiber(future, SpawnOpts::default());
 
         assert!(matches!(
-            kernel.collect_taskless_process(&pid, dreamvm_process::GcRequest::Minor),
+            kernel.split_resident_gc_owner(&pid),
             Err(TasklessGcBlock::NativeFiber)
         ));
     }
@@ -71513,7 +71561,7 @@ mod tests {
             .expect("test process capacity");
 
         assert!(matches!(
-            kernel.collect_taskless_process(&pid, dreamvm_process::GcRequest::Minor),
+            kernel.split_resident_gc_owner(&pid),
             Err(TasklessGcBlock::RustHost)
         ));
     }
@@ -71540,11 +71588,21 @@ mod tests {
                 RootRustHostConfig::new(SpawnOpts::default(), "resident-ops-drive-test"),
             )
             .expect("test process capacity");
-        kernel.host_op_sender().send_selected_host_source(
-            pid.clone(), SendDest::LocalPid(pid.clone()),
-            dreamvm_node_substrate::SelectedHostSendSource::from_typed(1_i64),
-        ).unwrap_or_else(|_| panic!("the admitted host source retains its exact generation"));
-        assert!(kernel.drain_host_ops());
+        let route = kernel.state().prepare_resident_delivery_route(&pid).unwrap().unwrap();
+        let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+            OwnedTerm::portable_small(1).unwrap(),
+        ).into_local_message(false, dreamvm_resources::SelectedMessageFrom::Process(pid.clone()));
+        let delivery = route.prepare_user_message_recover(message)
+            .unwrap_or_else(|_| panic!("the admitted host retains its exact route"));
+        assert!(kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).unwrap());
+        #[cfg(feature = "beam")]
+        assert!(matches!(kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::Drained { .. }));
+        #[cfg(not(feature = "beam"))]
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&pid),
+            ResidentStagedDrainOutcome::Drained { .. }));
         assert!(kernel.drive_hosts());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
@@ -72080,16 +72138,35 @@ mod tests {
         let pid = kernel.spawn_resident(SpawnOpts::default());
 
         let (kernel, pid) = std::thread::spawn(move || {
+            let mut kernel = kernel;
             kernel
                 .claim_resident_home()
                 .expect("the destination thread claims the unclaimed graph once");
-            assert!(kernel.with_resident_ops(|residents| residents.send(
-                &pid,
-                Term::tuple2(
-                    Term::atom(erly_symbols::Atom::known("message")),
-                    Term::int(42)
-                ),
-            )));
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let tag = builder.atom(erly_symbols::Atom::known("message"))?;
+                let value = builder.small(42)?;
+                let tuple = builder.tuple(&[tag, value])?;
+                builder.select_result(tuple)
+            }).unwrap();
+            let (message, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                kernel.state().term_domain_lease(), plan,
+                |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
+            ).unwrap();
+            assert!(!incident);
+            let route = kernel.state().prepare_resident_delivery_route(&pid).unwrap().unwrap();
+            let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message)
+                .into_local_message(false, dreamvm_resources::SelectedMessageFrom::Process(pid.clone()));
+            let delivery = route.prepare_user_message_recover(message)
+                .unwrap_or_else(|_| panic!("the moved owner admits its complete tuple"));
+            assert!(kernel.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            }).unwrap());
+            #[cfg(feature = "beam")]
+            assert!(matches!(kernel.drain_selected_resident_staging(&pid, None),
+                ResidentStagedDrainOutcome::Drained { .. }));
+            #[cfg(not(feature = "beam"))]
+            assert!(matches!(kernel.drain_native_selected_resident_staging(&pid),
+                ResidentStagedDrainOutcome::Drained { .. }));
             assert_eq!(
                 kernel
                     .with_resident(&pid, |process| process.inbox.message_len())
@@ -72126,18 +72203,29 @@ mod tests {
             .resident_pid(&target)
             .expect("target remains resident");
 
-        assert!(kernel.with_resident_ops(|residents| {
-            residents.demonitor(&observer, &target, &monitor, false)
+        assert!(kernel.with_resident_owner(|owner| {
+            ResidentCallbackContext::commit_selected_process_demonitor(
+                owner, &observer, Some(&target), &monitor.0, false,
+            )
         }));
-        kernel
-            .with_resident_mut(&observer, |observer| {
-                observer.push_signal(Signal::Down {
-                    ref_id: monitor_ref,
-                    object: MonitorObject::Pid(target_pid),
-                    reason: Term::atom(erly_symbols::Atom::known("normal")),
-                });
-            })
-            .expect("observer is alive");
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
+            monitor_ref, MonitorObject::Pid(target_pid),
+            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_atom(
+                erly_symbols::Atom::known("normal"),
+            )]).unwrap(),
+        ).unwrap();
+        let route = kernel.state().prepare_resident_delivery_route(&observer).unwrap().unwrap();
+        let delivery = route.prepare_signal_recipe(recipe)
+            .unwrap_or_else(|_| panic!("the late DOWN retains its exact observer route"));
+        assert!(kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).unwrap());
+        #[cfg(feature = "beam")]
+        assert!(matches!(kernel.drain_selected_resident_staging(&observer, None),
+            ResidentStagedDrainOutcome::Drained { .. }));
+        #[cfg(not(feature = "beam"))]
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&observer),
+            ResidentStagedDrainOutcome::Drained { .. }));
 
         assert!(kernel.drain_native_process_signals(&observer));
         assert_eq!(
