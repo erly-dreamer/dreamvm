@@ -340,6 +340,10 @@ impl ResidentEtsHashTableSnapshot {
     /// Retain an unpublished successor from this exact table generation.
     /// Successive preparations preserve the original generation for one atomic
     /// list publication; no intermediate version becomes visible.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a mutation from another table or publication generation.
     pub fn stage_mutation(
         &mut self,
         mutation: &ResidentEtsHashPreparedTableMutation,
@@ -382,6 +386,11 @@ impl ResidentEtsHashTableSnapshot {
     }
 
     /// Begin a bounded traversal of every table object.
+    ///
+    /// # Errors
+    ///
+    /// Reports lower storage or checked-bound refusal while preparing the
+    /// traversal cursor.
     pub fn begin_objects(
         &self,
         reverse: bool,
@@ -390,6 +399,10 @@ impl ResidentEtsHashTableSnapshot {
     }
 
     /// Freeze one callback-free exact-hash route for bounded upper semantics.
+    ///
+    /// # Errors
+    ///
+    /// Reports lower storage, checked-bound, or route projection refusal.
     pub fn query(
         &self,
         exact_hash: u64,
@@ -418,6 +431,11 @@ impl ResidentEtsHashTableQueryRoute {
     }
 
     /// Clone one candidate key into independent term-owned storage.
+    ///
+    /// # Errors
+    ///
+    /// Reports lower candidate projection, VM-qualified term validation,
+    /// checked-bound, or storage refusal.
     pub fn candidate(
         &self,
         index: usize,
@@ -426,6 +444,10 @@ impl ResidentEtsHashTableQueryRoute {
     }
 
     /// Select one exact candidate proven by the upper semantic engine.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid candidate index or lower route projection.
     pub fn select(
         self,
         index: usize,
@@ -438,6 +460,14 @@ impl ResidentEtsHashTableQueryRoute {
     }
 
     /// Prepare one absent exact-key insertion in proven collision order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lower mutation refusal with its exact source owners and
+    /// table generation retained for retry.
+    // Failure must return its move-only owners without allocating to report
+    // allocation refusal; boxing this receipt would violate that contract.
+    #[allow(clippy::result_large_err)]
     pub fn prepare_missing_insert(
         self,
         key: OwnedTerm,
@@ -473,6 +503,10 @@ pub struct ResidentEtsHashTableSelectedRoute {
 
 impl ResidentEtsHashTableSelectedRoute {
     /// Clone a bounded cursor over the exact selected bucket.
+    ///
+    /// # Errors
+    ///
+    /// Reports lower cursor projection or storage refusal.
     pub fn objects(
         &self,
     ) -> Result<ResidentEtsObjectCursor, dreamvm_term::ResidentEtsSetStoreRejection> {
@@ -480,6 +514,13 @@ impl ResidentEtsHashTableSelectedRoute {
     }
 
     /// Prepare one exact-key bucket replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lower mutation refusal retaining its exact source owners
+    /// and table generation for retry.
+    // Allocation refusal must return the source receipt without allocating.
+    #[allow(clippy::result_large_err)]
     pub fn prepare_replace(
         self,
         key: OwnedTerm,
@@ -504,6 +545,11 @@ impl ResidentEtsHashTableSelectedRoute {
     }
 
     /// Prepare removal of this exact key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lower removal refusal retaining the selected route and
+    /// table generation for retry.
     pub fn prepare_remove(
         self,
     ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTableRemovalFailure> {
@@ -598,6 +644,12 @@ impl ResidentEtsHashTablePrepareFailure {
     }
 
     /// Retry with the exact opaque owners retained by the lower receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns another lower mutation refusal with the same retry ownership.
+    // Reporting a refused retry must not allocate a box for its source owners.
+    #[allow(clippy::result_large_err)]
     pub fn retry(
         self,
     ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTablePrepareFailure> {
@@ -639,6 +691,10 @@ impl ResidentEtsHashTableRemovalFailure {
     }
 
     /// Retry without reconstructing the exact selected route.
+    ///
+    /// # Errors
+    ///
+    /// Returns another lower removal refusal retaining the selected route.
     pub fn retry(
         self,
     ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTableRemovalFailure> {
@@ -680,7 +736,10 @@ impl ResidentEtsHashTable {
     }
 
     /// Retain one immutable current version.
-    #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier writer poisoned the publication lock.
     pub fn snapshot(&self) -> ResidentEtsHashTableSnapshot {
         let current = self
             .publication
@@ -708,6 +767,15 @@ impl ResidentEtsHashTable {
     }
 
     /// Publish one allocation-complete mutation after generation validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the whole unpublished mutation for a foreign table, stale
+    /// generation, or publication-generation overflow.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier writer poisoned the publication lock.
     pub fn commit(
         &self,
         mutation: ResidentEtsHashPreparedTableMutation,
@@ -766,7 +834,6 @@ pub struct ResidentEtsHashCommitFailure {
 
 impl ResidentEtsHashCommitFailure {
     /// Consume the failure into its exact mutation and reason.
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (
