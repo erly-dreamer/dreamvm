@@ -567,7 +567,6 @@ mod async_effect_cancellation_tests {
                 ack: AckLatch::new(init_tx),
                 host_op_tx: RuntimeHostEffects::trusted(host_op_tx),
                 kernel_mask: KernelMask::EMPTY,
-                trap_exit: false,
                 resource_owner,
             },
             inbound: inbound_tx,
@@ -1138,7 +1137,6 @@ pub struct AsyncCtx {
     ack: AckLatch,
     host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
-    trap_exit: bool,
     resource_owner: ResourceOwner,
 }
 
@@ -1825,7 +1823,6 @@ pub struct ThreadCtx {
     ack: AckLatch,
     host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
-    trap_exit: bool,
     resource_owner: ResourceOwner,
 }
 
@@ -2803,7 +2800,6 @@ pub(crate) fn async_spawn_factory(
                     ack: task_latch.clone(),
                     host_op_tx: host_op_tx.clone(),
                     kernel_mask: KernelMask::EMPTY,
-                    trap_exit,
                     resource_owner,
                 };
                 let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx))) {
@@ -2943,7 +2939,6 @@ pub(crate) fn thread_spawn_factory(
                         ack: thread_latch.clone(),
                         host_op_tx: host_op_tx.clone(),
                         kernel_mask: KernelMask::EMPTY,
-                        trap_exit,
                         resource_owner,
                     };
                     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx)));
