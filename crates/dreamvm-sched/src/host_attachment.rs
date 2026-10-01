@@ -1260,6 +1260,26 @@ impl HostAttachmentStore {
         ))
     }
 
+    /// Keep an admitted FIFO source unprepared until its exact startup gate opens.
+    #[cfg(feature = "beam")]
+    pub(crate) fn selected_send_startup_pending(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+    ) -> bool {
+        self.key_for(pid, directory) == Some(key)
+            && self.entries.iter().any(|entry| {
+                Self::entry_matches(entry, pid, key)
+                    && entry.pending_send.is_some()
+                    && matches!(
+                        entry.phase,
+                        HostAttachmentPhase::Pending { .. }
+                            | HostAttachmentPhase::ActiveGated { .. }
+                    )
+            })
+    }
+
     /// Return one active host's exact root-scope identity without exposing its
     /// attachment payload.
 
@@ -1313,7 +1333,12 @@ impl HostAttachmentStore {
             return Err(pending);
         };
         let phase_matches = match pending.purpose() {
-            RustHostEffectPurpose::Live => matches!(entry.phase, HostAttachmentPhase::Active(_)),
+            RustHostEffectPurpose::Live => matches!(
+                entry.phase,
+                HostAttachmentPhase::Pending { .. }
+                    | HostAttachmentPhase::ActiveGated { .. }
+                    | HostAttachmentPhase::Active(_)
+            ),
             RustHostEffectPurpose::TerminalCallback => {
                 matches!(
                     entry.phase,
@@ -2009,6 +2034,16 @@ mod selected_tests {
             callbacks,
             ..
         } = fixture();
+        let gate = ChildDriveGate::closed();
+        let entry = store.entries.iter_mut().find(|entry| entry.pid == pid).unwrap();
+        let phase = std::mem::replace(
+            &mut entry.phase,
+            HostAttachmentPhase::Closing { reason: None, drop_panic: None },
+        );
+        let HostAttachmentPhase::Active(host) = phase else {
+            panic!("the fixture starts with one live host");
+        };
+        entry.phase = HostAttachmentPhase::Pending { host, gate: gate.clone() };
         let reply = dreamvm_messaging::ReplyTo::from_selected_parts(
             pid.clone(),
             reply_ref,
@@ -2024,7 +2059,15 @@ mod selected_tests {
                 directory,
                 PendingSelectedRustHostSend::unprepared_reply(target, source),
             )
-            .unwrap_or_else(|_| panic!("the exact active attachment accepts one send head"));
+            .unwrap_or_else(|_| panic!("the exact startup attachment retains one send head"));
+
+        assert!(store.selected_send_startup_pending(&pid, directory, key));
+        store.mark_active_gated(&pid, key, &gate);
+        assert!(store.selected_send_startup_pending(&pid, directory, key));
+        assert!(!store.release(&pid, directory, key, &gate));
+        gate.release();
+        assert!(store.release(&pid, directory, key, &gate));
+        assert!(!store.selected_send_startup_pending(&pid, directory, key));
 
         let (progressed, exits) = store.drive_selected_with(
             |_pid, work| match work {

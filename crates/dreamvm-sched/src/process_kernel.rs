@@ -57434,6 +57434,17 @@ impl ProcessKernel {
         use dreamvm_interp::SelectedSendFailure as Failure;
         use dreamvm_messaging::SelectedNodeReplyPreparation;
 
+        // A thread can enqueue an effect before its startup acknowledgement
+        // releases the host drive gate. Keep that source at the FIFO head;
+        // the independent child-request drain publishes its exact activation.
+        if self.host_attachments.selected_send_startup_pending(
+            expected_pid,
+            expected_directory,
+            expected_key,
+        ) {
+            return RustHostSelectedSendDrive::Retry;
+        }
+
         let Some((pid, directory, key, pending)) = self.host_attachments.take_selected_send()
         else {
             return RustHostSelectedSendDrive::Fatal {
