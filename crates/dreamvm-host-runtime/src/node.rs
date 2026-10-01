@@ -83,7 +83,10 @@ use dreamvm_sched::{
     ChildReceipt as PendingChildReceipt, ChildSpawnError, ProcessLinkWitness, SpawnChildRequest,
 };
 
-use dreamvm_term::OwnedTermRolePath;
+use dreamvm_term::{
+    OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermRolePath, OwnedTermVisitCursor,
+    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
+};
 
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
 
@@ -2401,6 +2404,8 @@ impl Node {
     /// its exact BEAM reason, and connection loss reports
     /// `ServerDown(noconnection)`. A process handle from another VM is rejected
     /// before dispatch.
+    /// Reply decoders that retain a resource or another exact owned value
+    /// receive the reply child from the original envelope's backing.
     ///
     /// # Cancellation
     ///
@@ -4581,6 +4586,73 @@ enum SelectedCallReplyDecodeState<T: Decode> {
 
 impl<T: Decode> Decode for SelectedCallReply<T> {
     type State = SelectedCallReplyDecodeState<T>;
+
+    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
+        struct ReplyShape;
+        impl OwnedTermBoundedVisitor for ReplyShape {
+            type Error = bool;
+
+            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), bool> {
+                Err(matches!(
+                    event,
+                    OwnedTermBoundedVisitEvent::BeginTuple { arity: 2 }
+                ))
+            }
+        }
+
+        // Inspect only the envelope root before giving a purpose-specific
+        // decoder the exact child owner. Its payload need not be source-free.
+        let mut cursor = OwnedTermVisitCursor::new(source.clone());
+        loop {
+            match cursor.resume(&mut ReplyShape, 1) {
+                Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
+                Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
+                    if cursor.reserve_work_capacity(required).is_err() {
+                        return Some(Err(OwnedDecodeRejection::Storage));
+                    }
+                }
+                Err(failure) => match failure.rejection {
+                    OwnedTermVisitCursorRejection::Visitor(false) => {
+                        return Some(Ok(SelectedCallReply::Invalid));
+                    }
+                    OwnedTermVisitCursorRejection::Visitor(true) => break,
+                    OwnedTermVisitCursorRejection::Storage => {
+                        return Some(Err(OwnedDecodeRejection::Storage));
+                    }
+                    _ => return Some(Err(OwnedDecodeRejection::Projection)),
+                },
+                _ => return Some(Err(OwnedDecodeRejection::Projection)),
+            }
+        }
+
+        let path = match OwnedTermRolePath::root().tuple_field(1) {
+            Ok(path) => path,
+            Err(_) => return Some(Err(OwnedDecodeRejection::Storage)),
+        };
+        let mut paths = Vec::new();
+        if paths.try_reserve_exact(1).is_err() {
+            return Some(Err(OwnedDecodeRejection::Storage));
+        }
+        paths.push(path);
+        let roles = match source
+            .clone()
+            .select_same_backing_roles(paths.into_boxed_slice())
+        {
+            Ok(roles) => roles,
+            Err(failure) => {
+                return Some(Err(match failure.rejection {
+                    dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                        OwnedDecodeRejection::Storage
+                    }
+                    _ => OwnedDecodeRejection::Projection,
+                }));
+            }
+        };
+        let Some(reply) = roles.into_roles().pop() else {
+            return Some(Err(OwnedDecodeRejection::Projection));
+        };
+        T::decode_owned_root(&reply).map(|decoded| decoded.map(SelectedCallReply::Reply))
+    }
 
     fn begin_decode(
         document: &SelectedTermDocument,

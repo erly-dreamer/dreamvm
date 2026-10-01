@@ -15,12 +15,42 @@ use dreamvm_host_runtime::{
     TypedAction, TypedCallReply, TypedGenServer, Vm, VmConfig,
 };
 use dreamvm_messaging::{ProcessEffectError, ProcessMonitor, Request};
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+use dreamvm_nif::{
+    ConvError, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
+    OwnedDecodeRejection, OwnedDecodeSession, OwnedTerm, SelectedDecodeProgress,
+    SelectedEncodeContext, SelectedNodeId, SelectedTermDocument,
+};
+use dreamvm_term::{
+    OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermRolePath, OwnedTermVisitCursor,
+    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, Pid as DreamPid, Ref as DreamRef,
+};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Pid as ErlPid};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    try_decode_owned(source).expect("decode exact callback value")
+}
+
+fn try_decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, OwnedDecodeRejection> {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .map_err(|_| OwnedDecodeRejection::Storage)?,
+            OwnedDecodeProgress::Ready { value, .. } => return Ok(value),
+            OwnedDecodeProgress::Failed { rejection, .. } => return Err(rejection),
+            OwnedDecodeProgress::NeedCapacity { .. } => return Err(OwnedDecodeRejection::Storage),
+        };
+    }
+}
 
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("test atom is valid")
@@ -38,37 +68,40 @@ struct CallbackExit {
     code: i64,
 }
 
-#[derive(Encode, Decode, Request)]
-#[term(tuple)]
+#[derive(Encode, Request)]
+#[term(tag = "stop_target")]
 #[reply(())]
-struct StopTarget {
+struct StopTargetSource {
     reason: CallbackExit,
 }
 
 struct Target;
 
 impl TypedGenServer for Target {
-    type Calls = StopTarget;
+    type Calls = NoMessage;
     type Cast = NoMessage;
     type Info = NoMessage;
-}
 
-impl HandleCall<StopTarget> for Target {
-    fn handle_call(
+    fn handle_foreign_call(
         &mut self,
-        request: StopTarget,
+        request: OwnedTerm,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<()> {
-        TypedCallReply::stop_no_reply(request.reason)
+    ) -> TypedCallReply<OwnedTerm> {
+        assert_tuple(&request, 2).expect("stop request is a two-tuple");
+        assert_eq!(
+            decode_owned::<Atom>(child(&request, 0).expect("stop tag")).as_str(),
+            "stop_target"
+        );
+        TypedCallReply::stop_no_reply(child(&request, 1).expect("retain exact stop reason"))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Encode)]
 #[term(tag = "DOWN")]
 struct DownNotice {
-    reference: ErlRef,
+    reference: DreamRef,
     kind: Atom,
-    object: ErlPid,
+    object: DreamPid,
     reason: OwnedTerm,
 }
 
@@ -76,25 +109,18 @@ struct DownNotice {
 #[term(tuple)]
 struct CallbackReady;
 
-#[derive(Decode)]
-#[term(untagged)]
-enum MonitorInfo {
-    Down(DownNotice),
-    Ready(CallbackReady),
-}
-
-#[derive(Debug, Clone, Encode, Decode)]
+#[derive(Debug, Clone, Encode)]
 #[term(tag = "monitor_snapshot")]
 struct MonitorSnapshot {
     ready: bool,
-    monitor: Option<ErlRef>,
+    monitor: Option<DreamRef>,
     down: Option<DownNotice>,
     error: Option<Atom>,
 }
 
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]
-#[reply(MonitorSnapshot)]
+#[reply(MonitorSnapshotReceipt)]
 struct GetMonitorSnapshot;
 
 struct TypedMonitorService {
@@ -122,7 +148,7 @@ impl TypedMonitorService {
 impl TypedGenServer for TypedMonitorService {
     type Calls = GetMonitorSnapshot;
     type Cast = NoMessage;
-    type Info = MonitorInfo;
+    type Info = NoMessage;
 
     fn started(&mut self, context: &mut ServiceContext<'_>) -> TypedAction {
         match context.monitor(self.target.clone()) {
@@ -145,14 +171,17 @@ impl TypedGenServer for TypedMonitorService {
         TypedAction::Continue
     }
 
-    fn handle_info(
+    fn handle_foreign_info(
         &mut self,
-        message: MonitorInfo,
+        message: OwnedTerm,
         _context: &mut ServiceContext<'_>,
     ) -> TypedAction {
-        match message {
-            MonitorInfo::Down(down) => self.down = Some(down),
-            MonitorInfo::Ready(_) => self.ready = true,
+        let tag = decode_owned::<Atom>(child(&message, 0).expect("callback info tag"));
+        if tag.as_str() == "DOWN" {
+            self.down = Some(decode_down(message).expect("exact DOWN shape"));
+        } else {
+            let _: CallbackReady = decode_owned(message);
+            self.ready = true;
         }
         TypedAction::Continue
     }
@@ -163,16 +192,16 @@ impl HandleCall<GetMonitorSnapshot> for TypedMonitorService {
         &mut self,
         _request: GetMonitorSnapshot,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<MonitorSnapshot> {
-        TypedCallReply::Reply(MonitorSnapshot {
+    ) -> TypedCallReply<MonitorSnapshotReceipt> {
+        TypedCallReply::Reply(MonitorSnapshotReceipt(MonitorSnapshot {
             ready: self.ready,
             monitor: self
                 .monitor
                 .as_ref()
-                .map(|monitor| monitor.reference().to_erly()),
+                .map(|monitor| monitor.reference().clone()),
             down: self.down.clone(),
             error: self.error.clone(),
-        })
+        }))
     }
 }
 
@@ -312,25 +341,152 @@ fn raw_monitor_spec(target: DreamPid, mode: MonitorMode) -> ServiceSpec {
     ]))
 }
 
+fn shape_error() -> OwnedDecodeRejection {
+    OwnedDecodeRejection::Typed(ConvError::wrong_type("monitor snapshot", "other"))
+}
+
+fn child(source: &OwnedTerm, index: usize) -> Result<OwnedTerm, OwnedDecodeRejection> {
+    let path = OwnedTermRolePath::root()
+        .tuple_field(index)
+        .map_err(|_| OwnedDecodeRejection::Storage)?;
+    let selection = source
+        .clone()
+        .select_same_backing_roles(vec![path].into_boxed_slice())
+        .map_err(|_| OwnedDecodeRejection::Projection)?;
+    selection.into_roles().pop().ok_or_else(shape_error)
+}
+
+fn assert_tuple(source: &OwnedTerm, arity: usize) -> Result<(), OwnedDecodeRejection> {
+    struct Shape(usize);
+    impl OwnedTermBoundedVisitor for Shape {
+        type Error = bool;
+        fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), bool> {
+            Err(
+                matches!(event, OwnedTermBoundedVisitEvent::BeginTuple { arity } if arity == self.0),
+            )
+        }
+    }
+    let mut cursor = OwnedTermVisitCursor::new(source.clone());
+    loop {
+        match cursor.resume(&mut Shape(arity), 1) {
+            Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => cursor
+                .reserve_work_capacity(required)
+                .map_err(|_| OwnedDecodeRejection::Storage)?,
+            Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
+            Err(failure) => {
+                return match failure.rejection {
+                    OwnedTermVisitCursorRejection::Visitor(true) => Ok(()),
+                    _ => Err(shape_error()),
+                };
+            }
+            _ => return Err(shape_error()),
+        }
+    }
+}
+
+fn decode_down(source: OwnedTerm) -> Result<DownNotice, OwnedDecodeRejection> {
+    assert_tuple(&source, 5)?;
+    if try_decode_owned::<Atom>(child(&source, 0)?)?.as_str() != "DOWN" {
+        return Err(shape_error());
+    }
+    Ok(DownNotice {
+        reference: try_decode_owned(child(&source, 1)?)?,
+        kind: try_decode_owned(child(&source, 2)?)?,
+        object: try_decode_owned(child(&source, 3)?)?,
+        reason: child(&source, 4)?,
+    })
+}
+
+struct MonitorSnapshotReceipt(MonitorSnapshot);
+
+fn decode_snapshot_option<T: Decode>(source: OwnedTerm) -> Result<Option<T>, OwnedDecodeRejection> {
+    // The raw callback explicitly uses atom nil; typed Option encodes list nil.
+    // Keep both existing producer shapes without changing their wire values.
+    match try_decode_owned::<Option<Atom>>(source.clone()) {
+        Ok(None) => return Ok(None),
+        Ok(Some(atom)) if atom.as_str() == "nil" => return Ok(None),
+        _ => {}
+    }
+    try_decode_owned(source).map(Some)
+}
+
+impl Encode for MonitorSnapshotReceipt {
+    fn selected_owned_role_count(&self) -> usize {
+        self.0.selected_owned_role_count()
+    }
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.0.encode_selected(context)
+    }
+}
+
+impl Decode for MonitorSnapshotReceipt {
+    type State = std::convert::Infallible;
+    // This receipt retains the arbitrary DOWN reason as an exact child owner;
+    // a source-free typed document cannot carry that ownership capability.
+    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
+        Some((|| {
+            assert_tuple(source, 5)?;
+            if try_decode_owned::<Atom>(child(source, 0)?)?.as_str() != "monitor_snapshot" {
+                return Err(shape_error());
+            }
+            let down = child(source, 3)?;
+            let down = if assert_tuple(&down, 5).is_ok() {
+                Some(decode_down(down)?)
+            } else {
+                let absent: Option<Atom> = decode_snapshot_option(down)?;
+                if absent.is_some() {
+                    return Err(shape_error());
+                }
+                None
+            };
+            Ok(Self(MonitorSnapshot {
+                ready: try_decode_owned(child(source, 1)?)?,
+                monitor: decode_snapshot_option(child(source, 2)?)?,
+                down,
+                error: decode_snapshot_option(child(source, 4)?)?,
+            }))
+        })())
+    }
+    fn begin_decode(
+        _document: &SelectedTermDocument,
+        _node: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        Err(ConvError::wrong_type(
+            "owned monitor snapshot",
+            "source-free document",
+        ))
+    }
+    fn resume_decode(
+        state: &mut Self::State,
+        _document: &SelectedTermDocument,
+        _work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        match *state {}
+    }
+}
+
 async fn typed_snapshot(process: &ProcessHandle) -> MonitorSnapshot {
     process
         .call(GetMonitorSnapshot, TIMEOUT)
         .await
         .expect("typed monitor service answers")
+        .0
 }
 
 async fn raw_snapshot(process: &ProcessHandle) -> MonitorSnapshot {
     process
-        .call::<GetRawMonitorSnapshot>(GetRawMonitorSnapshot, TIMEOUT)
+        .call(GetRawMonitorSnapshot, TIMEOUT)
         .await
         .expect("raw monitor service answers")
-        .decode::<MonitorSnapshot>()
-        .expect("raw snapshot keeps the typed wire shape")
+        .0
 }
 
 #[derive(Encode, Request)]
 #[term(tuple)]
-#[reply(OwnedTerm)]
+#[reply(MonitorSnapshotReceipt)]
 struct GetRawMonitorSnapshot;
 
 async fn wait_for_snapshot<F, Fut>(
@@ -359,20 +515,14 @@ fn assert_noproc(snapshot: &MonitorSnapshot, target: &DreamPid) {
     let down = snapshot.down.as_ref().expect("dead target sends DOWN");
     assert_eq!(&down.reference, monitor);
     assert_eq!(down.kind.as_str(), "process");
-    assert_eq!(down.object, target.to_erly());
-    assert_eq!(
-        down.reason
-            .decode::<Atom>()
-            .expect("noproc is an atom")
-            .as_str(),
-        "noproc"
-    );
+    assert_eq!(&down.object, target);
+    assert_eq!(decode_owned::<Atom>(down.reason.clone()).as_str(), "noproc");
 }
 
 async fn stop_target(target: &ProcessHandle, reason: CallbackExit) {
     let result = target
         .call(
-            StopTarget {
+            StopTargetSource {
                 reason: reason.clone(),
             },
             TIMEOUT,
@@ -381,12 +531,7 @@ async fn stop_target(target: &ProcessHandle, reason: CallbackExit) {
     let Err(CallError::ServerDown(call_reason)) = result else {
         panic!("stop request must observe the target exit, got {result:?}");
     };
-    assert_eq!(
-        call_reason
-            .decode::<CallbackExit>()
-            .expect("call retains typed exit reason"),
-        reason
-    );
+    assert_eq!(decode_owned::<CallbackExit>(call_reason), reason);
 }
 
 fn assert_exact_down(snapshot: &MonitorSnapshot, target: &DreamPid, reason: &CallbackExit) {
@@ -394,13 +539,8 @@ fn assert_exact_down(snapshot: &MonitorSnapshot, target: &DreamPid, reason: &Cal
     let down = snapshot.down.as_ref().expect("target exit sends DOWN");
     assert_eq!(&down.reference, monitor);
     assert_eq!(down.kind.as_str(), "process");
-    assert_eq!(down.object, target.to_erly());
-    assert_eq!(
-        down.reason
-            .decode::<CallbackExit>()
-            .expect("DOWN retains typed exit reason"),
-        *reason
-    );
+    assert_eq!(&down.object, target);
+    assert_eq!(decode_owned::<CallbackExit>(down.reason.clone()), *reason);
 }
 
 #[test]
