@@ -1323,9 +1323,8 @@ fn cancel_select_registration(registration: &SelectRegistration) -> CancelSelect
             SelectRegistrationState::Armed => CancelSelectResult::Ok,
             SelectRegistrationState::NotificationQueued(queued) => {
                 registration.inbox.remove_where(|message| {
-                    message.to == registration.owner && {
-                        { message.message.same_publication(&queued) }
-                    }
+                    message.to == registration.owner
+                        && message.message.same_publication(&queued)
                 });
                 CancelSelectResult::SelectSent
             }
