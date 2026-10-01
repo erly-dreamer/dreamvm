@@ -2650,6 +2650,7 @@ impl OwnerChildClose {
         (reason, self.ticket)
     }
 
+    #[cfg(test)]
     pub(crate) fn complete(self) {
         self.ticket.complete();
     }
@@ -2976,6 +2977,7 @@ impl ExactChildCleanup {
     /// This selected-only probe needs no exit reason: a ready runtime owns no
     /// close request to populate. A non-ready slot remains completely intact
     /// for the later supplemental owned-reason transaction.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn select_ready_runtime_terminal(&mut self) -> bool {
         let binding = self
             .ticket
@@ -3103,6 +3105,7 @@ impl Drop for ResidentRuntimeInstallation {
 }
 
 impl ResidentRuntimeSlot {
+    #[cfg(any(feature = "beam", test))]
     fn exact_cleanup_terminal_is_ready(&self, ticket: &Arc<StartupCloseTicket>) -> bool {
         let slot = self
             .state

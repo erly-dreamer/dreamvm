@@ -7,6 +7,7 @@ pub(crate) enum PendingNativeResidentSendSource {
         owned: Vec<dreamvm_term::OwnedTerm>,
         plan: dreamvm_term::PreparedTermBuildPlan,
     },
+    #[cfg(feature = "beam")]
     Owned(dreamvm_term::OwnedTerm),
 }
 
