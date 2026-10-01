@@ -8244,6 +8244,10 @@ pub struct ResidentOperandResultPartition<'slot> {
 
 impl ResidentOperandResultPartition<'_> {
     /// Publish the exact ordered batch into its allocation-complete holder.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the committed cohort does not contain the sole reserved result.
     pub fn publish(self, results: dreamvm_gc::ProcessBuiltTermCohort) {
         assert_eq!(
             results.len(),
@@ -8291,7 +8295,11 @@ impl core::fmt::Debug for SelectValMaterializationRequest {
 
 impl SelectValMaterializationRequest {
     /// Prepare the exact ordered coordinate cohort under the run lease.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage refusal or rejects activated-image coordinates that
+    /// do not belong to the supplied term-domain lease.
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -8461,7 +8469,11 @@ impl core::fmt::Debug for PutRecordMaterializationRequest {
 
 impl PutRecordMaterializationRequest {
     /// Prepare supplied literals and defaults through their exact owners.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage refusal or rejects activated-image coordinates that
+    /// do not belong to the supplied term-domain lease.
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -8475,6 +8487,11 @@ impl PutRecordMaterializationRequest {
     }
 
     /// Rebuild the semantic record plan without consuming this retry carrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build-plan failure if storage or retained input coordinates
+    /// cannot form the requested record or exception.
     pub fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, PutRecordMaterializationFailure> {
         self.recipe.prepare_plan()
     }
@@ -9851,6 +9868,11 @@ pub enum WritableConstructionPostAppendOutcome {
 
 impl WritableConstructionActivatedSource {
     /// Prepare this one qualified owner role under the withdrawn run lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage refusal or rejects activated-image coordinates that
+    /// do not belong to the supplied term-domain lease.
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -10163,6 +10185,11 @@ pub struct ResidentSelectValResultPartition<'slot> {
 
 impl ResidentSelectValResultPartition<'_> {
     /// Publish the activated source and cases into their reserved root slots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the committed result count differs from the activated roles
+    /// reserved by this holder.
     pub fn publish(self, results: dreamvm_gc::ProcessBuiltTermCohort) {
         let first_result = usize::from(!self.holder.literal_source);
         assert_eq!(
@@ -10272,6 +10299,11 @@ impl PreparedYieldingMapSnapshotBatch {
         self.planned_associations
     }
 
+    /// Consume the retained owner batch for installation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the batch has already been taken.
     pub fn take_owner_batch(&mut self) -> dreamvm_term::PreparedResidentScalarOverlaySnapshotBatch {
         self.batch
             .take()
