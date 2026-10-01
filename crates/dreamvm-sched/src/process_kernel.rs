@@ -50503,6 +50503,15 @@ impl ProcessKernel {
             .claim_current_thread()
             .map_err(ResidentTerminalPrepareError::Resident)?;
 
+        // A physically retired startup target has no pending-index seat.
+        // Return Missing so the caller completes only its claimed stale ticket.
+        if !matches!(mode, ResidentExitMode::Ordinary)
+            && residents.observe(pid)
+                .map_err(ResidentTerminalPrepareError::Resident)?
+                .is_none()
+        {
+            return Ok(ResidentTerminalStart::Missing);
+        }
         let retry = residents
             .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
             .map_err(ResidentTerminalPrepareError::Resident)?;

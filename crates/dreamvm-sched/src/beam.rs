@@ -8483,14 +8483,8 @@ mod tests {
         let (worker_module, worker_fn) = trivial_module(&atom_table, "worker", 1);
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // The timer target: a process we park in Waiting so it stays in the
-        // table and does not run/exit before the timer fires.
-        let target_pid = sched.test_admit_resident(SpawnOpts::default());
-        sched
-            .test_with_resident_mut_rescheduled(&target_pid, |process| {
-                process.status = ProcessStatus::Waiting;
-            })
-            .expect("target live");
+        // A real BEAM execution owner exercises the scheduler wake policy.
+        let target_pid = spawn_waiting_dist_beam(&mut sched);
 
         // Register a due-now timer targeting the parked process. Delay 0 means
         // `now_ms()` (any value) is already >= the deadline.
@@ -8500,7 +8494,7 @@ mod tests {
 
         // Concurrent activity: a worker queued while expiry advances, then
         // driven to completion beside the awakened target.
-        spawn_portable_test_module(
+        let worker_pid = spawn_portable_test_module(
             &mut sched,
             worker_module,
             EntryPoint {
@@ -8516,11 +8510,15 @@ mod tests {
             if !sched.kernel.has_pending_selected_timer_delivery() { break; }
         }
         assert!(!sched.kernel.has_pending_selected_timer_delivery());
-        sched.drain_resident_signal_wakeups();
+        sched.test_drain_resident_signal_wakeups();
         assert!(sched.test_with_resident(&target_pid, |process| {
             process.status == ProcessStatus::Runnable
         }).expect("target remains resident"), "timeout delivery wakes the parked target");
-        let _ = sched.run();
+        for _ in 0..16 {
+            if !sched.test_contains_resident(&worker_pid) { break; }
+            let _ = sched.run_one();
+        }
+        assert!(!sched.test_contains_resident(&worker_pid), "the concurrent worker completes");
 
         // The target's mailbox must now hold {timeout, Ref, 99}.
         let mut received = None;
@@ -8541,6 +8539,7 @@ mod tests {
                 erly_etf::Term::SmallInteger(99),
             ]));
         assert!(sched.test_take_mailbox_message(&target_pid).unwrap().is_none());
+        sched.terminate_process(&target_pid, dreamvm_process::ExitReason::Kill);
 
     }
 

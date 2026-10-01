@@ -905,6 +905,11 @@ impl Scheduler {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_drain_resident_signal_wakeups(&mut self) {
+        self.drain_resident_signal_wakeups();
+    }
+
     /// Drive at most one exact-generation resident action under its owner.
 
     pub(super) fn drain_resident_signal_wakeups(&mut self) {
