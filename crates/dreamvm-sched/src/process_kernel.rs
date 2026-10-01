@@ -1349,7 +1349,7 @@ fn rust_host_selected_send_fatal_exit(
                 .copied()
                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         })
-        .unwrap_or_else(|| {
+        .unwrap_or({
             if retirement_incident {
                 "selected Rust-host send source retirement failed"
             } else {
@@ -1918,6 +1918,10 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original reserved reconcile route without allocating another owner"
+    )]
     fn prepare_postlease_reconcile(
         &mut self,
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
@@ -4133,9 +4137,7 @@ impl ResidentCallbackContext<'_, '_> {
             Err(_) => return Admission::Retry,
         };
         let committed = context.write_process(pid, |process| {
-            let Some(process) = process else {
-                return None;
-            };
+            let process = process?;
             if process.try_reserve_selected_pending_introspect().is_err() {
                 return Some(false);
             }
@@ -5009,6 +5011,10 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.residents.commit_prepared_fiber_apply_cancels(runners);
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original reserved reconcile route without allocating another owner"
+    )]
     fn prepare_postlease_reconcile(
         &mut self,
         request: dreamvm_process::PreparedResidentPostleaseReconcile,
@@ -7127,6 +7133,10 @@ fn retire_obsolete_system_task_failure(
 /// withdrawn resident then binds and publishes the infallible postcommit
 /// carrier after those borrows are released.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal retains the exact heap install failure and preprepared system-task signal inline"
+)]
 fn install_running_resident_inbox_publication<'roots, I>(
     publication: PrevalidatedResidentStagedPublication,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -8479,7 +8489,7 @@ fn assemble_selected_owner_exit_post_close(
         #[cfg(feature = "beam")]
         exit_port_batch: None,
     });
-    drop(reason);
+    let _ = reason;
     let _ = retry;
 }
 
@@ -8730,10 +8740,10 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
                 lease.commit_pending(retry);
             }
             drop(self.work.take());
-            drop(reason);
+            let _ = reason;
             let _ = selected_retry;
             drop(self.pending.take());
-            drop(self.reason.take());
+            let _ = self.reason.take();
             lease.finish_parked_closing(closing);
             return;
         }
@@ -8751,7 +8761,7 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
             }
             drop(self.work.take());
             drop(self.pending.take());
-            drop(self.reason.take());
+            let _ = self.reason.take();
             lease.finish_parked_closing(closing);
             return;
         }
@@ -10882,7 +10892,7 @@ fn build_native_selected_process_exit_reason<'roots, 'owner>(
     let reason = if class == Some(dreamvm_error::Class::Exit) {
         ExitReason::from_selected_process_build(heap_scope, built)
     } else {
-        drop(built);
+        let _ = built;
         ExitReason::Normal
     };
     retained_zero_roots.retain();
@@ -12717,7 +12727,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             })) => {
                 task.interp
                     .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                drop(failure);
+                let _ = failure;
                 if retry_safe {
                     Ok(None)
                 } else {
@@ -12799,7 +12809,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if retry_safe {
                     RunningResidentMaterialization::Retry(request)
                 } else {
-                    drop(failure);
+                    let _ = failure;
                     abort(task, Failure::Detach)
                 }
             }
@@ -17162,7 +17172,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             })) => {
                 task.interp
                     .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                drop(failure);
+                let _ = failure;
                 if retry_safe {
                     Ok(Some(true))
                 } else {
@@ -22743,6 +22753,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     /// Drive one interpreter-owned map-update semantic action.
+    #[allow(
+        clippy::result_large_err,
+        reason = "point refusal preserves the move-only promotion and exact rooted install transaction without another allocation"
+    )]
     pub(crate) fn settle_running_map_update(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -24897,7 +24911,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         if retry_safe {
                             RunningResidentMaterialization::Retry(request)
                         } else {
-                            drop(failure);
+                            let _ = failure;
                             abort(task, request, Failure::Detach)
                         }
                     }
@@ -25647,7 +25661,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         if retry_safe {
                             RunningResidentMaterialization::Retry(request)
                         } else {
-                            drop(failure);
+                            let _ = failure;
                             abort(task, request, Failure::HeapInstall)
                         }
                     }
@@ -27813,7 +27827,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         retry_safe,
                     })) => {
                         task.interp.charge_init_config_fd_work(work_charged);
-                        drop(failure);
+                        let _ = failure;
                         if retry_safe {
                             match task.interp.init_config_fd_system_limit(target) {
                                 Ok(()) => RunningResidentMaterialization::Retry(request),
@@ -30483,6 +30497,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Operation::Unregister { name } => registry.selected_unregister(&name, &mut terminal),
         };
+        #[allow(
+            clippy::drop_non_drop,
+            reason = "the callback borrower must end before its locked registry is released"
+        )]
         drop(terminal);
         drop(registry);
         if !committed {
@@ -30529,6 +30547,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    #[allow(
+        clippy::type_complexity,
+        reason = "ordered trace events, reserved port batch and charged work retain distinct terminal contracts"
+    )]
     fn prepare_running_selected_name_registry_trace(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
@@ -32341,14 +32363,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let built =
                 self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
             let _setter = vm.system_flags.lock_selected_setter();
-            if !vm.scheduler_bindings.is_current(&prepared) {
-                drop(built);
-                continue;
-            }
             report_running_resident_stateless_build_retirement(
                 built.retirement_incident,
                 "scheduler-bind-prior",
             );
+            if !vm.scheduler_bindings.is_current(&prepared) {
+                let _ = built;
+                continue;
+            }
             task.interp
                 .finish_direct_process_bif_return_build(call, built.built)?;
             if vm.scheduler_bindings.activate(prepared).is_err() {
@@ -34221,7 +34243,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         task.interp
                             .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                         if !retry_safe {
-                            drop(failure);
+                            let _ = failure;
                             task.interp.cancel_direct_port_source();
                             return Err(ResidentStatelessBifFailure::TerminalInstall);
                         }
@@ -36979,7 +37001,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
             let failure = env.failure.take();
             drop(env);
+            #[allow(
+                clippy::drop_non_drop,
+                reason = "the native callback timeslice loan ends before resuming the interpreter"
+            )]
             drop(timeslice);
+            #[allow(
+                clippy::drop_non_drop,
+                reason = "the native callback task loan ends before its interpreter transaction resumes"
+            )]
             drop(task_loan);
             task.interp.finish_resident_rustler_call_invocation(
                 &call,
@@ -37078,7 +37108,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 retry_safe,
             })) => {
                 task.interp.charge_selected_rustler_call_work(work_charged);
-                drop(failure);
+                let _ = failure;
                 return if retry_safe {
                     Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                         resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
@@ -38378,6 +38408,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 root_plan,
                 |term_lease, inventory| {
                     let detached = heap_scope.detach_owned_term_cohort(term_lease, &roots);
+                    #[allow(
+                        clippy::drop_non_drop,
+                        reason = "the complete lexical root proof ends before its resident owners resume access"
+                    )]
                     drop(inventory);
                     detached
                 },
@@ -39393,6 +39427,10 @@ struct RunningYieldingResumeDestination<'resume, 'scope> {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::type_complexity,
+    reason = "an optional exact tracer endpoint distinguishes process and port absence without a new carrier"
+)]
 fn selected_trace4_endpoint(
     destination: dreamvm_trace::registry::SelectedTraceDestination,
 ) -> Result<Option<(Option<DreamPid>, Option<dreamvm_term::Port>)>, ()> {
@@ -42672,13 +42710,6 @@ impl ProcessKernel {
                     None => startup.ticket.interrupt_selected_reason(),
                 }
                 startup.ticket.complete();
-            } else if let Some(reason) = exact_reason
-                && let Err(incident) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        drop(reason);
-                    }))
-            {
-                crate::host_attachment::retire_panic_contained(incident);
             }
         }
 
@@ -47714,6 +47745,10 @@ impl ProcessKernel {
             };
         }
 
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "the committed reply retains relationship receipts and its detached tag inline without allocating after publication"
+        )]
         enum Transaction {
             Retry,
             Installed {
@@ -50555,7 +50590,7 @@ impl ProcessKernel {
             if let Some(incident) = preclose_panic.take() {
                 crate::host_attachment::retire_panic_contained(incident);
             }
-            drop(reason);
+            let _ = reason;
             lease.finish_parked();
             let _ = retry;
             return Ok(ResidentTerminalStart::Deferred);
@@ -51106,7 +51141,7 @@ impl ProcessKernel {
             retry.is_none(),
             "a VM-terminal close never owns a retry slot"
         );
-        drop(reason);
+        let _ = reason;
         let pid = prepared.pid.clone();
         #[cfg(feature = "beam")]
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
@@ -51205,6 +51240,10 @@ impl ProcessKernel {
     /// Lower fanout rejection returns the exact selected terminal, including
     /// its original reason and attachment claim. No directory or relationship
     /// close is published until the source detach succeeds.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the exact selected reason and attachment claim before external cleanup"
+    )]
     pub(crate) fn prepare_selected_resident_terminal(
         &mut self,
         selected: SelectedResidentTerminal,
@@ -51220,6 +51259,10 @@ impl ProcessKernel {
     /// The ordinary preparation transaction still seals and folds the admitted
     /// producer prefix. Its complete carrier set is then consumed only by the
     /// contained cleanup and physical-close tail.
+    #[allow(
+        clippy::result_large_err,
+        reason = "containment refusal retains the exact selected terminal without allocating a replacement owner"
+    )]
     pub(crate) fn prepare_selected_resident_terminal_containment(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -51236,6 +51279,10 @@ impl ProcessKernel {
             })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original terminal and move-only preselection replacement inline"
+    )]
     fn prepare_selected_resident_terminal_inner(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -57243,7 +57290,7 @@ impl ProcessKernel {
                     .restore_selected_hosted_exit(&pid, directory, key, waiting)
                     .is_err()
                 {
-                    drop(reason);
+                    let _ = reason;
                     return RustHostSelectedExitDrive::Retired;
                 }
                 let selected = self.select_owned_replacement_host_exit(&pid, reason);
@@ -61100,6 +61147,10 @@ impl ProcessKernel {
                 let ids = heap_scope
                     .detach_owned_term_cohort(term_lease, &roots)
                     .ok()?;
+                #[allow(
+                    clippy::drop_non_drop,
+                    reason = "the complete lexical root proof ends before its resident owners resume access"
+                )]
                 drop(inventory);
                 let mut ids = ids.into_terms();
                 let mut deliveries = Vec::new();
@@ -62017,6 +62068,10 @@ impl ProcessKernel {
                 let ids = heap_scope
                     .detach_owned_term_cohort(term_lease, &roots)
                     .ok()?;
+                #[allow(
+                    clippy::drop_non_drop,
+                    reason = "the complete lexical root proof ends before its resident owners resume access"
+                )]
                 drop(inventory);
                 let mut ids = ids.into_terms();
                 let mut deliveries = Vec::new();
@@ -62187,6 +62242,10 @@ impl ProcessKernel {
                 let ids = heap_scope
                     .detach_owned_term_cohort(term_lease, &roots)
                     .ok()?;
+                #[allow(
+                    clippy::drop_non_drop,
+                    reason = "the complete lexical root proof ends before its resident owners resume access"
+                )]
                 drop(inventory);
                 let mut ids = ids.into_terms();
                 let mut deliveries = Vec::new();
@@ -64919,6 +64978,10 @@ impl ProcessKernel {
 
     /// Settle one selected file-device receive event before host dispatch.
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry returns the exact retained message and token transaction without allocating on refusal"
+    )]
     fn settle_selected_file_device_receive(
         &mut self,
         pending: SelectedFileDeviceReceiveSettlement,
