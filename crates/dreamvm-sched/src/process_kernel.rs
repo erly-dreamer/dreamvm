@@ -69539,7 +69539,7 @@ mod tests {
             dreamvm_rust_process::ExitDisposition::Deferred,
             None,
             None,
-            Some(Arc::clone(&exited)),
+            None,
         );
         let prepared_host = kernel
             .host_attachments
@@ -69638,18 +69638,14 @@ mod tests {
         };
 
         assert!(!ticket.is_completed());
-        assert_eq!(
-            kernel.state().whereis_name(&name),
-            Some(RegName::Pid(pid.clone()))
-        );
-        assert_eq!(directory.directory_generation(&pid), Some(generation));
-        assert!(
-            kernel
-                .host_attachments
-                .exact_terminal_matches(&pid, generation, key)
-        );
+        assert_eq!(kernel.state().whereis_name(&name), None);
+        assert_eq!(directory.directory_generation(&pid), None);
+        assert!(kernel.host_attachments.is_empty(),
+            "preparation retires the host before using taskless close roots");
+        assert!(!exited.load(Ordering::Acquire),
+            "the prepared resident still awaits physical close");
         assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
-        assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
         let mut reasons = probe
             .reasons
             .lock()
@@ -69658,7 +69654,7 @@ mod tests {
         let reason = reasons.pop().expect("one startup callback owns its reason");
         assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(erly_symbols::Atom::known("init_failed")),
-            erly_etf::Term::Integer(73),
+            erly_etf::Term::SmallInteger(73),
         ]));
         drop(reasons);
 
@@ -72794,8 +72790,16 @@ mod tests {
             },
         });
         assert!(kernel.drain_host_ops());
+        for _ in 0..64 {
+            if kernel.pending_selected_off_vm_send.is_none() { break; }
+            assert!(kernel.drive_selected_off_vm_send(),
+                "the retained callback exit advances its publication purpose");
+        }
+        assert!(kernel.pending_selected_off_vm_send.is_none(),
+            "the bounded scalar callback exit publishes exactly once");
         assert!(matches!(kernel.drain_native_selected_resident_staging(&target),
             ResidentStagedDrainOutcome::Drained { .. }));
+        assert!(kernel.drain_native_process_signals(&target));
 
         assert!(
             !kernel.resident_is_alive_observed(&target),

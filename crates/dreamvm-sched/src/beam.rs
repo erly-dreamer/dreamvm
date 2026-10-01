@@ -8469,8 +8469,8 @@ mod tests {
 
     /// Registers a `start_timer`-equivalent in the wheel targeting a parked
     /// process, then drives the scheduler with a concurrent worker. The
-    /// scheduler's per-slot `expire_timers` must deliver `{timeout, Ref, Msg}`
-    /// into the target's mailbox and wake it.
+    /// production `expire_timers` must deliver `{timeout, Ref, Msg}` into the
+    /// target's mailbox and wake it before the queued worker finishes.
     ///
     /// Uses a delay of 0 ms so the timer is due immediately on the next slot;
     /// the worker process provides the "concurrent activity" that keeps the
@@ -8498,8 +8498,8 @@ mod tests {
         let timer_ref = start_selected_test_timer(&mut sched, target_pid.clone(), now,
             OwnedTerm::portable_small(99).unwrap(), dreamvm_timer::DeliveryKind::Wrapped);
 
-        // Concurrent activity: a worker that runs and exits. Driving it calls
-        // run_one, which expires the due timer.
+        // Concurrent activity: a worker queued while expiry advances, then
+        // driven to completion beside the awakened target.
         spawn_portable_test_module(
             &mut sched,
             worker_module,
@@ -8509,6 +8509,17 @@ mod tests {
             },
             SpawnOpts::default(),
         );
+        // Observe the production expiry and wake boundary before a scheduler
+        // slice can run the target and park its taskless body again.
+        for _ in 0..64 {
+            sched.test_expire_timers(dreamvm_timer::now_ms());
+            if !sched.kernel.has_pending_selected_timer_delivery() { break; }
+        }
+        assert!(!sched.kernel.has_pending_selected_timer_delivery());
+        sched.drain_resident_signal_wakeups();
+        assert!(sched.test_with_resident(&target_pid, |process| {
+            process.status == ProcessStatus::Runnable
+        }).expect("target remains resident"), "timeout delivery wakes the parked target");
         let _ = sched.run();
 
         // The target's mailbox must now hold {timeout, Ref, 99}.
@@ -8531,16 +8542,6 @@ mod tests {
             ]));
         assert!(sched.test_take_mailbox_message(&target_pid).unwrap().is_none());
 
-        // And the target must have been flipped Waiting -> Runnable by the
-        // timeout delivery (the wakeup path).
-        assert!(
-            sched
-                .test_with_resident(&target_pid, |process| {
-                    process.status != ProcessStatus::Waiting
-                })
-                .expect("target remains resident"),
-            "a delivered timeout must wake the parked target"
-        );
     }
 
     #[test]
