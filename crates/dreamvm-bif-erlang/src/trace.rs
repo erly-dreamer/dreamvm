@@ -12,9 +12,9 @@
 //! collection, and scheduler hooks use the event helpers here to route each
 //! event through every applicable session.
 //!
-//! All event builders finish through [`finish_trace_message`]. It preserves
-//! OTP's `{trace, ...}` shape by default and produces `{trace_ts, ...}` when a
-//! timestamp flag is active.
+//! Runtime events capture heap-independent timestamps through
+//! [`dreamvm_trace::message`]. The receiving process constructs each message
+//! under its complete root inventory; port destinations receive ETF bytes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -28,12 +28,14 @@
 //! This crate implements that BIF set (and the runtime modules that share its
 //! term, process, and resource machinery) in safe Rust. Each BIF is authored
 //! with the `#[dreamvm_bif_macro::bif]` attribute, which generates the registry
-//! shim, the reduction-cost function, and link-time registration. Three
-//! execution shapes exist: stateless BIFs (resolved through [`BifTable`]),
-//! process-aware BIFs (resolved through [`ProcessBifTable`], needing the caller
-//! pid and a call-scoped resident capability), and environment BIFs (needing the
-//! interpreter-owned [`Env`](dreamvm_bif_traits::Env)). Every path returns a
-//! `NativeOutcome`: a value, an exception, a trap, or a mailbox wait.
+//! shim, the reduction-cost function, and link-time registration. Stateless
+//! BIFs resolve through [`BifTable`]. Process-aware BIFs resolve through
+//! [`ProcessBifTable`] and receive the caller pid and a call-scoped resident
+//! capability through the lexical process provider.
+//! Both operate on borrowed arguments and publish through
+//! [`NativeCall`](dreamvm_bif_traits::NativeCall). Their
+//! [`NativeOutcome`](dreamvm_bif_traits::NativeOutcome) selects a return,
+//! exception, asynchronous trap, yielding continuation, or mailbox wait.
 //!
 //! ## Main entry points
 //!
@@ -604,7 +606,7 @@ pub use lifecycle::{
     get_default_cookie, request_net_kernel_start, request_net_kernel_stop,
 };
 
-/// The scheduler-callable OS-signal watcher arming used by `Env::trap_signal`.
+/// Arm the OS-signal watcher for the selected signal-wait BIF.
 pub use stdlib::arm_signal_watcher;
 /// Wall-clock microseconds since the Unix epoch, honouring a test VM's virtual
 /// clock. The unit the emulator stamps its own log events with.

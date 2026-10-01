@@ -678,9 +678,9 @@ impl BifTable {
         self.pdict_bifs.contains(&bif)
     }
 
-    /// Return `true` if `bif` MAY return [`dreamvm_error::NativeOutcome::Trap`]
-    /// -- an async BIF that SUSPENDS the calling process (parking it until a
-    /// future resolves) rather than returning synchronously.
+    /// Return `true` if `bif` may return a
+    /// [`TrapFuture`](dreamvm_bif_traits::NativeOutcome::TrapFuture), parking
+    /// the calling process until asynchronous work completes.
     ///
     /// Used by the JIT (`dreamvm-jit-cranelift`) to keep any `bif`/`gc_bif`
     /// opcode whose BIF can trap INTERPRETER-ONLY (#208): a JIT shim cannot

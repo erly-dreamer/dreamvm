@@ -659,10 +659,8 @@ pub struct VmRegistries {
     ///
     /// A scheduler flushes its busy slot span here at slot end while
     /// `wall_time_enabled` is set (one lock acquisition per slot, only when
-    /// enabled). Read by `statistics(scheduler_wall_time)` (via
-    /// [`crate::scheduler_wall_time::statistics_result`]) to build the
-    /// `[{Id, Active, Total}]` list; cleared on the enabling transition so
-    /// gathers report deltas from enable. Mirrors `msacc_counters`.
+    /// enabled). Cleared on the enabling transition so the retained counters
+    /// measure activity since enable. Mirrors `msacc_counters`.
     pub sched_wall_active_us: std::sync::Mutex<HashMap<u32, u64>>,
 
     /// The `Instant` at which `scheduler_wall_time` was enabled, or `None` when

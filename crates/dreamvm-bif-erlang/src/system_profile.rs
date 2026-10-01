@@ -3,10 +3,11 @@
 //! `erlang:system_profile(ProfilerPid, Options)` registers a profiler process
 //! that receives `{profile, ...}` messages when the requested activities occur.
 //! The config store + the `system_profile/0,2` BIFs live in [`crate::trace`];
-//! this module is the emitter: it reads the registered target via
-//! [`crate::trace::system_profile_target`] and delivers the profile messages to
-//! the profiler process. The scheduler (`dreamvm-sched`) calls these emit
-//! helpers at the process- and scheduler-activity transition points.
+//! this module captures immutable events at activity transitions.
+//! [`SelectedProfileEvent::receiver`] resolves the VM's current process or port
+//! target, and [`SelectedProfileEvent::destination_plan`] prepares the tuple for
+//! process delivery. The scheduler owns publication; port delivery uses the
+//! event's ETF encoding.
 //!
 //! ## Message shapes (OTP, pinned to 29.0.5)
 //!

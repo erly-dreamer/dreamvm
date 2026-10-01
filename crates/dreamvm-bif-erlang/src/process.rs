@@ -5743,10 +5743,9 @@ enum ProcessBifBody {
     Selected(SelectedProcessBifFn),
 }
 
-/// Which borrow a process-context BIF slot's body needs, as reported by
-/// [`ProcessBifTable::kind`]. The interpreter's dispatch site reads this BEFORE
-/// taking any borrow, then routes to [`ProcessBifTable::dispatch`] (the
-/// `ProcessTable` path) or [`ProcessBifTable::dispatch_env`] (the `Env` path).
+/// The lexical process provider admitted by a process-context BIF slot.
+/// [`ProcessBifTable::kind`] reports this classification before dispatch through
+/// [`ProcessBifTable::dispatch_selected`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessBifKind {
     /// A selected lexical process body.
@@ -5759,11 +5758,8 @@ type ProcessBifModuleIndex = HashMap<&'static str, ProcessBifFunctionIndex>;
 
 /// Runtime dispatch table for process-aware BIFs.
 ///
-/// Default builds collect `PROCESS_BIF_REGISTRY` and `ENV_BIF_REGISTRY`
-/// and preserve the existing process and environment callback ABIs. Selected
-/// builds collect only `SELECTED_PROCESS_BIF_REGISTRY`. A legacy inventory
-/// contribution from any linked crate therefore cannot enter the selected
-/// resolver or table.
+/// Collects [`SELECTED_PROCESS_BIF_REGISTRY`] into the lexical process resolver
+/// and retains the same registrations for passive inspection.
 pub struct ProcessBifTable {
     by_mfa: ProcessBifModuleIndex,
     slots: Vec<ProcessBifSlot>,
@@ -5771,16 +5767,12 @@ pub struct ProcessBifTable {
 }
 
 impl ProcessBifTable {
-    /// Build the process table for the active provider.
-    ///
-    /// Default builds walk the legacy process and environment inventories.
-    /// Selected builds walk only the lexical process inventory. The matching
-    /// resolver uses the same provider-specific traversal and slot order.
+    /// Build the lexical process table with the default cost metadata.
     pub fn new() -> Self {
         Self::with_cost_overlay(EmbeddedBifCostOverlay::EMPTY)
     }
 
-    /// Build both process-context poles against one executable-embedded cost
+    /// Build the lexical process table against one executable-embedded cost
     /// overlay. Resolution is completed before the table is returned.
     pub fn with_cost_overlay(cost_overlay: EmbeddedBifCostOverlay) -> Self {
         Self::build(SELECTED_PROCESS_BIF_REGISTRY.iter().copied(), cost_overlay)
@@ -5854,8 +5846,8 @@ impl ProcessBifTable {
     }
 
     /// Which borrow the body at `idx` needs. Read at the interpreter's dispatch
-    /// site BEFORE any borrow is taken, so the site can build an `Env` only for
-    /// the slots that want one. `None` for an out-of-range index.
+    /// site before taking the call-scoped resident borrow.
+    /// Returns `None` for an out-of-range index.
     pub fn kind(&self, idx: usize) -> Option<ProcessBifKind> {
         self.slots.get(idx).map(|slot| match slot.body {
             ProcessBifBody::Selected(_) => ProcessBifKind::SelectedTable,
