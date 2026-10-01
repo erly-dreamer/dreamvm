@@ -14,10 +14,6 @@
 //!   rustdoc tag supplies the tier. Loader-only private NIF helpers are not a
 //!   public surface.
 //!
-//! - Interpreter interceptions such as `native_info/0,1` come from the
-//!   `INTERCEPTS` table in
-//!   `dreamvm-interp/src/dispatch/runtime_native_info.rs`.
-//!
 //! - The Rust SDK surface comes from `dreamvm-native/src/lib.rs`: each public
 //!   module, its `Stability:` rustdoc tag, and its re-exported items in the
 //!   default `beam` and `term-heap-kernel-migration` composition. Doc-hidden
@@ -101,7 +97,7 @@ struct SdkSurface {
 
 /// Entry point for `cargo xtask surface-inventory`.
 ///
-/// Scans the workspace for BEAM-visible verbs, interpreter interceptions, and
+/// Scans the workspace for BEAM-visible verbs and
 /// the `dreamvm-native` SDK surface, then renders
 /// `docs/reference/rust-sdk/surface-inventory.md`. With `write`, the rendered page
 /// replaces the committed one; without it, the committed page must already
@@ -110,7 +106,6 @@ pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
     let root = workspace_root()?;
 
     let mut verbs = scan_beam_verbs(&root)?;
-    verbs.extend(scan_interp_intercepts(&root)?);
     deduplicate_beam_verbs(&mut verbs)?;
     cross_check_against_registry(&verbs)?;
 
@@ -314,93 +309,6 @@ fn doc_tier(attrs: &[syn::Attribute]) -> Option<String> {
         }
     }
     None
-}
-
-// ---------------------------------------------------------------------------
-// Source 2: the interpreter's `dreamvm:*` interception table.
-// ---------------------------------------------------------------------------
-
-fn scan_interp_intercepts(root: &Path) -> Result<Vec<BeamVerb>, String> {
-    let path = root.join("crates/dreamvm-interp/src/dispatch/runtime_native_info.rs");
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let parsed: syn::File =
-        syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
-
-    let konst = parsed
-        .items
-        .iter()
-        .find_map(|i| match i {
-            syn::Item::Const(c) if c.ident == "INTERCEPTS" => Some(c),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            format!(
-                "{}: no `INTERCEPTS` const. It is the source of truth for the \
-                 interpreter's `dreamvm:*` interceptions AND their tiers; the \
-                 surface page cannot be generated without it.",
-                path.display()
-            )
-        })?;
-
-    // `&[("native_info", 0, "experimental"), ...]`
-    let syn::Expr::Reference(r) = konst.expr.as_ref() else {
-        return Err(format!("{}: INTERCEPTS is not a `&[...]`", path.display()));
-    };
-    let syn::Expr::Array(arr) = r.expr.as_ref() else {
-        return Err(format!(
-            "{}: INTERCEPTS is not a slice literal",
-            path.display()
-        ));
-    };
-
-    let mut verbs = Vec::new();
-    for elem in &arr.elems {
-        let syn::Expr::Tuple(t) = elem else {
-            return Err(format!(
-                "{}: INTERCEPTS entry is not a tuple",
-                path.display()
-            ));
-        };
-        let lits: Vec<&syn::Lit> = t
-            .elems
-            .iter()
-            .filter_map(|e| match e {
-                syn::Expr::Lit(l) => Some(&l.lit),
-                _ => None,
-            })
-            .collect();
-        let [
-            syn::Lit::Str(name),
-            syn::Lit::Int(arity),
-            syn::Lit::Str(tier),
-        ] = lits[..]
-        else {
-            return Err(format!(
-                "{}: INTERCEPTS entry must be (name, arity, tier)",
-                path.display()
-            ));
-        };
-        let tier = tier.value();
-        if !TIERS.contains(&tier.as_str()) {
-            return Err(format!(
-                "{}: INTERCEPTS entry `{}` has unknown tier `{tier}` (want one of {})",
-                path.display(),
-                name.value(),
-                TIERS.join(" | ")
-            ));
-        }
-        verbs.push(BeamVerb {
-            module: "dreamvm".to_string(),
-            function: name.value(),
-            arity: arity
-                .base10_parse::<u32>()
-                .map_err(|e| format!("{}: bad arity: {e}", path.display()))?,
-            tier,
-            home: "dreamvm-interp".to_string(),
-        });
-    }
-    Ok(verbs)
 }
 
 // ---------------------------------------------------------------------------

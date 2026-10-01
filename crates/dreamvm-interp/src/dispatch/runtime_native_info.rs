@@ -12,12 +12,6 @@ use erly_symbols::Atom;
 const NATIVE_INFO_PAGE: usize = 256;
 const CONT_TAG: &str = "$dreamvm_native_info_cont";
 
-/// State-free names and stability tiers used by dispatch and surface tooling.
-pub(crate) const INTERCEPTS: &[(&str, u32, &str)] = &[
-    ("native_info", 0, "experimental"),
-    ("native_info", 1, "experimental"),
-];
-
 fn native_home(type_name: &str) -> &'static str {
     match type_name {
         "fiber" => "scheduler",

@@ -1089,7 +1089,10 @@ is configuration-bounded, and proportional construction is charged at the
 runtime-intercept seam for both direct calls and external funs.
 
 `dreamvm:native_info/0` and continuation-form `native_info/1` are additive
-DREAM APIs with no OTP cost to copy. They charge one additional reduction per
+DREAM APIs with no OTP cost to copy. Their canonical process BIFs own query
+admission and surface metadata. Scheduler settlement obtains ordered owner
+observations and exact-VM CodeService metadata; interpreter helpers construct
+the immutable pages and PID lenses. They charge one additional reduction per
 resident entry the enumeration actually visits, under the active policy
 multiplier. The point-lookup form also charges each dangling-import and
 NIF-interception entry copied into its node-wide metadata fields; a lookup that

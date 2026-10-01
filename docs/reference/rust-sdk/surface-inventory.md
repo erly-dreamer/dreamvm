@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (21 verbs)
+## The BEAM-visible surface (17 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -27,27 +27,23 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | --- | --- | --- |
 | `dreamvm:blocking_pool_info/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-erlang` |
-| `dreamvm:native_info/0` | `experimental` | `dreamvm-interp` |
-| `dreamvm:native_info/1` | `experimental` | `dreamvm-interp` |
-| `dreamvm:native_types/0` | `experimental` | `dreamvm-bif-erlang` |
+| `dreamvm:native_info/0` | `experimental` | `dreamvm-bif-erlang` |
+| `dreamvm:native_info/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-erlang` |
 | `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-erlang` |
-| `dreamvm:spawn_native/2` | `experimental` | `dreamvm-bif-erlang` |
-| `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_internal:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 | `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
 | `dreamvm_internal:get_net_ticktime/0` | `internal` | `dreamvm-bif-erlang` |
 | `dreamvm_internal:set_net_ticktime/2` | `internal` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
-| `dreamvm_native_errors:format_error/2` | `internal` | `dreamvm-bif-erlang` |
 | `dreamvm_test:advance/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:compress/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:freeze/0` | `experimental` | `dreamvm-bif-erlang` |
-| `dreamvm_test:rust/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
+| `dreamvm_user_io:host_write/2` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (184 items, 9 modules)
+## The Rust SDK surface: `dreamvm-native` (191 items, 9 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -91,26 +87,31 @@ The named modules below remain the complete facade.
 - `atom`
 - `calls`
 
-### `dreamvm_native::codec` (tier `candidate`, 8 items)
+### `dreamvm_native::codec` (tier `candidate`, 14 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BeamException` | `dreamvm-nif` |
 | `BigInt` | `dreamvm-nif` |
+| `BuiltTerm` | `dreamvm-term` |
 | `Bytes` | `dreamvm-nif` |
 | `ConvError` | `dreamvm-nif` |
 | `Decode` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
+| `RegionSetTermBuildRejection` | `dreamvm-term` |
+| `SelectedDecodeProgress` | `dreamvm-nif` |
+| `SelectedEncodeContext` | `dreamvm-nif` |
+| `SelectedNodeId` | `dreamvm-nif` |
+| `SelectedTermDocument` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` (tier `experimental`, 15 items)
+### `dreamvm_native::messaging` (tier `experimental`, 14 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `Delivery` | `dreamvm-messaging` |
 | `Dest` | `dreamvm-messaging` |
-| `DestError` | `dreamvm-messaging` |
 | `DownObject` | `dreamvm-messaging` |
 | `IntoDest` | `dreamvm-messaging` |
 | `KernelMask` | `dreamvm-messaging` |
@@ -124,16 +125,18 @@ The named modules below remain the complete facade.
 | `Sig` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
 
-### `dreamvm_native::bif` (tier `experimental`, 9 items)
+### `dreamvm_native::bif` (tier `experimental`, 11 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BifArgs` | `dreamvm-bif-traits` |
 | `CancelToken` | `dreamvm-resources` |
-| `Exception` | `dreamvm-error` |
 | `ExceptionSpec` | `dreamvm-bif-traits` |
 | `NativeCall` | `dreamvm-bif-traits` |
 | `NativeOutcome` | `dreamvm-bif-traits` |
+| `TermIntegerSignMagnitude` | `dreamvm-bif-traits` |
+| `TermRefListItem` | `dreamvm-bif-traits` |
+| `TermRefListVisit` | `dreamvm-bif-traits` |
 | `bif` | `dreamvm-bif-macro` |
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-code-server` |

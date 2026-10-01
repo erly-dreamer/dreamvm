@@ -15919,17 +15919,6 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
                     | ("halt", 2)
             )
         }
-        // `dreamvm:native_info/{0,1}` is homed here (layer 7) rather than in the
-        // layer-6 `dreamvm_mod` where its siblings live, because it aggregates
-        // two layer-7-reachable sources (the code server's observed NIF
-        // interceptions + the native-import registry's dangling imports) a
-        // layer-6 BIF body cannot see. Its `dreamvm:*` siblings (`resource_info`,
-        // `build_info`, `blocking_pool_info`) are NOT listed, so they fall
-        // through to the ordinary BIF-table dispatch. See
-        // `dispatch::runtime_native_info`.
-        "dreamvm" => dispatch::runtime_native_info::INTERCEPTS
-            .iter()
-            .any(|&(name, ar, _tier)| name == func_name && ar == arity),
         _ => false,
     }
 }
@@ -55064,7 +55053,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let is_tail = site.is_tail();
         if module_name != "erlang"
             && module_name != "erts_internal"
-            && module_name != "dreamvm"
             && module_name != "dreamvm_on_load_coordinator"
         {
             return None;
@@ -68138,11 +68126,9 @@ mod tests {
         assert!(!runtime_bif_may_intercept("erlang", "demonitor", 2));
         assert!(!runtime_bif_may_intercept("lists", "reverse", 2));
 
-        // `dreamvm:native_info/{0,1}` is intercepted at layer 7 (it aggregates
-        // code-server + native-import data); its layer-6 `dreamvm_mod` siblings
-        // must NOT be, so they reach the ordinary BIF table.
-        assert!(runtime_bif_may_intercept("dreamvm", "native_info", 0));
-        assert!(runtime_bif_may_intercept("dreamvm", "native_info", 1));
+        // Canonical process BIFs own native-info admission and metadata.
+        assert!(!runtime_bif_may_intercept("dreamvm", "native_info", 0));
+        assert!(!runtime_bif_may_intercept("dreamvm", "native_info", 1));
         assert!(!runtime_bif_may_intercept("dreamvm", "resource_info", 0));
         assert!(!runtime_bif_may_intercept("dreamvm", "build_info", 0));
         assert!(!runtime_bif_may_intercept(

@@ -209,8 +209,8 @@
 //!   into `just gate`.
 //! - `surface-inventory [--write]`: renders
 //!   `docs/reference/rust-sdk/surface-inventory.md` from the shipped surface (the
-//!   `#[bif]` attributes + their `stability:` tags, the interpreter's
-//!   `INTERCEPTS` table, and `dreamvm-native`'s re-export tree) and, without
+//!   `#[bif]` attributes + their `stability:` tags and `dreamvm-native`'s
+//!   re-export tree) and, without
 //!   `--write`, fails if the committed page has drifted or if any first-party
 //!   verb / SDK module ships untiered.
 //! - `bif-gap-sweep`    : enumerate BIF MFAs called by OTP modules on disk
