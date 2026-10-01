@@ -135,11 +135,12 @@ recv_all(S, Want, Acc) ->
     end.
 "#;
 
-/// Exercise the public nowait continuation path under deterministic TCP
-/// backpressure.  The ordinary `socket:send/4` prefill leaves the kernel send
-/// queue full before sendfile starts, so OTP's first sendfile attempt returns
-/// `{select, 0}`.  A deliberately paced receiver then forces more than one
-/// select/retry cycle before the complete payload arrives.
+/// Exercise the public nowait continuation path under TCP
+/// backpressure. The ordinary `socket:send/4` prefill fills the send queue.
+/// ACK timing can permit partial progress before the first sendfile select,
+/// which OTP's `essio_sendfile` reports as its accumulated byte count. The
+/// continuation starts at that count. A deliberately paced receiver forces
+/// repeated select/retry cycles before the complete payload arrives.
 const NOWAIT_DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
@@ -182,10 +183,12 @@ main(_) ->
     Elapsed = erlang:monotonic_time(millisecond) - T0,
     {FirstShape, TotalSent, Selects} =
         case First of
-            {select, {{select_info, sendfile, H} = Info, 0}}
-              when is_reference(H) ->
+            {select, {{select_info, sendfile, H} = Info, N}}
+              when is_reference(H), is_integer(N), 0 =< N, N < FileSize ->
+                %% essio_sendfile reports all progress before EAGAIN. TCP ACKs
+                %% can free capacity between the fill and this first call.
                 Receiver ! go,
-                {true, continue_sendfile(C, Info, 0, FileSize, 1), count_selects()};
+                {true, continue_sendfile(C, Info, N, FileSize - N, 1), count_selects()};
             Other ->
                 Receiver ! go,
                 {Other, result_bytes(Other), 0}
