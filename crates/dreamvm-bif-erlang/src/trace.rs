@@ -104,6 +104,11 @@ pub fn session_pattern_count_delta(delta: i64) {
 /// Retire one selected session after its final magic-reference owner drops or
 /// an explicit destroy succeeds. The registry entry is the only authority for
 /// trace patterns, monitor limits, and the derived fast-path counters.
+///
+/// # Panics
+///
+/// Panics if the trace registry lock is poisoned or its publication generation
+/// is exhausted.
 pub fn retire_selected_trace_session_on(vm: &crate::vm_registries::VmRegistries, id: u64) -> bool {
     let mut sessions = vm.trace.write().unwrap();
     let Some(registry) = retire_selected_trace_session_locked(vm, &mut sessions, id) else {
@@ -484,9 +489,11 @@ impl YieldingBifContinuation for SelectedTraceSessionCreate {
             ) => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
             Err(error) => return Err(error),
         }
-        let mut registry = TraceRegistry::default();
-        registry.name = self.name.take();
-        registry.selected_session_handle = Some(Arc::downgrade(handle));
+        let mut registry = TraceRegistry {
+            name: self.name.take(),
+            selected_session_handle: Some(Arc::downgrade(handle)),
+            ..TraceRegistry::default()
+        };
         if let SelectedSessionTracer::Pid(pid) = handle.tracer() {
             registry.session_tracer = Some(pid.clone());
         }
@@ -913,6 +920,10 @@ pub fn snapshot_selected_proc_routes(
 /// the interpreter's bounded semantic evaluator. This helper never treats a
 /// program as unconditional and never consults ambient VM state.
 #[doc(hidden)]
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal returns the exact route and move-only message without allocating"
+)]
 pub fn prepare_unconditional_selected_send_event(
     route: SelectedMessageTraceRoute,
     message: dreamvm_term::OwnedTerm,
@@ -936,6 +947,10 @@ pub fn prepare_unconditional_selected_send_event(
 /// Convert one unconditional selected send route whose authored target was
 /// detached from the running process as an owned source role.
 #[doc(hidden)]
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal returns the exact route, message, and target owners without allocating"
+)]
 pub fn prepare_unconditional_selected_send_event_with_owned_target(
     route: SelectedMessageTraceRoute,
     message: dreamvm_term::OwnedTerm,
@@ -1096,7 +1111,6 @@ pub struct SelectedExceptionFromEvent {
 impl SelectedExceptionFromEvent {
     /// Split the generation guard, tracer route, and destination recipe.
     #[doc(hidden)]
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (
@@ -1114,6 +1128,10 @@ impl SelectedExceptionFromEvent {
 /// The scheduler must compare the returned generation once more immediately
 /// before committing the prepared tracer publication.
 #[doc(hidden)]
+#[allow(
+    clippy::result_large_err,
+    reason = "a generation race returns the exact mark and exception owner without allocating"
+)]
 pub fn prepare_selected_exception_from_event(
     vm: &crate::vm_registries::VmRegistries,
     tracee: DreamPid,
@@ -1227,7 +1245,7 @@ fn classify_selected_trace4_root_item(
         return Ok(SelectedTrace4RootItem::BadOption);
     }
     if arity == 3 {
-        return Ok(with_selected_trace4_tuple_child(
+        return with_selected_trace4_tuple_child(
             context,
             head,
             1,
@@ -1237,7 +1255,7 @@ fn classify_selected_trace4_root_item(
                     SelectedTrace4RootItem::Module,
                 ))
             },
-        )?);
+        );
     }
     with_selected_trace4_tuple_child(context, head, 1, |context, target| {
         Ok(match context.etf_identity(target)? {
@@ -1984,6 +2002,10 @@ pub fn forget_module_breakpoints(module: &str) {
 
 /// Retire one code generation's breakpoints against its explicit VM owner.
 /// Module publication also runs outside a scheduler dispatch slot.
+///
+/// # Panics
+///
+/// Panics if the selected trace-pattern publication generation is exhausted.
 pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, module: &str) {
     if vm.sessions_with_patterns.load(Ordering::Relaxed) == 0 {
         return;
@@ -4360,6 +4382,14 @@ pub fn bif_erts_internal_system_monitor_3_selected<'call>(
 /// Copy every session under one lock for a scheduler event. A session with no
 /// receiver can still retain message-queue edge state while its limits remain
 /// configured. The caller releases the trace owner before publication.
+///
+/// # Errors
+///
+/// Returns an allocation failure if the complete session snapshot cannot be reserved.
+///
+/// # Panics
+///
+/// Panics if the trace registry lock is poisoned.
 pub fn system_monitor_sessions_on(
     vm: &crate::vm_registries::VmRegistries,
 ) -> Result<Vec<(u64, SystemMonitorSnapshot)>, SystemMonitorSnapshotAllocationFailure> {
@@ -4384,6 +4414,10 @@ pub struct SystemMonitorSnapshotAllocationFailure;
 
 /// Whether any trace session has a live message-queue watermark, including a
 /// session whose receiver has exited. The latter still owns its edge state.
+///
+/// # Panics
+///
+/// Panics if the trace registry lock is poisoned.
 pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> bool {
     vm.trace
         .read()
@@ -4396,6 +4430,10 @@ pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> 
 /// Retire an exiting process as a monitor receiver in every trace session.
 /// OTP clears only the receiver, leaving the configured limits and each
 /// session's message-queue edge state in place.
+///
+/// # Panics
+///
+/// Panics if the trace registry lock is poisoned.
 pub fn retire_system_monitor_receiver_on(
     vm: &crate::vm_registries::VmRegistries,
     exiting: &DreamPid,

@@ -395,6 +395,10 @@ pub fn prepare_selected_receive_event(
 /// freezes the exact system tracer and timestamp, and fails closed if the
 /// prepared token lacks its exact sender identity.
 #[doc(hidden)]
+#[allow(
+    clippy::result_large_err,
+    reason = "rejection returns the exact message and token owners without allocating"
+)]
 pub fn prepare_selected_send_event(
     vm: &VmRegistries,
     receiver: dreamvm_process::ResidentSeqTraceSendReceiver,

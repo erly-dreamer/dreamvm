@@ -568,7 +568,7 @@ struct SplitSeed {
     size: usize,
     options: SelectedSplitOptions,
     compiled: Arc<CompiledPattern>,
-    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+    scanner: SelectedMatchScanner,
 }
 
 impl YieldingBifSeed for SplitSeed {
@@ -626,7 +626,7 @@ struct SplitContinuation {
     cursor: usize,
     options: SelectedSplitOptions,
     compiled: Arc<CompiledPattern>,
-    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+    scanner: SelectedMatchScanner,
     found: Vec<(usize, usize)>,
     building: bool,
     remaining: usize,
@@ -1061,6 +1061,8 @@ const MATCH_REDUCTIONS_PER_SLICE: usize = 4_000;
 
 const MATCH_BYTES_PER_SLICE: usize = MATCH_BYTES_PER_REDUCTION * MATCH_REDUCTIONS_PER_SLICE;
 
+type SelectedMatchScanner = Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>;
+
 enum MatchWindow {
     Continue {
         consumed: usize,
@@ -1076,7 +1078,7 @@ enum MatchWindow {
 /// NFA, state, and scalar offsets; the subject remains in the process root.
 fn selected_match_scanner(
     compiled: Arc<CompiledPattern>,
-) -> Result<Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>, ExceptionSpec> {
+) -> Result<SelectedMatchScanner, ExceptionSpec> {
     let automaton = Arc::clone(&compiled.automaton);
     let mut state = automaton
         .start_state(Anchored::No)
@@ -1114,7 +1116,7 @@ fn selected_match_scanner(
 struct MatchSeed {
     lo: usize,
     hi: usize,
-    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+    scanner: SelectedMatchScanner,
 }
 
 impl YieldingBifSeed for MatchSeed {
@@ -1151,7 +1153,7 @@ struct MatchContinuation {
     subject: YieldingRootId,
     cursor: usize,
     hi: usize,
-    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+    scanner: SelectedMatchScanner,
 }
 
 impl MatchContinuation {
@@ -1266,7 +1268,7 @@ struct MatchesSeed {
     lo: usize,
     hi: usize,
     compiled: Arc<CompiledPattern>,
-    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+    scanner: SelectedMatchScanner,
 }
 
 impl YieldingBifSeed for MatchesSeed {
@@ -1319,7 +1321,7 @@ struct MatchesContinuation {
     cursor: usize,
     hi: usize,
     compiled: Arc<CompiledPattern>,
-    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+    scanner: SelectedMatchScanner,
     found: Vec<(usize, usize)>,
     building: bool,
     remaining: usize,

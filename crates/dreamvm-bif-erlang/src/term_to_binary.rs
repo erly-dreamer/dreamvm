@@ -134,6 +134,10 @@ struct SelectedEtfIovecSource {
     whole_binary: bool,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the move-only encoder continuation stays inline so state transitions do not add allocations"
+)]
 enum SelectedEtfRuntime {
     New,
     Encoding {
