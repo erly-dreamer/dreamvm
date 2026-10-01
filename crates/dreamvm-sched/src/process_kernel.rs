@@ -68956,7 +68956,7 @@ mod tests {
         exited: Option<Arc<AtomicBool>>,
         exits: Arc<AtomicUsize>,
         drops: Arc<AtomicUsize>,
-        reasons: Arc<std::sync::Mutex<Vec<OffHeapTerm>>>,
+        reasons: Arc<std::sync::Mutex<Vec<OwnedTerm>>>,
         order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
@@ -68995,12 +68995,16 @@ mod tests {
             unreachable!("a terminal fixture never drives its host")
         }
 
-        fn exit(&mut self, reason: Term) -> dreamvm_rust_process::ExitDisposition {
+        fn has_pending_selected_message(&self) -> bool {
+            false
+        }
+
+        fn exit_owned(&mut self, reason: OwnedTerm) -> dreamvm_rust_process::ExitDisposition {
             self.exits.fetch_add(1, Ordering::SeqCst);
             self.reasons
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(OffHeapTerm::detach(&reason));
+                .push(reason);
             self.order
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -69019,7 +69023,7 @@ mod tests {
     struct CompositeHostProbe {
         exits: Arc<AtomicUsize>,
         drops: Arc<AtomicUsize>,
-        reasons: Arc<std::sync::Mutex<Vec<OffHeapTerm>>>,
+        reasons: Arc<std::sync::Mutex<Vec<OwnedTerm>>>,
         order: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
@@ -69563,7 +69567,7 @@ mod tests {
                     &pid,
                     generation,
                     kind,
-                    ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("stale_init"))),
+                    ExitReason::SystemLimit,
                     &stale_ticket,
                 )
                 .expect("a stale startup request is rejected without mutation")
@@ -69581,20 +69585,29 @@ mod tests {
                 .exact_terminal_matches(&pid, generation, key)
         );
 
-        let init_reason = Term::tuple2(
-            Term::atom(erly_symbols::Atom::known("init_failed")),
-            Term::int(73),
-        );
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let tag = builder.atom(erly_symbols::Atom::known("init_failed"))?;
+            let detail = builder.small(73)?;
+            let reason = builder.tuple(&[tag, detail])?;
+            builder.select_result(reason)
+        }).expect("the startup reason plan is valid");
+        let (init_reason, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            kernel.state.term_domain_lease(), plan,
+            |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
+        ).unwrap_or_else(|_| panic!("the startup reason builds in its actual term domain"));
+        assert!(!incident);
         let selected = kernel
-            .select_startup_close_request(
+            .select_owned_startup_close_request(
                 &pid,
                 generation,
                 kind,
-                ExitReason::from_exit_term(init_reason.clone()),
+                dreamvm_process::SelectedStartupCloseReason::from_owned(init_reason),
                 &ticket,
             )
-            .expect("the exact startup close prevalidates")
-            .expect("the exact startup close selects one terminal");
+            .expect("the exact startup close prevalidates");
+        let ResidentTerminalStart::Ready(selected) = selected else {
+            panic!("the exact startup close selects one ready terminal");
+        };
 
         assert!(!ticket.is_completed());
         assert_eq!(
@@ -69614,7 +69627,10 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(reasons.len(), 1);
-        assert_eq!(reasons[0].as_term(), &init_reason);
+        assert_eq!(dreamvm_etf::owned_to_etf(reasons[0].clone()).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("init_failed")),
+            erly_etf::Term::Integer(73),
+        ]));
         drop(reasons);
 
         kernel.finish_selected_resident_terminal(selected);
