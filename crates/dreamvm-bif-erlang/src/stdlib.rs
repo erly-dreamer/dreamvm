@@ -1440,6 +1440,22 @@ pub fn bif_map_get_selected<'call>(
     }
 }
 
+/// `maps:find/2` returns `{ok, Value}` for an exact key or `error` when absent.
+///
+/// A non-map second argument raises `error:{badmap, Map}`. Map inputs use the
+/// interpreter's bounded resident lookup and tuple-result construction. This
+/// registered lexical body handles the non-map terminal under the same call
+/// coordinates, preserving the `maps:find/2` exception frame.
+///
+/// OTP source: `erts/emulator/beam/erl_map.c::maps_find_2`.
+#[dreamvm_bif_macro::bif(module = "maps", name = "find", arity = 2, cost = 1)]
+pub fn bif_maps_find_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    bif_map_get_selected(call, args)
+}
+
 fn selected_map_get_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,

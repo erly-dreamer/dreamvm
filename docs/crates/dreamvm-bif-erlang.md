@@ -2609,3 +2609,9 @@ module-tracer holders, and pid-to-port tracer side map are removed. Synchronous
 installed-context access requires the scheduler's exact VM; the old
 process-wide fallback registry no longer exists. Off-slot observers and
 asynchronous work retain an explicit handle to that same VM owner.
+
+The canonical `maps:find/2` registration makes its existing resident map-query
+route reachable from ordinary BIF resolution. Map inputs retain bounded exact
+lookup and destination-owned `{ok, Value}` construction; missing keys return
+`error`. The lexical registration supplies only the non-map `badmap` terminal,
+using the same call metadata and error formatting as other selected map BIFs.
