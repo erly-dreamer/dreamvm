@@ -583,19 +583,13 @@ including the nested `gen_server:multi_call/4` tag, beside its ETF response.
 The substrate prepares their semantic reply source before publication, routes
 it through the service's ordered lane, and retires that source if the lane has
 closed. Conversion and closed-VM failures remain `ReplyError` values.
-Internal raw services can submit plain-data blocking work through the same
-bounded cancellable producer used by native BIF traps. A completion either
-returns through the service mailbox or consumes an already validated raw reply
-capability. The service router owns cancellation, so process termination and
-VM shutdown stop queued work and checkpointing loops without detaching them
-from the service lifecycle.
 
 `SchedulerRuntime` treats a published trap continuation as runnable boundary
 work even when the bytecode run queue is empty. It parks only after
 `Scheduler::has_pollable_traps` is false. This is load-bearing for fibers:
-reply, send, and other scheduler-side effects yield once and republish the
-fiber for an immediate result continuation; waiting for the idle backstop at
-that point adds a fixed delay to every effect.
+reply, send, and other scheduler-side effects publish the fiber only after
+their selected result is installed. An accepted call or timer arm waits for
+its own terminal before the body resumes.
 
 An unknown typed call stops with `{bad_call, Request}` by default, which gives
 a monitored caller a prompt terminal result. The selected runtime installs

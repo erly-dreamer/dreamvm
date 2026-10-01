@@ -70,16 +70,7 @@ pub use erly_genserver_core::{
 /// ```
 pub struct Context<'a> {
     host_op_tx: &'a RuntimeHostEffects,
-    atom_table: &'a Arc<AtomTable>,
     service_pid: &'a DreamPid,
-    #[cfg(feature = "beam")]
-    runtime: &'a Handle,
-    #[cfg(feature = "beam")]
-    blocking_pool: &'a Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
-    #[cfg(feature = "beam")]
-    lifetime: &'a tokio::sync::watch::Sender<()>,
-    #[cfg(feature = "beam")]
-    os_monitor: &'a dreamvm_resources::os_monitor::OsMonitorState,
     _callback_scope: PhantomData<Rc<()>>,
 }
 
@@ -95,19 +86,10 @@ impl<'a> Context<'a> {
     pub(crate) fn new(router: &'a ReplyRouter) -> Self {
         Self {
             host_op_tx: &router.host_op_tx,
-            atom_table: &router.atom_table,
             service_pid: router
                 .service_pid
                 .as_ref()
                 .expect("raw callback context is bound before callbacks run"),
-            #[cfg(feature = "beam")]
-            runtime: &router.runtime,
-            #[cfg(feature = "beam")]
-            blocking_pool: &router.blocking_pool,
-            #[cfg(feature = "beam")]
-            lifetime: &router.lifetime,
-            #[cfg(feature = "beam")]
-            os_monitor: &router.os_monitor,
             _callback_scope: PhantomData,
         }
     }
@@ -115,117 +97,6 @@ impl<'a> Context<'a> {
     /// This service's BEAM pid.
     pub fn self_pid(&self) -> Pid {
         self.service_pid.to_erly()
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn os_monitor_state(&self) -> &dreamvm_resources::os_monitor::OsMonitorState {
-        self.os_monitor
-    }
-
-    #[cfg(feature = "beam")]
-    fn spawn_blocking_owned<T, OP, C>(
-        &self,
-        service: &'static str,
-        op: OP,
-        complete: C,
-    ) -> Result<(), dreamvm_resources::native_trap::BlockingSubmitError>
-    where
-        T: Send + 'static,
-        OP: FnOnce(dreamvm_resources::cancel::CancelToken) -> T + Send + 'static,
-        C: FnOnce(Option<T>) + Send + 'static,
-    {
-        let cancel = dreamvm_resources::cancel::CancelToken::new();
-        let task = dreamvm_resources::native_trap::submit_blocking_with(
-            Some(Arc::clone(self.blocking_pool)),
-            cancel.clone(),
-            op,
-        )?;
-        let mut lifetime = self.lifetime.subscribe();
-        let exit_route = self.host_op_tx.auxiliary_exit_route(self.service_pid);
-        crate::supervise::spawn_supervised(self.runtime, service, Some(exit_route), async move {
-            let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
-            tokio::select! {
-                biased;
-                _ = lifetime.changed() => {}
-                result = task => complete(result),
-            }
-        });
-        Ok(())
-    }
-
-    /// Run bounded blocking work and return its plain-data result as a message
-    /// to this service. Dropping the service cancels unfinished work.
-    #[cfg(feature = "beam")]
-    pub(crate) fn spawn_blocking_message<T, OP, B>(
-        &self,
-        service: &'static str,
-        op: OP,
-        build: B,
-    ) -> Result<(), dreamvm_resources::native_trap::BlockingSubmitError>
-    where
-        T: Send + 'static,
-        OP: FnOnce(dreamvm_resources::cancel::CancelToken) -> T + Send + 'static,
-        B: FnOnce(Option<T>) -> EtfTerm + Send + 'static,
-    {
-        let host_op_tx = self.host_op_tx.clone();
-
-        let service_pid = self.service_pid.clone();
-        self.spawn_blocking_owned(service, op, move |result| {
-            let message = build(result);
-
-            if let Ok(source) = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
-                &message,
-                host_op_tx.identity_domain(),
-            ) {
-                let _ = host_op_tx.send_selected_host_source(
-                    service_pid.clone(),
-                    SendDest::LocalPid(service_pid),
-                    source,
-                );
-            }
-        })
-    }
-
-    /// Run bounded blocking work and answer an already validated raw call.
-    /// Dropping the service cancels unfinished work.
-    #[cfg(feature = "beam")]
-    pub(crate) fn spawn_blocking_reply<T, OP, B>(
-        &self,
-        service: &'static str,
-        reply_to: ReplyTo,
-        op: OP,
-        build: B,
-    ) -> Result<(), dreamvm_resources::native_trap::BlockingSubmitError>
-    where
-        T: Send + 'static,
-        OP: FnOnce(dreamvm_resources::cancel::CancelToken) -> T + Send + 'static,
-        B: FnOnce(Option<T>) -> EtfTerm + Send + 'static,
-    {
-        let cancel = dreamvm_resources::cancel::CancelToken::new();
-        let task = match dreamvm_resources::native_trap::submit_blocking_with(
-            Some(Arc::clone(self.blocking_pool)),
-            cancel.clone(),
-            op,
-        ) {
-            Ok(task) => task,
-            Err(error) => {
-                let _ = reply_to.reply(build(None));
-                return Err(error);
-            }
-        };
-        let mut lifetime = self.lifetime.subscribe();
-        let exit_route = self.host_op_tx.auxiliary_exit_route(self.service_pid);
-        crate::supervise::spawn_supervised(self.runtime, service, Some(exit_route), async move {
-            let _cancel_on_drop = dreamvm_resources::cancel::CancelOnDrop::new(cancel);
-            tokio::select! {
-                biased;
-                _ = lifetime.changed() => {}
-                result = task => {
-                    let _ = reply_to.reply(build(result));
-                }
-            }
-        });
-        Ok(())
     }
 
     /// Queue an ETF message to a pid or registered name.
@@ -910,35 +781,16 @@ pub(crate) struct ReplyRouter {
     host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
-    #[cfg(feature = "beam")]
-    runtime: Handle,
-    #[cfg(feature = "beam")]
-    blocking_pool: Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
-    #[cfg(feature = "beam")]
-    lifetime: tokio::sync::watch::Sender<()>,
-    #[cfg(feature = "beam")]
-    os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
     service_pid: Option<DreamPid>,
 }
 
 impl ReplyRouter {
     pub(crate) fn from_scheduler(sched: &dreamvm_sched::Scheduler, runtime: &Handle) -> Self {
-        #[cfg(not(feature = "beam"))]
         let _ = runtime;
-        #[cfg(feature = "beam")]
-        let (lifetime, _receiver) = tokio::sync::watch::channel(());
         Self {
             host_op_tx: RuntimeHostEffects::trusted(sched.host_op_sender()),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
-            #[cfg(feature = "beam")]
-            runtime: runtime.clone(),
-            #[cfg(feature = "beam")]
-            blocking_pool: Arc::clone(&sched.vm_registries().blocking_pool),
-            #[cfg(feature = "beam")]
-            lifetime,
-            #[cfg(feature = "beam")]
-            os_monitor: Arc::clone(&sched.vm_registries().os_monitor),
             service_pid: None,
         }
     }
@@ -947,22 +799,11 @@ impl ReplyRouter {
         resident: &dreamvm_sched::ResidentRuntime,
         runtime: &Handle,
     ) -> Self {
-        #[cfg(not(feature = "beam"))]
         let _ = runtime;
-        #[cfg(feature = "beam")]
-        let (lifetime, _receiver) = tokio::sync::watch::channel(());
         Self {
             host_op_tx: RuntimeHostEffects::resident(resident.resident_effects()),
             pid_gen: resident.pid_generator(),
             atom_table: resident.atom_table(),
-            #[cfg(feature = "beam")]
-            runtime: runtime.clone(),
-            #[cfg(feature = "beam")]
-            blocking_pool: resident.blocking_pool_accounting(),
-            #[cfg(feature = "beam")]
-            lifetime,
-            #[cfg(feature = "beam")]
-            os_monitor: resident.os_monitor_state(),
             service_pid: None,
         }
     }
@@ -997,11 +838,6 @@ mod context_tests {
     }
 
     fn router_on(node: &str) -> (ReplyRouter, mpsc::Receiver<HostOp>) {
-        #[cfg(feature = "beam")]
-        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-        #[cfg(feature = "beam")]
-        let runtime = RUNTIME
-            .get_or_init(|| tokio::runtime::Runtime::new().expect("raw context test runtime"));
         let (tx, rx) = mpsc::channel();
         let live_node = erly_symbols::NodeName::parse(node).expect("valid node name");
         let identity_domain = dreamvm_term::VmIdentityDomain::new();
@@ -1020,61 +856,11 @@ mod context_tests {
             )),
             pid_gen: Arc::new(PidGenerator::new()),
             atom_table: Arc::new(AtomTable::new(1_024)),
-            #[cfg(feature = "beam")]
-            runtime: runtime.handle().clone(),
-            #[cfg(feature = "beam")]
-            blocking_pool: Arc::new(
-                dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
-            ),
-            #[cfg(feature = "beam")]
-            lifetime: tokio::sync::watch::channel(()).0,
-            #[cfg(feature = "beam")]
-            os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             service_pid: None,
         };
         let service_pid = local_pid(&router, 7);
         router.bind_pid(&service_pid);
         (router, rx)
-    }
-
-    #[cfg(feature = "beam")]
-    #[test]
-    fn raw_blocking_work_is_cancelled_with_its_service_router() {
-        let runtime = tokio::runtime::Runtime::new().expect("raw context test runtime");
-        let mut scheduler = dreamvm_sched::Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
-        let service_pid = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
-        let mut router = ReplyRouter::from_scheduler(&scheduler, runtime.handle());
-        router.bind_pid(&service_pid.to_erly());
-        let (started_tx, started_rx) = mpsc::channel();
-        let (cancelled_tx, cancelled_rx) = mpsc::channel();
-        {
-            let context = Context::new(&router);
-            context
-                .spawn_blocking_message(
-                    "raw context cancellation test",
-                    move |cancel| {
-                        started_tx.send(()).expect("announce worker start");
-                        while !cancel.is_cancelled() {
-                            std::thread::yield_now();
-                        }
-                        cancelled_tx.send(()).expect("announce cancellation");
-                    },
-                    |_| EtfTerm::Atom(atom("finished")),
-                )
-                .expect("blocking work is admitted");
-
-            started_rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .expect("worker starts");
-        }
-        drop(router);
-        cancelled_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("service teardown cancels its worker");
-        scheduler.terminate_process(&service_pid, dreamvm_process::ExitReason::Normal);
     }
 
     // Keep distributed test nodes distinct: the nested-payload regression
