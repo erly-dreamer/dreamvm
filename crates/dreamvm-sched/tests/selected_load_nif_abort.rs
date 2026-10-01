@@ -95,20 +95,20 @@ fn staged_send_fatal_aborts_holder_resources_and_exact_module_attempt() {
 
     scheduler.poison_code_server_for_nif_init_test();
     scheduler.clear_nif_init_send_registry_authority_for_test();
-    let mut terminated = false;
-    for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
-            RunResult::Exited(pid, ..) | RunResult::Exception(pid, ..) if pid == entry => {
-                terminated = true;
-                break;
-            }
-            _ => {}
+    // Removing VM authority is framework corruption, not an Erlang failure.
+    // The exact holder must abort before the scheduler reports that invariant.
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for _ in 0..DRIVE_BUDGET {
+            scheduler.run_one();
         }
-    }
-    assert!(
-        terminated,
-        "the injected fatal send must terminate its caller"
-    );
+    }))
+    .expect_err("missing VM authority must report a framework invariant");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .expect("the framework diagnostic carries text");
+    assert!(message.contains("SelectedSendFailed(ProgramGeneration)"));
     assert_eq!(CALLBACKS.load(Ordering::SeqCst), 1);
     let code_server = scheduler.code_server();
     assert_eq!(

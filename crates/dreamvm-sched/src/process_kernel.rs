@@ -71965,13 +71965,56 @@ mod tests {
             builder.select_result(list)
         })
         .unwrap();
-        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-            kernel.state.term_domain_lease(),
-            plan,
-            |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
-        )
-        .unwrap();
-        assert!(!incident);
+        // Already-owned payloads do not require resident graph traversal.
+        // The real resident sequential-trace label supplies the detach work.
+        let atoms = Arc::clone(&kernel.atom_table);
+        let (state, residents, mut native_owner) = kernel
+            .split_rust_host_gc_owner(
+                &pid,
+                directory,
+                crate::host_attachment::RustHostEffectPurpose::Live,
+            )
+            .unwrap();
+        let mut lease = residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
+                let metadata = process.prepare_selected_seq_trace_default().unwrap();
+                let root_plan = RootCountPlan::rust_host(process);
+                let root_map = root_plan.terminal_term_build_root_map().unwrap();
+                let authorities = RustHostResidentRootAuthorities {
+                    state: state.gc_root_authorities(),
+                    store: store.reborrow(),
+                };
+                let scope = RootScope::split_rust_host(
+                    process,
+                    authorities,
+                    native_owner.reborrow(),
+                );
+                let inventory = RustHostRootInventory::new(scope, root_plan);
+                let mut zero_roots = None;
+                let prepared = heap_scope
+                    .prepare_term_build(
+                        state.term_domain_lease(),
+                        plan,
+                        root_map,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        |admission| {
+                            let (roots, retained) = inventory
+                                .admit(admission)?
+                                .into_process_region_install_parts();
+                            zero_roots = Some(retained);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    )
+                    .unwrap();
+                let (label, _, _, incident) = prepared.build().unwrap().into_parts();
+                assert!(!incident);
+                drop(zero_roots);
+                process.commit_selected_seq_trace_token(label, metadata, heap_scope.nil(), false);
+            })
+            .unwrap();
+        lease.finish_parked();
+        let source = OwnedTerm::portable_small(73).unwrap();
         let mut pending = crate::host_attachment::PendingSelectedRustHostSend::from_state_for(
             crate::host_attachment::RustHostEffectPurpose::Live,
             crate::host_attachment::PendingSelectedRustHostSendState::Owned {
@@ -71981,7 +72024,8 @@ mod tests {
             },
         );
         let mut charged_retry = false;
-        for _ in 0..256 {
+        // Each resident list node advances through bounded detach phases.
+        for _ in 0..4096 {
             let before = kernel.with_resident(&pid, |p| p.reductions).unwrap();
             let vm_before = vm.runtime_metrics.reductions_total();
             let outcome =
@@ -71996,7 +72040,7 @@ mod tests {
                 RustHostSendSourceSettlement::Ready(prepared) => {
                     assert!(
                         charged_retry,
-                        "the large source requires charged detach retries"
+                        "the resident trace label requires charged detach retries"
                     );
                     assert!(
                         charged > 0,
