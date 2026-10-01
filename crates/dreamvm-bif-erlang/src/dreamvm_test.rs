@@ -73,6 +73,10 @@ pub fn native_module_present(module: &str) -> bool {
         .any(|tag| vm.has_test_capability(tag))
 }
 
+/// Freeze the current VM's virtual clock, returning `ok`.
+/// Available only with the `clock` test capability.
+///
+/// stability: experimental
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_test",
     name = "freeze",
@@ -93,6 +97,11 @@ pub fn freeze_selected<'call>(
     outcome
 }
 
+/// Advance the current VM's virtual clock by nonnegative milliseconds.
+/// Returns `ok`, or raises `badarg` when the argument is outside `0..=i64::MAX`.
+/// Available only with the `clock` test capability.
+///
+/// stability: experimental
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_test",
     name = "advance",
@@ -125,6 +134,10 @@ pub fn advance_selected<'call>(
     outcome
 }
 
+/// Unfreeze the current VM's virtual clock, returning `ok`.
+/// Available only with the `clock` test capability.
+///
+/// stability: experimental
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_test",
     name = "unfreeze",
@@ -145,6 +158,10 @@ pub fn unfreeze_selected<'call>(
     outcome
 }
 
+/// Freeze the current VM's virtual clock and enable time compression.
+/// Returns `ok`; available only with the `clock` test capability.
+///
+/// stability: experimental
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_test",
     name = "compress",
