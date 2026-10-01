@@ -33,8 +33,10 @@ publishes length last; existing roots and binary accounting remain unchanged.
 Capacity misses retain the existing stopped candidate path.
 
 Fitting immutable binary windows, match contexts, tuples, resident funs, pids
-and ordinary references append into vacant young words, descriptor slots,
-and the already reserved typed-record tail.
+and ordinary or magic references append into vacant young words, descriptor
+slots and the already reserved typed-record tail. Mixed graphs can include
+cons cells sharing these values. Pure-cons graphs keep their existing bounded
+append and stopped growth path.
 Every result word and record is prepared before mutation; the initialized
 lengths publish last and resident roots keep their coordinates. Identity
 records reuse exact VM admission after every capacity-miss exit and before

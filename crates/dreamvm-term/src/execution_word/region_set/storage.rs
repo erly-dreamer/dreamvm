@@ -23857,7 +23857,7 @@ impl RegionSetOwner {
         Ok(commit)
     }
 
-    /// Append fitting tuples, binaries, contexts, funs and identities under the same owner.
+    /// Append fitting mixed cons, tuple, binary, context, fun and identity graphs.
     fn try_install_prepared_term_tail(
         &mut self,
         lease: &SchedulerTermLease,
@@ -23866,11 +23866,16 @@ impl RegionSetOwner {
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
         if plan.nodes.is_empty()
+            || plan
+                .nodes
+                .iter()
+                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
             || plan.active_writable_alias.is_some()
             || !plan.nodes.iter().all(|node| {
                 matches!(
                     node,
-                    TermBuildNode::Binary { .. }
+                    TermBuildNode::Cons { .. }
+                        | TermBuildNode::Binary { .. }
                         | TermBuildNode::MatchContext { .. }
                         | TermBuildNode::Tuple { .. }
                         | TermBuildNode::Fun { .. }
@@ -23933,7 +23938,8 @@ impl RegionSetOwner {
                 TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
-                TermBuildNode::Tuple { .. }
+                TermBuildNode::Cons { .. }
+                | TermBuildNode::Tuple { .. }
                 | TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Inline(_)),
                     ..
@@ -24122,6 +24128,38 @@ impl RegionSetOwner {
                     Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
                         identity: identity.clone(),
                     }))
+                }
+                TermBuildNode::Cons { head, tail } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Direct {
+                        offset, kind: DirectKind::Cons
+                    } if offset == words.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    for value in [head, tail] {
+                        let index = descriptor
+                            .young_len
+                            .checked_add(words.len())
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let word = resolve_term_build_value(
+                            plan,
+                            roots,
+                            &[],
+                            *value,
+                            &source,
+                            source.base,
+                            &source.direct,
+                            descriptor.young_len,
+                            descriptor.cold_len,
+                            RelocationWordLocation::Direct {
+                                space: DirectSpace::Young,
+                                index,
+                            },
+                            &mut work,
+                        )?;
+                        words.push(ObjectStorageWord::execution(word));
+                    }
+                    None
                 }
                 TermBuildNode::Tuple { fields } => {
                     if !matches!(*placement, TermBuildNodePlacement::Direct {
@@ -72741,6 +72779,8 @@ mod tests {
                 let external_ref = builder.reference(external_ref.clone())?;
                 let magic =
                     builder.magic_reference(magic_identity.clone(), magic_payload.clone())?;
+                let shared_tail = builder.cons(fun, magic)?;
+                let shared_list = builder.cons(context, shared_tail)?;
                 let result = builder.tuple(&[
                     context,
                     fun,
@@ -72749,6 +72789,7 @@ mod tests {
                     external_pid,
                     external_ref,
                     magic,
+                    shared_list,
                 ])?;
                 builder.select_result(result)
             })
@@ -72826,7 +72867,7 @@ mod tests {
         }
         let result = owner
             .with_owner_term_ref(appended.exported_root, |term| {
-                assert_eq!(term.tuple_arity().unwrap(), Some(7));
+                assert_eq!(term.tuple_arity().unwrap(), Some(8));
                 term.with_tuple_element(1, |fun| {
                     let metadata = fun.fun_metadata().unwrap().unwrap();
                     assert_eq!(metadata.creator, Some(creator));
@@ -72862,6 +72903,27 @@ mod tests {
                         })
                         .unwrap()
                         .unwrap();
+                })
+                .unwrap()
+                .unwrap();
+                term.with_tuple_element(7, |list| {
+                    list.with_cons(|head, tail| {
+                        assert_eq!(head.copy_aligned_bitstring_bytes().unwrap().unwrap(), bytes);
+                        tail.with_cons(|fun, magic| {
+                            assert_eq!(fun.fun_metadata().unwrap().unwrap().environment_len, 1);
+                            magic
+                                .with_magic_ref(|identity, payload| {
+                                    assert_eq!(identity, &magic_identity);
+                                    assert!(payload.downcast_ref::<AppendPayload>().is_some());
+                                })
+                                .unwrap()
+                                .unwrap();
+                        })
+                        .unwrap()
+                        .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
                 })
                 .unwrap()
                 .unwrap();
