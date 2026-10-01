@@ -1260,7 +1260,7 @@ impl PendingDistLinkExitDrain {
         reason = "a rejected front returns its exact retained entry for restoration"
     )]
     pub fn restore_front(&mut self, entry: PendingDistLinkExit) -> Result<(), PendingDistLinkExit> {
-        { self.entries.restore_front(entry) }
+        self.entries.restore_front(entry)
     }
 
     /// Number of unconsumed entries retained by this claim.
@@ -1280,7 +1280,7 @@ impl Iterator for PendingDistLinkExitDrain {
     type Item = PendingDistLinkExit;
 
     fn next(&mut self) -> Option<Self::Item> {
-        { self.entries.next() }
+        self.entries.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -2922,7 +2922,6 @@ enum SelectedOwnerExitDestination {
     RustHostAttachment,
     Link(Pid),
     Monitor {
-        observer: Pid,
         reference: DreamRef,
         object: crate::MonitorObject,
     },
@@ -5582,11 +5581,10 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         .cloned()
                         .map(SelectedOwnerExitDestination::Link),
                 );
-                destinations.extend(snapshot.monitors_in.iter().cloned().map(
-                    |(reference, observer, object)| SelectedOwnerExitDestination::Monitor {
-                        observer,
-                        reference,
-                        object,
+                destinations.extend(snapshot.monitors_in.iter().map(
+                    |(reference, _, object)| SelectedOwnerExitDestination::Monitor {
+                        reference: reference.clone(),
+                        object: object.clone(),
                     },
                 ));
                 if distributed {
@@ -5861,7 +5859,6 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         ));
                     }
                     SelectedOwnerExitDestination::Monitor {
-                        observer: _,
                         reference,
                         object,
                     } => {
@@ -14974,7 +14971,7 @@ impl ProcessTable {
         let key = self.packed_local_pid_key(pid)?;
         let stored = self.processes.inner.get(&key.0)?;
 
-        { Some(stored.heap_observation()) }
+        Some(stored.heap_observation())
     }
 
     pub(crate) fn set_process_fullsweep_after(&mut self, pid: &Pid, value: u32) -> Option<u32> {

@@ -322,13 +322,6 @@ impl CallResult {
         }
     }
 
-    /// Assert the call raised an exception and return the [`dreamvm_error::Exception`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the call returned `Ok` or if it returned a non-exception VM
-    /// error (e.g. `UnknownModule` or an interpreter fault that is not a
-    /// user-visible exception).
     /// Assert the selected call raised an exception and return its exact
     /// heap-independent terminal.
     ///

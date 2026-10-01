@@ -3222,8 +3222,8 @@ impl DreamNode {
     /// local-origin monitor from the connection's `local_monitors` table.
     ///
     /// Called by the dist `demonitor/1,2` BIF when the target is a remote pid,
-    /// or by [`exit_local_process`](Self::exit_local_process) when the local
-    /// watcher exits (to clean up stale remote `monitors_in` entries).
+    /// or by the scheduler's local-watcher exit cleanup to retire stale remote
+    /// `monitors_in` entries.
     ///
     /// Returns `false` if there is no connection to the target's node.
     ///
@@ -3942,10 +3942,10 @@ impl DreamNode {
     /// `DOP_EXIT` (link-death) to every remote peer that linked to `pid`.
     ///
     /// The runtime calls this when draining a `PendingDistLinkExit` parked by
-    /// [`ProcessTable::exit_process`]. Unlike [`DreamNode::exit_local_process`],
-    /// the local half (link/monitor propagation to local processes, name
+    /// the scheduler's terminal close. The local half (link/monitor
+    /// propagation to local processes, name
     /// cleanup, table removal) has ALREADY run inside the scheduler's
-    /// `exit_process` -- this method only emits the per-peer `DOP_EXIT` frames
+    /// terminal close. This method only emits the per-peer `DOP_EXIT` frames
     /// and drops the connection-level `dist_links` entries. The watcher-side
     /// `DOP_DEMONITOR_P` walk is NOT repeated here: monitor teardown is handled
     /// by the dist-monitor signal path, and `notify_local_exit` already drains
@@ -3955,7 +3955,7 @@ impl DreamNode {
     ///
     /// `trace_token` is the dying process's active sequential-trace token as
     /// the wire 5-tuple, parked alongside the reason by
-    /// [`ProcessTable::exit_process`]. When present it promotes each reverse
+    /// the scheduler's terminal close. When present it promotes each reverse
     /// frame to `DOP_EXIT_TT` (13) / `DOP_PAYLOAD_EXIT_TT` (25).
     ///
     /// # OTP citation
@@ -4144,7 +4144,7 @@ impl DreamNode {
     /// A peer whose route reports a close ([`NodeDownCause`] from a
     /// `DistEvent::Closed` / fatal `BadFrame`) or whose gather returns a
     /// transport `DistError::Connection` triggers the symmetric twin of
-    /// `exit_local_process`'s reverse-exit hook: before the entry leaves the
+    /// local-exit distribution fanout: before the entry leaves the
     /// pool, the node-down fan-out delivers `Signal::Exit { reason:
     /// noconnection }` to every local process linked across the dead peer, a
     /// `Signal::Down { reason: noconnection }` to every local monitor of a remote
@@ -4423,8 +4423,8 @@ impl DreamNode {
     /// Fan node-down signals out to every local process affected by a dropped
     /// peer, then deliver `{nodedown, Node}` to `monitor_nodes` subscribers.
     ///
-    /// The symmetric twin of [`DreamNode::exit_local_process`]'s reverse-exit
-    /// hook: that path tells *remote* peers a *local* process exited; this path
+    /// The symmetric twin of local-exit distribution fanout: that path tells
+    /// *remote* peers a *local* process exited; this path
     /// tells *local* processes a *remote* peer became unreachable. Run from
     /// [`DreamNode::poll_all`] just before the dead peer leaves the pool.
     ///

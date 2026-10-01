@@ -13210,7 +13210,7 @@ impl Inbox {
     /// Total number of entries (messages AND signals) currently in the unified
     /// arrival-ordered deque. Diagnostics only (alias_trace timeline capture).
     pub fn entry_count(&self) -> usize {
-        self.entries.len() + { { self.priority_messages.len() } }
+        self.entries.len() + self.priority_messages.len()
     }
 
     /// Monotone count of entries removed via `Inbox::remove_entry` since this
