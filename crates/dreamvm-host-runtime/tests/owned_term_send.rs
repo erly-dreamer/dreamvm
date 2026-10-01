@@ -101,9 +101,11 @@ fn retain_encoded<T: Encode + Send + 'static>(node: &Node, value: T) -> OwnedTer
     node.send_blocking(&process, value)
         .expect("encode through the destination owner");
     let mut messages = recv_messages(rx, 1);
-    process
-        .wait_timeout_blocking(Duration::from_secs(3))
-        .expect("encoding process releases its roots");
+    drop(
+        process
+            .wait_timeout_blocking(Duration::from_secs(3))
+            .expect("encoding process releases its roots"),
+    );
     messages.pop().expect("one canonical owner")
 }
 
@@ -450,6 +452,14 @@ async fn cancellation_drops_the_consumed_owner_once() {
         }
     };
     sched.terminate_process(&observer, dreamvm_process::ExitReason::Normal);
+    while sched.test_contains_resident(&observer) {
+        assert!(
+            Instant::now() < preparation_deadline,
+            "cancellation observer physically closes before ingress saturation"
+        );
+        let _ = sched.run_one();
+        std::thread::yield_now();
+    }
     loop {
         match ingress.try_send(dreamvm_node_substrate::HostOp::Unregister {
             name: atom("saturate"),

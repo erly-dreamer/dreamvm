@@ -51,10 +51,9 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-/// The proc_lib sync_start shape: the child acks and exits normal before
-/// the parent demonitors. The parent's selective receive for the ack
-/// converts the DOWN into a mailbox message (deactivating the monitor);
-/// `demonitor(Ref, [flush])` must still scrub it.
+/// The proc_lib sync_start shape with an explicit child-exit barrier.
+/// A second monitor's DOWN proves the child has exited while leaving the
+/// original monitor's DOWN in the mailbox; demonitor must still scrub it.
 #[test]
 fn demonitor_flush_scrubs_already_fired_monitor() {
     let Ok(otp) = OtpInstallation::discover() else {
@@ -77,9 +76,11 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
              %% the child's ack + normal exit.\n\
              Pid = spawn(demonitor_flush_fired, child, [Self]),\n\
              Ref = erlang:monitor(process, Pid),\n\
-             %% The child acks then exits normal; draining the ack also\n\
-             %% drains the DOWN into the mailbox (fired monitor).\n\
+             SyncRef = erlang:monitor(process, Pid),\n\
+             %% The ack precedes exit. Wait for the second monitor's DOWN\n\
+             %% to prove termination, leaving Ref's stale DOWN unconsumed.\n\
              receive child_ack -> ok end,\n\
+             receive {'DOWN', SyncRef, process, Pid, normal} -> ok end,\n\
              true = erlang:demonitor(Ref, [flush, info]) =:= false,\n\
              %% OTP: an inactive monitor's stale DOWN must be gone.\n\
              receive\n\
@@ -133,6 +134,14 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
                 panic!("entry exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, err) if pid == entry => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &err {
+                    panic!(
+                        "entry raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    );
+                }
                 panic!("entry raised: {err:?}")
             }
             RunResult::Drained => panic!("scheduler drained with no exit"),

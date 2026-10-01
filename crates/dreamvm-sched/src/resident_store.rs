@@ -6230,7 +6230,7 @@ impl<'store> RunLease<'store> {
     /// Every allocation and relationship capacity check precedes the private
     /// resident install. The parent mutation and resident seat stay armed for
     /// rollback until directory publication makes the child live.
-    #[cfg(all(test, feature = "beam"))]
+    #[cfg(all(test, feature = "beam", feature = "test-observability"))]
     pub(crate) fn admit_beam_child(
         &mut self,
         state: &mut ProcessState,
@@ -6362,7 +6362,7 @@ impl<'store> RunLease<'store> {
             .expect("a nonleased resident slot retains its body")
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "beam", feature = "test-observability"))]
     pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
         self.store().has_pending(kind)
     }
@@ -8224,7 +8224,7 @@ impl CloseTransaction<'_> {
         self.body_mut().startup_cleanup.take()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-observability"))]
     pub(crate) fn finish(self) {
         let dropped = self.finish_contained();
         if let Err(payload) = dropped {
