@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use dreamvm_process::{DirectoryGeneration, ExitReason};
+use dreamvm_process::DirectoryGeneration;
 use dreamvm_rust_process::{DriveOutcome, DriveRustProcess, ExitDisposition};
 
 use dreamvm_rust_process::{
@@ -200,10 +200,6 @@ impl PendingSelectedRustHostSend {
                 source: PendingSelectedRustHostSendSource::Host(source),
             }),
         }
-    }
-
-    pub(crate) fn from_state(state: PendingSelectedRustHostSendState) -> Self {
-        Self::from_state_for(RustHostEffectPurpose::Live, state)
     }
 
     pub(crate) fn from_state_for(
