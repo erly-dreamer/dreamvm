@@ -207,9 +207,9 @@ pub enum VmError {
     #[error("IR lowering error: {0}")]
     IrError(#[from] dreamvm_ir::IrError),
 
-    /// Interpreter fault or unhandled exception.
+    /// Interpreter fault or unhandled exception, retaining its typed payload.
     #[error("call error: {0}")]
-    CallError(#[from] dreamvm_interp::InterpError),
+    CallError(#[source] Box<dreamvm_interp::InterpError>),
 
     /// No module with the given name has been loaded.
     #[error("unknown module: {0:?}")]
@@ -244,6 +244,12 @@ pub enum VmError {
     /// Exact direct-process admission rejected the validated entry.
     #[error("direct scheduler admission error: {0}")]
     DirectSpawn(#[from] dreamvm_sched::DirectSpawnError),
+}
+
+impl From<dreamvm_interp::InterpError> for VmError {
+    fn from(error: dreamvm_interp::InterpError) -> Self {
+        Self::CallError(Box::new(error))
+    }
 }
 
 /// Runtime-free state used to assemble a persistent scheduler.
@@ -782,7 +788,6 @@ impl Vm {
     /// Returns [`VmError::UnknownModule`] or [`VmError::UnknownFunction`] for
     /// an absent entry, [`VmError::DirectSpawn`] for invalid or oversized input
     /// and failed admission, or [`VmError::CallError`] for an uncaught exception.
-
     pub fn run_scheduled_etf(
         &self,
         module: &str,
@@ -856,7 +861,7 @@ impl Vm {
                 arity,
             },
 
-            dreamvm_interp::InterpError::OwnedUncaughtException(_) => VmError::CallError(e),
+            dreamvm_interp::InterpError::OwnedUncaughtException(_) => VmError::from(e),
             other => VmError::SchedulerError(other.to_string()),
         })
     }

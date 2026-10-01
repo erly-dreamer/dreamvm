@@ -181,7 +181,7 @@ fn selected_portable_sources_are_complete_before_direct_admission() {
         .expect("the facade admits only the prepared entry");
     assert!(project < prepare && prepare < spawn);
     assert!(execute.contains("VmError::SchedulerError(error.to_string())"));
-    assert!(execute.contains("InterpError::OwnedUncaughtException(_) => VmError::CallError(e)"));
+    assert!(execute.contains("InterpError::OwnedUncaughtException(_) => VmError::from(e)"));
 
     let boot = include_str!("../src/controllers/boot_executor.rs");
     let start = section(boot, "fn start_boot_driver(", "Seed `erl_prim_loader`");

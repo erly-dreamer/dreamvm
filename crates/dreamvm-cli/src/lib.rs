@@ -2629,7 +2629,7 @@ fn cmd_run(
         }
         Err(dreamvm::VmError::CallError(interp_err)) => {
             use dreamvm_interp::InterpError;
-            match interp_err {
+            match *interp_err {
                 InterpError::OwnedUncaughtException(exc) => {
                     eprintln!("error: runtime exception: {exc:?}");
                     ExitCode::from(EXIT_EXCEPTION)

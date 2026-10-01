@@ -331,7 +331,7 @@ impl CallResult {
     /// error.
     pub fn expect_exception(self) -> dreamvm_interp::OwnedUncaughtException {
         match self.result {
-            Err(VmError::CallError(interp_err)) => match interp_err {
+            Err(VmError::CallError(interp_err)) => match *interp_err {
                 dreamvm_interp::InterpError::OwnedUncaughtException(exception) => exception,
                 other => panic!(
                     "expected exception (InterpError::OwnedUncaughtException), \
@@ -556,7 +556,7 @@ pub fn assert_matches_oracle(call_result: CallResult, entry: &OracleEntry) {
             );
         }
         (Err(VmError::CallError(interp_err)), None, Some(expected_class)) => {
-            let exc = match interp_err {
+            let exc = match *interp_err {
                 dreamvm_interp::InterpError::OwnedUncaughtException(exception) => exception,
                 other => panic!(
                     "oracle entry {:?}: expected BEAM exception of class \
@@ -1765,7 +1765,7 @@ mod tests {
         };
         assert_matches_oracle(
             CallResult {
-                result: Err(VmError::CallError(
+                result: Err(VmError::from(
                     dreamvm_interp::InterpError::OwnedUncaughtException(exception),
                 )),
             },

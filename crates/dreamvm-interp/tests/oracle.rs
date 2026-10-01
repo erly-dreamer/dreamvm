@@ -244,9 +244,8 @@ fn interp_oracle_passes() {
             } else {
                 harness.call(fixture_name, &entry.function, &args)
             };
-            if let Err(dreamvm::VmError::CallError(
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
-            )) = &call_result.result
+            if let Err(dreamvm::VmError::CallError(error)) = &call_result.result
+                && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error.as_ref()
                 && entry.expected_value.is_some()
             {
                 eprintln!(
