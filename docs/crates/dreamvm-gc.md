@@ -166,6 +166,12 @@ one detached value and returns only an opaque unpublished built result. All
 three terminals retain the admitted complete root inventory and report typed
 precommit or post-owner-swap failure rather than reopening heap authority.
 
+The qualified recovering off-VM owned-plan builder preserves the exact
+preparation rejection beside unchanged source roles and plan. Its caller can
+finish a permanent atom-cap refusal without replaying source encoding; storage
+refusal remains retryable. The existing unqualified builder preserves its
+source-conserving retry contract for other destinations.
+
 An off-VM channel alias has no process heap or resident root inventory. Its
 purpose-bound `ProcessHeap::build_off_vm_owned_plan` terminal therefore creates
 one temporary RegionSet, admits an exact empty root map, builds and detaches a

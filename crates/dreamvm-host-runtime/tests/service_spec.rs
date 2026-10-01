@@ -233,6 +233,46 @@ fn raw_immediate_reply_atom_cap_exits_with_system_limit() {
 
 #[cfg(feature = "beam")]
 #[test]
+fn raw_unadmitted_request_atom_rejects_caller_without_stopping_service() {
+    const CAP: u32 = 5_000;
+    let scheduler = Scheduler::new(AtomTable::new(CAP), BifTable::new());
+    let mut suffix = 0u32;
+    while scheduler.atom_table().len() < CAP - 1 {
+        scheduler
+            .atom_table()
+            .intern(&format!("request_cap_filler_{suffix}"))
+            .expect("leave only the registration atom slot");
+        suffix += 1;
+    }
+    let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
+    let service = vm
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::gen_server::<UnadmittedReply>(EtfTerm::Nil)
+                .registered(atom("only_admitted_atom")),
+        )
+        .expect("the registration consumes the last atom-table slot");
+
+    // Generation encodes as {generation}; its tag was deliberately not admitted.
+    let error = service
+        .call_blocking(Generation, TIMEOUT)
+        .expect_err("the request cannot enter the service mailbox");
+    let CallError::ServerDown(reason) = error else {
+        panic!("expected a caller-visible refusal, got {error:?}");
+    };
+    assert_eq!(decode_owned::<Atom>(reason).as_str(), "system_limit");
+    // This callback would publish another unadmitted atom and stop the service.
+    // A live target therefore also proves that the callback did not execute.
+    assert!(
+        service
+            .summary_blocking()
+            .expect("the VM answers the target query")
+            .is_some()
+    );
+}
+
+#[cfg(feature = "beam")]
+#[test]
 fn raw_unrepresentable_call_request_exits_instead_of_reaching_handle_info() {
     let vm = runtime();
     let service = vm

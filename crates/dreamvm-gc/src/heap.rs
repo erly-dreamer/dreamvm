@@ -1294,6 +1294,17 @@ pub enum OffVmRecoverableOwnedTermBuildFailure {
     },
 }
 
+/// Recoverable off-VM build failure with exact preparation classification.
+#[doc(hidden)]
+pub struct OffVmQualifiedOwnedTermBuildFailure<ResolveError> {
+    /// Existing source-conserving or postcommit build outcome.
+    pub outcome: OffVmRecoverableOwnedTermBuildFailure,
+    /// Exact rejection before owner publication, when preparation rejected.
+    pub preparation: Option<
+        ProcessRegionOwnedTermTermBuildPreparationFailure<core::convert::Infallible, ResolveError>,
+    >,
+}
+
 impl<ResolveError> OffVmOwnedTermBuildFailure<ResolveError> {
     /// Whether retry would replay a committed temporary-owner transition.
     #[must_use]
@@ -7765,6 +7776,22 @@ impl ProcessHeap {
         resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>
         + OwnedTermCohortAtomResolver<Error = ResolveError>,
     ) -> Result<(OwnedTerm, bool), OffVmRecoverableOwnedTermBuildFailure> {
+        Self::build_off_vm_owned_plan_qualified_recoverable(lease, owned, plan, resolve_atom)
+            .map_err(|failure| failure.outcome)
+    }
+
+    /// Build recoverably while retaining the exact prepublication rejection.
+    ///
+    /// The caller may distinguish permanent resolver refusal from storage
+    /// pressure without losing the unchanged source roles and plan.
+    #[doc(hidden)]
+    pub fn build_off_vm_owned_plan_qualified_recoverable<ResolveError>(
+        lease: &SchedulerTermLease,
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>
+        + OwnedTermCohortAtomResolver<Error = ResolveError>,
+    ) -> Result<(OwnedTerm, bool), OffVmQualifiedOwnedTermBuildFailure<ResolveError>> {
         use core::convert::Infallible;
 
         let mut owned = Some(owned);
@@ -7772,9 +7799,12 @@ impl ProcessHeap {
         let mut heap = match Self::new_in_term_domain(lease) {
             Ok(heap) => heap,
             Err(_) => {
-                return Err(OffVmRecoverableOwnedTermBuildFailure::Retry {
-                    owned: owned.take().expect("the rejected source retains its roles"),
-                    plan: plan.take().expect("the rejected source retains its plan"),
+                return Err(OffVmQualifiedOwnedTermBuildFailure {
+                    preparation: None,
+                    outcome: OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned: owned.take().expect("the rejected source retains its roles"),
+                        plan: plan.take().expect("the rejected source retains its plan"),
+                    },
                 });
             }
         };
@@ -7787,14 +7817,17 @@ impl ProcessHeap {
                 |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
             ) {
                 Ok(installer) => installer,
-                Err(_) => {
-                    return Err(OffVmRecoverableOwnedTermBuildFailure::Retry {
-                        owned: owned
-                            .take()
-                            .expect("precommit rejection restores exact roles"),
-                        plan: plan
-                            .take()
-                            .expect("precommit rejection restores the exact plan"),
+                Err(failure) => {
+                    return Err(OffVmQualifiedOwnedTermBuildFailure {
+                        preparation: Some(failure),
+                        outcome: OffVmRecoverableOwnedTermBuildFailure::Retry {
+                            owned: owned
+                                .take()
+                                .expect("precommit rejection restores exact roles"),
+                            plan: plan
+                                .take()
+                                .expect("precommit rejection restores the exact plan"),
+                        },
                     });
                 }
             };
@@ -7806,7 +7839,10 @@ impl ProcessHeap {
                     owned,
                     plan,
                     failure: _,
-                }) => Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }),
+                }) => Err(OffVmQualifiedOwnedTermBuildFailure {
+                    preparation: None,
+                    outcome: OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan },
+                }),
                 Err(
                     ProcessRecoverableOwnedTermBuildFailure::Detach {
                         retirement_incident,
@@ -7816,8 +7852,11 @@ impl ProcessHeap {
                         retirement_incident,
                         ..
                     },
-                ) => Err(OffVmRecoverableOwnedTermBuildFailure::Fatal {
-                    retirement_incident,
+                ) => Err(OffVmQualifiedOwnedTermBuildFailure {
+                    preparation: None,
+                    outcome: OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident,
+                    },
                 }),
             }
         })

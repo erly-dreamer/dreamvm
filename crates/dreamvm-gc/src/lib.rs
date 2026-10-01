@@ -81,7 +81,8 @@ pub use heap::{
 };
 #[doc(hidden)]
 pub use heap::{
-    OffVmOwnedTermBuildFailure, OffVmRecoverableOwnedTermBuildFailure, OwnedTermFanout,
+    OffVmOwnedTermBuildFailure, OffVmQualifiedOwnedTermBuildFailure,
+    OffVmRecoverableOwnedTermBuildFailure, OwnedTermFanout,
     OwnedTermFanoutIntoIter, PreparedProcessRegionConsBuild,
     PreparedProvidedStacktraceNormalization, ProcessBuiltTerm, ProcessBuiltTermCohort,
     ProcessBuiltTermCohortIter, ProcessBuiltTupleProjectionRejection, ProcessDetachedIoReplyShape,

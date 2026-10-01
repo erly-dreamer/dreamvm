@@ -55664,12 +55664,44 @@ impl ProcessKernel {
                 }
             },
             PendingSelectedOffVmCallState::Build { owned, plan } => {
-                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_qualified_recoverable(
                     self.state.term_domain_lease(),
                     owned,
                     plan,
                     |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-                ) {
+                );
+                let built = match built {
+                    Ok(result) => Ok(result),
+                    Err(failure) => {
+                        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as Preparation;
+                        use dreamvm_term::OwnedTermImportBatchPreparationRejection as Import;
+                        use dreamvm_term::OwnedTermTermBuildPreparationRejection as Build;
+                        use dreamvm_term::TermBuildPlanPreparationRejection as Plan;
+                        let permanent = matches!(
+                            failure.preparation,
+                            Some(Preparation::Build(
+                                Build::OwnedTerm(Import::AtomResolution(
+                                    dreamvm_atom_table::AtomTableError::CapExceeded { .. }
+                                    | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
+                                ))
+                                | Build::Plan(Plan::AtomResolution(
+                                    dreamvm_atom_table::AtomTableError::CapExceeded { .. }
+                                    | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
+                                ))
+                            ))
+                        );
+                        if permanent {
+                            if let Some(incident) = retire_selected_send_values(failure.outcome) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            self.fail_selected_off_vm_call(&pending.alias, "system_limit");
+                            return true;
+                        } else {
+                            Err(failure.outcome)
+                        }
+                    }
+                };
+                match built {
                     Ok((message, retirement_incident)) => {
                         if retirement_incident {
                             tracing::error!(
