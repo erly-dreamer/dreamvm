@@ -165,11 +165,6 @@ pub use resolve::{ResolverIdentity, resolver_identity};
 pub use socket_nif::{
     PrimSocketRegistry, clear_current_prim_socket_registry, set_current_prim_socket_registry,
 };
-// Cross-crate `socket:sendfile` handoff: `dreamvm-bif-file`'s
-// `prim_file:internal_get_nif_resource/1` builds this handle from the source
-// file's fd; `prim_socket:sendfile/5` (here) reads it back and retains it for
-// partial `/4` continuations.
-
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tcp::close_owned_sockets_for_owner;

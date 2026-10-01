@@ -12,6 +12,10 @@ messages back into BEAM terms. The ordinary composition publishes canonical lexi
 inventory rows. Owning-term provider callbacks, the private owning registry,
 and the runtime selector are absent. Host operations retain typed resources
 and host data; the destination process owns every constructed result.
+The same-layer dependency on `dreamvm-process` supplies the selected sendfile
+effect declaration and current caller identity. The process crate does not
+depend on this provider; the scheduler joins its admitted request to the file
+provider and existing blocking workers.
 
 ## Responsibilities
 

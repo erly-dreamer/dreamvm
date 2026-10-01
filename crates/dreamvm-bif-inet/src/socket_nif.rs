@@ -74,6 +74,9 @@ use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
 #[path = "socket_descriptor.rs"]
 mod socket_descriptor;
+
+#[path = "socket_sendfile_selected.rs"]
+mod socket_sendfile_selected;
 #[path = "socket_meta_selected.rs"]
 mod socket_meta_selected;
 
@@ -753,6 +756,8 @@ struct OperationQueue {
 struct ActiveSendfile {
     file_fd: Arc<OwnedFd>,
     owner: Option<Pid>,
+    key: RefKey,
+    registration: Arc<SelectRegistration>,
 }
 
 impl SocketRegistryEntry {
@@ -1223,7 +1228,7 @@ impl PrimSocketRegistry {
         for slot in &live_slots {
             retire_owner_operation(&slot.accept_queue, &slot.pending_accept, owner);
             retire_owner_operation(&slot.read_queue, &slot.pending_recv, owner);
-            retire_owner_operation(&slot.write_queue, &slot.pending_send, owner);
+            retire_writer_for_owner(slot, owner);
             retire_owner_select(&slot.pending_connect, Some(owner));
             retire_owner_select(&slot.pending_recvfrom, Some(owner));
             retire_owner_select(&slot.pending_recvmsg, Some(owner));
@@ -1460,14 +1465,36 @@ fn admit_operation_ref(
     handle: dreamvm_term::Ref,
     owner: Pid,
 ) -> QueueAdmission {
+    admit_operation_ref_with_sendfile(queue, pending, key, handle, owner, None)
+}
+
+fn admit_writer_ref(slot: &Slot, key: RefKey, handle: dreamvm_term::Ref, owner: Pid) -> QueueAdmission {
+    admit_operation_ref_with_sendfile(&slot.write_queue, &slot.pending_send, key, handle, owner, Some(&slot.active_sendfile))
+}
+
+fn admit_operation_ref_with_sendfile(
+    queue: &Mutex<OperationQueue>,
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    key: RefKey,
+    handle: dreamvm_term::Ref,
+    owner: Pid,
+    active_sendfile: Option<&Mutex<Option<ActiveSendfile>>>,
+) -> QueueAdmission {
+    let mut retired_source = None;
     let mut queue = queue.lock().expect("operation queue poisoned");
     let mut pending = pending.lock().expect("pending select poisoned");
-    if let Some(current) = queue.current {
+    let admission = if let Some(current) = queue.current {
         if pending
             .get(&current)
             .is_some_and(|registration| registration.owner == owner)
         {
             if let Some(previous) = pending.remove(&current) {
+                if let Some(active_sendfile) = active_sendfile {
+                    let mut active = active_sendfile.lock().expect("active sendfile poisoned");
+                    if active.as_ref().is_some_and(|active| active.key == current && Arc::ptr_eq(&active.registration, &previous)) {
+                        retired_source = active.take();
+                    }
+                }
                 cancel_select_registration(&previous);
             }
             let registration = new_select_registration_ref(handle, owner, true);
@@ -1506,7 +1533,11 @@ fn admit_operation_ref(
         pending.insert(key, Arc::clone(&registration));
         queue.current = Some(key);
         QueueAdmission::Active(registration)
-    }
+    };
+    drop(pending);
+    drop(queue);
+    drop(retired_source);
+    admission
 }
 
 fn complete_operation(
@@ -1663,6 +1694,19 @@ fn retire_owner_operation(
     pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     owner: &Pid,
 ) {
+    retire_owner_operation_with_sendfile(queue, pending, owner, None);
+}
+
+fn retire_writer_for_owner(slot: &Slot, owner: &Pid) {
+    retire_owner_operation_with_sendfile(&slot.write_queue, &slot.pending_send, owner, Some(&slot.active_sendfile));
+}
+
+fn retire_owner_operation_with_sendfile(
+    queue: &Mutex<OperationQueue>,
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    owner: &Pid,
+    active_sendfile: Option<&Mutex<Option<ActiveSendfile>>>,
+) {
     let mut queue = queue.lock().expect("operation queue poisoned");
     let mut pending = pending.lock().expect("pending select poisoned");
     let keys: Vec<RefKey> = pending
@@ -1675,11 +1719,20 @@ fn retire_owner_operation(
         .into_iter()
         .filter_map(|key| pending.remove(&key))
         .collect();
+    let retired_source = active_sendfile.and_then(|active_sendfile| {
+        let mut active = active_sendfile.lock().expect("active sendfile poisoned");
+        if active.as_ref().is_some_and(|active| registrations.iter().any(|registration| Arc::ptr_eq(registration, &active.registration))) {
+            active.take()
+        } else {
+            None
+        }
+    });
     if removed_current {
         promote_operation(&mut queue, &pending);
     }
     drop(pending);
     drop(queue);
+    drop(retired_source);
     for registration in registrations {
         cancel_select_registration(&registration);
     }
@@ -6416,9 +6469,8 @@ pub fn bif_ps_nif_sendv_3_selected<'call>(
     if owner.local_parts(&registry.identity_domain).is_none() {
         return selected_socket_raise(call, ExceptionSpec::NoRuntime);
     }
-    let registration = match admit_operation_ref(
-        &slot.write_queue,
-        &slot.pending_send,
+    let registration = match admit_writer_ref(
+        &slot,
         handle_key,
         handle,
         owner.clone(),
@@ -6595,9 +6647,8 @@ pub fn bif_ps_nif_send_4_selected<'call>(
     if owner.local_parts(&registry.identity_domain).is_none() {
         return selected_socket_raise(call, ExceptionSpec::NoRuntime);
     }
-    let registration = match admit_operation_ref(
-        &slot.write_queue,
-        &slot.pending_send,
+    let registration = match admit_writer_ref(
+        &slot,
         handle_key,
         handle,
         owner.clone(),
@@ -6936,9 +6987,8 @@ pub fn bif_ps_nif_sendto_5_selected<'call>(
             return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
         }
     }
-    let registration = match admit_operation_ref(
-        &slot.write_queue,
-        &slot.pending_send,
+    let registration = match admit_writer_ref(
+        &slot,
         handle_key,
         handle,
         owner.clone(),
@@ -7116,9 +7166,8 @@ pub fn bif_ps_nif_sendmsg_5_selected<'call>(
         }
     }
     let already_current = slot.write_queue.lock().expect("write queue poisoned").current.is_some();
-    let registration = match admit_operation_ref(
-        &slot.write_queue,
-        &slot.pending_send,
+    let registration = match admit_writer_ref(
+        &slot,
         handle_key,
         handle,
         owner.clone(),
@@ -7838,7 +7887,7 @@ pub fn bif_ps_nif_cancel_3_selected<'call>(
             &handle_key,
             owner.as_ref(),
         ),
-        "send" | "sendv" => take_owned_queued_select(
+        "send" | "sendv" | "sendfile" => take_owned_queued_select(
             &slot.write_queue,
             &slot.pending_send,
             &handle_key,
@@ -7847,7 +7896,18 @@ pub fn bif_ps_nif_cancel_3_selected<'call>(
         _ => None,
     };
     let result = registration
-        .map(|registration| cancel_select_registration(&registration))
+        .map(|registration| {
+            let source = {
+                let mut active = slot.active_sendfile.lock().expect("active sendfile poisoned");
+                if active.as_ref().is_some_and(|active| active.key == handle_key && Arc::ptr_eq(&active.registration, &registration)) {
+                    active.take()
+                } else {
+                    None
+                }
+            };
+            drop(source);
+            cancel_select_registration(&registration)
+        })
         .unwrap_or(CancelSelectResult::NotFound);
     if operation.as_str() == "connect" && result != CancelSelectResult::NotFound {
         reset_cancelled_connect(&slot);
@@ -9459,110 +9519,6 @@ fn ip_tos_name(codes: &'static [(&'static str, i32)], value: i32) -> Option<&'st
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// prim_socket:sendfile/4,5 -- socket:sendfile (modern socket API)
-// ---------------------------------------------------------------------------
-//
-// OTP's `socket:sendfile(Socket, FileHandle, Offset, Count, Timeout)` streams a
-// file over a connected socket. `socket.erl` first calls
-// `prim_file:internal_get_nif_resource(FileHandle)` to obtain the file's NIF
-// resource, then `prim_socket:sendfile(SockRef, FRef, Offset, Count, SendRef)`.
-//
-// DREAM's raw `#file_descriptor{}` is not the esock NIF-resource shape OTP's
-// `prim_file` expects, so the file crate intercepts
-// `internal_get_nif_resource/1` and constructs [`SendfileFileHandle`] -- a
-// handle type that lives HERE, in the lower `dreamvm-bif-inet` crate, so
-// `dreamvm-bif-file` (which already depends on inet) can build it with no
-// dependency cycle. This BIF then reads the file fd from that handle and makes
-// one bounded, non-blocking `sendfile(2)` attempt. On backpressure it retains
-// the file fd, returns `{select, BytesSent}`, and arms the same write-readiness
-// registry as `send`; `socket.erl` either exposes that continuation to a
-// nowait caller or drives its blocking/deadline loop. Continuation `/4`
-// recovers the intentionally omitted file ref from the socket slot.
-
-/// The file-descriptor handle `prim_file:internal_get_nif_resource/1` hands to
-/// `prim_socket:sendfile/5`. It carries a dup of the source file's OS fd so the
-/// socket-side `sendfile(2)` can read from it.
-pub struct SendfileFileHandle {
-    fd: Arc<OwnedFd>,
-}
-
-/// Outcome of one bounded socket-side `sendfile(2)` attempt.
-enum SendfileAttempt {
-    /// This requested range completed (or the input reached EOF).
-    Complete(u64),
-    /// Wait for writability and continue after this many bytes.
-    Select(u64),
-    /// A posix error atom name (e.g. `"epipe"`, `"econnreset"`).
-    Failed(&'static str),
-}
-
-fn clear_active_sendfile(slot: &Slot, owner: Option<&Pid>) {
-    let mut active = slot
-        .active_sendfile
-        .lock()
-        .expect("active sendfile poisoned");
-    if active
-        .as_ref()
-        .is_some_and(|active| active.owner.as_ref() == owner)
-    {
-        *active = None;
-    }
-}
-
-/// Perform at most one successful non-blocking syscall. `EINTR` is retried
-/// because it transferred no bytes; socket backpressure returns select state.
-fn try_sendfile_now(
-    sock_fd: std::os::fd::BorrowedFd<'_>,
-    file_fd: std::os::fd::BorrowedFd<'_>,
-    offset: u64,
-    count: u64,
-) -> SendfileAttempt {
-    if offset == u64::MAX {
-        return SendfileAttempt::Failed("einval");
-    }
-    const CHUNK: u64 = 128 * 1024;
-    // The public whole-file form passes Count=0. Snapshotting the regular
-    // file's current length lets a single successful syscall identify EOF and
-    // return `{ok, N}` immediately for small files instead of inventing an
-    // extra continuation solely to probe EOF.
-    let remaining = if count == 0 {
-        match rustix::fs::fstat(file_fd) {
-            Ok(stat) if stat.st_size >= 0 => (stat.st_size as u64).saturating_sub(offset),
-            Ok(_) => 0,
-            Err(error) => {
-                let error: io::Error = error.into();
-                return SendfileAttempt::Failed(io_reason(&error));
-            }
-        }
-    } else {
-        count
-    };
-    let want = std::cmp::min(remaining, CHUNK) as usize;
-    if want == 0 {
-        return SendfileAttempt::Complete(0);
-    }
-    let mut file_offset = offset;
-    loop {
-        match rustix::fs::sendfile(sock_fd, file_fd, Some(&mut file_offset), want) {
-            Ok(0) => return SendfileAttempt::Complete(0),
-            Ok(bytes) if bytes as u64 == remaining => {
-                return SendfileAttempt::Complete(bytes as u64);
-            }
-            Ok(bytes) => return SendfileAttempt::Select(bytes as u64),
-            Err(error)
-                if error == rustix::io::Errno::AGAIN || error == rustix::io::Errno::WOULDBLOCK =>
-            {
-                return SendfileAttempt::Select(0);
-            }
-            Err(error) if error == rustix::io::Errno::INTR => continue,
-            Err(error) => {
-                let error: io::Error = error.into();
-                return SendfileAttempt::Failed(io_reason(&error));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11753,60 +11709,50 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
+    fn selected_install_sendfile_for_test(
+        registry: &PrimSocketRegistry,
+        socket: &dreamvm_term::Ref,
+        owner: &Pid,
+    ) -> (Arc<Slot>, dreamvm_term::Ref, std::sync::Weak<OwnedFd>) {
+        let slot = registry.get(&selected_test_key(socket)).expect("slot");
+        let (handle, key) = selected_test_ref(registry);
+        let registration = match admit_writer_ref(&slot, key, handle.clone(), owner.clone()) {
+            QueueAdmission::Active(registration) => registration,
+            _ => panic!("fixture writer must be admitted"),
+        };
+        let file = Arc::new(std::fs::File::open("/dev/null").expect("file").into());
+        let weak = Arc::downgrade(&file);
+        *slot.active_sendfile.lock().expect("active sendfile") = Some(ActiveSendfile {
+            file_fd: file,
+            owner: Some(owner.clone()),
+            key,
+            registration: Arc::clone(&registration),
+        });
+        arm_queued_sendto_ready_ref(&slot, registration);
+        (slot, handle, weak)
+    }
+
     #[test]
     fn sendfile_cancel_drops_retained_file_and_stops_writability() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new(
-            dreamvm_term::VmIdentityDomain::new(),
-        ));
+        let registry = Arc::new(PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new()));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 73);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
-
-        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        let queued_bytes = fill_stream_send_buffer(&socket);
-        let slot = get_slot(&socket).expect("slot");
-        let wr = {
-            let state = slot.state.lock().expect("state");
-            match &*state {
-                SockState::Stream(stream) => Arc::clone(&stream.wr),
-                _ => panic!("expected stream"),
-            }
-        };
-        *slot.active_sendfile.lock().expect("active sendfile") = Some(ActiveSendfile {
-            file_fd: Arc::new(
-                std::fs::File::open("/dev/null")
-                    .expect("open /dev/null")
-                    .into(),
-            ),
-            owner: Some(owner.clone()),
-        });
-        let (handle, _) = mint_ref();
-        arm_send_ready(&slot, &socket, &handle, owner, wr);
-
-        assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("sendfile"), handle)
-                .expect("cancel sendfile"),
-            ok()
-        );
-        assert!(
-            slot.active_sendfile
-                .lock()
-                .expect("active sendfile")
-                .is_none()
-        );
+        let (socket, mut peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let queued_bytes = selected_fill_stream_send_buffer(&registry, &socket);
+        let (slot, handle, file) = selected_install_sendfile_for_test(&registry, &socket, &owner);
+        assert_eq!(selected_test_cancel_operation(&registry, socket.clone(), "sendfile", handle), SocketTestReply::Atom("ok".into()));
+        assert!(slot.active_sendfile.lock().expect("active sendfile").is_none());
+        assert!(file.upgrade().is_none(), "cancel must retire the actual source duplicate");
         let mut drained = vec![0; queued_bytes];
         peer.read_exact(&mut drained).expect("drain queued bytes");
         runtime.block_on(async { tokio::task::yield_now().await });
         assert!(inbox.drain().is_empty());
-
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -11814,77 +11760,31 @@ mod tests {
 
     #[test]
     fn close_and_owner_exit_reclaim_sendfile_continuation_state() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
         let _enter = runtime.enter();
-        let registry = Arc::new(PrimSocketRegistry::new(
-            dreamvm_term::VmIdentityDomain::new(),
-        ));
+        let registry = Arc::new(PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new()));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 74);
         set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
-
-        let install = |socket: &Term| {
-            let slot = get_slot(socket).expect("slot");
-            let wr = {
-                let state = slot.state.lock().expect("state");
-                match &*state {
-                    SockState::Stream(stream) => Arc::clone(&stream.wr),
-                    _ => panic!("expected stream"),
-                }
-            };
-            *slot.active_sendfile.lock().expect("active sendfile") = Some(ActiveSendfile {
-                file_fd: Arc::new(
-                    std::fs::File::open("/dev/null")
-                        .expect("open /dev/null")
-                        .into(),
-                ),
-                owner: Some(owner.clone()),
-            });
-            let (handle, _) = mint_ref();
-            arm_send_ready(&slot, socket, &handle, owner.clone(), wr);
-            (slot, handle)
-        };
-
-        let (closed_socket, _closed_peer) =
-            connected_stream_for_select_test(&registry, &inbox, &owner);
-        let _ = fill_stream_send_buffer(&closed_socket);
-        let (closed_slot, close_handle) = install(&closed_socket);
-        assert_eq!(
-            returned_term(bif_ps_close_1_inner(closed_socket.clone())),
-            ok()
-        );
-        assert!(
-            closed_slot
-                .active_sendfile
-                .lock()
-                .expect("active sendfile")
-                .is_none()
-        );
+        let (closed_socket, _closed_peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let _ = selected_fill_stream_send_buffer(&registry, &closed_socket);
+        let (closed_slot, close_handle, closed_file) = selected_install_sendfile_for_test(&registry, &closed_socket, &owner);
+        assert_eq!(selected_test_close(&registry, closed_socket.clone()), SocketTestReply::Atom("ok".into()));
+        assert!(closed_slot.active_sendfile.lock().expect("active sendfile").is_none());
+        assert!(closed_file.upgrade().is_none(), "close must retire the actual duplicate");
         let close_messages = inbox.drain();
         assert_eq!(close_messages.len(), 1);
-
-        assert_socket_abort_message(&close_messages[0], &closed_socket, &close_handle);
-
-        let (owned_socket, _owned_peer) =
-            connected_stream_for_select_test(&registry, &inbox, &owner);
-        let _ = fill_stream_send_buffer(&owned_socket);
-        let (owned_slot, _owner_handle) = install(&owned_socket);
+        selected_test_abort_message(&close_messages[0], &closed_socket, &close_handle);
+        let (owned_socket, _owned_peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let _ = selected_fill_stream_send_buffer(&registry, &owned_socket);
+        let (owned_slot, _owner_handle, owned_file) = selected_install_sendfile_for_test(&registry, &owned_socket, &owner);
         assert_eq!(registry.close_owned_by(&owner), 1);
-        assert!(get_slot(&owned_socket).is_none());
-        assert!(
-            owned_slot
-                .active_sendfile
-                .lock()
-                .expect("active sendfile")
-                .is_none()
-        );
+        assert!(registry.get(&selected_test_key(&owned_socket)).is_none());
+        assert!(owned_slot.active_sendfile.lock().expect("active sendfile").is_none());
+        assert!(owned_file.upgrade().is_none(), "owner exit must retire the actual duplicate");
         assert!(inbox.drain().is_empty());
-
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
