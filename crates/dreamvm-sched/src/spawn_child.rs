@@ -19,7 +19,6 @@ use erly_symbols::Atom;
 use crate::Scheduler;
 use crate::host_attachment::HostAttachmentKey;
 
-
 fn retire_selected_native_exit_source(source: dreamvm_node_substrate::SelectedNativeExitSource) {
     if let Some(incident) = source.retire_with_incident() {
         crate::host_attachment::retire_panic_contained(incident);
@@ -1019,8 +1018,6 @@ impl SpawnChildRequest {
         self.0
     }
 
-
-
     fn bind_requester(mut self, requester: ChildRequester, ready_link: bool) -> Self {
         match &mut self.0 {
             SpawnChildRequestKind::Admit {
@@ -1201,8 +1198,6 @@ impl ChildRequestSender {
     /// Returns the exact request when the scheduler has sealed or disconnected
     /// the lane.
     pub fn send(&self, request: SpawnChildRequest) -> Result<(), ChildRequestEnqueueError> {
-
-
         {
             let mut pending = Some(request);
             let accepted = self.ingress_gate.with_open(|| {
@@ -1239,10 +1234,8 @@ impl ChildRequestSender {
     }
 }
 
-
 pub(crate) enum ChildCloseReason {
     Kill,
-
 
     Owned(dreamvm_process::SelectedStartupCloseReason),
 
@@ -1250,11 +1243,6 @@ pub(crate) enum ChildCloseReason {
 }
 
 impl ChildCloseReason {
-
-
-
-
-
     pub(crate) fn into_exit_reason(self) -> Option<dreamvm_process::ExitReason> {
         match self {
             Self::Kill => Some(dreamvm_process::ExitReason::Kill),
@@ -2140,7 +2128,6 @@ impl<'a> ChildAdmission<'a> {
                 self.scheduler.reap_pending_fiber_bootstrap(&staged.pid);
             }
 
-
             self.scheduler.reap_failed_child_admission_owned(
                 &staged.pid,
                 staged.generation,
@@ -2189,19 +2176,12 @@ impl ResidentRuntime {
     }
 
     fn terminate_after_body_owner_loss(&self) {
-
-
-
         if let Err(source) = self.resident_effects.send_selected_native_exit_source(
             dreamvm_node_substrate::SelectedNativeExitSource::kill(),
         ) {
             retire_selected_native_exit_source(source);
         }
     }
-
-
-
-
 
     /// Select a source-free pre-ready failure and retain its completion claim.
 
@@ -2391,13 +2371,11 @@ pub(crate) struct StartupCloseTicket {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartupCloseInterrupted;
 
-
 impl core::fmt::Display for StartupCloseInterrupted {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter.write_str("scheduler stopped before publishing the startup exit reason")
     }
 }
-
 
 impl std::error::Error for StartupCloseInterrupted {}
 
@@ -2451,17 +2429,14 @@ impl TestStartupCompletionObservation {
 struct StartupRuntimeBinding {
     slot: Option<std::sync::Weak<ResidentRuntimeSlot>>,
 
-
     terminal: SelectedStartupBindingTerminal,
 }
-
 
 enum SelectedStartupBindingTerminal {
     Armed,
     Closing(Option<ChildCloseReason>),
     Completed,
 }
-
 
 enum SelectedStartupBindingOutcome {
     Armed,
@@ -2480,7 +2455,6 @@ impl StartupCloseTicket {
             blocked: std::sync::Condvar::new(),
             runtime_binding: std::sync::Mutex::new(StartupRuntimeBinding {
                 slot: None,
-
 
                 terminal: SelectedStartupBindingTerminal::Armed,
             }),
@@ -2527,7 +2501,6 @@ impl StartupCloseTicket {
         self.blocked.notify_all();
     }
 
-
     pub(crate) fn store_selected_reason(&self, reason: OwnedTerm) {
         let mut selected = self
             .selected_result
@@ -2539,7 +2512,6 @@ impl StartupCloseTicket {
         );
     }
 
-
     fn store_selected_reason_if_missing(&self, reason: OwnedTerm) {
         let mut selected = self
             .selected_result
@@ -2550,7 +2522,6 @@ impl StartupCloseTicket {
         }
     }
 
-
     pub(crate) fn interrupt_selected_reason(&self) {
         let mut selected = self
             .selected_result
@@ -2560,9 +2531,6 @@ impl StartupCloseTicket {
             *selected = Some(Err(StartupCloseInterrupted));
         }
     }
-
-
-
 
     fn bind_runtime_slot(&self, slot: &Arc<ResidentRuntimeSlot>) -> SelectedStartupBindingOutcome {
         let mut current = self
@@ -2667,9 +2635,6 @@ pub(crate) struct OwnerChildClose {
 }
 
 impl OwnerChildClose {
-
-
-
     pub(crate) fn into_parts(mut self) -> (ChildCloseReason, Arc<StartupCloseTicket>) {
         let reason = self
             .reason
@@ -2705,7 +2670,6 @@ enum RuntimeCloseSelection {
 }
 
 impl ResidentRuntimeSlotState {
-
     fn take_forced_ready_release_failure(&mut self) -> bool {
         #[cfg(feature = "test-observability")]
         {
@@ -2742,7 +2706,6 @@ impl ResidentRuntimeSlotState {
         });
         Some(RuntimeCloseSelection::Bound { cleanup, runtime })
     }
-
 
     fn select_late_cleanup_close(
         &mut self,
@@ -2812,7 +2775,6 @@ enum RuntimeTerminalSelection {
     ReadyWon,
 }
 
-
 enum SelectedRuntimeTerminalSelection {
     CloseSelected(Option<Arc<ResidentRuntime>>),
     ReadyWon(ChildCloseReason),
@@ -2864,7 +2826,6 @@ impl ExactChildCleanup {
         self.matches(pid, generation, kind) && Arc::ptr_eq(&self.ticket, ticket)
     }
 
-
     pub(crate) fn matches_claimed_close(
         &self,
         pid: &Pid,
@@ -2898,8 +2859,6 @@ impl ExactChildCleanup {
             );
         });
     }
-
-
 
     /// Select the startup terminal with one move-only prepared reason role.
 
@@ -3004,14 +2963,11 @@ impl ChildCleanupRequest {
 }
 
 fn settle_disconnected_child_close(reason: ChildCloseReason, ticket: Arc<StartupCloseTicket>) {
-
     {
         settle_abandoned_selected_close_reason(reason, &ticket);
-    }
-    ;
+    };
     ticket.complete();
 }
-
 
 fn settle_abandoned_selected_close_reason(reason: ChildCloseReason, ticket: &StartupCloseTicket) {
     match reason {
@@ -3072,7 +3028,6 @@ impl Drop for ResidentRuntimeInstallation {
 }
 
 impl ResidentRuntimeSlot {
-
     fn exact_cleanup_terminal_is_ready(&self, ticket: &Arc<StartupCloseTicket>) -> bool {
         let slot = self
             .state
@@ -3134,7 +3089,6 @@ impl ResidentRuntimeSlot {
         drop(cleanup);
         Ok(RuntimeTerminalSelection::CloseSelected(runtime))
     }
-
 
     fn select_exact_cleanup_terminal_selected(
         &self,
@@ -3208,8 +3162,7 @@ impl ResidentRuntimeSlot {
 
         if let Some(reason) = reason {
             settle_abandoned_selected_close_reason(reason, ticket);
-        }
-        ;
+        };
         self.changed.notify_one();
         self.blocked.notify_all();
     }
@@ -3236,8 +3189,6 @@ impl ResidentRuntimeSlot {
         {
             slot.cleanup = Some(cleanup);
             drop(slot);
-
-
 
             match ticket.bind_runtime_slot(self) {
                 SelectedStartupBindingOutcome::Armed => {}
@@ -3275,7 +3226,6 @@ impl ResidentRuntimeSlot {
             }
             return Ok(());
         }
-
 
         {
             let sender = cleanup.sender.clone();
@@ -3439,8 +3389,6 @@ impl ResidentRuntimeSlot {
             }
         };
         if release.is_err() {
-
-
             {
                 let _ = self.publish_selected_bound_close(slot, ChildCloseReason::Kill);
                 return false;
@@ -3655,7 +3603,6 @@ impl ResidentRuntimeSlot {
             return;
         }
 
-
         {
             if slot.cleanup.is_some() {
                 let _ = self.publish_selected_bound_close(slot, ChildCloseReason::Kill);
@@ -3681,9 +3628,6 @@ impl ResidentRuntimeSlot {
     }
 
     fn close_with_reason_claim(&self, reason: ChildCloseReason) -> Option<StartupCloseClaim> {
-
-
-
         {
             let mut slot = self
                 .state
@@ -3789,7 +3733,6 @@ impl ResidentRuntimeSlot {
         drop(runtime);
         Ok(claim)
     }
-
 
     fn close_with_native_source_claim(
         &self,
@@ -4573,11 +4516,8 @@ mod tests {
             .expect("a resident test PID has one current generation");
         let kind = make_kind(&scheduler, &pid, generation);
         let (sender, receiver) = std::sync::mpsc::channel();
-        let sender = ChildRequestSender::new(
-            sender,
-
-            dreamvm_node_substrate::SelectedIngressGate::new(),
-        );
+        let sender =
+            ChildRequestSender::new(sender, dreamvm_node_substrate::SelectedIngressGate::new());
         let cleanup = ExactChildCleanup::new(pid, generation, kind);
         let request = ChildCleanupRequest {
             pid: cleanup.pid.clone(),
@@ -4614,21 +4554,22 @@ mod tests {
         assert!(slot.accept_ready());
         assert!(matches!(
             cleanup.select_selected_runtime_terminal(
-                dreamvm_process::SelectedStartupCloseReason::from_owned(
-                    OwnedTerm::portable_atom(Atom::known("killed")),
-                ),
+                dreamvm_process::SelectedStartupCloseReason::from_owned(OwnedTerm::portable_atom(
+                    Atom::known("killed")
+                ),),
             ),
             Ok(StartupTerminalSelection::ReadyWon)
         ));
-        assert!(matches!(
-            cleanup
-                .ticket
-                .runtime_binding
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .terminal,
-            SelectedStartupBindingTerminal::Armed
-        ),
+        assert!(
+            matches!(
+                cleanup
+                    .ticket
+                    .runtime_binding
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .terminal,
+                SelectedStartupBindingTerminal::Armed
+            ),
             "ready does not arm a second startup terminal"
         );
         assert!(!cleanup.ticket.is_completed());
@@ -4645,9 +4586,9 @@ mod tests {
             });
         assert!(matches!(
             cleanup.select_selected_runtime_terminal(
-                dreamvm_process::SelectedStartupCloseReason::from_owned(
-                    OwnedTerm::portable_atom(Atom::known("killed")),
-                ),
+                dreamvm_process::SelectedStartupCloseReason::from_owned(OwnedTerm::portable_atom(
+                    Atom::known("killed")
+                ),),
             ),
             Ok(StartupTerminalSelection::CloseSelected)
         ));
@@ -4670,9 +4611,9 @@ mod tests {
             });
         assert!(matches!(
             cleanup.select_selected_runtime_terminal(
-                dreamvm_process::SelectedStartupCloseReason::from_owned(
-                    OwnedTerm::portable_atom(Atom::known("killed")),
-                ),
+                dreamvm_process::SelectedStartupCloseReason::from_owned(OwnedTerm::portable_atom(
+                    Atom::known("killed")
+                ),),
             ),
             Ok(StartupTerminalSelection::CloseSelected)
         ));
@@ -5214,9 +5155,9 @@ mod tests {
         assert!(ready_slot.accept_ready(), "ready wins from Armed");
         assert!(
             !ready_slot.close_with_reason(ChildCloseReason::Owned(
-                dreamvm_process::SelectedStartupCloseReason::from_owned(
-                    OwnedTerm::portable_atom(Atom::known("late_failure")),
-                ),
+                dreamvm_process::SelectedStartupCloseReason::from_owned(OwnedTerm::portable_atom(
+                    Atom::known("late_failure")
+                ),),
             )),
             "a post-ready initialization failure is not a second terminal"
         );
@@ -5231,9 +5172,15 @@ mod tests {
             !failed_slot.accept_ready(),
             "the selected failure beats ready"
         );
-        assert!(failed_slot.claim_close_for_owner(ChildCloseReason::Kill).is_none(),
-            "the durable request owns the selected failure reason");
-        let request = failed_requests.recv().expect("failure queues its exact owner request");
+        assert!(
+            failed_slot
+                .claim_close_for_owner(ChildCloseReason::Kill)
+                .is_none(),
+            "the durable request owns the selected failure reason"
+        );
+        let request = failed_requests
+            .recv()
+            .expect("failure queues its exact owner request");
         let SpawnChildRequestKind::Close { reason, ticket, .. } = request.into_kind() else {
             panic!("initialization failure must queue one Close request");
         };
@@ -5353,7 +5300,6 @@ mod tests {
         waiter.join().expect("completion waiter does not panic");
     }
 
-
     #[test]
     fn disconnected_selected_close_settles_each_exact_reason() {
         fn disconnected_request() -> (ChildCleanupRequest, Arc<StartupCloseTicket>) {
@@ -5434,8 +5380,10 @@ mod tests {
             .claim_close_for_owner(ChildCloseReason::Kill)
             .expect("the direct owner claims cleanup once");
         direct.complete();
-        assert!(!direct_slot.close_with_reason(ChildCloseReason::Kill),
-            "direct application prevents a second queued terminal");
+        assert!(
+            !direct_slot.close_with_reason(ChildCloseReason::Kill),
+            "direct application prevents a second queued terminal"
+        );
         assert!(direct_requests.try_recv().is_err());
 
         let (queued_slot, queued_requests) = armed_slot();
@@ -5453,7 +5401,6 @@ mod tests {
             "a late direct application cannot reap twice"
         );
     }
-
 
     #[test]
     fn sealed_child_lane_returns_a_late_ready_request_without_publication() {
@@ -5473,9 +5420,7 @@ mod tests {
 
         let rejected = sender
             .send(SpawnChildRequest::release_startup_wait(
-                pid,
-                generation,
-                kind,
+                pid, generation, kind,
             ))
             .expect_err("shutdown sealing rejects a late ready release")
             .into_request();
@@ -5493,7 +5438,10 @@ mod tests {
         let Err((ChildReadyError::LinkFailed, Some(close))) = result else {
             panic!("link failure must return its same-drain close authority");
         };
-        assert!(matches!(close.reason.as_ref(), Some(ChildCloseReason::Kill)));
+        assert!(matches!(
+            close.reason.as_ref(),
+            Some(ChildCloseReason::Kill)
+        ));
         close.complete();
         assert!(!slot.accept_ready());
         assert!(requests.try_recv().is_err());
@@ -5749,7 +5697,9 @@ mod tests {
         assert!(scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)));
         let _ = scheduler.run_one();
         for _ in 0..4 {
-            if !scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)) { break; }
+            if !scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)) {
+                break;
+            }
             let _ = scheduler.run_one();
         }
         assert!(!scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)));

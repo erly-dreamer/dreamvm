@@ -209,7 +209,6 @@ impl XofStateInner {
         Ok(output)
     }
 
-
     pub(crate) fn into_reader(self) -> XofReaderInner {
         use sha3::digest::ExtendableOutput;
 
@@ -226,7 +225,6 @@ pub(crate) enum XofReaderInner {
     Shake128(sha3::Shake128Reader),
     Shake256(sha3::Shake256Reader),
 }
-
 
 impl XofReaderInner {
     pub(crate) fn read(&mut self, destination: &mut [u8]) {

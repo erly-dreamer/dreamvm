@@ -13,7 +13,6 @@ use dreamvm_sched::{RunResult, SchedulerExitReason};
 
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
-
 const FIXTURE: &str = "hibernate_reclaim";
 
 const DRIVE_BUDGET: usize = 200_000;
@@ -32,12 +31,8 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-
-
-
 #[derive(Default)]
 struct OkVisitor(bool);
-
 
 impl OwnedTermVisitor for OkVisitor {
     type Error = &'static str;
@@ -54,7 +49,6 @@ impl OwnedTermVisitor for OkVisitor {
     }
 }
 
-
 fn assert_selected_ok(value: OwnedTerm) {
     let mut visitor = OkVisitor::default();
     value
@@ -62,7 +56,6 @@ fn assert_selected_ok(value: OwnedTerm) {
         .expect("selected hibernate probe returns one ok atom");
     assert!(visitor.0, "selected hibernate probe visits the ok atom");
 }
-
 
 #[test]
 fn selected_hibernate_fixture_preserves_zero_arity_behavior() {

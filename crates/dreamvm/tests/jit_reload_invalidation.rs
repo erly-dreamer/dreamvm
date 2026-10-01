@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{lower, DreamModule};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;

@@ -3,10 +3,8 @@
 //! The DER walker owns every certificate-specific semantic decision. Renderers
 //! translate this closed schema to one destination-scoped canonical build plan.
 
-
 use erly_symbols::Atom;
 use num_bigint::BigInt;
-
 
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 
@@ -218,26 +216,6 @@ pub(crate) struct AccessDescription {
     pub(crate) location: GeneralName,
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 impl Asn1StringKind {
     fn atom_name(self) -> &'static str {
         match self {
@@ -252,16 +230,6 @@ impl Asn1StringKind {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
 
 impl KeyUsageFlag {
     fn atom_name(self) -> &'static str {
@@ -278,12 +246,6 @@ impl KeyUsageFlag {
         }
     }
 }
-
-
-
-
-
-
 
 impl CertificateProfile {
     fn certificate_tag(self) -> &'static str {
@@ -317,18 +279,12 @@ impl CertificateProfile {
     }
 }
 
-
-
-
-
-
 fn build_atom<'build>(
     builder: &mut TermBuilder<'build>,
     name: &'static str,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     builder.atom(Atom::known(name))
 }
-
 
 fn build_binary<'build>(
     builder: &mut TermBuilder<'build>,
@@ -337,7 +293,6 @@ fn build_binary<'build>(
     builder.binary(OwnedBinaryBytes::from_vec(bytes))
 }
 
-
 fn build_integer<'build>(
     builder: &mut TermBuilder<'build>,
     value: BigInt,
@@ -345,14 +300,12 @@ fn build_integer<'build>(
     builder.bigint(value)
 }
 
-
 fn build_tuple<'build>(
     builder: &mut TermBuilder<'build>,
     fields: &[BuiltTerm<'build>],
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     builder.tuple(fields)
 }
-
 
 fn build_record<'build>(
     builder: &mut TermBuilder<'build>,
@@ -369,7 +322,6 @@ fn build_record<'build>(
     builder.tuple(&values)
 }
 
-
 fn build_list<'build>(
     builder: &mut TermBuilder<'build>,
     values: &[BuiltTerm<'build>],
@@ -380,7 +332,6 @@ fn build_list<'build>(
     }
     Ok(tail)
 }
-
 
 fn build_charlist<'build>(
     builder: &mut TermBuilder<'build>,
@@ -393,7 +344,6 @@ fn build_charlist<'build>(
     }
     Ok(tail)
 }
-
 
 impl Oid {
     fn build<'build>(
@@ -409,7 +359,6 @@ impl Oid {
         build_tuple(builder, &arcs)
     }
 }
-
 
 impl AlgorithmIdentifierResult {
     fn build<'build>(
@@ -428,7 +377,6 @@ impl AlgorithmIdentifierResult {
         build_record(builder, tag, &[oid, parameters])
     }
 }
-
 
 impl DistinguishedName {
     fn build<'build>(
@@ -460,7 +408,6 @@ impl DistinguishedName {
     }
 }
 
-
 impl AttributeValue {
     fn build<'build>(
         self,
@@ -483,7 +430,6 @@ impl AttributeValue {
     }
 }
 
-
 impl TimeValue {
     fn build<'build>(
         self,
@@ -501,7 +447,6 @@ impl TimeValue {
     }
 }
 
-
 impl CertificateValidity {
     fn build<'build>(
         self,
@@ -512,7 +457,6 @@ impl CertificateValidity {
         build_record(builder, "Validity", &[not_before, not_after])
     }
 }
-
 
 impl PublicKeyParameters {
     fn build<'build>(
@@ -530,7 +474,6 @@ impl PublicKeyParameters {
         }
     }
 }
-
 
 impl SubjectPublicKeyInfoResult {
     fn build<'build>(
@@ -570,7 +513,6 @@ impl SubjectPublicKeyInfoResult {
     }
 }
 
-
 impl GeneralName {
     fn build<'build>(
         self,
@@ -589,7 +531,6 @@ impl GeneralName {
     }
 }
 
-
 fn build_optional_binary<'build>(
     builder: &mut TermBuilder<'build>,
     value: Option<Vec<u8>>,
@@ -600,7 +541,6 @@ fn build_optional_binary<'build>(
     }
 }
 
-
 fn build_optional_integer<'build>(
     builder: &mut TermBuilder<'build>,
     value: Option<BigInt>,
@@ -610,7 +550,6 @@ fn build_optional_integer<'build>(
         None => build_atom(builder, "asn1_NOVALUE"),
     }
 }
-
 
 impl CertificateExtensionValue {
     fn build<'build>(
@@ -716,7 +655,6 @@ impl CertificateExtensionValue {
     }
 }
 
-
 fn build_general_names<'build>(
     builder: &mut TermBuilder<'build>,
     names: Vec<GeneralName>,
@@ -731,7 +669,6 @@ fn build_general_names<'build>(
     build_list(builder, &values)
 }
 
-
 impl CertificateExtensionResult {
     fn build<'build>(
         self,
@@ -743,7 +680,6 @@ impl CertificateExtensionResult {
         build_record(builder, "Extension", &[oid, critical, value])
     }
 }
-
 
 impl CertificateResult {
     fn build<'build>(
@@ -809,7 +745,6 @@ impl CertificateResult {
         )
     }
 }
-
 
 impl CombinedCertificateResult {
     pub(crate) fn build<'build>(

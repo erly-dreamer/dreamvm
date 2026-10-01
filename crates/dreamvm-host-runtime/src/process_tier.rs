@@ -450,7 +450,6 @@ struct TimerArmCancellationGuard {
 }
 
 impl TimerArmCancellationGuard {
-
     fn new(host_op_tx: RuntimeHostEffects, subject: DreamPid, reference: DreamRef) -> Self {
         Self {
             host_op_tx,
@@ -1108,7 +1107,6 @@ fn reply_from_process_home<T>(
 where
     T: Encode + Send + 'static,
 {
-
     let (target, source) = dreamvm_messaging::runtime::into_scoped_node_reply_source(
         reply_to,
         host_op_tx.reply_scope(),
@@ -1474,7 +1472,6 @@ impl AsyncCtx {
     where
         T: Encode + Send + 'static,
     {
-
         {
             let source = SelectedHostSendSource::from_typed(reason);
             let (ack, rx) = ProcessEffectAck::channel();
@@ -2118,7 +2115,6 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
-
         {
             let source = SelectedHostSendSource::from_typed(reason);
             let (ack, rx) = ProcessEffectAck::channel();
@@ -2381,7 +2377,6 @@ fn raise_process_home_self_exit() -> ! {
 }
 
 fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> TaskFault {
-
     {
         return match payload.downcast::<SelectedNativeSelfExit>() {
             Ok(_) => TaskFault::AlreadyPublished,
@@ -2991,7 +2986,6 @@ fn finalize_thread(
         return;
     };
     if !latch.wait_startup_ready_blocking() {
-
         crate::retire_selected_native_exit_source(reason);
         return;
     }

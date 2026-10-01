@@ -789,6 +789,9 @@ fn monitor_distribution_targets_match_otp() {
         "the pinned oracle must exercise arbitrary atom endpoints and connect failure",
     );
     assert_result_lines_match(
-        &dream, &otp, &dream_out, "distributed monitor target semantics",
+        &dream,
+        &otp,
+        &dream_out,
+        "distributed monitor target semantics",
     );
 }

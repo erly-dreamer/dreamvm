@@ -51,10 +51,8 @@ use crate::SubstrateWiring;
 /// [`Self::start`] receives the pid assigned by typed scheduler admission and
 /// launches the drive task.
 pub struct SupervisedCodeHost {
-
     /// The selected inbound bridge retains the exact mailbox owner until the
     /// drive task consumes it for ETF conversion.
-
     inbound_tx: UnboundedSender<PendingMessage<OwnedTerm>>,
     pending: PendingMessageTracker,
 }
@@ -66,7 +64,6 @@ pub struct SupervisedCodeHost {
 /// [`SupervisedCodeHost`] into runtime ownership, so the drive task can launch
 /// once the supervisor pid is known.
 pub struct CodeHostInbound {
-
     rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
 }
 
@@ -260,10 +257,7 @@ pub fn install_code_host(
 /// loses to the supervisor's; see the module doc) and sets `trap_exit: true`
 /// (matching OTP's `code_server` init).
 async fn drive(
-
-     mut inbound_rx: UnboundedReceiver<
-        PendingMessage<OwnedTerm>,
-    >,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,

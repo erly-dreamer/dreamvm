@@ -2,9 +2,7 @@
 
 use std::process::Command;
 
-
 use std::sync::Arc;
-
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -21,7 +19,6 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_term::BifResolver;
 
-
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 use erly_etf::{BigInt as EtfBigInt, BitBinary as EtfBitBinary, Sign as EtfSign, Term as EtfTerm};
@@ -34,7 +31,6 @@ const BITSTRING_BADARG_FIXTURE: &str = "bitstring_badarg";
 const OTP_MAX_BIGNUM_BITS: usize = 65_535 * 64;
 
 const DRIVE_BUDGET: usize = 100_000;
-
 
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
@@ -530,10 +526,6 @@ fn etf_max_bignum_minus_one() -> EtfTerm {
     big.digits[0] -= 1;
     value
 }
-
-
-
-
 
 fn expected_is_record_two_badarg(subject: EtfTerm, tag: EtfTerm) -> EtfTerm {
     EtfTerm::Tuple(vec![
@@ -1496,8 +1488,6 @@ fn expected_binary_part_rows() -> EtfTerm {
     ])
 }
 
-
-
 fn expected_binary_part_unaligned_thresholds() -> EtfTerm {
     EtfTerm::Tuple(vec![
         EtfTerm::Binary(vec![u8::MAX; 64]),
@@ -1521,8 +1511,6 @@ fn expected_is_binary_rows() -> EtfTerm {
         etf_atom("not_binary"),
     ])
 }
-
-
 
 fn expected_is_function_badarg(value: EtfTerm, arity: EtfTerm) -> EtfTerm {
     EtfTerm::Tuple(vec![
@@ -3315,15 +3303,9 @@ fn expected_map_get_rows() -> EtfTerm {
     etf_list(rows)
 }
 
-
-
-
 fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::known(name))
 }
-
-
-
 
 fn integer(value: i64) -> EtfTerm {
     match value {
@@ -3332,15 +3314,9 @@ fn integer(value: i64) -> EtfTerm {
     }
 }
 
-
-
-
 fn flat_map() -> EtfTerm {
     EtfTerm::Map(vec![(integer(1), integer(10)), (integer(2), integer(20))])
 }
-
-
-
 
 fn hamt_map() -> EtfTerm {
     EtfTerm::Map(
@@ -3349,9 +3325,6 @@ fn hamt_map() -> EtfTerm {
             .collect(),
     )
 }
-
-
-
 
 fn mixed_map() -> EtfTerm {
     EtfTerm::Map(vec![
@@ -3363,14 +3336,12 @@ fn mixed_map() -> EtfTerm {
     ])
 }
 
-
 fn compound_non_map() -> EtfTerm {
     EtfTerm::Tuple(vec![
         atom("not_a_map"),
         EtfTerm::Tuple(vec![atom("nested"), integer(42)]),
     ])
 }
-
 
 fn compound_non_bitstring() -> EtfTerm {
     EtfTerm::Tuple(vec![
@@ -3379,14 +3350,12 @@ fn compound_non_bitstring() -> EtfTerm {
     ])
 }
 
-
 fn positive_big_index() -> EtfTerm {
     EtfTerm::BigInt(EtfBigInt {
         sign: EtfSign::Positive,
         digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
     })
 }
-
 
 fn expected_map_size_badmap() -> Vec<Token> {
     vec![
@@ -3418,7 +3387,6 @@ fn expected_map_size_badmap() -> Vec<Token> {
     ]
 }
 
-
 fn expected_element_badarg(mut index: Vec<Token>, mut tuple: Vec<Token>) -> Vec<Token> {
     let mut expected = vec![
         Token::BeginTuple(3),
@@ -3437,7 +3405,6 @@ fn expected_element_badarg(mut index: Vec<Token>, mut tuple: Vec<Token>) -> Vec<
     ]);
     expected
 }
-
 
 fn expected_byte_size_badarg() -> Vec<Token> {
     vec![
@@ -3459,7 +3426,6 @@ fn expected_byte_size_badarg() -> Vec<Token> {
         Token::End,
     ]
 }
-
 
 fn expected_ok(mut value: Vec<Token>) -> Vec<Token> {
     let mut expected = vec![Token::BeginTuple(2), Token::Atom("ok".to_owned())];
@@ -3630,7 +3596,6 @@ fn run_tuple_size_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
-
 fn run_map_size_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -3664,7 +3629,6 @@ fn run_map_size_pinned_otp() -> Option<String> {
     );
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
-
 
 fn run_element_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -3703,7 +3667,6 @@ fn run_element_pinned_otp() -> Option<String> {
     );
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
-
 
 fn run_byte_size_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -4468,8 +4431,6 @@ fn run_list_to_atom_pinned_otp() -> Option<EtfTerm> {
             .expect("OTP list_to_atom oracle emits one ETF list"),
     )
 }
-
-
 
 fn run_is_function_arity_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -6027,10 +5988,6 @@ fn run_map_get_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
-
-
-
-
 fn assert_pinned_erl_eval_is_record_routes(erl: &std::path::Path) {
     let eval = "{beam_file,erl_eval,_,_,_,Functions} = beam_disasm:file(code:which(erl_eval)), \
          [Code] = [Body || {function,expr,6,_,Body} <- Functions], \
@@ -6083,112 +6040,6 @@ fn run_is_record_pinned_otp() -> Option<EtfTerm> {
             .expect("OTP is_record/2,3 oracle emits one ETF list"),
     )
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[test]
 fn pinned_validator_rejects_invalid_multi_pair_aliases() {
@@ -6259,7 +6110,6 @@ fn pinned_validator_rejects_invalid_multi_pair_aliases() {
     std::fs::remove_dir_all(&scratch).expect("remove validator scratch");
 }
 
-
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Small(i64),
@@ -6269,10 +6119,8 @@ enum Token {
     End,
 }
 
-
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
-
 
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
@@ -6293,7 +6141,6 @@ impl OwnedTermVisitor for TokenVisitor {
         Ok(())
     }
 }
-
 
 fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
@@ -6350,12 +6197,10 @@ fn assert_is_record_fixture_routes(module: &DreamModule, bif_table: &BifTable) {
     );
 }
 
-
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
 }
-
 
 impl Scenario {
     fn new(fixture: &str) -> Self {
@@ -7300,7 +7145,6 @@ impl Scenario {
     }
 }
 
-
 #[test]
 fn selected_get_map_elements_matches_pinned_otp() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -7390,7 +7234,6 @@ fn selected_get_map_elements_matches_pinned_otp() {
     );
 }
 
-
 #[test]
 fn selected_map_size_matches_pinned_otp_for_admitted_maps_and_badmap() {
     let success = |size| {
@@ -7433,7 +7276,6 @@ fn selected_map_size_matches_pinned_otp_for_admitted_maps_and_badmap() {
         "{ok,0}\n{ok,2}\n{ok,40}\n{error,{badmap,{not_a_map,{nested,42}}},{erlang,map_size,{not_a_map,{nested,42}},erl_erts_errors}}\nnot_map\n",
     );
 }
-
 
 #[test]
 fn selected_element_matches_pinned_otp_for_positions_badarg_and_guard() {
@@ -7559,7 +7401,6 @@ fn selected_element_matches_pinned_otp_for_positions_badarg_and_guard() {
     );
 }
 
-
 #[test]
 fn selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard() {
     let success = |size| {
@@ -7625,7 +7466,6 @@ fn selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard()
     );
 }
 
-
 #[test]
 fn selected_bit_size_matches_pinned_otp_for_bitstrings_contexts_badarg_and_guard() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -7660,7 +7500,6 @@ fn selected_bit_size_matches_pinned_otp_for_bitstrings_contexts_badarg_and_guard
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_binary_part_four_mfas_match_pinned_otp_for_ranges_errors_and_guards() {
@@ -7847,7 +7686,6 @@ fn selected_binary_part_four_mfas_match_pinned_otp_for_ranges_errors_and_guards(
     assert_eq!(pinned_live, live);
 }
 
-
 #[test]
 fn selected_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -7875,7 +7713,6 @@ fn selected_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_tl_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
@@ -7912,7 +7749,6 @@ fn selected_tl_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -7937,7 +7773,6 @@ fn selected_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
@@ -7969,7 +7804,6 @@ fn selected_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_and_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -7994,7 +7828,6 @@ fn selected_and_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_or_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8016,7 +7849,6 @@ fn selected_or_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes() {
@@ -8040,7 +7872,6 @@ fn selected_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_is_record_two_and_three_match_pinned_otp_for_tuple_native_and_badarg_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8051,7 +7882,6 @@ fn selected_is_record_two_and_three_match_pinned_otp_for_tuple_native_and_badarg
         .expect("the pinned OTP is required for the selected is_record/2,3 oracle");
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
@@ -8075,7 +7905,6 @@ fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8097,7 +7926,6 @@ fn selected_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_guard_routes() {
@@ -8124,7 +7952,6 @@ fn selected_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_gua
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_shared_table() {
@@ -8158,7 +7985,6 @@ fn selected_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_shared_table(
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8187,7 +8013,6 @@ fn selected_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() 
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_is_function_arity_matches_pinned_otp_for_funs_validation_and_guards() {
@@ -8252,7 +8077,6 @@ fn selected_is_function_arity_matches_pinned_otp_for_funs_validation_and_guards(
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8286,7 +8110,6 @@ fn selected_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_is_atom_matches_pinned_otp_for_value_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8309,7 +8132,6 @@ fn selected_is_atom_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_is_boolean_matches_pinned_otp_for_value_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8331,7 +8153,6 @@ fn selected_is_boolean_matches_pinned_otp_for_value_and_guard_routes() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_abs_matches_pinned_otp_for_numeric_badarg_and_guards() {
@@ -8364,7 +8185,6 @@ fn selected_abs_matches_pinned_otp_for_numeric_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8380,7 +8200,6 @@ fn selected_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_float_matches_pinned_otp_for_identity_rounding_overflow_badarg_and_guards() {
@@ -8419,7 +8238,6 @@ fn selected_float_matches_pinned_otp_for_identity_rounding_overflow_badarg_and_g
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_floor_matches_pinned_otp_for_numbers_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8450,7 +8268,6 @@ fn selected_floor_matches_pinned_otp_for_numbers_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_floor_preserves_maximum_bignum_identity() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8466,7 +8283,6 @@ fn selected_floor_preserves_maximum_bignum_identity() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_trunc_matches_pinned_otp_for_numbers_badarg_and_guards() {
@@ -8498,7 +8314,6 @@ fn selected_trunc_matches_pinned_otp_for_numbers_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_trunc_preserves_maximum_bignum_identity() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8514,7 +8329,6 @@ fn selected_trunc_preserves_maximum_bignum_identity() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
@@ -8541,7 +8355,6 @@ fn selected_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_round_preserves_maximum_bignum_identity() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8557,7 +8370,6 @@ fn selected_round_preserves_maximum_bignum_identity() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards() {
@@ -8593,7 +8405,6 @@ fn selected_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_unary_minus_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8609,7 +8420,6 @@ fn selected_unary_minus_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_bnot_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
@@ -8636,7 +8446,6 @@ fn selected_bnot_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_bnot_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8654,7 +8463,6 @@ fn selected_bnot_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
@@ -8692,7 +8500,6 @@ fn selected_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_bor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8725,7 +8532,6 @@ fn selected_bor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_bor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8742,7 +8548,6 @@ fn selected_bor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_bsl_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
@@ -8789,7 +8594,6 @@ fn selected_bsl_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_bsl_rejects_results_beyond_the_otp_bignum_width() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8819,7 +8623,6 @@ fn selected_bsl_rejects_results_beyond_the_otp_bignum_width() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_bsl_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8840,7 +8643,6 @@ fn selected_bsl_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_bsr_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
@@ -8885,7 +8687,6 @@ fn selected_bsr_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_bsr_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8920,7 +8721,6 @@ fn selected_bsr_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
@@ -8958,7 +8758,6 @@ fn selected_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_bxor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -8981,7 +8780,6 @@ fn selected_bxor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_div_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
@@ -9016,7 +8814,6 @@ fn selected_div_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -9038,7 +8835,6 @@ fn selected_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_rem_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
@@ -9077,7 +8873,6 @@ fn selected_rem_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-
 #[test]
 fn selected_rem_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -9102,7 +8897,6 @@ fn selected_rem_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_is_map_key_matches_pinned_otp_for_exact_keys_badmap_and_guards() {
@@ -9132,7 +8926,6 @@ fn selected_is_map_key_matches_pinned_otp_for_exact_keys_badmap_and_guards() {
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_map_get_matches_pinned_otp_for_exact_values_badkey_badmap_and_guards() {
@@ -9171,7 +8964,6 @@ fn selected_map_get_matches_pinned_otp_for_exact_values_badkey_badmap_and_guards
     };
     assert_eq!(pinned, expected);
 }
-
 
 #[test]
 fn selected_early_service_finish_folds_base_reductions_once() {
@@ -9297,12 +9089,25 @@ fn selected_maps_find_matches_pinned_otp_for_values_missing_and_badmap() {
     let mut actual = vec![
         scenario.run_etf("maps_find_result", vec![etf_integer(1), numeric.clone()]),
         scenario.run_etf("maps_find_result", vec![etf_float(1.0), numeric]),
-        scenario.run_etf("maps_find_result", vec![compound.clone(), EtfTerm::Map(vec![(compound.clone(), nested)])]),
-        scenario.run_etf("maps_find_result", vec![etf_integer(39), is_map_key_hamt_map()]),
-        scenario.run_etf("maps_find_result", vec![etf_atom("missing"), EtfTerm::Map(Vec::new())]),
+        scenario.run_etf(
+            "maps_find_result",
+            vec![
+                compound.clone(),
+                EtfTerm::Map(vec![(compound.clone(), nested)]),
+            ],
+        ),
+        scenario.run_etf(
+            "maps_find_result",
+            vec![etf_integer(39), is_map_key_hamt_map()],
+        ),
+        scenario.run_etf(
+            "maps_find_result",
+            vec![etf_atom("missing"), EtfTerm::Map(Vec::new())],
+        ),
     ];
     actual.push(scenario.run_etf("maps_find_error", vec![compound, compound_non_map_term()]));
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP maps:find oracle");
+    let otp =
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP maps:find oracle");
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
         "{{module,map_ops_test}}=code:load_abs(\"{}\"), \
@@ -9321,8 +9126,15 @@ fn selected_maps_find_matches_pinned_otp_for_values_missing_and_badmap() {
     );
     let output = Command::new(otp.root().join("bin/erl"))
         .env("ERL_FLAGS", "+S 1:1 +SDcpu 1 +SDio 1")
-        .args(["-noshell", "-eval"]).arg(eval).output().expect("run pinned maps:find oracle");
-    assert!(output.status.success(), "maps:find oracle failed: {}", String::from_utf8_lossy(&output.stderr));
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned maps:find oracle");
+    assert!(
+        output.status.success(),
+        "maps:find oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let expected = erly_etf::decode_with_prefix(&output.stdout).expect("maps:find oracle ETF");
     assert_eq!(etf_list(actual), expected);
 }

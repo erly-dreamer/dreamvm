@@ -6,8 +6,6 @@
 //! loader, but the selected runtime still preserves OTP's direct badarg,
 //! dynamic bad_lib, and missing-library load_failed result families.
 
-
-
 use std::process::Command;
 use std::sync::Arc;
 

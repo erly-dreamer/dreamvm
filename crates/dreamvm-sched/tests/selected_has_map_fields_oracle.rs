@@ -2,9 +2,7 @@
 
 use std::process::Command;
 
-
 use std::sync::Arc;
-
 
 use dreamvm_atom_table::AtomTable;
 
@@ -84,11 +82,6 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-
-
-
-
-
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Atom(String),
@@ -96,10 +89,8 @@ enum Token {
     End,
 }
 
-
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
-
 
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
@@ -116,7 +107,6 @@ impl OwnedTermVisitor for TokenVisitor {
     }
 }
 
-
 fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
@@ -125,12 +115,10 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     visitor.0
 }
 
-
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
 }
-
 
 impl Scenario {
     fn new() -> Self {
@@ -175,7 +163,6 @@ impl Scenario {
         panic!("selected has_map_fields fixture exceeded its scheduler budget")
     }
 }
-
 
 #[test]
 fn selected_has_map_fields_matches_pinned_otp() {

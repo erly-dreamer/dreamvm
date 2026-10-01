@@ -1,7 +1,6 @@
 //! Selected native fiber timer source and pending arm ownership shared by
 //! BEAM and native-only scheduler builds.
 
-
 pub(crate) enum PendingNativeResidentSendSource {
     Encode(dreamvm_nif::SelectedEncodeRecipe),
     Build {
@@ -36,7 +35,6 @@ pub(crate) enum PendingResidentFiberTimerSource {
     /// The bare payload or wrapped envelope is the final wheel payload.
     Final(PendingNativeResidentSendSource),
 }
-
 
 impl PendingResidentFiberTimerArm {
     pub(crate) fn new(
@@ -99,7 +97,6 @@ impl PendingResidentFiberTimerArm {
         )
     }
 }
-
 
 impl Drop for PendingResidentFiberTimerArm {
     fn drop(&mut self) {

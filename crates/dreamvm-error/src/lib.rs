@@ -169,10 +169,14 @@ pub struct RustlerCallResumeRequest {
 impl RustlerCallResumeRequest {
     /// Bind the nonwrapping generation reserved by the interpreter holder.
     #[must_use]
-    pub const fn new(generation: core::num::NonZeroU64) -> Self { Self { generation } }
+    pub const fn new(generation: core::num::NonZeroU64) -> Self {
+        Self { generation }
+    }
     /// Read the exact retained callback generation.
     #[must_use]
-    pub const fn generation(self) -> core::num::NonZeroU64 { self.generation }
+    pub const fn generation(self) -> core::num::NonZeroU64 {
+        self.generation
+    }
 }
 
 /// Single-use destination-scoped continuation for one native completion.
@@ -1023,7 +1027,9 @@ impl<'resume> ResumeContext<'resume> {
         self.begin_attempt()?;
         self.destination.install_rustler_call_completion(request)?;
         self.terminal = ResumeContextTerminal::Continued;
-        Ok(ResumeDisposition { kind: ResumeDispositionKind::Continued })
+        Ok(ResumeDisposition {
+            kind: ResumeDispositionKind::Continued,
+        })
     }
 
     /// Restore one completed regex result builder without repeating engine work.
@@ -3966,8 +3972,11 @@ impl<'resume> YieldingResumeContext<'resume> {
         pairs: &[(YieldingRootId, YieldingRootId)],
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
-        self.destination
-            .install_canonical_map(target, pairs, YieldingCanonicalMapOrder::SourceOrder)
+        self.destination.install_canonical_map(
+            target,
+            pairs,
+            YieldingCanonicalMapOrder::SourceOrder,
+        )
     }
 
     /// Install producer-qualified strictly ascending unique exact keys.

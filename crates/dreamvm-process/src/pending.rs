@@ -14,7 +14,10 @@ pub struct PendingMessageTracker(Arc<AtomicUsize>);
 
 impl PendingMessageTracker {
     /// Compile-time ownership contract for native-bridge accounting.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     pub(crate) fn assert_gc_field_contract(&self) {
         let Self(count) = self;
         let _: &Arc<AtomicUsize> = count;

@@ -2,9 +2,7 @@
 
 use std::process::Command;
 
-
 use std::sync::Arc;
-
 
 use dreamvm_atom_table::AtomTable;
 
@@ -16,9 +14,7 @@ use dreamvm_process::SpawnOpts;
 
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 
-
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
-
 
 const FIXTURE: &str = "maps_iterator_fun";
 
@@ -52,16 +48,8 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-
-
-
-
-
-
-
 #[derive(Default)]
 struct ListVisitor(Vec<i64>);
-
 
 impl OwnedTermVisitor for ListVisitor {
     type Error = &'static str;
@@ -78,7 +66,6 @@ impl OwnedTermVisitor for ListVisitor {
     }
 }
 
-
 fn decode_list(value: OwnedTerm) -> Vec<i64> {
     let mut visitor = ListVisitor::default();
     value
@@ -87,12 +74,10 @@ fn decode_list(value: OwnedTerm) -> Vec<i64> {
     visitor.0
 }
 
-
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
 }
-
 
 impl Scenario {
     fn new() -> Self {
@@ -140,7 +125,6 @@ impl Scenario {
         panic!("selected maps iterator fixture exceeded its scheduler budget")
     }
 }
-
 
 #[test]
 fn selected_maps_iterator_fun_order_matches_pinned_otp() {

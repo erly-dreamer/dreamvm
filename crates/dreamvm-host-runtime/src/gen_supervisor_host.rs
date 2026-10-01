@@ -867,24 +867,18 @@ async fn spawn_child_via_scheduler(
             };
             match ack {
                 Ok(InitAck::Ready) => Ok(()),
-                Ok(InitAck::Failed {
-
-                    cleanup,
-                }) => {
-
-                    {
-                        let cleanup = cleanup.ok_or(SupervisorChildStartError::Spawn {
+                Ok(InitAck::Failed { cleanup }) => {
+                    let cleanup = cleanup.ok_or(SupervisorChildStartError::Spawn {
+                        source: SpawnError::InitInterrupted,
+                    })?;
+                    let reason = cleanup.wait_reason().await.map_err(|_| {
+                        SupervisorChildStartError::Spawn {
                             source: SpawnError::InitInterrupted,
-                        })?;
-                        let reason = cleanup.wait_reason().await.map_err(|_| {
-                            SupervisorChildStartError::Spawn {
-                                source: SpawnError::InitInterrupted,
-                            }
-                        })?;
-                        Err(SupervisorChildStartError::Spawn {
-                            source: SpawnError::InitFailed { reason },
-                        })
-                    }
+                        }
+                    })?;
+                    Err(SupervisorChildStartError::Spawn {
+                        source: SpawnError::InitFailed { reason },
+                    })
                 }
                 Ok(InitAck::FactoryPanicked { message, cleanup }) => {
                     if let Some(cleanup) = cleanup {
@@ -1254,7 +1248,6 @@ impl TreeExitMode {
             Self::Shutdown
         }
     }
-
 }
 
 fn stop_supervisor(host_op_tx: &RuntimeHostEffects, supervisor_pid: &DreamPid, mode: TreeExitMode) {
@@ -1389,10 +1382,7 @@ async fn terminate_surviving_children(
 fn supervisor_mailbox_to_etf(
     term: SupervisorMailboxTerm,
 ) -> Result<EtfTerm, dreamvm_etf::EtfError> {
-
-    {
-        owned_to_etf(term)
-    }
+    { owned_to_etf(term) }
 }
 
 /// Decode one inbound mailbox term into the [`SubstrateEvent`] the supervisor

@@ -3,11 +3,9 @@
 use std::process::Command;
 use std::sync::Arc;
 
-
 use std::any::Any;
 
 use std::convert::Infallible;
-
 
 use dreamvm_atom_table::AtomTable;
 
@@ -24,7 +22,6 @@ use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-
 
 use dreamvm_term::{BifResolver, PreparedTermBuildPlan};
 use dreamvm_term::{ErasedResource, ResourceRef};
@@ -164,15 +161,6 @@ fn expected_pinned(local_node: &str, peer_node: &str) -> EtfTerm {
     ])
 }
 
-
-
-
-
-
-
-
-
-
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -223,7 +211,6 @@ fn fixture_bif_table() -> BifTable {
     table
 }
 
-
 fn function_body<'module>(
     module: &'module DreamModule,
     name: &str,
@@ -239,10 +226,8 @@ fn function_body<'module>(
     &module.instructions[start..end]
 }
 
-
 #[derive(Debug)]
 struct FixtureResource;
-
 
 impl ErasedResource for FixtureResource {
     fn is_closed(&self) -> bool {
@@ -256,12 +241,10 @@ impl ErasedResource for FixtureResource {
     }
 }
 
-
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
 }
-
 
 impl Scenario {
     fn new() -> Self {
@@ -392,7 +375,6 @@ impl Scenario {
             .expect("activate selected node identity");
     }
 }
-
 
 #[test]
 fn selected_node_one_matches_pinned_otp_for_identity_resource_badarg_and_guard() {

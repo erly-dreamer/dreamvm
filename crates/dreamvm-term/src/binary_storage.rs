@@ -209,7 +209,6 @@ impl RetainedBinaryRoot {
         }
     }
 
-
     #[inline]
     fn retained_byte_size(&self) -> usize {
         match self {
@@ -305,7 +304,10 @@ pub(crate) enum RetainedBinaryStorage {
     /// with the other retained shapes so [`BinaryStorage`] keeps two variants
     /// and its sixteen-byte layout.
     Writable(WritableBinaryAlloc),
-    #[allow(dead_code, reason = "the cold binary schema retains its checked 64-byte layout; constructors are fixture-only")]
+    #[allow(
+        dead_code,
+        reason = "the cold binary schema retains its checked 64-byte layout; constructors are fixture-only"
+    )]
     Repacked {
         /// Canonical bytes read by value operations.
         bytes: Bytes,
@@ -350,12 +352,12 @@ impl RetainedBinaryStorage {
     fn accessible_bit_len(&self) -> Option<u64> {
         match self {
             Self::Writable(alloc) => Some(alloc.logical_bits()),
-            Self::NativeResource(_) => {
-                u64::try_from(self.accessible_bytes().len()).ok()?.checked_mul(8)
-            }
-            Self::Repacked { .. } => {
-                u64::try_from(self.accessible_bytes().len()).ok()?.checked_mul(8)
-            }
+            Self::NativeResource(_) => u64::try_from(self.accessible_bytes().len())
+                .ok()?
+                .checked_mul(8),
+            Self::Repacked { .. } => u64::try_from(self.accessible_bytes().len())
+                .ok()?
+                .checked_mul(8),
         }
     }
 
@@ -391,7 +393,6 @@ impl RetainedBinaryStorage {
             Self::Repacked { root, .. } => root.refc_info(storage_refcount),
         }
     }
-
 }
 
 /// Immutable value bytes plus the root retained by large derived views.
@@ -1173,10 +1174,6 @@ impl BinaryStorage {
         Ok(Self::Retained(storage))
     }
 
-
-
-
-
     /// Root bytes selected from one exact native-resource allocation.
     #[inline]
     pub(crate) fn native_resource(lease: NativeResourceBinaryLease) -> Self {
@@ -1218,7 +1215,6 @@ impl BinaryStorage {
         }
     }
 
-
     #[inline]
     pub(crate) fn retained_byte_size(&self) -> usize {
         match self {
@@ -1226,7 +1222,6 @@ impl BinaryStorage {
             Self::Retained(storage) => storage.retained_byte_size(Arc::strong_count(storage)),
         }
     }
-
 
     /// Ownership descriptor for this storage's retained allocation.
     #[inline]
@@ -1240,7 +1235,6 @@ impl BinaryStorage {
             Self::Retained(storage) => storage.refc_info(Arc::strong_count(storage)),
         }
     }
-
 
     #[cfg(test)]
     #[inline]

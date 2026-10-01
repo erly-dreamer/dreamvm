@@ -2474,8 +2474,8 @@ where
     F: Fn(&[u8; 16]) -> [u8; 16],
 {
     use aes::cipher::generic_array::GenericArray;
-    use ghash::universal_hash::{KeyInit, UniversalHash};
     use ghash::GHash;
+    use ghash::universal_hash::{KeyInit, UniversalHash};
 
     if iv.is_empty() {
         return Err(aead_badarg(281, 2, "Bad IV length"));

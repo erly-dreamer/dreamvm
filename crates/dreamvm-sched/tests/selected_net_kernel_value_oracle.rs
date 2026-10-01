@@ -11,7 +11,6 @@ use dreamvm_sched::{EntryPoint, Scheduler};
 
 use dreamvm_sched::{RunResult, SchedulerExitReason};
 
-
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "net_kernel_value_probe";
@@ -32,9 +31,6 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-
-
-
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     BeginTuple(usize),
@@ -42,10 +38,8 @@ enum Token {
     End,
 }
 
-
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
-
 
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
@@ -62,7 +56,6 @@ impl OwnedTermVisitor for TokenVisitor {
     }
 }
 
-
 fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
@@ -70,7 +63,6 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
         .expect("selected net-kernel result has one portable tuple shape");
     visitor.0
 }
-
 
 #[test]
 fn selected_net_kernel_value_intercepts_preserve_otp_shapes() {

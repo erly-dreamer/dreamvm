@@ -392,7 +392,6 @@ fn iolist_walk_charges_one_reduction_per_eight_cells() {
     let _ = take_extra_reductions();
     call("iolist_size", 1, std::slice::from_ref(&flat)).expect("flat iodata");
     assert_eq!(take_extra_reductions(), 101);
-
 }
 
 #[test]

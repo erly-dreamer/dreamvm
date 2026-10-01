@@ -427,7 +427,8 @@ fn expected_resource_lease<T: Resource>() -> Option<dreamvm_resources::NativeRes
 }
 
 fn magic_resource(term: Term<'_>) -> Option<&ErasedNativeResource> {
-    term.retained_magic_payload()?.downcast_ref::<ErasedNativeResource>()
+    term.retained_magic_payload()?
+        .downcast_ref::<ErasedNativeResource>()
 }
 
 fn current_capability(operation: &str) -> LoadedResourceCallCapability {

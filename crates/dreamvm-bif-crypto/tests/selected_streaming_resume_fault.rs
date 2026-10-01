@@ -1,7 +1,5 @@
 //! Retry the selected XOF exception terminal after a root failure.
 
-
-
 use dreamvm_error::{
     CryptoHashNifErrorKind, YieldingBuildTarget, YieldingEquality, YieldingListCell,
     YieldingMapSnapshotId, YieldingMapSnapshotStep, YieldingResumeContext,

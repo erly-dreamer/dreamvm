@@ -16,8 +16,7 @@ use dreamvm_ir::{
 use dreamvm_native_code::{
     AbiLayout, NativeDiagnosticProduct, NativeExitKind, NativeFunctionIdentity,
     NativeGuardDisposition, NativeGuardKind, NativeHelper, NativeSemanticDecision, NativeSourceId,
-    NativeSourceLocation, NativeSourceSite,
-    SyntheticSourceKind,
+    NativeSourceLocation, NativeSourceSite, SyntheticSourceKind,
 };
 use dreamvm_term::AtomIndex;
 
@@ -743,7 +742,10 @@ fn frame_field_for_offset(offset: i32) -> Option<JitNativeFrameField> {
             JitNativeFrameField::NativeResumeLabel,
         ),
         (
-            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_cont_id),
+            std::mem::offset_of!(
+                crate::legacy_layout::LegacyFrameLayout,
+                native_resume_cont_id
+            ),
             JitNativeFrameField::NativeResumeContinuation,
         ),
         (

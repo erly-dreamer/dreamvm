@@ -126,7 +126,6 @@ pub(crate) struct ScopeInbound {
     scope: Atom,
 
     /// The selected term owner, still accounted against the receiving process.
-
     message: PendingMessage<OwnedTerm>,
 }
 

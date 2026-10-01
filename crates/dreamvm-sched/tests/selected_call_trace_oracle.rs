@@ -6,8 +6,6 @@
 //! BEAM, static BIF, and process-intercept entries must all publish their call
 //! event before the body under the exact activated execution owner.
 
-
-
 use core::convert::Infallible;
 use std::process::Command;
 use std::sync::Arc;
@@ -16,8 +14,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallBackend,
-    NativeCallBackendRejection, NativeCallBrand, RegionTermRefPairVisitor,
-    RegionTermRefVisitor, TermScope, TermScopeBackend,
+    NativeCallBackendRejection, NativeCallBrand, RegionTermRefPairVisitor, RegionTermRefVisitor,
+    TermScope, TermScopeBackend,
 };
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::{GcRequest, ProcessBifContext, ProcessTable, ResidentOps, SpawnOpts};

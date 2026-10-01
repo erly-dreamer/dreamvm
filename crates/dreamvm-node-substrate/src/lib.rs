@@ -1173,10 +1173,7 @@ impl NodeSubstrate for DreamSubstrateTx {
             }
         };
 
-        {
-            self.push_selected_send(dest, &message)
-        }
-
+        { self.push_selected_send(dest, &message) }
     }
 
     fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
@@ -1259,7 +1256,6 @@ impl NodeSubstrate for DreamSubstrateTx {
                     SubstrateError::ChannelClosed
                 })
         }
-
     }
 
     fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
@@ -1340,7 +1336,6 @@ impl NodeSubstrate for DreamSubstrateTx {
         envelope: &GenCallEnvelope,
         reply: EtfTerm,
     ) -> Result<(), Self::Error> {
-
         {
             let tag = match &envelope.tag {
                 GenCallTag::Mref(reference) => EtfTerm::Reference(reference.clone()),
@@ -1365,7 +1360,6 @@ impl NodeSubstrate for DreamSubstrateTx {
             };
             self.push_selected_send(dest, &message)
         }
-
     }
 
     fn reply_spawn_request(
@@ -1403,7 +1397,6 @@ impl NodeSubstrate for DreamSubstrateTx {
         function: Atom,
         args: Vec<EtfTerm>,
     ) -> Result<(), Self::Error> {
-
         {
             let source =
                 SelectedApplyMfaSource::from_etf(module, function, &args, &self.identity_domain)

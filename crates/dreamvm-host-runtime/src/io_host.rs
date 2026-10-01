@@ -75,10 +75,8 @@ impl IoSink for BoxedSink {
 /// [`Self::start`] receives the pid assigned by typed scheduler admission and
 /// launches the drive task.
 pub struct SupervisedIoHost {
-
     /// The selected inbound bridge retains the exact mailbox owner until the
     /// drive task consumes it for ETF conversion.
-
     inbound_tx: UnboundedSender<PendingMessage<OwnedTerm>>,
     pending: PendingMessageTracker,
 }
@@ -90,7 +88,6 @@ pub struct SupervisedIoHost {
 /// [`SupervisedIoHost`] into runtime ownership, so the drive task can launch
 /// once the supervisor pid is known.
 pub struct IoHostInbound {
-
     rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
 }
 
@@ -260,10 +257,7 @@ pub fn install_io_host(
 /// own `register("group_leader", _)` (the duplicate registration that loses to
 /// the supervisor's earlier one -- see the module doc).
 async fn drive(
-
-     mut inbound_rx: UnboundedReceiver<
-        PendingMessage<OwnedTerm>,
-    >,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,

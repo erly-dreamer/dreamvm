@@ -14,9 +14,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{
     BifTable, test_selected_fixed_ok_mutation_admission, test_take_selected_counters_observation,
 };
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_bif_traits::BifVisibility;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ProcessPriority, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};

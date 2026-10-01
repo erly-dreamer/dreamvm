@@ -11,7 +11,6 @@ use dreamvm_sched::{EntryPoint, Scheduler};
 
 use dreamvm_sched::{RunResult, SchedulerExitReason};
 
-
 use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "recv_marker_test";
@@ -33,12 +32,8 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-
-
-
 #[derive(Default)]
 struct AtomVisitor(Option<String>);
-
 
 impl OwnedTermVisitor for AtomVisitor {
     type Error = &'static str;
@@ -53,7 +48,6 @@ impl OwnedTermVisitor for AtomVisitor {
         }
     }
 }
-
 
 #[test]
 fn selected_receive_marker_timeout_preserves_otp_result() {

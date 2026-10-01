@@ -38,7 +38,7 @@ fn run_len(vm: &mut Vm, len: i64) {
     );
 }
 
-    // Exercise repeated calls and allocation pressure through the scheduler.
+// Exercise repeated calls and allocation pressure through the scheduler.
 #[test]
 fn recursion_callout_ext_results_match_interpreter() {
     let mut vm = load_and_warm();

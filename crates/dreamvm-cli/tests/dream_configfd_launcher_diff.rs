@@ -69,7 +69,9 @@ fn run_with_config_descriptors(binary: &Path, prefix: &[&str]) -> (Output, Strin
         .env("RUST_LOG", "off")
         .output()
         .expect("run erl-compatible launcher");
-    let expected = format!("arg={{ok,[[\"{first_fd}\",\"{second_fd}.config\"]]}} env={{ok,error}} cache=true missing=true");
+    let expected = format!(
+        "arg={{ok,[[\"{first_fd}\",\"{second_fd}.config\"]]}} env={{ok,error}} cache=true missing=true"
+    );
     (output, expected)
 }
 

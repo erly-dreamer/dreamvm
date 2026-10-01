@@ -77,10 +77,8 @@ const NET_KERNEL: &[u8] = b"net_kernel";
 /// Construction has two steps: [`Self::new`] creates the bridge before the pid
 /// exists, then [`Self::start`] registers that pid and launches the drive task.
 pub struct SupervisedNetKernelHost {
-
     /// The selected bridge retains the exact mailbox owner until the drive
     /// task consumes it for ETF projection.
-
     inbound_tx: UnboundedSender<PendingMessage<OwnedTerm>>,
     pending: PendingMessageTracker,
 }
@@ -89,7 +87,6 @@ pub struct SupervisedNetKernelHost {
 /// [`SupervisedNetKernelHost::new`] and consumed by
 /// [`SupervisedNetKernelHost::start`].
 pub struct NetKernelHostInbound {
-
     rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     connect_state: Arc<ConnectState>,
     lifecycle: NetKernelHostLifecycle,
@@ -477,10 +474,7 @@ impl NetKernelState {
 /// anything else (dropped without reply, like any non-protocol info message).
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-
-     mut inbound_rx: UnboundedReceiver<
-        PendingMessage<OwnedTerm>,
-    >,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -528,7 +522,6 @@ async fn drive(
         // error means the scheduler-side channel has closed; the inbound side
         // will close as the process is torn down.
         if let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) {
-
             let reply_to = Some(envelope.clone());
             if let Some(node) = passive_connect_request_node(&envelope.request) {
                 let Some(reply_to) = reply_to else {
@@ -546,7 +539,6 @@ async fn drive(
                         &lifecycle,
                     ),
                     None => {
-
                         let _ = tx.reply_gen_call(&reply_to, EtfTerm::Atom(Atom::known("false")));
                     }
                 }

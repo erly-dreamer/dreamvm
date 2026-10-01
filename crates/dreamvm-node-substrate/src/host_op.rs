@@ -954,9 +954,7 @@ pub enum SupervisedHostTaskOutcome {
     /// The task panicked and the watcher retained its structured exit reason.
     Panicked {
         /// Bounded rootless payload for destination-owned reason construction.
-
         message: RustPanicMessage,
-
     },
     /// The task was cancelled without producing an orderly completion fence.
     Cancelled,
@@ -1073,11 +1071,9 @@ impl HostOpSender {
     ///
     /// Returns [`HostOpSendError`] when the scheduler has dropped the receiver.
     pub fn send(&self, op: HostOp) -> Result<(), HostOpSendError> {
-
         {
             self.send_recovering(op).map_err(|_| HostOpSendError)?;
-        }
-        ;
+        };
         if let Some(notify) = &self.notify {
             notify.notify_one();
         }
@@ -1714,7 +1710,6 @@ pub enum ProcessEffectOutcome {
     /// the process home still has to queue the matching commit.
     Done,
     /// A selected direct exit was published.
-
     ExitAccepted {
         /// Whether the accepted self-directed signal was fatal. The scheduler
         /// already owns and published the exact reason, so the native caller
@@ -2039,7 +2034,7 @@ pub enum SelectedNativeTimerDestination {
 /// [`SubstrateQuery`](crate::SubstrateQuery). The variants also cover public
 /// process effects, off-VM calls and eval, and native callbacks into BEAM.
 
-#[derive (Debug)]
+#[derive(Debug)]
 pub enum HostOp {
     /// One generation-bound resident effect awaiting owner-side validation.
     Resident {
@@ -2055,7 +2050,6 @@ pub enum HostOp {
     ///
     /// The scheduler retains this exact source at the HostOp FIFO head while
     /// it prepares and publishes one immutable destination-owned value.
-
     OffVmSendSource {
         /// Synthetic caller retained as the distribution `From` identity.
         from: Pid,
@@ -2273,7 +2267,6 @@ pub enum HostOp {
 
         /// Rootless target and ordered semantic arguments prepared before
         /// selected ingress.
-
         source: crate::SelectedApplyMfaSource,
     },
 
@@ -2306,7 +2299,6 @@ pub enum HostOp {
 
         /// Rootless target and ordered semantic arguments prepared before
         /// selected ingress.
-
         source: crate::SelectedApplyMfaSource,
     },
 
@@ -2341,7 +2333,6 @@ pub enum HostOp {
         token: u64,
 
         /// Rootless target and semantic values prepared before selected ingress.
-
         source: crate::SelectedNativeApplyFunSource,
     },
 
@@ -2360,7 +2351,6 @@ pub enum HostOp {
         after_ms: u64,
 
         /// Exact canonical payload in the selected runtime.
-
         msg: OwnedTerm,
         /// `true` -> `{timeout, Ref, Msg}`; `false` -> bare `Msg`.
         wrapped: bool,
@@ -2492,10 +2482,9 @@ pub enum HostOp {
 /// intentionally absent: child admission owns initial publication, and a
 /// resident may terminate only itself.
 
-#[derive (Debug)]
+#[derive(Debug)]
 pub enum ResidentHostOp {
     /// Settle one destination-owned reply through the resident sender.
-
     ReplySource {
         /// Complete pid or alias reply target.
         target: ReplyTarget,
@@ -2503,7 +2492,6 @@ pub enum ResidentHostOp {
         source: SelectedNodeReplySource,
     },
     /// Send one bounded semantic ETF source from this exact resident.
-
     SendSource {
         /// Resolved local, remote, registered, or alias destination.
         dest: SendDest,
@@ -2643,7 +2631,6 @@ pub enum ResidentHostOp {
         token: u64,
 
         /// Rootless selected target and ordered semantic arguments.
-
         source: crate::SelectedApplyMfaSource,
     },
 
@@ -2660,7 +2647,6 @@ pub enum ResidentHostOp {
         after_ms: u64,
 
         /// Exact selected message owner.
-
         msg: OwnedTerm,
         /// Whether to wrap the message in a timeout tuple.
         wrapped: bool,
@@ -2702,7 +2688,6 @@ impl ResidentHostOp {
     #[must_use]
     pub fn into_host_op(self, pid: Pid) -> HostOp {
         match self {
-
             Self::ReplySource { source, .. } => {
                 retire_selected_node_reply_source(source);
                 panic!("a selected reply source must enter its RustHost send terminal")
@@ -2830,11 +2815,11 @@ impl ResidentHostOp {
             ack.complete(Err(ProcessEffectError::ProcessGone));
         };
         match self {
-
             Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
 
-            Self::HostedCallbackSendSource { source, .. }
-            | Self::SendSource { source, .. } => retire_selected_host_send_source(source),
+            Self::HostedCallbackSendSource { source, .. } | Self::SendSource { source, .. } => {
+                retire_selected_host_send_source(source)
+            }
 
             Self::ExitSource {
                 source,

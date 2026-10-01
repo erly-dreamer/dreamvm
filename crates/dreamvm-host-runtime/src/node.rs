@@ -237,7 +237,6 @@ pub enum EvalError {
     /// reply. The runner has been cancelled (killed) if it started.
     Timeout,
     /// Selected argument/result construction exhausted its bounded workspace.
-
     EncodingUnavailable,
     /// The MFA raised. Class, reason, and stacktrace are preserved as detached
     /// BEAM values.
@@ -958,7 +957,6 @@ impl ProcessHandle {
             return Err(WaitError::VmStopped);
         }
         match rx.await {
-
             Ok(Err(reason)) => {
                 cancellation.disarm();
                 Ok(reason)
@@ -1023,7 +1021,6 @@ impl ProcessHandle {
                 return Err(WaitError::VmStopped);
             }
             match rx.recv() {
-
                 Ok(Err(reason)) => {
                     cancellation.disarm();
                     Ok(reason)
@@ -1076,7 +1073,6 @@ impl ProcessHandle {
                 }
             }
             match deadline.recv(&rx) {
-
                 Ok(Err(reason)) => {
                     cancellation.disarm();
                     Ok(reason)
@@ -2486,16 +2482,12 @@ impl Node {
                 Ok(Ok(reply)) => {
                     cancellation.disarm();
 
-                    {
-                        decode_selected_call_reply::<R::Reply>(reply)
-                    }
+                    { decode_selected_call_reply::<R::Reply>(reply) }
                 }
                 Ok(Err(reason)) => {
                     cancellation.disarm();
 
-                    {
-                        Err(CallError::ServerDown(reason))
-                    }
+                    { Err(CallError::ServerDown(reason)) }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     cancellation.cancel();
@@ -2542,7 +2534,6 @@ impl Node {
             let dest = dest.into_node_dest();
             let req = Arc::clone(&req);
             async move {
-
                 let result = match self
                     .resolve_dest(dest.clone(), deadline.remaining())
                     .await
@@ -2682,18 +2673,8 @@ impl Node {
                     };
                     cancellation.disarm();
                     outcomes[index].result = Some(match completion {
-                        Ok(term) => {
-
-                            {
-                                decode_selected_call_reply::<R::Reply>(term)
-                            }
-                        }
-                        Err(reason) => {
-
-                            {
-                                Err(CallError::ServerDown(reason))
-                            }
-                        }
+                        Ok(term) => decode_selected_call_reply::<R::Reply>(term),
+                        Err(reason) => Err(CallError::ServerDown(reason)),
                     });
                     pending -= 1;
                 }
@@ -3223,14 +3204,11 @@ impl Node {
         match ack {
             InitAck::Ready => Ok(receipt),
             InitAck::Failed { cleanup } => {
-
-                {
-                    let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
-                    let reason = cleanup
-                        .wait_reason_blocking()
-                        .map_err(|_| SpawnError::InitInterrupted)?;
-                    Err(SpawnError::InitFailed { reason })
-                }
+                let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
+                let reason = cleanup
+                    .wait_reason_blocking()
+                    .map_err(|_| SpawnError::InitInterrupted)?;
+                Err(SpawnError::InitFailed { reason })
             }
             InitAck::FactoryPanicked { message, cleanup } => {
                 if let Some(cleanup) = cleanup {
@@ -3514,15 +3492,12 @@ impl Node {
         match ack {
             InitAck::Ready => Ok(receipt),
             InitAck::Failed { cleanup } => {
-
-                {
-                    let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
-                    let reason = cleanup
-                        .wait_reason()
-                        .await
-                        .map_err(|_| SpawnError::InitInterrupted)?;
-                    Err(SpawnError::InitFailed { reason })
-                }
+                let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
+                let reason = cleanup
+                    .wait_reason()
+                    .await
+                    .map_err(|_| SpawnError::InitInterrupted)?;
+                Err(SpawnError::InitFailed { reason })
             }
             InitAck::FactoryPanicked { message, cleanup } => {
                 if let Some(cleanup) = cleanup {
@@ -3555,14 +3530,11 @@ impl Node {
         match ack {
             InitAck::Ready => Ok(receipt),
             InitAck::Failed { cleanup } => {
-
-                {
-                    let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
-                    let reason = cleanup
-                        .wait_reason_blocking()
-                        .map_err(|_| SpawnError::InitInterrupted)?;
-                    Err(SpawnError::InitFailed { reason })
-                }
+                let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
+                let reason = cleanup
+                    .wait_reason_blocking()
+                    .map_err(|_| SpawnError::InitInterrupted)?;
+                Err(SpawnError::InitFailed { reason })
             }
             InitAck::FactoryPanicked { message, cleanup } => {
                 if let Some(cleanup) = cleanup {
@@ -4013,7 +3985,6 @@ pub enum ResolveError {
     },
     /// Selected result projection or capacity preparation failed before the
     /// registry result could be classified.
-
     ResultUnavailable {
         /// Canonical registry module (`global` or the requested `via` module).
         module: Atom,
@@ -4022,7 +3993,6 @@ pub enum ResolveError {
     },
     /// The successfully decoded selected registry result raised an incident
     /// while its final owner was retired.
-
     ResultRetirementIncident {
         /// Canonical registry module (`global` or the requested `via` module).
         module: Atom,
@@ -5366,11 +5336,7 @@ mod detached_reply_tests {
         );
         let (query, _query_rx) = std::sync::mpsc::channel();
         let (spawn_child, _spawn_child_rx) = std::sync::mpsc::channel();
-        let spawn_child = dreamvm_sched::ChildRequestSender::new(
-            spawn_child,
-
-            child_gate,
-        );
+        let spawn_child = dreamvm_sched::ChildRequestSender::new(spawn_child, child_gate);
         let node = Node::assemble(
             eval,
             QueryHandle::new(query),

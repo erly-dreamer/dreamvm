@@ -14,15 +14,13 @@
 //! `kernel_sup`'s `on_load` child made every `dreamvm erl` boot log
 //! "Supervisor received unexpected message: {'DOWN', ...}".
 
-
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{lower, DreamModule};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_test_toolchain::OtpInstallation;

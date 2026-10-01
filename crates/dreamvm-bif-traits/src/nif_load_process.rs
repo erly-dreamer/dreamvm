@@ -29,10 +29,8 @@ pub trait NifLoadProcessEnv {
     /// Admit one UTF-8 atom name into this VM.
     fn intern_atom_utf8(&mut self, name: &str) -> Result<Atom, NifResourceAtomAdmissionFailure>;
     /// Admit one Latin-1 atom name into this VM.
-    fn intern_atom_latin1(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<Atom, NifResourceAtomAdmissionFailure>;
+    fn intern_atom_latin1(&mut self, bytes: &[u8])
+    -> Result<Atom, NifResourceAtomAdmissionFailure>;
     /// Look up a Latin-1 atom without admitting it.
     fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom>;
     /// Normalize a local pid and reject a remote or foreign pid.

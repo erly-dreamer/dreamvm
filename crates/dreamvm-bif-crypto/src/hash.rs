@@ -4,12 +4,10 @@
 //! selected private hash NIFs use the streaming digest state; the helpers here
 //! serve key, MAC, and certificate code until those producers are cut over.
 
-
 use std::sync::OnceLock;
 
 use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
-
 
 use erly_symbols::Atom;
 use md4::Md4;
@@ -37,14 +35,6 @@ pub(crate) fn atom_badarg() -> &'static Atom {
 // ---------------------------------------------------------------------------
 // Helper: flatten an iodata() term into a flat byte vector or raise badarg
 // ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
 
 /// Compute a fixed-length digest by OTP algorithm-atom name for the
 /// ECDSA/RSA plaintext-hash and certificate paths.

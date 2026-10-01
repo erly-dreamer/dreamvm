@@ -94,17 +94,16 @@ fn with_atomics<R>(
     args: BifArgs<'_>,
     read: impl for<'resource> FnOnce(&'resource AtomicsResource) -> Result<R, ExceptionSpec>,
 ) -> Result<R, ExceptionSpec> {
-    args
-        .with_term_ref(0, |value| {
-            value.with_resource(|resource| {
-                resource
-                    .with_downcast::<AtomicsResource, _>(read)
-                    .unwrap_or(Err(ExceptionSpec::Badarg))
-            })
+    args.with_term_ref(0, |value| {
+        value.with_resource(|resource| {
+            resource
+                .with_downcast::<AtomicsResource, _>(read)
+                .unwrap_or(Err(ExceptionSpec::Badarg))
         })
-        .map_err(access_exception)?
-        .map_err(projection_exception)?
-        .ok_or(ExceptionSpec::Badarg)?
+    })
+    .map_err(access_exception)?
+    .map_err(projection_exception)?
+    .ok_or(ExceptionSpec::Badarg)?
 }
 
 fn cell_index(value: TermIntegerSignMagnitude, len: usize) -> Result<usize, ExceptionSpec> {

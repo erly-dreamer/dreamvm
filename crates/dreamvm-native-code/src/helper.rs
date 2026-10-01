@@ -415,8 +415,6 @@ mod tests {
         );
     }
 
-
-
     #[test]
     fn catalog_ordinals_and_audit_order_are_pinned() {
         assert_eq!(NativeHelper::COUNT, 69);
@@ -430,10 +428,4 @@ mod tests {
             Err(UnknownHelperOrdinal { raw: 69 })
         );
     }
-
-
-
-
-
-
 }

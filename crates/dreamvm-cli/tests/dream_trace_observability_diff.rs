@@ -649,7 +649,9 @@ fn dream_trace_observability_matches_otp() {
     assert!(otp.contains("st_arbitrary_label={true,true}\n"));
     assert!(otp.contains("st_print_disabled={true,{serial,{7,10}},false,{serial,{7,10}},true,{serial,{7,11}},false}\n"));
     assert!(otp.contains("st_vm_reset_workers={true,true,true,true}\n"));
-    assert!(otp.contains("st_signed_serial={{serial,{-1,0}},{serial,{0,-576460752303423488}},true,{serial,{3,0}}}\n"));
+    assert!(otp.contains(
+        "st_signed_serial={{serial,{-1,0}},{serial,{0,-576460752303423488}},true,{serial,{3,0}}}\n"
+    ));
     assert!(
         otp.contains("reset_trace_ret=true\n"),
         "OTP sanity: seq_trace:reset_trace/0 returns true; got:\n{otp}"

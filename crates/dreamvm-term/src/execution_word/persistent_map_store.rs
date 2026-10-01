@@ -17,7 +17,8 @@
 mod owned_comparison;
 pub use owned_comparison::{
     OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure,
-    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure, OwnedTermValueProjectionProgress,
+    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure,
+    OwnedTermValueProjectionProgress,
 };
 
 use core::cmp::Ordering;
@@ -51,20 +52,20 @@ use crate::{FunKind, ResourceRef};
 use super::fragment_lifecycle::{
     FragmentHeapCopySource, JoinedFragmentBinarySemanticView,
     JoinedFragmentExternalIdentityNumericRef, JoinedFragmentExternalIdentitySemantic,
-    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity, LocalFragmentBuilding,
-    ModuleLiteralInternalRootRejection, OwnedTerm, OwnedTermPublicationRejection,
-    OwnedTermStorage, RootResolutionRejection,
+    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
+    LocalFragmentBuilding, ModuleLiteralInternalRootRejection, OwnedTerm,
+    OwnedTermPublicationRejection, OwnedTermStorage, RootResolutionRejection,
 };
-use super::region_set::{RegionSetFragmentDetachRejection, seal_nested_store_owned_fragment};
-use super::term_domain::SchedulerTermLease;
 use super::persistent_map::{
     PersistentFragmentSemanticEdge, PersistentFragmentSemanticWeakEdge, PersistentMapPairRoot,
     PersistentRoot, PersistentRootProjection, PortableImmediate,
 };
+use super::region_set::{RegionSetFragmentDetachRejection, seal_nested_store_owned_fragment};
 use super::structural_fragment::{
     FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
     FragmentProjectionRejection, ResolvedFragmentRoot,
 };
+use super::term_domain::SchedulerTermLease;
 use super::{
     DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWord, FragmentStorageWordError,
     LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, OtpUtfSizingRole,
@@ -2738,7 +2739,9 @@ where
                 };
                 fields.push(value.value());
             }
-            Ok(LexicalBoundedMapField::SmallTuple(fields.into_boxed_slice()))
+            Ok(LexicalBoundedMapField::SmallTuple(
+                fields.into_boxed_slice(),
+            ))
         }
         SemanticValue::Scalar(_) => Ok(LexicalBoundedMapField::Other),
     }
@@ -4347,8 +4350,9 @@ impl<'source> PreparedSemanticSource<'source> {
                 .filter(|(ordinal, _)| *ordinal == owner.0)
                 .map(|(_, edge)| edge)
                 .ok_or(PersistentMapRejection::SemanticPlanBindingExpired),
-            PreparedSemanticOwners::Borrowed { fragment_edge, .. } => fragment_edge(owner.0)
-                .ok_or(PersistentMapRejection::SemanticPlanBindingExpired),
+            PreparedSemanticOwners::Borrowed { fragment_edge, .. } => {
+                fragment_edge(owner.0).ok_or(PersistentMapRejection::SemanticPlanBindingExpired)
+            }
         }
     }
 
@@ -4501,9 +4505,10 @@ impl<'source> PreparedSemanticSource<'source> {
     }
 
     fn require_available_store(&self, store: usize) -> Result<(), PersistentMapRejection> {
-        if self.available_stores.is_some_and(|available| {
-            !available.get(store).copied().unwrap_or(false)
-        }) {
+        if self
+            .available_stores
+            .is_some_and(|available| !available.get(store).copied().unwrap_or(false))
+        {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "Store map was used before dependency sorting completed",
             });
@@ -6429,14 +6434,20 @@ impl ExactMapKeySemanticSource for PreparedSemanticLocusSource<'_, '_> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnedSemanticMapLookupProgress {
-    Pending { work_charged: usize },
+    Pending {
+        work_charged: usize,
+    },
     NeedCapacity {
         work_charged: usize,
         required_tasks: usize,
         required_seen: usize,
     },
-    Found { work_charged: usize },
-    Missing { work_charged: usize },
+    Found {
+        work_charged: usize,
+    },
+    Missing {
+        work_charged: usize,
+    },
 }
 
 /// An exact selected value retained independently of its comparison schedule.
@@ -6471,17 +6482,26 @@ impl OwnedSemanticRetainedMapValue {
         let (fragment, _) = match seal_nested_store_owned_fragment(lease, &edge) {
             Ok(result) => result,
             Err(rejection) => {
-                return Err((Self::Nested(edge), OwnedSemanticResultProjectionRejection::Detach(rejection)));
+                return Err((
+                    Self::Nested(edge),
+                    OwnedSemanticResultProjectionRejection::Detach(rejection),
+                ));
             }
         };
         let detached = match fragment.into_detached_root(0) {
             Ok(detached) => detached,
             Err(rejection) => {
-                return Err((Self::Nested(edge), OwnedSemanticResultProjectionRejection::Root(rejection)));
+                return Err((
+                    Self::Nested(edge),
+                    OwnedSemanticResultProjectionRejection::Root(rejection),
+                ));
             }
         };
         detached.into_owned().map_err(|rejection| {
-            (Self::Nested(edge), OwnedSemanticResultProjectionRejection::Publish(rejection))
+            (
+                Self::Nested(edge),
+                OwnedSemanticResultProjectionRejection::Publish(rejection),
+            )
         })
     }
 }
@@ -6591,11 +6611,12 @@ impl OwnedSemanticMapLookupCursor {
                 .retain_selected_value(map_source)
                 .map_err(OwnedSemanticMapLookupFinishRejection::Lookup)?;
         }
-        let retained = self.retained.take().ok_or(
-            OwnedSemanticMapLookupFinishRejection::Lookup(
-                PersistentMapRejection::InvalidFragmentProjection,
-            ),
-        )?;
+        let retained =
+            self.retained
+                .take()
+                .ok_or(OwnedSemanticMapLookupFinishRejection::Lookup(
+                    PersistentMapRejection::InvalidFragmentProjection,
+                ))?;
         match retained.into_owned(lease) {
             Ok(owned) => {
                 self.finished = true;
@@ -6707,7 +6728,10 @@ impl OwnedSemanticMapLookupCursor {
 
 #[derive(Clone, Copy)]
 enum OwnedSemanticPairTask<Object> {
-    Values(OwnedSemanticValueLocus<Object>, OwnedSemanticValueLocus<Object>),
+    Values(
+        OwnedSemanticValueLocus<Object>,
+        OwnedSemanticValueLocus<Object>,
+    ),
     Binary {
         left: OwnedSemanticValueLocus<Object>,
         right: OwnedSemanticValueLocus<Object>,
@@ -6800,11 +6824,7 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
         }
         if required_seen > self.seen.len() {
             let additional = required_seen - self.seen.len();
-            reserve_semantic_table(
-                &mut self.seen,
-                additional,
-                "owned semantic pair visits",
-            )?;
+            reserve_semantic_table(&mut self.seen, additional, "owned semantic pair visits")?;
         }
         Ok(())
     }
@@ -6838,11 +6858,7 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
         }
         if required_seen > self.seen.len() {
             let additional = required_seen - self.seen.len();
-            scratch.reserve_table(
-                &mut self.seen,
-                additional,
-                "owned semantic pair visits",
-            )?;
+            scratch.reserve_table(&mut self.seen, additional, "owned semantic pair visits")?;
         }
         Ok(())
     }
@@ -7062,30 +7078,30 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
                                         .len()
                                         .checked_add(1)
                                         .ok_or(PersistentMapRejection::CounterOverflow)?;
-                                    if let Some(progress) = self.capacity_for(
-                                        self.tasks.len(),
-                                        required_seen,
-                                        charged,
-                                    ) {
+                                    if let Some(progress) =
+                                        self.capacity_for(self.tasks.len(), required_seen, charged)
+                                    {
                                         return Ok(progress);
                                     }
                                     self.seen.insert((left, right), EqualityVisit::Visiting);
-                                    *self.tasks.last_mut().expect("peeked task") =
-                                        if matches!(left_header, SemanticObjectHeader::NativeRecord { .. }) {
-                                            OwnedSemanticPairTask::NativeFieldNames {
-                                                left,
-                                                right,
-                                                next: 0,
-                                                count: left_header.value_count(),
-                                            }
-                                        } else {
-                                            OwnedSemanticPairTask::Expand {
-                                                left,
-                                                right,
-                                                next: 0,
-                                                count: left_header.value_count(),
-                                            }
-                                        };
+                                    *self.tasks.last_mut().expect("peeked task") = if matches!(
+                                        left_header,
+                                        SemanticObjectHeader::NativeRecord { .. }
+                                    ) {
+                                        OwnedSemanticPairTask::NativeFieldNames {
+                                            left,
+                                            right,
+                                            next: 0,
+                                            count: left_header.value_count(),
+                                        }
+                                    } else {
+                                        OwnedSemanticPairTask::Expand {
+                                            left,
+                                            right,
+                                            next: 0,
+                                            count: left_header.value_count(),
+                                        }
+                                    };
                                 }
                             }
                         }
@@ -7100,7 +7116,8 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
                     ) = (
                         Self::value_at(left_source, left)?,
                         Self::value_at(right_source, right)?,
-                    ) else {
+                    )
+                    else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     };
                     let shared = left_binary.bit_len().min(right_binary.bit_len());
@@ -7155,7 +7172,8 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
                     ) = (
                         Self::value_at(left_source, left)?,
                         Self::value_at(right_source, right)?,
-                    ) else {
+                    )
+                    else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     };
                     let index = remaining - 1;
@@ -11868,7 +11886,10 @@ impl OwnedSemanticMapDiscovery {
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
         if self.visits.contains_key(&resolved)
             || self.additional_root_indices.contains_key(&resolved)
-            || self.root.resolve_fragment().is_some_and(|result| result.ok() == Some(resolved))
+            || self
+                .root
+                .resolve_fragment()
+                .is_some_and(|result| result.ok() == Some(resolved))
         {
             return Ok(());
         }
@@ -11914,11 +11935,7 @@ impl OwnedSemanticMapDiscovery {
         }
         if required.visits > self.visits.len() {
             let additional = required.visits - self.visits.len();
-            reserve_semantic_table(
-                &mut self.visits,
-                additional,
-                "owned semantic map visits",
-            )?;
+            reserve_semantic_table(&mut self.visits, additional, "owned semantic map visits")?;
         }
         if required.frames > self.frames.len() {
             let additional = required.frames - self.frames.len();
@@ -11931,12 +11948,7 @@ impl OwnedSemanticMapDiscovery {
         }
         if required.maps > self.maps.len() {
             let additional = required.maps - self.maps.len();
-            reserve_semantic_vec(
-                &mut self.maps,
-                additional,
-                false,
-                "owned semantic map loci",
-            )?;
+            reserve_semantic_vec(&mut self.maps, additional, false, "owned semantic map loci")?;
         }
         if required.map_indices > self.map_indices.len() {
             let additional = required.map_indices - self.map_indices.len();
@@ -12459,7 +12471,9 @@ pub(super) struct OwnedSemanticMapSorter {
 }
 
 impl OwnedSemanticMapSorter {
-    pub(super) fn new(builder: OwnedSemanticMapOrderBuilder) -> Result<Self, PersistentMapRejection> {
+    pub(super) fn new(
+        builder: OwnedSemanticMapOrderBuilder,
+    ) -> Result<Self, PersistentMapRejection> {
         if !builder.complete {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "owned semantic map order is incomplete",
@@ -12479,7 +12493,10 @@ impl OwnedSemanticMapSorter {
         self.builder.into_source()
     }
 
-    pub(super) fn reserve_scratch(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
+    pub(super) fn reserve_scratch(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
         if required > self.scratch.len() {
             let additional = required - self.scratch.len();
             reserve_semantic_vec(
@@ -12556,9 +12573,11 @@ impl OwnedSemanticMapSorter {
         &mut self,
         ordering: Ordering,
     ) -> Result<(), PersistentMapRejection> {
-        let request = self.awaiting.ok_or(PersistentMapRejection::SemanticContract {
-            message: "owned semantic map sort has no comparison request",
-        })?;
+        let request = self
+            .awaiting
+            .ok_or(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map sort has no comparison request",
+            })?;
         let Some(map) = self.current_map() else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
@@ -12839,9 +12858,11 @@ impl OwnedSemanticMapSortComparator {
                 message: "owned semantic map comparator needs work budget",
             });
         }
-        let request = sorter.awaiting.ok_or(PersistentMapRejection::SemanticContract {
-            message: "owned semantic map sorter has no comparison request",
-        })?;
+        let request = sorter
+            .awaiting
+            .ok_or(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map sorter has no comparison request",
+            })?;
         if self.active.is_some_and(|active| active != request) {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "owned semantic map comparison request changed",
@@ -12872,7 +12893,8 @@ impl OwnedSemanticMapSortComparator {
                 if let (
                     DecodedFragmentStorageWord::Atom(left),
                     DecodedFragmentStorageWord::Atom(right),
-                ) = (left.decode()?, right.decode()?) {
+                ) = (left.decode()?, right.decode()?)
+                {
                     Some(OwnedSemanticPairProgress::Ready {
                         work_charged: 1,
                         ordering: left.cmp(&right),
@@ -13008,7 +13030,10 @@ impl OwnedSemanticFragmentScheduleSlot {
         builder.reserve_capacity(required)
     }
 
-    pub(super) fn reserve_scratch(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
+    pub(super) fn reserve_scratch(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
         let Some(OwnedSemanticFragmentScheduleState::Sort { sorter, .. }) = self.state.as_mut()
         else {
             return Err(PersistentMapRejection::SemanticContract {
@@ -13302,7 +13327,9 @@ impl OwnedSemanticNestedStoreDiscovery {
             && self.entry_checkpoints.capacity() >= required.entry_checkpoints
     }
 
-    fn required_for_store(&self) -> Result<OwnedSemanticNestedStoreCapacity, PersistentMapRejection> {
+    fn required_for_store(
+        &self,
+    ) -> Result<OwnedSemanticNestedStoreCapacity, PersistentMapRejection> {
         Ok(OwnedSemanticNestedStoreCapacity {
             stores: self
                 .stores
@@ -13433,7 +13460,8 @@ impl OwnedSemanticNestedStoreDiscovery {
                         required,
                     });
                 }
-                self.current_checkpoint = store.map.cursor().map_err(map_cursor_error)?.checkpoint();
+                self.current_checkpoint =
+                    store.map.cursor().map_err(map_cursor_error)?.checkpoint();
                 self.store_starts.push(self.entry_checkpoints.len());
                 self.scan_started = true;
                 charged += 1;
@@ -13450,7 +13478,11 @@ impl OwnedSemanticNestedStoreDiscovery {
                 .entry_from_checkpoint(checkpoint)
                 .map_err(map_snapshot_resume_error)?;
             if self.side < 2 {
-                let root = if self.side == 0 { entry.key() } else { entry.value() };
+                let root = if self.side == 0 {
+                    entry.key()
+                } else {
+                    entry.value()
+                };
                 if let Some(child) = root.nested_store_edge() {
                     let identity = child.identity();
                     if !self.indices.contains_key(&identity) {
@@ -13822,9 +13854,7 @@ pub(super) struct OwnedSemanticCrossBackingDiscovery {
 }
 
 impl OwnedSemanticCrossBackingDiscovery {
-    pub(super) fn new(
-        initial: OwnedSemanticMapDiscovery,
-    ) -> Result<Self, PersistentMapRejection> {
+    pub(super) fn new(initial: OwnedSemanticMapDiscovery) -> Result<Self, PersistentMapRejection> {
         let nested = OwnedSemanticNestedStoreDiscovery::new(&initial)?;
         Ok(Self {
             initial,
@@ -13894,11 +13924,13 @@ impl OwnedSemanticCrossBackingDiscovery {
         while charged < work_budget {
             match self.phase {
                 OwnedSemanticCrossBackingPhase::SeedPair => {
-                    let root = self.pair_root.as_ref().ok_or(
-                        PersistentMapRejection::InvalidFragmentProjection,
-                    )?;
+                    let root = self
+                        .pair_root
+                        .as_ref()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                     if let Some(identity) = root.fragment_storage_identity() {
-                        if self.initial.edge.as_ref().map(|edge| edge.identity()) == Some(identity) {
+                        if self.initial.edge.as_ref().map(|edge| edge.identity()) == Some(identity)
+                        {
                             self.initial.register_same_backing_root(root)?;
                         } else {
                             self.nested.register_pair_fragment_root(root)?;
@@ -13909,26 +13941,24 @@ impl OwnedSemanticCrossBackingDiscovery {
                     self.phase = OwnedSemanticCrossBackingPhase::SeedInitial;
                     charged += 1;
                 }
-                OwnedSemanticCrossBackingPhase::SeedInitial => {
-                    match self.initial.resume(1)? {
-                        OwnedSemanticMapDiscoveryProgress::Pending { work_charged } => {
-                            charged += work_charged;
-                        }
-                        OwnedSemanticMapDiscoveryProgress::NeedCapacity {
-                            work_charged,
-                            required,
-                        } => {
-                            return Ok(OwnedSemanticCrossBackingProgress::NeedInitialCapacity {
-                                work_charged: charged + work_charged,
-                                required,
-                            });
-                        }
-                        OwnedSemanticMapDiscoveryProgress::Ready { work_charged } => {
-                            self.phase = OwnedSemanticCrossBackingPhase::Stores;
-                            charged += work_charged.max(1);
-                        }
+                OwnedSemanticCrossBackingPhase::SeedInitial => match self.initial.resume(1)? {
+                    OwnedSemanticMapDiscoveryProgress::Pending { work_charged } => {
+                        charged += work_charged;
                     }
-                }
+                    OwnedSemanticMapDiscoveryProgress::NeedCapacity {
+                        work_charged,
+                        required,
+                    } => {
+                        return Ok(OwnedSemanticCrossBackingProgress::NeedInitialCapacity {
+                            work_charged: charged + work_charged,
+                            required,
+                        });
+                    }
+                    OwnedSemanticMapDiscoveryProgress::Ready { work_charged } => {
+                        self.phase = OwnedSemanticCrossBackingPhase::Stores;
+                        charged += work_charged.max(1);
+                    }
+                },
                 OwnedSemanticCrossBackingPhase::Stores => {
                     match self.nested.resume(&self.initial, 1)? {
                         OwnedSemanticNestedStoreProgress::Pending { work_charged } => {
@@ -14023,7 +14053,9 @@ impl OwnedSemanticCrossBackingDiscovery {
 }
 
 pub(super) enum OwnedSemanticFragmentCohortProgress {
-    Pending { work_charged: usize },
+    Pending {
+        work_charged: usize,
+    },
     NeedCapacity {
         work_charged: usize,
         required_sorted: usize,
@@ -14041,7 +14073,9 @@ pub(super) enum OwnedSemanticFragmentCohortProgress {
         required_tasks: usize,
         required_seen: usize,
     },
-    Ready { work_charged: usize },
+    Ready {
+        work_charged: usize,
+    },
 }
 
 /// Builds one bounded sorted Fragment schedule per distinct backing after the
@@ -14091,10 +14125,7 @@ impl OwnedSemanticFragmentScheduleCohort {
         })
     }
 
-    pub(super) fn reserve_sorted(
-        &mut self,
-        required: usize,
-    ) -> Result<(), PersistentMapRejection> {
+    pub(super) fn reserve_sorted(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
         if required > self.sorted.len() {
             let additional = required - self.sorted.len();
             reserve_semantic_vec(
@@ -14166,9 +14197,11 @@ impl OwnedSemanticFragmentScheduleCohort {
                         required_sorted: required,
                     });
                 }
-                let source = self.initial.take().or_else(|| self.foreign.next()).ok_or(
-                    PersistentMapRejection::InvalidFragmentProjection,
-                )?;
+                let source = self
+                    .initial
+                    .take()
+                    .or_else(|| self.foreign.next())
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 self.active = Some(OwnedSemanticFragmentScheduleSlot::new(source)?);
                 charged += 1;
                 continue;
@@ -14523,7 +14556,10 @@ impl OwnedSemanticNestedStoreSorter {
         })
     }
 
-    pub(super) fn reserve_scratch(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
+    pub(super) fn reserve_scratch(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
         if required > self.scratch.len() {
             let additional = required - self.scratch.len();
             reserve_semantic_vec(
@@ -14617,18 +14653,23 @@ impl OwnedSemanticNestedStoreSorter {
             .reserve_capacity(required)
     }
 
-    fn append_dependency(&mut self, child: usize) -> Result<OwnedSemanticNestedStoreSortProgress, PersistentMapRejection> {
+    fn append_dependency(
+        &mut self,
+        child: usize,
+    ) -> Result<OwnedSemanticNestedStoreSortProgress, PersistentMapRejection> {
         let required_edges = self
             .dependency_edges
             .len()
             .checked_add(1)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         if self.dependency_edges.capacity() < required_edges {
-            return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyGraphCapacity {
-                work_charged: 0,
-                required_ranges: self.dependency_ranges.len(),
-                required_edges,
-            });
+            return Ok(
+                OwnedSemanticNestedStoreSortProgress::NeedDependencyGraphCapacity {
+                    work_charged: 0,
+                    required_ranges: self.dependency_ranges.len(),
+                    required_edges,
+                },
+            );
         }
         self.dependency_edges.push(child);
         self.dependency_ranges
@@ -14644,7 +14685,12 @@ impl OwnedSemanticNestedStoreSorter {
     fn resume_dependency_census(
         &mut self,
     ) -> Result<OwnedSemanticNestedStoreSortProgress, PersistentMapRejection> {
-        let Some(store) = self.builder.discovery.stores.get(self.dependency_scan_store) else {
+        let Some(store) = self
+            .builder
+            .discovery
+            .stores
+            .get(self.dependency_scan_store)
+        else {
             self.dependency_phase = OwnedSemanticStoreDependencyPhase::Init;
             return Ok(OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 });
         };
@@ -14655,11 +14701,13 @@ impl OwnedSemanticNestedStoreSorter {
                 .checked_add(1)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
             if self.dependency_ranges.capacity() < required_ranges {
-                return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyGraphCapacity {
-                    work_charged: 0,
-                    required_ranges,
-                    required_edges: self.dependency_edges.len(),
-                });
+                return Ok(
+                    OwnedSemanticNestedStoreSortProgress::NeedDependencyGraphCapacity {
+                        work_charged: 0,
+                        required_ranges,
+                        required_edges: self.dependency_edges.len(),
+                    },
+                );
             }
             self.dependency_ranges.push(NestedDependencyRange {
                 start: self.dependency_edges.len(),
@@ -14688,12 +14736,12 @@ impl OwnedSemanticNestedStoreSorter {
                     | OwnedSemanticMapDiscoveryProgress::Ready { work_charged } => {
                         Ok(OwnedSemanticNestedStoreSortProgress::Pending { work_charged })
                     }
-                    OwnedSemanticMapDiscoveryProgress::NeedCapacity { required, .. } => {
-                        Ok(OwnedSemanticNestedStoreSortProgress::NeedFragmentDependencyCapacity {
+                    OwnedSemanticMapDiscoveryProgress::NeedCapacity { required, .. } => Ok(
+                        OwnedSemanticNestedStoreSortProgress::NeedFragmentDependencyCapacity {
                             work_charged: 0,
                             required,
-                        })
-                    }
+                        },
+                    ),
                 };
             }
             if let Some(opaque) = fragment.opaque_maps.get(self.dependency_opaque) {
@@ -14763,17 +14811,24 @@ impl OwnedSemanticNestedStoreSorter {
     }
 
     /// Complete one dependency graph operation or DFS edge before sorting.
-    fn resume_dependencies(&mut self) -> Result<OwnedSemanticNestedStoreSortProgress, PersistentMapRejection> {
-        if matches!(self.dependency_phase, OwnedSemanticStoreDependencyPhase::Census) {
+    fn resume_dependencies(
+        &mut self,
+    ) -> Result<OwnedSemanticNestedStoreSortProgress, PersistentMapRejection> {
+        if matches!(
+            self.dependency_phase,
+            OwnedSemanticStoreDependencyPhase::Census
+        ) {
             return self.resume_dependency_census();
         }
         let count = self.builder.discovery.stores.len();
         if self.dependency_states.len() < count {
             if self.dependency_states.capacity() < count || self.sorted_stores.capacity() < count {
-                return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
-                    work_charged: 0,
-                    required: count,
-                });
+                return Ok(
+                    OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                        work_charged: 0,
+                        required: count,
+                    },
+                );
             }
             self.dependency_states.push(NestedVisitState::Unseen);
             self.sorted_stores.push(false);
@@ -14787,10 +14842,12 @@ impl OwnedSemanticNestedStoreSorter {
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             if frame.next_dependency == range.len {
                 if self.postorder.capacity() < count {
-                    return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
-                        work_charged: 0,
-                        required: count,
-                    });
+                    return Ok(
+                        OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                            work_charged: 0,
+                            required: count,
+                        },
+                    );
                 }
                 self.postorder.push(frame.store);
                 self.dependency_states[frame.store] = NestedVisitState::Done;
@@ -14813,23 +14870,25 @@ impl OwnedSemanticNestedStoreSorter {
                 .copied()
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
             {
-                    NestedVisitState::Unseen => {
-                        if self.dependency_stack.capacity() < count {
-                            return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                NestedVisitState::Unseen => {
+                    if self.dependency_stack.capacity() < count {
+                        return Ok(
+                            OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
                                 work_charged: 0,
                                 required: count,
-                            });
-                        }
-                        self.dependency_states[child] = NestedVisitState::Visiting;
-                        self.dependency_stack.push(NestedDfsFrame {
-                            store: child,
-                            next_dependency: 0,
-                        });
+                            },
+                        );
                     }
-                    NestedVisitState::Visiting => {
-                        return Err(PersistentMapRejection::CyclicNestedMapGraph);
-                    }
-                    NestedVisitState::Done => {}
+                    self.dependency_states[child] = NestedVisitState::Visiting;
+                    self.dependency_stack.push(NestedDfsFrame {
+                        store: child,
+                        next_dependency: 0,
+                    });
+                }
+                NestedVisitState::Visiting => {
+                    return Err(PersistentMapRejection::CyclicNestedMapGraph);
+                }
+                NestedVisitState::Done => {}
             }
             self.dependency_stack
                 .get_mut(frame_index)
@@ -14843,10 +14902,12 @@ impl OwnedSemanticNestedStoreSorter {
             if self.dependency_states[start] == NestedVisitState::Unseen {
                 if self.dependency_stack.capacity() < count {
                     self.dependency_start -= 1;
-                    return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
-                        work_charged: 0,
-                        required: count,
-                    });
+                    return Ok(
+                        OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                            work_charged: 0,
+                            required: count,
+                        },
+                    );
                 }
                 self.dependency_states[start] = NestedVisitState::Visiting;
                 self.dependency_stack.push(NestedDfsFrame {
@@ -14907,9 +14968,11 @@ impl OwnedSemanticNestedStoreSorter {
         &mut self,
         ordering: Ordering,
     ) -> Result<(), PersistentMapRejection> {
-        let request = self.awaiting.ok_or(PersistentMapRejection::SemanticContract {
-            message: "owned semantic nested Store sort has no comparison request",
-        })?;
+        let request = self
+            .awaiting
+            .ok_or(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store sort has no comparison request",
+            })?;
         if request.store != self.store_index {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
@@ -14974,31 +15037,39 @@ impl OwnedSemanticNestedStoreSorter {
                         continue;
                     }
                     OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
-                        required, ..
+                        required,
+                        ..
                     } => {
-                        return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
-                            work_charged: charged,
-                            required,
-                        });
+                        return Ok(
+                            OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                                work_charged: charged,
+                                required,
+                            },
+                        );
                     }
                     OwnedSemanticNestedStoreSortProgress::NeedDependencyGraphCapacity {
                         required_ranges,
                         required_edges,
                         ..
                     } => {
-                        return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyGraphCapacity {
-                            work_charged: charged,
-                            required_ranges,
-                            required_edges,
-                        });
+                        return Ok(
+                            OwnedSemanticNestedStoreSortProgress::NeedDependencyGraphCapacity {
+                                work_charged: charged,
+                                required_ranges,
+                                required_edges,
+                            },
+                        );
                     }
                     OwnedSemanticNestedStoreSortProgress::NeedFragmentDependencyCapacity {
-                        required, ..
+                        required,
+                        ..
                     } => {
-                        return Ok(OwnedSemanticNestedStoreSortProgress::NeedFragmentDependencyCapacity {
-                            work_charged: charged,
-                            required,
-                        });
+                        return Ok(
+                            OwnedSemanticNestedStoreSortProgress::NeedFragmentDependencyCapacity {
+                                work_charged: charged,
+                                required,
+                            },
+                        );
                     }
                     _ => unreachable!("dependency stage only advances its own cursor"),
                 }
@@ -15197,9 +15268,11 @@ impl OwnedSemanticNestedStoreSortComparator {
                 message: "owned semantic nested Store comparison needs work budget",
             });
         }
-        let request = sorter.awaiting.ok_or(PersistentMapRejection::SemanticContract {
-            message: "owned semantic nested Store sorter has no comparison request",
-        })?;
+        let request = sorter
+            .awaiting
+            .ok_or(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store sorter has no comparison request",
+            })?;
         if self.active.is_some_and(|active| active != request) {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "owned semantic nested Store comparison request changed",
@@ -15245,8 +15318,7 @@ impl OwnedSemanticNestedStoreSortComparator {
                 .map_err(map_snapshot_resume_error)?;
             let left_source = PersistentRootSemanticSource::new(left.key())?;
             let right_source = PersistentRootSemanticSource::new(right.key())?;
-            self.pair
-                .resume(&left_source, &right_source, work_budget)?
+            self.pair.resume(&left_source, &right_source, work_budget)?
         };
         self.active = Some(request);
         match result {
@@ -15312,9 +15384,11 @@ impl OwnedSemanticCrossBackingStoreComparator {
                 message: "owned semantic cross-backing Store comparison needs work budget",
             });
         }
-        let request = sorter.awaiting.ok_or(PersistentMapRejection::SemanticContract {
-            message: "owned semantic nested Store sorter has no comparison request",
-        })?;
+        let request = sorter
+            .awaiting
+            .ok_or(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store sorter has no comparison request",
+            })?;
         if self.active.is_some_and(|active| active != request) {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "owned semantic cross-backing comparison request changed",
@@ -15357,12 +15431,26 @@ impl OwnedSemanticCrossBackingStoreComparator {
             };
             let nested_store = |index: usize| sorter.builder.discovery.stores.get(index);
             let left_source = OwnedSemanticCrossBackingSchedule::borrowed_source_with_sorter(
-                left.key(), sorter, fragments, initial_identity, foreign_indices, Some(overrides),
-                &fragment_edge, &nested_store, true,
+                left.key(),
+                sorter,
+                fragments,
+                initial_identity,
+                foreign_indices,
+                Some(overrides),
+                &fragment_edge,
+                &nested_store,
+                true,
             )?;
             let right_source = OwnedSemanticCrossBackingSchedule::borrowed_source_with_sorter(
-                right.key(), sorter, fragments, initial_identity, foreign_indices, Some(overrides),
-                &fragment_edge, &nested_store, true,
+                right.key(),
+                sorter,
+                fragments,
+                initial_identity,
+                foreign_indices,
+                Some(overrides),
+                &fragment_edge,
+                &nested_store,
+                true,
             )?;
             self.pair.resume(&left_source, &right_source, work_budget)?
         };
@@ -15394,13 +15482,21 @@ impl OwnedSemanticCrossBackingStoreComparator {
 }
 
 pub(super) enum OwnedSemanticCrossBackingScheduleProgress {
-    Pending { work_charged: usize },
+    Pending {
+        work_charged: usize,
+    },
     NeedOrderCapacity {
         work_charged: usize,
         required: OwnedSemanticNestedStoreOrderCapacity,
     },
-    NeedOverrideCapacity { work_charged: usize, required: usize },
-    NeedDependencyCapacity { work_charged: usize, required: usize },
+    NeedOverrideCapacity {
+        work_charged: usize,
+        required: usize,
+    },
+    NeedDependencyCapacity {
+        work_charged: usize,
+        required: usize,
+    },
     NeedDependencyGraphCapacity {
         work_charged: usize,
         required_ranges: usize,
@@ -15419,7 +15515,9 @@ pub(super) enum OwnedSemanticCrossBackingScheduleProgress {
         required_tasks: usize,
         required_seen: usize,
     },
-    Ready { work_charged: usize },
+    Ready {
+        work_charged: usize,
+    },
 }
 
 enum OwnedSemanticCrossBackingStoreState {
@@ -15432,9 +15530,16 @@ enum OwnedSemanticCrossBackingStoreState {
 }
 
 pub(super) enum OwnedSemanticOverrideProgress {
-    Pending { work_charged: usize },
-    NeedCapacity { work_charged: usize, required: usize },
-    Ready { work_charged: usize },
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required: usize,
+    },
+    Ready {
+        work_charged: usize,
+    },
 }
 
 /// Retains all finished Fragment schedules while building one nested Store
@@ -15552,7 +15657,10 @@ impl OwnedSemanticCrossBackingSchedule {
                         required,
                     });
                 }
-                let key = (SemanticFragmentOwnerLocus(self.override_owner), opaque.locus);
+                let key = (
+                    SemanticFragmentOwnerLocus(self.override_owner),
+                    opaque.locus,
+                );
                 if self.fragment_map_store_overrides.contains_key(&key) {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
                 }
@@ -15581,7 +15689,10 @@ impl OwnedSemanticCrossBackingSchedule {
         builder.reserve_capacity(required)
     }
 
-    pub(super) fn reserve_scratch(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
+    pub(super) fn reserve_scratch(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
         let Some(OwnedSemanticCrossBackingStoreState::Sort { sorter, .. }) = self.store.as_mut()
         else {
             return Err(PersistentMapRejection::SemanticContract {
@@ -15683,7 +15794,10 @@ impl OwnedSemanticCrossBackingSchedule {
         fragment_edge: &'source dyn Fn(usize) -> Option<&'source PersistentFragmentSemanticEdge>,
         nested_store: &'source dyn Fn(usize) -> Option<&'source Arc<PersistentMapStore>>,
     ) -> Result<
-        (PreparedSemanticSource<'source>, PreparedSemanticSource<'source>),
+        (
+            PreparedSemanticSource<'source>,
+            PreparedSemanticSource<'source>,
+        ),
         PersistentMapRejection,
     > {
         let initial = if self.initial_identity.is_some() {
@@ -15759,9 +15873,7 @@ impl OwnedSemanticCrossBackingSchedule {
                     .get(&identity)
                     .copied()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                if sorting_store_key
-                    && !sorter.sorted_stores.get(store).copied().unwrap_or(false)
-                {
+                if sorting_store_key && !sorter.sorted_stores.get(store).copied().unwrap_or(false) {
                     return Err(PersistentMapRejection::SemanticContract {
                         message: "Store key has an unsorted nested Store dependency",
                     });
@@ -15803,8 +15915,10 @@ impl OwnedSemanticCrossBackingSchedule {
         }
         let mut charged = 0;
         while charged < work_budget {
-            if matches!(self.store, Some(OwnedSemanticCrossBackingStoreState::Sort { .. }))
-                && !self.overrides_complete
+            if matches!(
+                self.store,
+                Some(OwnedSemanticCrossBackingStoreState::Sort { .. })
+            ) && !self.overrides_complete
             {
                 match self.resume_overrides(1)? {
                     OwnedSemanticOverrideProgress::Pending { work_charged } => {
@@ -15835,10 +15949,12 @@ impl OwnedSemanticCrossBackingSchedule {
                             work_charged,
                             required,
                         } => {
-                            return Ok(OwnedSemanticCrossBackingScheduleProgress::NeedOrderCapacity {
-                                work_charged: charged + work_charged,
-                                required,
-                            });
+                            return Ok(
+                                OwnedSemanticCrossBackingScheduleProgress::NeedOrderCapacity {
+                                    work_charged: charged + work_charged,
+                                    required,
+                                },
+                            );
                         }
                         OwnedSemanticNestedStoreOrderProgress::Ready { work_charged } => {
                             charged += work_charged;
@@ -15912,7 +16028,9 @@ impl OwnedSemanticCrossBackingSchedule {
                                 &self.fragment_map_store_overrides,
                                 1,
                             )? {
-                                OwnedSemanticNestedStoreCompareProgress::Pending { work_charged } => {
+                                OwnedSemanticNestedStoreCompareProgress::Pending {
+                                    work_charged,
+                                } => {
                                     charged += work_charged;
                                 }
                                 OwnedSemanticNestedStoreCompareProgress::NeedCapacity {
@@ -20368,9 +20486,7 @@ mod tests {
 
     use crate::binary_storage::BinaryStorage;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
-    use crate::{
-        ErasedResource, MagicPayload, Pid, Port, Ref, ResourceRef,
-    };
+    use crate::{ErasedResource, MagicPayload, Pid, Port, Ref, ResourceRef};
 
     use super::super::fragment_lifecycle::{
         FragmentExternalIdentitySourceGroup, FragmentMagicSourceRejection,
@@ -20731,7 +20847,10 @@ mod tests {
         let (storage, _) = candidate.seal().unwrap().into_parts();
         let shared = domains
             .fragment_domain
-            .begin_local(storage, domains.fragment_domain.empty_local_manifest().unwrap())
+            .begin_local(
+                storage,
+                domains.fragment_domain.empty_local_manifest().unwrap(),
+            )
             .unwrap()
             .seal()
             .unwrap()
@@ -21026,10 +21145,12 @@ mod tests {
                     required, ..
                 } => schedule.reserve_order_capacity(required).unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedOverrideCapacity {
-                    required, ..
+                    required,
+                    ..
                 } => schedule.reserve_override_capacity(required).unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedDependencyCapacity {
-                    required, ..
+                    required,
+                    ..
                 } => schedule.reserve_dependency_capacity(required).unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedDependencyGraphCapacity {
                     required_ranges,
@@ -21039,8 +21160,11 @@ mod tests {
                     .reserve_dependency_graph_capacity(required_ranges, required_edges)
                     .unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedFragmentDependencyCapacity {
-                    required, ..
-                } => schedule.reserve_fragment_dependency_capacity(required).unwrap(),
+                    required,
+                    ..
+                } => schedule
+                    .reserve_fragment_dependency_capacity(required)
+                    .unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedScratch { required, .. } => {
                     schedule.reserve_scratch(required).unwrap();
                 }
@@ -21067,9 +21191,7 @@ mod tests {
         assert!(schedule.overrides_complete);
         assert_eq!(schedule.fragment_map_store_overrides.len(), 2);
         let store_root = PersistentRoot::from_nested_store_edge(
-            PersistentNestedStoreEdge::from_shared(Arc::clone(
-                &sorter.builder.discovery.stores[0],
-            )),
+            PersistentNestedStoreEdge::from_shared(Arc::clone(&sorter.builder.discovery.stores[0])),
         );
         loop {
             match schedule.resume_overrides(1).unwrap() {
@@ -21143,9 +21265,8 @@ mod tests {
         let PersistentMapPairRoot::Fragment(right) = right.into_map_pair_root() else {
             panic!("right fixture lost its Fragment root");
         };
-        let mut initial = OwnedSemanticMapDiscovery::new(
-            OwnedTerm::from_persistent_map_pair_fragment(left),
-        );
+        let mut initial =
+            OwnedSemanticMapDiscovery::new(OwnedTerm::from_persistent_map_pair_fragment(left));
         loop {
             match initial.resume(1).unwrap() {
                 OwnedSemanticMapDiscoveryProgress::Pending { .. } => {}
@@ -21214,10 +21335,12 @@ mod tests {
                     required, ..
                 } => schedule.reserve_order_capacity(required).unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedOverrideCapacity {
-                    required, ..
+                    required,
+                    ..
                 } => schedule.reserve_override_capacity(required).unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedDependencyCapacity {
-                    required, ..
+                    required,
+                    ..
                 } => schedule.reserve_dependency_capacity(required).unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedDependencyGraphCapacity {
                     required_ranges,
@@ -21227,8 +21350,11 @@ mod tests {
                     .reserve_dependency_graph_capacity(required_ranges, required_edges)
                     .unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedFragmentDependencyCapacity {
-                    required, ..
-                } => schedule.reserve_fragment_dependency_capacity(required).unwrap(),
+                    required,
+                    ..
+                } => schedule
+                    .reserve_fragment_dependency_capacity(required)
+                    .unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedScratch { required, .. } => {
                     schedule.reserve_scratch(required).unwrap();
                 }
@@ -21250,7 +21376,8 @@ mod tests {
                     .and_then(|sorter| sorter.builder.discovery.edge.as_ref())
             };
             let nested_store = |store: usize| {
-                let Some(OwnedSemanticCrossBackingStoreState::Ready(sorter)) = schedule.store.as_ref()
+                let Some(OwnedSemanticCrossBackingStoreState::Ready(sorter)) =
+                    schedule.store.as_ref()
                 else {
                     return None;
                 };
@@ -21318,10 +21445,8 @@ mod tests {
                     _ => panic!("selected map key comparison exceeded its one-step budget"),
                 }
             }
-            let mut lookup = OwnedSemanticMapLookupCursor::new(
-                OwnedSemanticValueLocus::Root,
-                right_key.locus,
-            );
+            let mut lookup =
+                OwnedSemanticMapLookupCursor::new(OwnedSemanticValueLocus::Root, right_key.locus);
             loop {
                 match lookup.resume(&left, &right, 1).unwrap() {
                     OwnedSemanticMapLookupProgress::Pending { work_charged: 1 } => {}
@@ -21370,10 +21495,8 @@ mod tests {
                     _ => panic!("selected map value comparison exceeded its one-step budget"),
                 }
             }
-            let mut missing = OwnedSemanticMapLookupCursor::new(
-                OwnedSemanticValueLocus::Root,
-                right_value.locus,
-            );
+            let mut missing =
+                OwnedSemanticMapLookupCursor::new(OwnedSemanticValueLocus::Root, right_value.locus);
             loop {
                 match missing.resume(&left, &right, 1).unwrap() {
                     OwnedSemanticMapLookupProgress::Pending { work_charged: 1 } => {}
@@ -21450,8 +21573,7 @@ mod tests {
         let (_foreign_domain, foreign_lease) =
             TermDomainOwner::from_runtime_claim(VmIdentityDomain::new());
         let store = Arc::new(
-            PersistentMapStore::from_hamt_pairs_last_wins(vm, vec![(small(1), small(10))])
-                .unwrap(),
+            PersistentMapStore::from_hamt_pairs_last_wins(vm, vec![(small(1), small(10))]).unwrap(),
         );
         let probe = Arc::downgrade(&store);
         let retained = OwnedSemanticRetainedMapValue::Nested(
@@ -21476,8 +21598,7 @@ mod tests {
     fn owned_semantic_nested_store_order_retains_cross_backing_source() {
         let domains = TestDomains::new();
         let (source_root, source_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
-        let PersistentMapPairRoot::Fragment(source_root) = source_root.into_map_pair_root()
-        else {
+        let PersistentMapPairRoot::Fragment(source_root) = source_root.into_map_pair_root() else {
             panic!("fixture lost its Fragment root");
         };
         let mut source = OwnedSemanticMapDiscovery::new(
@@ -21493,8 +21614,7 @@ mod tests {
             }
         }
 
-        let (foreign_fragment, foreign_probe) =
-            domains.flat_map_of_small_pairs(&[(2, 20)]);
+        let (foreign_fragment, foreign_probe) = domains.flat_map_of_small_pairs(&[(2, 20)]);
         let leaf = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(4), small(40))],
@@ -21604,8 +21724,11 @@ mod tests {
                     .reserve_dependency_graph_capacity(required_ranges, required_edges)
                     .unwrap(),
                 OwnedSemanticNestedStoreSortProgress::NeedFragmentDependencyCapacity {
-                    required, ..
-                } => sorter.reserve_fragment_dependency_capacity(required).unwrap(),
+                    required,
+                    ..
+                } => sorter
+                    .reserve_fragment_dependency_capacity(required)
+                    .unwrap(),
                 OwnedSemanticNestedStoreSortProgress::NeedCapacity {
                     required_scratch, ..
                 } => sorter.reserve_scratch(required_scratch).unwrap(),
@@ -21613,9 +21736,9 @@ mod tests {
                     match comparator.resume(&mut sorter, 1).unwrap() {
                         OwnedSemanticNestedStoreCompareProgress::Pending { work_charged: 1 } => {}
                         OwnedSemanticNestedStoreCompareProgress::NeedCapacity {
-                                required_tasks,
-                                required_seen,
-                                ..
+                            required_tasks,
+                            required_seen,
+                            ..
                         } => comparator
                             .reserve_capacity(required_tasks, required_seen)
                             .unwrap(),
@@ -21644,7 +21767,10 @@ mod tests {
             )
             .unwrap();
         let mut workspace = PersistentSemanticWorkspace::default();
-        assert_eq!(workspace.compare_roots(first.key(), second.key()).unwrap(), Ordering::Less);
+        assert_eq!(
+            workspace.compare_roots(first.key(), second.key()).unwrap(),
+            Ordering::Less
+        );
         drop(sorter);
         drop(source);
         assert!(source_probe.upgrade().is_none());
@@ -21655,22 +21781,23 @@ mod tests {
     fn owned_semantic_structural_map_sort_resumes_without_losing_source() {
         let domains = TestDomains::new();
         let proof = execution_word_proof();
-        let (root, retired) = domains.root(
-            vec![
-                proof.fragment_header(ObjectKind::FlatMap, 6).unwrap(),
-                proof.fragment_small(3).unwrap(),
-                proof.fragment_small(30).unwrap(),
-                proof.fragment_small(1).unwrap(),
-                proof.fragment_small(10).unwrap(),
-                proof.fragment_small(2).unwrap(),
-                proof.fragment_small(20).unwrap(),
-            ],
-            vec![proof.fragment_object_start(
-                WordOffset::new(0).unwrap(),
-                FragmentObjectShape::FlatMap,
-            )],
-            FragmentRootShape::Boxed,
-        );
+        let (root, retired) =
+            domains.root(
+                vec![
+                    proof.fragment_header(ObjectKind::FlatMap, 6).unwrap(),
+                    proof.fragment_small(3).unwrap(),
+                    proof.fragment_small(30).unwrap(),
+                    proof.fragment_small(1).unwrap(),
+                    proof.fragment_small(10).unwrap(),
+                    proof.fragment_small(2).unwrap(),
+                    proof.fragment_small(20).unwrap(),
+                ],
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::FlatMap,
+                )],
+                FragmentRootShape::Boxed,
+            );
         let PersistentMapPairRoot::Fragment(root) = root.into_map_pair_root() else {
             panic!("fixture lost its Fragment root");
         };
@@ -21741,9 +21868,8 @@ mod tests {
         let PersistentMapPairRoot::Fragment(root) = root.into_map_pair_root() else {
             panic!("fixture lost its Fragment root");
         };
-        let mut discovery = OwnedSemanticMapDiscovery::new(
-            OwnedTerm::from_persistent_map_pair_fragment(root),
-        );
+        let mut discovery =
+            OwnedSemanticMapDiscovery::new(OwnedTerm::from_persistent_map_pair_fragment(root));
         loop {
             match discovery.resume(1).unwrap() {
                 OwnedSemanticMapDiscoveryProgress::Pending { .. } => {}

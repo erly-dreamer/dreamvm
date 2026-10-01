@@ -45,10 +45,10 @@ use std::mem::{MaybeUninit, size_of};
 use std::os::raw::c_int;
 
 use libz_sys::{
-    Bytef, Z_BUF_ERROR, Z_DATA_ERROR, Z_DEFLATED, Z_ERRNO, Z_FINISH, Z_FULL_FLUSH,
-    Z_MEM_ERROR, Z_NO_FLUSH, Z_OK, Z_STREAM_END, Z_STREAM_ERROR, Z_SYNC_FLUSH,
-    Z_VERSION_ERROR, deflate, deflateEnd,
-    deflateInit2_, deflateParams, deflateReset, deflateSetDictionary, uInt, z_stream, zlibVersion,
+    Bytef, Z_BUF_ERROR, Z_DATA_ERROR, Z_DEFLATED, Z_ERRNO, Z_FINISH, Z_FULL_FLUSH, Z_MEM_ERROR,
+    Z_NO_FLUSH, Z_OK, Z_STREAM_END, Z_STREAM_ERROR, Z_SYNC_FLUSH, Z_VERSION_ERROR, deflate,
+    deflateEnd, deflateInit2_, deflateParams, deflateReset, deflateSetDictionary, uInt, z_stream,
+    zlibVersion,
 };
 
 /// Flush mode for a `deflate` call, mirroring zlib's flush constants.

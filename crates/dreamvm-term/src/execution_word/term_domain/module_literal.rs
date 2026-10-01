@@ -24,11 +24,12 @@ use super::super::fragment_lifecycle::{
 use super::super::persistent_map::{PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
     CanonicalSmall, ExactMapKeySemanticSource, ModuleLiteralMapRepresentation,
-    PersistentMapRejection, PersistentMapStore, PersistentNestedStoreEdge, PersistentSemanticForest,
-    PersistentSemanticForestRoot, PreparedSemanticObject, SemanticObjectHeader, SemanticScalar,
-    SemanticValue, copy_semantic_binary, lexical_binary_bit_len, lexical_callable_arity,
-    lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
-    lexical_otp_utf_sizing_role, lexical_term_class, prepare_module_literal_fragment_map_schedule,
+    PersistentMapRejection, PersistentMapStore, PersistentNestedStoreEdge,
+    PersistentSemanticForest, PersistentSemanticForestRoot, PreparedSemanticObject,
+    SemanticObjectHeader, SemanticScalar, SemanticValue, copy_semantic_binary,
+    lexical_binary_bit_len, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
+    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
+    lexical_term_class, prepare_module_literal_fragment_map_schedule,
 };
 use super::super::persistent_map_store::{
     lexical_push_binary, lexical_push_float, lexical_push_integer,
@@ -2451,7 +2452,11 @@ where
         )?;
         let semantic = Arc::new(semantic);
         let hamts = prepared_hamts
-            .map(|hamts| hamts.finish(Arc::clone(&semantic), roles.len()).map(Arc::new))
+            .map(|hamts| {
+                hamts
+                    .finish(Arc::clone(&semantic), roles.len())
+                    .map(Arc::new)
+            })
             .transpose()
             .map_err(|rejection| match rejection {
                 PersistentMapRejection::Storage { .. }
@@ -2622,7 +2627,9 @@ fn activated_semantic_forest<Error>(
     roots: &[SharedFragmentRoot],
     stores: &[Arc<PersistentMapStore>],
 ) -> Result<PersistentSemanticForest, ModuleLiteralActivationRejection<Error>> {
-    let root_count = roles.len().checked_add(stores.len())
+    let root_count = roles
+        .len()
+        .checked_add(stores.len())
         .ok_or(ModuleLiteralActivationRejection::Capacity)?;
     let mut semantic_roots = empty_exact_vec(root_count)?;
     for role in roles {

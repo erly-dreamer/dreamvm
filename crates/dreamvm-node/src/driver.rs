@@ -703,11 +703,19 @@ impl SelectedDistSendHead {
                 mut retained,
             } => {
                 let commit = node.commit_selected_dist_send(&peer, frame, &self.from, || {
-                    if self.token_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                    if self
+                        .token_generation
+                        .as_ref()
+                        .is_some_and(|stamp| !stamp.is_current())
+                    {
                         return Err(SelectedDistPublicationFailure::More);
                     }
                     retained.publish_one_magic_reference()?;
-                    if self.token_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                    if self
+                        .token_generation
+                        .as_ref()
+                        .is_some_and(|stamp| !stamp.is_current())
+                    {
                         return Err(SelectedDistPublicationFailure::More);
                     }
                     Ok(())
@@ -764,7 +772,11 @@ impl SelectedDistSendHead {
                                 error: SelectedDistPublicationFailure::More,
                                 frame,
                             }) => {
-                                if self.token_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                                if self
+                                    .token_generation
+                                    .as_ref()
+                                    .is_some_and(|stamp| !stamp.is_current())
+                                {
                                     drop(frame);
                                     self.token_generation = None;
                                     SelectedDistSendStage::Initial {
@@ -772,9 +784,13 @@ impl SelectedDistSendHead {
                                         token: None,
                                     }
                                 } else {
-                                    SelectedDistSendStage::Prepared { peer, frame, retained }
+                                    SelectedDistSendStage::Prepared {
+                                        peer,
+                                        frame,
+                                        retained,
+                                    }
                                 }
-                            },
+                            }
                             Failure::Precommit(PreparedFrameCommitFailure::Publication {
                                 error: SelectedDistPublicationFailure::Terminal { incident },
                                 frame,
@@ -1519,7 +1535,13 @@ enum SelectedDistPublicationFailure {
 
 impl SelectedDistRetainedSources {
     fn into_untraced_message(self) -> OwnedTerm {
-        let Self { message, token_label, message_saves, token_saves, retirement_incident } = self;
+        let Self {
+            message,
+            token_label,
+            message_saves,
+            token_saves,
+            retirement_incident,
+        } = self;
         drop((message_saves, token_saves));
         let label_incident = token_label.is_some_and(retire_selected_owned);
         if retirement_incident || label_incident {
@@ -1818,7 +1840,6 @@ fn selected_dist_token_envelope(
 /// the same split the multi-worker runtime makes when a sibling scheduler
 /// publishes its sends to the peer-pool owner.
 pub struct PendingDistSendBatch {
-
     sends: Vec<DetachedOwnedDistSend>,
     atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
 }
@@ -1859,10 +1880,7 @@ pub(crate) enum DetachedDistSpawnLinkOutcome {
     /// Reconcile the successful remote child with the requester's local link.
     Bind,
     /// Tear down the remote relationship with this detached exit reason.
-    Exit(
-
-         dreamvm_term::OwnedTerm,
-    ),
+    Exit(dreamvm_term::OwnedTerm),
 }
 
 /// One scheduler-independent outbound operation from a sibling worker.
@@ -2251,9 +2269,12 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
             // `self() ! {nodedown, Node}` (`erlang.erl:12546`). A successful
             // dial leaves the watch armed for the real disconnect.
 
-            scheduler.dist_inbox_sender().push(DistEvent::MonitorNodeConnectFailed {
-                node: req.node.clone(), primary: true,
-            });
+            scheduler
+                .dist_inbox_sender()
+                .push(DistEvent::MonitorNodeConnectFailed {
+                    node: req.node.clone(),
+                    primary: true,
+                });
         }
         if let Some(reply) = req.reply {
             // Invoke the producer's reply callback with the `connect_node/1`
@@ -2277,7 +2298,6 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         }
 
         let Ok(target_node) = NodeName::parse(pending_monitor.target.node_atom().as_str()) else {
-            ;
 
             scheduler
                 .dist_outbox()
@@ -2298,8 +2318,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
             if monitor.is_err() {
                 let inbox = scheduler.dist_inbox_sender();
                 quarantine_uncertain_connection(node, &target_node, &inbox);
-            }
-            ;
+            };
 
             scheduler
                 .dist_outbox()
@@ -2336,14 +2355,10 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                     .commit_off_vm_channel_call(admission, payload);
                 continue;
             }
-        }
-
-        ;
-        ;
+        };
         // `Ok(false)` is benign: a same-batch monitor exit or physical
         // connection replacement may already have retired the old entry.
         // Only a write error leaves the peer's monitor state uncertain.
-
     }
 }
 
@@ -2397,7 +2412,6 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 /// failures are dropped for the same reason (a `{Name, Node}` target
 /// whose atoms are not in the table cannot identify a real peer).
 async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
-
     if node.selected_dist_send_pending() {
         return;
     }
@@ -2550,7 +2564,9 @@ impl DreamNode {
             self.selected_dist_group_leader_head = Some(head);
         } else {
             match self.send_group_leader(&head) {
-                Err(error) if error.is_retryable() => self.selected_dist_group_leader_head = Some(head),
+                Err(error) if error.is_retryable() => {
+                    self.selected_dist_group_leader_head = Some(head)
+                }
                 result => {
                     let inbox = scheduler.dist_inbox_sender();
                     // Publish park/resume notices before waking the native trap.
@@ -2789,7 +2805,6 @@ pub(crate) async fn flush_dist_monitors(
                 }
                 dreamvm_process::DistMonitorTarget::Pid(pid) => DistMonitorObject::Pid(pid),
             };
-            ;
 
             publish_selected_noconnection_monitor_exit(
                 scheduler,
@@ -2923,7 +2938,6 @@ pub(crate) async fn flush_dist_links(
 
 /// Queue the local half of a failed remote-link establishment.
 fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler: &mut Scheduler) {
-
     {
         scheduler.dist_inbox_sender().push(DistEvent::Exit {
             to: local.clone(),
@@ -2999,8 +3013,15 @@ pub(crate) async fn flush_dist_exits(
 
         let result = match to {
             DistExitTarget::Pid(to) => {
-                node.send_exit2_owned_with_token(&target_node, &from, &to, reason, trace_token, priority)
-                    .await
+                node.send_exit2_owned_with_token(
+                    &target_node,
+                    &from,
+                    &to,
+                    reason,
+                    trace_token,
+                    priority,
+                )
+                .await
             }
             DistExitTarget::Alias(alias) => {
                 node.send_exit2_alias_owned_with_token(
@@ -3432,7 +3453,6 @@ pub(crate) async fn flush_dist_spawn_monitors(
             peer_node = %entry.peer_node,
             "spawn reply monitor arrived after disconnect; delivering noconnection DOWN"
         );
-        ;
 
         publish_selected_noconnection_monitor_exit(
             scheduler,
@@ -3476,7 +3496,6 @@ async fn flush_dist_spawn_link(
 ) {
     match entry.outcome {
         DetachedDistSpawnLinkOutcome::Exit(reason) => {
-
             let result = node
                 .send_spawn_link_exit_owned(
                     &entry.peer_node,

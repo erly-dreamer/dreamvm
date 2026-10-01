@@ -1,7 +1,5 @@
 //! PendingSpawn lifecycle oracle for selected internal system-task CPC.
 
-
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

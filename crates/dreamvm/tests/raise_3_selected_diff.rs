@@ -24,8 +24,7 @@ fn decode_hex(hex: &str) -> Vec<u8> {
 
 fn otp_result(otp: &OtpInstallation) -> EtfTerm {
     let erl = otp.executable("erl").expect("pinned erl executable");
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
     let eval = format!(
         "Bin = term_to_binary({FIXTURE}:selected_raise_contract()), \
          io:format(\"~s~s~n\", [\"{MARKER}\", binary:encode_hex(Bin)]), \
@@ -73,5 +72,8 @@ fn ordinary_raise_3_matches_pinned_otp() {
         vm.run_scheduled(FIXTURE, "selected_raise_contract", &[])
             .expect("ordinary raise fixture completes"),
     );
-    assert_eq!(actual, expected, "ordinary raise/3 diverged from pinned OTP");
+    assert_eq!(
+        actual, expected,
+        "ordinary raise/3 diverged from pinned OTP"
+    );
 }

@@ -263,7 +263,6 @@ impl<'a> Context<'a> {
     /// represented by DREAM, or [`EffectError::VmStopped`] after the VM
     /// closes its effect lane.
     pub fn send_self(&mut self, message: EtfTerm) -> Result<(), EffectError> {
-
         {
             return self
                 .queue_selected_send(SendDest::LocalPid(self.service_pid.clone()), &message);

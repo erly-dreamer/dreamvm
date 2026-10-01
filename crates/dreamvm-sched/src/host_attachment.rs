@@ -10,10 +10,7 @@ use dreamvm_rust_process::{
 };
 use dreamvm_term::{Pid, VmIdentityDomain};
 
-
-
 type HostStoredExitReason = dreamvm_term::OwnedTerm;
-
 
 use crate::spawn_child::ChildDriveGate;
 
@@ -34,12 +31,10 @@ pub(crate) enum SelectedHostDriveExit {
     OwnerExitReady,
 }
 
-
 pub(crate) enum SelectedHostServiceWork<'host> {
     Drive(&'host mut dyn DriveRustProcess),
     Settle(PendingSelectedNativeReceiveSettlement),
 }
-
 
 pub(crate) enum SelectedHostServiceOutcome {
     Drive(Option<DriveOutcome>),
@@ -129,7 +124,6 @@ pub(crate) struct PendingSelectedHostedExit {
     ack: Option<dreamvm_node_substrate::SelectedHostedExitAck>,
 }
 
-
 impl PendingSelectedHostedExit {
     pub(crate) fn source(
         source: dreamvm_node_substrate::SelectedHostedExitSource,
@@ -165,7 +159,6 @@ impl PendingSelectedHostedExit {
         )
     }
 }
-
 
 impl Drop for PendingSelectedHostedExit {
     fn drop(&mut self) {
@@ -545,7 +538,6 @@ struct HostAttachmentEntry {
     pid: Pid,
     phase: HostAttachmentPhase,
     /// Receive event which must publish before this host enters user code.
-
     pending_receive_trace: Option<PendingSelectedNativeReceiveSettlement>,
 
     pending_exit: bool,
@@ -566,7 +558,6 @@ pub(crate) struct RustHostAttachmentRootAuthority<'scope> {
     entry: &'scope HostAttachmentEntry,
     purpose: RustHostEffectPurpose,
 }
-
 
 impl RustHostAttachmentRootAuthority<'_> {
     pub(crate) fn key(&self) -> HostAttachmentKey {
@@ -977,7 +968,6 @@ impl HostAttachmentStore {
         }
     }
 
-
     pub(crate) fn contains(&self, pid: &Pid) -> bool {
         let Some(resident) = ResidentKey::from_pid(&self.identity_domain, pid) else {
             return false;
@@ -1002,7 +992,10 @@ impl HostAttachmentStore {
         if !matches!(entry.phase, HostAttachmentPhase::Active(_)) {
             return None;
         }
-        Some(RustHostAttachmentRootAuthority { entry, purpose: RustHostEffectPurpose::Live })
+        Some(RustHostAttachmentRootAuthority {
+            entry,
+            purpose: RustHostEffectPurpose::Live,
+        })
     }
 
     /// Retain the exact terminal host or tombstone for a close-qualified scope.
@@ -1283,7 +1276,7 @@ impl HostAttachmentStore {
     /// A native callback may publish effects after selecting its own exit.
     /// The terminal-pending phase still owns that callback and its exact
     /// generation until the ordered completion fence closes it.
-    #[cfg(not (feature = "beam"))]
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn selected_native_effect_identity(
         &self,
         pid: &Pid,
@@ -1590,8 +1583,6 @@ impl HostAttachmentStore {
         self.prepare_terminal_attachment(&prepared.pid, prepared.directory, prepared.key)
     }
 
-
-
     /// Select one live host callback with two distinct move-only reason roles.
     ///
     /// The callback role crosses into the implementation. The attachment role
@@ -1679,8 +1670,6 @@ impl HostAttachmentStore {
         }
     }
 
-
-
     /// Retain a callback-requested selected terminal without invoking the
     /// host's exit callback a second time.
 
@@ -1730,12 +1719,6 @@ impl HostAttachmentStore {
         };
         Ok(())
     }
-
-
-
-
-
-
 
     /// Detach one exact host payload or deferred tombstone.
     ///
@@ -1795,8 +1778,6 @@ impl HostAttachmentStore {
         self.take_exact_terminal(&prepared.pid, prepared.directory, prepared.key)
             .expect("a prepared host terminal remains exact until detach")
     }
-
-
 
     /// Drive selected hosts while settling each receive event first.
     ///
@@ -1907,9 +1888,7 @@ impl HostAttachmentStore {
     }
 }
 
-
-
-#[cfg(all (test , feature = "beam"))]
+#[cfg(all(test, feature = "beam"))]
 mod selected_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

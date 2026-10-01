@@ -109,8 +109,11 @@ fn raw_native_poll_graph_is_recursively_feature_negative() {
     let multi_call_start = kernel
         .find("fn start_fiber_multi_call(")
         .expect("selected native multi-call retains its entry");
-    assert!(kernel[multi_call_start.saturating_sub(120)..multi_call_start]
-        .contains("#[cfg(all(not(feature = \"beam\"), feature = \"term-heap-kernel-migration\"))]"));
+    assert!(
+        kernel[multi_call_start.saturating_sub(120)..multi_call_start].contains(
+            "#[cfg(all(not(feature = \"beam\"), feature = \"term-heap-kernel-migration\"))]"
+        )
+    );
 
     let run_one = rust_item(&kernel, "pub fn run_one(&mut self)");
     let drive = run_one

@@ -1,14 +1,12 @@
 //! Real-BEAM and pinned-OTP oracle for selected `erlang:process_flag/2`.
 
-
-
 use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_bif_traits::BifVisibility;
+use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
     PortableModuleAtomImage, Register, lower,

@@ -1,7 +1,5 @@
 //! Structural guard for selected Rustler module-init ownership.
 
-
-
 fn source(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {path}: {error}"))
 }

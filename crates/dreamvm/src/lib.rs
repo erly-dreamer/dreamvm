@@ -2642,9 +2642,12 @@ mod tests {
         // missing matches, and a bound nested value in a persistent map.
         let mut vm = Vm::new();
         load_otp_ets(&mut vm);
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ets_match_bindings_test"))
-            .expect("the ETS binding fixture must load");
-        let result = vm.run_scheduled("ets_match_bindings_test", "run", &[])
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "ets_match_bindings_test",
+        ))
+        .expect("the ETS binding fixture must load");
+        let result = vm
+            .run_scheduled("ets_match_bindings_test", "run", &[])
             .expect("ETS binding extraction must complete");
         assert_eq!(run_value_atom(&result), Some("ok"), "{result:?}");
     }

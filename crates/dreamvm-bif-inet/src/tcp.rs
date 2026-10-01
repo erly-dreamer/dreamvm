@@ -4378,7 +4378,6 @@ pub(crate) fn notify_retained_socket_down(
 }
 
 pub(crate) fn notify_socket_down_atom(socket_key: usize, reason: &'static str) {
-
     crate::monitor::current_or_standalone_monitor_registry().socket_down_owned(
         socket_key,
         &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)),

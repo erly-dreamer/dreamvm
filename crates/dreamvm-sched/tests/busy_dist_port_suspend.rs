@@ -44,8 +44,6 @@ use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
 use erly_symbols::Atom;
 
 fn fixture_bif_table() -> BifTable {
-
-
     let mut table = BifTable::new();
 
     {
@@ -83,12 +81,6 @@ fn fixture_bif_table() -> BifTable {
     }
     table
 }
-
-
-
-
-
-
 
 fn make_scheduler_with_async_sender() -> (
     Scheduler,
@@ -153,14 +145,6 @@ fn status(sched: &Scheduler, pid: &DreamPid) -> ProcessStatus {
         .test_with_resident(pid, |process| process.status.clone())
         .unwrap_or_else(|| panic!("process remains resident: {pid:?}"))
 }
-
-
-
-
-
-
-
-
 
 /// `async_dist` MECHANISM: a sender with `process_flag(async_dist, true)` is NOT
 /// suspended by a busy-dist-port up-crossing. OTP's `ctx->ignore_busy` opt-out

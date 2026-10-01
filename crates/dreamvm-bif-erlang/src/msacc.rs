@@ -69,7 +69,6 @@
 //! correctly. This keeps the value self-consistent with the perf-counter unit
 //! DREAM already reports rather than fabricating an OTP-internal tick scale.
 
-
 use crate::vm_registries::current_or_fallback;
 
 /// The msacc states DREAM faithfully accounts. The discriminant order matches

@@ -157,7 +157,6 @@ fn drive_caller_with_bif_table(
     panic!("entry did not reach a terminal state in 4000 slots")
 }
 
-
 fn selected_code_path_shape_bif_table() -> BifTable {
     fn unexpected_scaffold_bif<'call>(
         _call: &mut NativeCall<'call>,
@@ -341,8 +340,6 @@ fn code_path_service_rejects_non_otp_argument_shapes() {
               classify(fun() -> code:replace_path(<<\"sample\">>, path_atom) end),\n\
               classify(fun() -> code:replace_path(sample, <<\"path\">>) end)}.\n",
     );
-
-
 
     let result = drive_caller_with_bif_table(
         &dir,

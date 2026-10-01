@@ -1,6 +1,5 @@
 //! Selected transport-carrier ownership and ordering coverage.
 
-
 use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
 use dreamvm_resources::dist_inbox::{DistEvent, DistInbox};
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;

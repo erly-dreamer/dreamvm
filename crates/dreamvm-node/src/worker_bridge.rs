@@ -57,7 +57,6 @@ struct ActiveCapability {
 
 #[derive(Clone)]
 struct PrimaryFenceCapability {
-
     ingress: dreamvm_node_substrate::SelectedBoundedHostOpSender,
     notify: Arc<tokio::sync::Notify>,
 }
@@ -461,13 +460,10 @@ impl DistributionWorkerBridge {
             .ingress
             .try_send(HostOp::QuiescenceFence { ack: ack.clone() })
             .map_err(|error| {
-
-                {
-                    if error.is_full() {
-                        DistributionWorkerTransitionError::PrimaryIngressFull
-                    } else {
-                        DistributionWorkerTransitionError::PrimaryClosed
-                    }
+                if error.is_full() {
+                    DistributionWorkerTransitionError::PrimaryIngressFull
+                } else {
+                    DistributionWorkerTransitionError::PrimaryClosed
                 }
             })?;
         capability.notify.notify_one();

@@ -2165,9 +2165,7 @@ fn static_artifact_runtime_identity(
             parse_artifact_fingerprint("Elixir", digest)?,
         );
     }
-    let mut features = std::collections::BTreeSet::from([
-        "alloc-jemalloc".to_owned(),
-    ]);
+    let mut features = std::collections::BTreeSet::from(["alloc-jemalloc".to_owned()]);
     match profile {
         ManifestRuntimeProfile::Minimal => {}
         ManifestRuntimeProfile::Otp => {

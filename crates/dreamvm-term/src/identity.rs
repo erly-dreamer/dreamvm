@@ -179,7 +179,6 @@ impl Pid {
         Ok(retained)
     }
 
-
     /// Mint a pid owned by `domain`.
     #[doc(hidden)]
     #[must_use]
@@ -491,7 +490,6 @@ impl Ref {
         Ok(retained)
     }
 
-
     /// Mint a reference owned by `domain`.
     #[doc(hidden)]
     #[must_use]
@@ -715,7 +713,6 @@ impl Port {
         Ok(retained)
     }
 
-
     /// Mint a port owned by `domain`.
     #[doc(hidden)]
     #[must_use]
@@ -860,7 +857,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::mutable_key_type, reason = "canonical identity hashing excludes mutable lifetime metadata, which this test verifies")]
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "canonical identity hashing excludes mutable lifetime metadata, which this test verifies"
+    )]
     fn identity_hashes_stay_stable_across_activation_and_mixed_origins() {
         let domain = VmIdentityDomain::new();
         let _owner = VmIdentityRuntimeOwner::new(domain.clone());

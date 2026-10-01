@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_bif_traits::TraceMatchSpecTarget;
 use dreamvm_term::{
-    FragmentBigIntSign, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermNodeSource,
-    OwnedTermFunHeader, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
-    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
+    FragmentBigIntSign, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
+    OwnedTermFunHeader, OwnedTermNodeSource, OwnedTermVisitCursor,
+    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
+    OwnedTermVisitCursorRejection,
 };
 use erly_symbols::Atom;
 
@@ -851,7 +852,11 @@ pub enum SelectedTraceMatchCompileProgress {
     },
 }
 
-struct EventSlot(Option<OwnedTermBoundedVisitEvent>, Option<OwnedTermNodeSource>, bool);
+struct EventSlot(
+    Option<OwnedTermBoundedVisitEvent>,
+    Option<OwnedTermNodeSource>,
+    bool,
+);
 
 impl OwnedTermBoundedVisitor for EventSlot {
     type Error = ();
@@ -872,7 +877,6 @@ impl OwnedTermBoundedVisitor for EventSlot {
         self.1 = Some(node);
         Ok(())
     }
-
 }
 
 /// Source-free capacity requested by a program-literal cursor.
@@ -1703,13 +1707,18 @@ fn reserve_vec<T>(
 }
 
 fn parse_dollar_var(name: &str) -> Result<Option<u32>, SelectedTraceMatchCompileRejection> {
-    let Some(digits) = name.strip_prefix('$') else { return Ok(None) };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    let Some(digits) = name.strip_prefix('$') else {
+        return Ok(None);
+    };
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
         || (digits.len() > 1 && digits.starts_with('0'))
     {
         return Ok(None);
     }
-    let variable: u64 = digits.parse().map_err(|_| SelectedTraceMatchCompileRejection::SystemLimit)?;
+    let variable: u64 = digits
+        .parse()
+        .map_err(|_| SelectedTraceMatchCompileRejection::SystemLimit)?;
     if variable >= MAX_SELECTED_TRACE_VARIABLES as u64 {
         return Err(SelectedTraceMatchCompileRejection::SystemLimit);
     }
@@ -2089,9 +2098,13 @@ fn pattern_opcode_for(
 }
 
 fn ets_pattern_opcode_for(
-    builder: &SourceIndexBuilder, node: SourceNodeId,
+    builder: &SourceIndexBuilder,
+    node: SourceNodeId,
 ) -> Result<SelectedTracePatternOpcode, SelectedTraceMatchCompileRejection> {
-    if let Some(SourceNode { kind: SourceNodeKind::Atom(atom), .. }) = builder.node(node)
+    if let Some(SourceNode {
+        kind: SourceNodeKind::Atom(atom),
+        ..
+    }) = builder.node(node)
         && atom.as_str() != "_"
     {
         return Ok(parse_ets_dollar_var(atom.as_str())?
@@ -2784,7 +2797,8 @@ impl SelectedTraceMatchCompileWorkspace {
                         let old_node_count = self.builder.nodes.len();
                         if self.ets_object && self.ets_node_owners.try_reserve(1).is_err() {
                             self.event.0 = Some(event);
-                            return Err(self.fail(SelectedTraceMatchCompileRejection::Storage, work_charged));
+                            return Err(self
+                                .fail(SelectedTraceMatchCompileRejection::Storage, work_charged));
                         }
                         if let Err(rejection) = self.builder.process(&event) {
                             return Err(self.fail(rejection, work_charged + 1));
@@ -2848,7 +2862,9 @@ impl SelectedTraceMatchCompileWorkspace {
                 }
                 CompileState::Validating => {
                     if let Some(index) = self.ets_label_sort_next {
-                        if index > 0 && self.ets_variable_labels[index - 1] > self.ets_variable_labels[index] {
+                        if index > 0
+                            && self.ets_variable_labels[index - 1] > self.ets_variable_labels[index]
+                        {
                             self.ets_variable_labels.swap(index - 1, index);
                             self.ets_label_sort_next = Some(index - 1);
                         } else {
@@ -2909,25 +2925,35 @@ impl SelectedTraceMatchCompileWorkspace {
                             if let ValidationTask::Pattern { node, .. } = task {
                                 match ets_pattern_opcode_for(&self.builder, node) {
                                     Ok(opcode) => Some((node, opcode)),
-                                    Err(rejection) => return Err(self.fail(rejection, work_charged + 1)),
+                                    Err(rejection) => {
+                                        return Err(self.fail(rejection, work_charged + 1));
+                                    }
                                 }
-                            } else { None }
-                        } else { None };
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let sparse_required = sparse_opcode.map(|(_, opcode)| {
-                            self.ets_variable_labels.len() + usize::from(matches!(opcode,
+                            self.ets_variable_labels.len()
+                                + usize::from(matches!(opcode,
                                 SelectedTracePatternOpcode::Bind(label)
                                     if self.ets_variable_labels.binary_search(&label).is_err()))
                         });
-                        let required_variables =
-                            match sparse_required.map(Ok).unwrap_or_else(|| required_variable_capacity(&self.builder, task)) {
-                                Ok(required) => required,
-                                Err(rejection) => {
-                                    return Err(self.fail(rejection, work_charged + 1));
-                                }
-                            };
+                        let required_variables = match sparse_required
+                            .map(Ok)
+                            .unwrap_or_else(|| required_variable_capacity(&self.builder, task))
+                        {
+                            Ok(required) => required,
+                            Err(rejection) => {
+                                return Err(self.fail(rejection, work_charged + 1));
+                            }
+                        };
                         if self.validation.capacity() < required_tasks
                             || self.bound_variables.capacity() < required_variables
-                            || (self.ets_pattern && self.ets_variable_labels.capacity() < required_variables)
+                            || (self.ets_pattern
+                                && self.ets_variable_labels.capacity() < required_variables)
                         {
                             self.validation.push(task);
                             return Ok(SelectedTraceMatchCompileProgress::NeedCapacity {
@@ -4289,12 +4315,14 @@ impl SelectedEtsPatternMatchWorkspace {
         if !self.terminal || !self.matched {
             return None;
         }
-        self.bindings.get(variable).copied().flatten().map(|node| {
-            SelectedTraceProgramNode {
+        self.bindings
+            .get(variable)
+            .copied()
+            .flatten()
+            .map(|node| SelectedTraceProgramNode {
                 program: self.object.identity,
                 ordinal: node.0,
-            }
-        })
+            })
     }
 
     /// Number of compact binding slots, ordered by their numeric labels.
@@ -4430,7 +4458,9 @@ impl SelectedEtsPatternMatchWorkspace {
                             let index = if self.pattern.ets_variable_labels.is_empty() {
                                 variable as usize
                             } else {
-                                self.pattern.ets_variable_labels.binary_search(&variable)
+                                self.pattern
+                                    .ets_variable_labels
+                                    .binary_search(&variable)
                                     .map_err(|_| SelectedEtsPatternMatchRejection::Projection)?
                             };
                             let slot = self

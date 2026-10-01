@@ -210,11 +210,15 @@ impl CpuTopology {
     /// `unbound` and unrecognised names fall back to the canonical
     /// (`cpu_cmp`) order.
     pub fn spread_order(&self, bind_type: &str) -> Vec<u32> {
-        self.try_spread_order(bind_type).expect("CPU spread ordering storage")
+        self.try_spread_order(bind_type)
+            .expect("CPU spread ordering storage")
     }
 
     /// Apply the canonical bind comparator with checked scratch admission.
-    pub fn try_spread_order(&self, bind_type: &str) -> Result<Vec<u32>, std::collections::TryReserveError> {
+    pub fn try_spread_order(
+        &self,
+        bind_type: &str,
+    ) -> Result<Vec<u32>, std::collections::TryReserveError> {
         let mut result = Vec::new();
         result.try_reserve_exact(self.coords.len())?;
         if let Some((cmp, no_node)) = bind_comparator(bind_type) {
@@ -933,8 +937,8 @@ struct CpuSyntaxWorkspace {
 impl dreamvm_term::OwnedTermVisitor for CpuSyntaxWorkspace {
     type Error = CpuTopologyValidationFailure;
     fn visit(&mut self, event: dreamvm_term::OwnedTermVisitEvent) -> Result<(), Self::Error> {
-        use dreamvm_term::OwnedTermVisitEvent as Event;
         use CpuTopologyValidationFailure as Failure;
+        use dreamvm_term::OwnedTermVisitEvent as Event;
         let syntax = match event {
             Event::Small(value) => CpuSyntax::Small(value),
             Event::Atom(atom) => CpuSyntax::Tag(match atom.as_str() {

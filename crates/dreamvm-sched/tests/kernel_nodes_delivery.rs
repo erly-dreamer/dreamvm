@@ -15,7 +15,6 @@
 //! (`monitor_nodes_verb_arms_flag_and_mask_and_snapshots_the_pool`); here the
 //! process is armed directly so the fan-out + classify agreement is isolated.
 
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -24,9 +23,6 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 
 use dreamvm_error::BifVisibility;
-
-
-
 
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_resources::DistEvent;
@@ -37,7 +33,6 @@ use dreamvm_sched::{EntryPoint, RunResult, SchedulerExitReason};
 use dreamvm_term::BifResolver;
 
 use erly_symbols::Atom;
-
 
 fn selected_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
@@ -74,11 +69,6 @@ fn selected_bif_table() -> BifTable {
     table.extend_entries(missing);
     table
 }
-
-
-
-
-
 
 #[test]
 fn selected_monitor_nodes_duplicate_registration_fans_out_once() {

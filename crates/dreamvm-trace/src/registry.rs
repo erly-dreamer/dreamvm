@@ -1008,7 +1008,8 @@ impl SelectedLinkTraceInheritance {
     /// Clone admitted session metadata only after its exact storage exists.
     pub fn try_clone(&self) -> Result<Self, SelectedTraceePublicationRejection> {
         let mut changes = Vec::new();
-        changes.try_reserve_exact(self.changes.len())
+        changes
+            .try_reserve_exact(self.changes.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         changes.extend(self.changes.iter().cloned());
         Ok(Self { changes })
@@ -1061,10 +1062,12 @@ impl SessionMap {
     ) -> Result<SelectedLinkTraceInheritance, SelectedTraceePublicationRejection> {
         use crate::flags::{TRACE_SOL, TRACE_SOL1, TRACEE_FLAGS};
         let mut changes = Vec::new();
-        changes.try_reserve_exact(self.0.len())
+        changes
+            .try_reserve_exact(self.0.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         for (&session_id, row) in &self.0 {
-            let Some((flags, association, registration_order)) = row.selected_tracees.get(source) else {
+            let Some((flags, association, registration_order)) = row.selected_tracees.get(source)
+            else {
                 continue;
             };
             if flags & (TRACE_SOL | TRACE_SOL1) == 0 {
@@ -1073,7 +1076,8 @@ impl SessionMap {
             let session_handle = if session_id == SESSION_DEFAULT {
                 None
             } else {
-                let Some(handle) = row.selected_session_handle.as_ref().and_then(Weak::upgrade) else {
+                let Some(handle) = row.selected_session_handle.as_ref().and_then(Weak::upgrade)
+                else {
                     continue;
                 };
                 Some(handle)
@@ -1081,7 +1085,11 @@ impl SessionMap {
             changes.push(SelectedLinkTraceChange {
                 session_id,
                 flags_on: flags & TRACEE_FLAGS,
-                flags_off: if flags & TRACE_SOL1 != 0 { TRACE_SOL | TRACE_SOL1 } else { 0 },
+                flags_off: if flags & TRACE_SOL1 != 0 {
+                    TRACE_SOL | TRACE_SOL1
+                } else {
+                    0
+                },
                 association: association.clone(),
                 registration_order: *registration_order,
                 session_handle,
@@ -1103,15 +1111,23 @@ impl SessionMap {
     ) -> u32 {
         for change in &inheritance.changes {
             if change.flags_off != 0 {
-                let row = self.0.get_mut(&change.session_id)
+                let row = self
+                    .0
+                    .get_mut(&change.session_id)
                     .expect("the source trace guard retains its exact session");
-                let (flags, _, _) = row.selected_tracees.get_mut(source)
+                let (flags, _, _) = row
+                    .selected_tracees
+                    .get_mut(source)
                     .expect("the source trace guard retains its exact membership");
                 *flags &= !change.flags_off;
             }
         }
         self.0.values().fold(0, |flags, row| {
-            flags | row.selected_tracees.get(source).map_or(0, |(flags, _, _)| *flags)
+            flags
+                | row
+                    .selected_tracees
+                    .get(source)
+                    .map_or(0, |(flags, _, _)| *flags)
         })
     }
 
@@ -1126,48 +1142,70 @@ impl SessionMap {
         let mut changes = Vec::new();
         let mut retired = Vec::new();
         let mut routes = Vec::new();
-        changes.try_reserve_exact(inheritance.changes.len())
+        changes
+            .try_reserve_exact(inheritance.changes.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
-        retired.try_reserve_exact(inheritance.changes.len())
+        retired
+            .try_reserve_exact(inheritance.changes.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
-        routes.try_reserve_exact(self.0.len())
+        routes
+            .try_reserve_exact(self.0.len())
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         let mut next_order = self.1;
         for change in &inheritance.changes {
-            let Some(row) = self.0.get(&change.session_id) else { continue };
+            let Some(row) = self.0.get(&change.session_id) else {
+                continue;
+            };
             let exact_session = match (&row.selected_session_handle, &change.session_handle) {
                 (None, None) => change.session_id == SESSION_DEFAULT,
                 (Some(weak), Some(handle)) => std::ptr::eq(weak.as_ptr(), Arc::as_ptr(handle)),
                 _ => false,
             };
-            if !exact_session { continue; }
+            if !exact_session {
+                continue;
+            }
             let previous = row.selected_tracees.get(target);
-            let flags = (previous.map_or(0, |(flags, _, _)| *flags) | change.flags_on)
-                & !change.flags_off;
+            let flags =
+                (previous.map_or(0, |(flags, _, _)| *flags) | change.flags_on) & !change.flags_off;
             let association = if change.association.destination().is_some() {
                 change.association.clone()
             } else {
-                previous.map_or_else(|| change.association.clone(), |(_, association, _)| association.clone())
+                previous.map_or_else(
+                    || change.association.clone(),
+                    |(_, association, _)| association.clone(),
+                )
             };
             if previous.is_none() {
-                next_order = next_order.checked_add(1)
+                next_order = next_order
+                    .checked_add(1)
                     .ok_or(SelectedTraceePublicationRejection::Allocation)?;
             }
-            let reservation = self.reserve_selected_tracee(change.session_id, usize::from(previous.is_none()))?;
-            changes.push((reservation, SelectedTraceePublication::Set { flags, association }));
+            let reservation =
+                self.reserve_selected_tracee(change.session_id, usize::from(previous.is_none()))?;
+            changes.push((
+                reservation,
+                SelectedTraceePublication::Set { flags, association },
+            ));
         }
         let next_order = self.1;
         let mut aggregate_flags = 0;
         for (&session_id, row) in &self.0 {
-            let update = changes.iter().find(|(reservation, _)| reservation.session_id == session_id);
+            let update = changes
+                .iter()
+                .find(|(reservation, _)| reservation.session_id == session_id);
             let (flags, association, order) = match update {
                 Some((_, SelectedTraceePublication::Set { flags, association })) => {
                     let order = match row.selected_tracees.get(target) {
                         Some((_, _, order)) => *order,
                         None => {
                             // Publication follows source linked-list order.
-                            let offset = changes.iter().take_while(|(r, _)| r.session_id != session_id)
-                                .filter(|(r, _)| self.0[&r.session_id].selected_tracees.get(target).is_none()).count();
+                            let offset = changes
+                                .iter()
+                                .take_while(|(r, _)| r.session_id != session_id)
+                                .filter(|(r, _)| {
+                                    self.0[&r.session_id].selected_tracees.get(target).is_none()
+                                })
+                                .count();
                             next_order + u64::try_from(offset).expect("reserved registration space")
                         }
                     };
@@ -1179,13 +1217,30 @@ impl SessionMap {
                 },
             };
             aggregate_flags |= flags;
-            if flags & TRACE_PROCS == 0 { continue; }
-            let Some(destination) = association.destination() else { continue };
-            if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == target) { continue; }
-            routes.push(SelectedProcTraceRoute { session_id, destination, flags, registration_order: order });
+            if flags & TRACE_PROCS == 0 {
+                continue;
+            }
+            let Some(destination) = association.destination() else {
+                continue;
+            };
+            if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == target)
+            {
+                continue;
+            }
+            routes.push(SelectedProcTraceRoute {
+                session_id,
+                destination,
+                flags,
+                registration_order: order,
+            });
         }
         routes.sort_unstable_by_key(|route| std::cmp::Reverse(route.registration_order));
-        Ok(PreparedSelectedLinkTraceTarget { changes, routes, retired, aggregate_flags })
+        Ok(PreparedSelectedLinkTraceTarget {
+            changes,
+            routes,
+            retired,
+            aggregate_flags,
+        })
     }
 
     /// Apply the admitted target rows after consuming the ordered link front.
@@ -1196,7 +1251,8 @@ impl SessionMap {
         mut prepared: PreparedSelectedLinkTraceTarget,
     ) -> (u32, Vec<Option<(u32, SelectedTraceeAssociation)>>) {
         for (reservation, publication) in prepared.changes {
-            let retired = self.publish_selected_tracee(&reservation, target.clone(), publication)
+            let retired = self
+                .publish_selected_tracee(&reservation, target.clone(), publication)
                 .expect("the target trace guard retains every admitted session and seat");
             prepared.retired.push(retired);
         }

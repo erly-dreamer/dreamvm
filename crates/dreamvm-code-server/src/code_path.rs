@@ -711,15 +711,11 @@ impl CodePath {
             let names = zip::ZipArchive::new(Cursor::new(&bytes[start..]))
                 .ok()
                 .and_then(|zip| {
-                    archive_list_dir_from_names(
-                        zip.file_names(),
-                        suffix.to_string_lossy().as_ref(),
-                    )
+                    archive_list_dir_from_names(zip.file_names(), suffix.to_string_lossy().as_ref())
                 });
             return Some(names);
         }
-        ez_archive::archive_split(path)
-            .map(|_| ez_archive::archive_list_dir(&self.archives, path))
+        ez_archive::archive_split(path).map(|_| ez_archive::archive_list_dir(&self.archives, path))
     }
 
     /// Read the exact metadata available for a virtual file or directory from

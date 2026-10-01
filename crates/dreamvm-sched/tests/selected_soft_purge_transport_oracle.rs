@@ -16,8 +16,6 @@
 //! guard for selected transport, accounting, and trap lifecycle rather than a
 //! scheduler-local mock of the purge answer.
 
-
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

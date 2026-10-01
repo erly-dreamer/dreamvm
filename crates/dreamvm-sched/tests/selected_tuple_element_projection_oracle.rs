@@ -1,7 +1,5 @@
 //! Real-BEAM differential for selected `get_tuple_element` projection.
 
-
-
 use std::process::Command;
 use std::sync::Arc;
 

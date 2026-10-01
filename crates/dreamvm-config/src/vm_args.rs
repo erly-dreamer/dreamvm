@@ -20,8 +20,9 @@
 use erly_config::VmArgs;
 
 use crate::{
-    BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode, NodeTableGcDelay,
-    PrintableRange, SchedulerBindType, TimeWarpMode, VmFlags, WarningMap, substitute_env_vars,
+    BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode,
+    NodeTableGcDelay, PrintableRange, SchedulerBindType, TimeWarpMode, VmFlags, WarningMap,
+    substitute_env_vars,
 };
 
 const MIN_PROCESS_OR_PORT_LIMIT: u64 = 1_024;
@@ -48,27 +49,27 @@ const MAX_DIST_BUFFER_KB: u64 = (i32::MAX as u64) / 1_024;
 /// DREAM does not implement them, and an unrecognised-flag warning for a stock
 /// OTP `vm.args` entry is the correct signal.
 pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
-    "+D",     // debugger support
-    "+P",     // max_processes
-    "+Q",     // max_ports
-    "+S",     // schedulers (N or N:M)
-    "+t",     // atom_table_size
-    "+A",     // async_threads
-    "+e",     // max_tables
-    "+zdbbl", // dist_buf_busy_limit (KB)
+    "+D",      // debugger support
+    "+P",      // max_processes
+    "+Q",      // max_ports
+    "+S",      // schedulers (N or N:M)
+    "+t",      // atom_table_size
+    "+A",      // async_threads
+    "+e",      // max_tables
+    "+zdbbl",  // dist_buf_busy_limit (KB)
     "+zdntgc", // delayed node-table garbage collection
-    "+Bd",    // break_mode = Default
-    "+Bi",    // break_mode = Ignore
-    "+Bc",    // break_mode = Cooperative
-    "+W",     // warning_map (w/e/i)
-    "+K",     // kernel_poll (no-op on tokio)
-    "+stbt",  // scheduler_bind_type (no-op)
-    "+sbt",   // scheduler_bind_type alias
-    "+fnl",   // filename_encoding = Latin1
-    "+fnu",   // filename_encoding = Utf8 (also +fnuw / +fnui / +fnue)
-    "+fna",   // filename_encoding = Auto (also +fnaw / +fnai / +fnae)
-    "+pc",    // printable_range (latin1 | unicode)
-    "+C",     // time_warp_mode (no_time_warp | single_time_warp | multi_time_warp)
+    "+Bd",     // break_mode = Default
+    "+Bi",     // break_mode = Ignore
+    "+Bc",     // break_mode = Cooperative
+    "+W",      // warning_map (w/e/i)
+    "+K",      // kernel_poll (no-op on tokio)
+    "+stbt",   // scheduler_bind_type (no-op)
+    "+sbt",    // scheduler_bind_type alias
+    "+fnl",    // filename_encoding = Latin1
+    "+fnu",    // filename_encoding = Utf8 (also +fnuw / +fnui / +fnue)
+    "+fna",    // filename_encoding = Auto (also +fnaw / +fnai / +fnae)
+    "+pc",     // printable_range (latin1 | unicode)
+    "+C",      // time_warp_mode (no_time_warp | single_time_warp | multi_time_warp)
 ];
 
 /// This node's own cookie from `-setcookie`, under OTP's multiplicity rule.

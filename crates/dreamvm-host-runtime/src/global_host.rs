@@ -57,10 +57,8 @@ const GLOBAL_NAME_SERVER: &[u8] = b"global_name_server";
 /// [`Self::start`] receives the pid assigned by typed scheduler admission and
 /// launches the drive task.
 pub struct SupervisedGlobalHost {
-
     /// The selected inbound bridge retains the exact mailbox owner until the
     /// drive task consumes it for ETF conversion.
-
     inbound_tx: UnboundedSender<PendingMessage<OwnedTerm>>,
     pending: PendingMessageTracker,
 }
@@ -68,7 +66,6 @@ pub struct SupervisedGlobalHost {
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedGlobalHost::new`] and consumed by [`SupervisedGlobalHost::start`].
 pub struct GlobalHostInbound {
-
     rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
 }
 
@@ -304,10 +301,7 @@ impl GlobalRequest {
 /// [`GlobalHost::handle_event`] turns into the deletion of the registration
 /// whose holder died. Anything else is dropped.
 async fn drive(
-
-     mut inbound_rx: UnboundedReceiver<
-        PendingMessage<OwnedTerm>,
-    >,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     host_op_tx: HostOpSender,
     query_tx: Option<StdSender<SubstrateQuery>>,
     pid_gen: Arc<PidGenerator>,

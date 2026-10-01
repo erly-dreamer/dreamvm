@@ -269,7 +269,10 @@ pub enum ResidentEtsSetSnapshotStep {
     },
 }
 
-#[allow(clippy::len_without_is_empty, reason = "length describes the retained version; bounded cursor progress reports exhaustion")]
+#[allow(
+    clippy::len_without_is_empty,
+    reason = "length describes the retained version; bounded cursor progress reports exhaustion"
+)]
 impl ResidentEtsSetSnapshot {
     /// Number of rows in the retained immutable version.
     #[must_use]
@@ -283,7 +286,10 @@ impl ResidentEtsSetSnapshot {
     ///
     /// Returns a typed rejection if storage admission, checked bounds, or
     /// VM-qualified term validation prevents completion.
-    #[allow(clippy::should_implement_trait, reason = "this fallible bounded cursor reports typed progress and retains retry state")]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "this fallible bounded cursor reports typed progress and retains retry state"
+    )]
     pub fn next(&mut self) -> Result<ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection> {
         Ok(
             match self
@@ -450,7 +456,10 @@ pub enum ResidentEtsHashSnapshotStep {
     Object(OwnedTerm),
 }
 
-#[allow(clippy::len_without_is_empty, reason = "length describes the retained version; bounded cursor progress reports exhaustion")]
+#[allow(
+    clippy::len_without_is_empty,
+    reason = "length describes the retained version; bounded cursor progress reports exhaustion"
+)]
 impl ResidentEtsHashSnapshot {
     /// Number of objects in the retained immutable version.
     #[must_use]
@@ -464,7 +473,10 @@ impl ResidentEtsHashSnapshot {
     ///
     /// Returns a typed rejection if storage admission, checked bounds, or
     /// VM-qualified term validation prevents completion.
-    #[allow(clippy::should_implement_trait, reason = "this fallible bounded cursor reports typed progress and retains retry state")]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "this fallible bounded cursor reports typed progress and retains retry state"
+    )]
     pub fn next(&mut self) -> Result<ResidentEtsHashSnapshotStep, ResidentEtsSetStoreRejection> {
         loop {
             if let Some(objects) = self.objects.as_ref() {
@@ -520,7 +532,10 @@ impl ResidentEtsObjectCursor {
     ///
     /// Returns a typed rejection if storage admission, checked bounds, or
     /// VM-qualified term validation prevents completion.
-    #[allow(clippy::should_implement_trait, reason = "this fallible bounded cursor reports typed progress and retains retry state")]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "this fallible bounded cursor reports typed progress and retains retry state"
+    )]
     pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsSetStoreRejection> {
         let Some(root) = self.objects.get(self.next).cloned() else {
             return Ok(None);
@@ -663,7 +678,10 @@ impl ResidentEtsHashMutationFailure {
     ///
     /// Returns a typed rejection if storage admission, checked bounds, or
     /// VM-qualified term validation prevents completion.
-    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection preserves the exact move-only route and input owners without allocating"
+    )]
     pub fn retry(self) -> Result<ResidentEtsHashPreparedMutation, ResidentEtsHashMutationFailure> {
         match self.route {
             ResidentEtsHashMutationRoute::Missing {
@@ -841,7 +859,10 @@ impl ResidentEtsHashQueryRoute {
     ///
     /// Returns a typed rejection if storage admission, checked bounds, or
     /// VM-qualified term validation prevents completion.
-    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection preserves the exact move-only route and input owners without allocating"
+    )]
     pub fn prepare_missing_insert(
         self,
         key: OwnedTerm,
@@ -854,7 +875,10 @@ impl ResidentEtsHashQueryRoute {
         )
     }
 
-    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection preserves the exact move-only route and input owners without allocating"
+    )]
     fn prepare_missing_insert_inputs(
         self,
         inputs: ResidentEtsHashMutationInputs,
@@ -927,7 +951,10 @@ impl ResidentEtsHashSelectedRoute {
     ///
     /// Returns a typed rejection if storage admission, checked bounds, or
     /// VM-qualified term validation prevents completion.
-    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection preserves the exact move-only route and input owners without allocating"
+    )]
     pub fn prepare_replace(
         self,
         key: OwnedTerm,
@@ -936,7 +963,10 @@ impl ResidentEtsHashSelectedRoute {
         self.prepare_replace_inputs(ResidentEtsHashMutationInputs::Owned { key, objects })
     }
 
-    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection preserves the exact move-only route and input owners without allocating"
+    )]
     fn prepare_replace_inputs(
         self,
         inputs: ResidentEtsHashMutationInputs,

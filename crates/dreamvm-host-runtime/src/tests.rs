@@ -1411,7 +1411,6 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
                 }
                 other => panic!("expected a selected panic payload, got {other:?}"),
             }
-
         }
         other => panic!("expected one exact supervised panic outcome, got {other:?}"),
     }

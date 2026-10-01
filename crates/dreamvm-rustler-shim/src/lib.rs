@@ -510,12 +510,16 @@ impl<'call> Term<'call> {
         }
         let identity = document.reference()?.clone();
         let capability = dreamvm_resources::current_loaded_resource_call()?;
-        let payload = capability.identity_domain().recover_magic_reference(&identity)?;
-        let retained = Self::from_selected(self.env, Arc::new(
-            SelectedCallTerm::MagicReference { identity, payload },
-        ));
-        let SelectedCallTerm::MagicReference { payload, .. } = retained.selected()?.as_ref()
-        else { unreachable!("the exact recovered payload was rooted as a magic reference") };
+        let payload = capability
+            .identity_domain()
+            .recover_magic_reference(&identity)?;
+        let retained = Self::from_selected(
+            self.env,
+            Arc::new(SelectedCallTerm::MagicReference { identity, payload }),
+        );
+        let SelectedCallTerm::MagicReference { payload, .. } = retained.selected()?.as_ref() else {
+            unreachable!("the exact recovered payload was rooted as a magic reference")
+        };
         Some(payload)
     }
 
@@ -2038,9 +2042,8 @@ pub mod __private {
     pub mod bif_traits {
 
         pub use dreamvm_bif_traits::{
-            BifArgs, BifCostFn, BifCostModel, BifRegistration, NativeCall, NativeOutcome,
-            ExceptionSpec, NativeCallInstallRejection,
-            bif_cost_arg_len,
+            BifArgs, BifCostFn, BifCostModel, BifRegistration, ExceptionSpec, NativeCall,
+            NativeCallInstallRejection, NativeOutcome, bif_cost_arg_len,
         };
         pub use dreamvm_bif_traits::{
             NifCallTermDocument, NifLoadProcessEnv, NifLoadTermDocument, NifResourceCallbackEnv,
@@ -2087,8 +2090,8 @@ pub mod __private {
 
     pub mod process {
         pub use dreamvm_process::__dreamvm_selected_process_bif;
-        pub use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
         pub use dreamvm_process::process_bif::SelectedRustlerCall;
+        pub use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
     }
 
     /// Exact resource-registration and dirty-dispatch vocabulary emitted by
@@ -2096,8 +2099,8 @@ pub mod __private {
     #[doc(hidden)]
     pub mod resources {
         pub use dreamvm_resources::{
-            CaughtDispatch, NativeLoadTimeslice, NativeNifCallCallback, NativeResourceDeclaration, NativeResourceDomain,
-            NativeResourceTransaction,
+            CaughtDispatch, NativeLoadTimeslice, NativeNifCallCallback, NativeResourceDeclaration,
+            NativeResourceDomain, NativeResourceTransaction,
         };
 
         /// Rustler-authored dirty-call attribution check.
@@ -2383,7 +2386,8 @@ pub mod __private {
     ) -> dreamvm_bif_traits::NativeOutcome<'call> {
         use dreamvm_bif_traits::{ExceptionSpec, NativeCallInstallRejection, NativeOutcome};
         use dreamvm_term::RegionSetTermBuildRejection;
-        let outcome = call.return_atom(args, erly_symbols::Atom::known("ok"))
+        let outcome = call
+            .return_atom(args, erly_symbols::Atom::known("ok"))
             .unwrap_or_else(|rejection| {
                 let reason = match rejection {
                     NativeCallInstallRejection::Allocation
@@ -2393,10 +2397,12 @@ pub mod __private {
                     ) => ExceptionSpec::SystemLimit,
                     _ => ExceptionSpec::RustPanic,
                 };
-                call.raise(reason).expect("a rejected control terminal remains available")
+                call.raise(reason)
+                    .expect("a rejected control terminal remains available")
             });
         if matches!(&outcome, NativeOutcome::Return(_)) {
-            process.select_rustler_call(selected)
+            process
+                .select_rustler_call(selected)
                 .expect("one admitted process BIF selects one effect");
         }
         outcome

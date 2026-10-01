@@ -521,9 +521,11 @@ mod tests {
                 .on_load_in(&registry),
             Some(false)
         );
-        assert!(dreamvm_term::VmIdentityDomain::new()
-            .recover_magic_reference(&reference)
-            .is_none());
+        assert!(
+            dreamvm_term::VmIdentityDomain::new()
+                .recover_magic_reference(&reference)
+                .is_none()
+        );
         drop(payload);
         assert_eq!(registry.len(), 1);
         drop(recovered);

@@ -142,7 +142,6 @@ pub enum CallError {
     /// The destination is not supported by the fiber call path.
     Unroutable(UnroutableDest),
     /// The selected request could not be sealed as a destination-owned recipe.
-
     EncodingUnavailable,
     /// The server could not be monitored (`noproc` or `noconnection`), or it
     /// exited mid-call carrying `reason` (the gen_call `DOWN`).
@@ -248,11 +247,9 @@ pub enum EvalError {
     /// The caller-supplied deadline elapsed and the runner was cancelled.
     Timeout,
     /// One argument could not be prepared for destination-owned encoding.
-
     EncodingUnavailable,
 
     /// The MFA raised with canonical owned reason and stacktrace values.
-
     Raised {
         /// Whether the runner raised an error, exit, or throw.
         class: dreamvm_nif::ExceptionClass,
@@ -350,7 +347,6 @@ pub struct Fiber<'y> {
 }
 
 impl<'y> Fiber<'y> {
-
     fn classify<T: Decode>(&mut self, term: OwnedTerm) -> Delivery<T> {
         let mut session = match channel::reply_scope() {
             Some(scope) => classify_scoped(term, self.kernel_mask, &scope),
@@ -1381,7 +1377,6 @@ impl<'y> Fiber<'y> {
             other => unreachable!("arm_pg_mask resumed with {other:?}, expected EffectDone"),
         }
     }
-
 }
 
 impl FiberImportHost for Fiber<'_> {

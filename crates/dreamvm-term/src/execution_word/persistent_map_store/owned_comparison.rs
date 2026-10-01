@@ -297,35 +297,31 @@ impl OwnedTermExactCompareWorkspace {
             .expect("completed map lookup cursor")
             .finish_owned(&left, lease)
             .map_err(|error| {
-                let storage = matches!(error,
-
+                let storage = matches!(
+                    error,
                     OwnedSemanticMapLookupFinishRejection::Lookup(
                         PersistentMapRejection::Storage { .. },
-                    ) |
-                    OwnedSemanticMapLookupFinishRejection::Projection(
+                    ) | OwnedSemanticMapLookupFinishRejection::Projection(
                         OwnedSemanticResultProjectionRejection::Detach(
                             RegionSetFragmentDetachRejection::AllocationFailure,
                         ),
-                    ) |
-                    OwnedSemanticMapLookupFinishRejection::Projection(
+                    ) | OwnedSemanticMapLookupFinishRejection::Projection(
                         OwnedSemanticResultProjectionRejection::Detach(
                             RegionSetFragmentDetachRejection::Structural(
                                 StructuralFragmentSealRejection::TemporaryAllocation,
                             ),
                         ),
-                    ) |
-                    OwnedSemanticMapLookupFinishRejection::Projection(
+                    ) | OwnedSemanticMapLookupFinishRejection::Projection(
                         OwnedSemanticResultProjectionRejection::Detach(
                             RegionSetFragmentDetachRejection::Fragment(
                                 FragmentBuildRejection::ManifestStorage,
                             ),
                         ),
-                    ) |
-                    OwnedSemanticMapLookupFinishRejection::Projection(
+                    ) | OwnedSemanticMapLookupFinishRejection::Projection(
                         OwnedSemanticResultProjectionRejection::Publish(
                             OwnedTermPublicationRejection::Roots(
                                 SharedRootPublicationRejection::Storage
-                                | SharedRootPublicationRejection::FaultInjected,
+                                    | SharedRootPublicationRejection::FaultInjected,
                             ),
                         ),
                     )

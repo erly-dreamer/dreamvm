@@ -1,6 +1,6 @@
 //! Exact closing-resident ownership across an activated pre-ready failure.
 
-#![cfg(all (feature = "beam" , feature = "test-observability"))]
+#![cfg(all(feature = "beam", feature = "test-observability"))]
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,10 +9,10 @@ use std::task::{Context, Poll, Waker};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
 };
-use dreamvm_bif_traits::BifVisibility;
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{

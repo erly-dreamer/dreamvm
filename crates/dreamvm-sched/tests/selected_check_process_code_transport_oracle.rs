@@ -11,8 +11,6 @@
 //! `erl_process.c::execute_sys_tasks`, whose CPC arm invokes
 //! `erts_check_process_code`. CPC is deliberately not process introspection.
 
-
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

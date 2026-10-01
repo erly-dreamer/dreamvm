@@ -121,11 +121,9 @@ static CRYPTO_INFO_COMPLETENESS_BEAM: &[u8] =
 static CRYPTO_STREAMING_ORACLE_BEAM: &[u8] =
     include_bytes!("../fixtures/crypto_streaming_oracle.beam");
 // Public AEAD differential for reusable GCM resources and short ChaCha tags.
-static CRYPTO_AEAD_SELECTED_BEAM: &[u8] =
-    include_bytes!("../fixtures/crypto_aead_selected.beam");
+static CRYPTO_AEAD_SELECTED_BEAM: &[u8] = include_bytes!("../fixtures/crypto_aead_selected.beam");
 // Public PBKDF2 structured NIF errors through both direct and dirty paths.
-static CRYPTO_PBKDF2_ERRORS_BEAM: &[u8] =
-    include_bytes!("../fixtures/crypto_pbkdf2_errors.beam");
+static CRYPTO_PBKDF2_ERRORS_BEAM: &[u8] = include_bytes!("../fixtures/crypto_pbkdf2_errors.beam");
 // Minimal module named `crypto` with the four streaming private-NIF markers.
 // It isolates selected scheduler error-terminal composition from the unrelated
 // imports in OTP's full crypto.beam.
@@ -529,7 +527,8 @@ static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_te
 static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.beam");
 
 // Numeric binding order, repeated variables, wildcards, and nested map values.
-static ETS_MATCH_BINDINGS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_match_bindings_test.beam");
+static ETS_MATCH_BINDINGS_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/ets_match_bindings_test.beam");
 
 // ---------------------------------------------------------------------------
 // Magic-reference conformance (ADR 0013, section 3)

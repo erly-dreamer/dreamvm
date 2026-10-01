@@ -94,7 +94,10 @@ struct SelectedMailboxAwaitCommon {
 }
 
 impl SelectedMailboxAwaitCommon {
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             generation,
@@ -120,7 +123,10 @@ struct PreparedResidentMailboxAwaitRemoval {
 }
 
 impl PreparedResidentMailboxAwaitRemoval {
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             candidate,
@@ -138,7 +144,10 @@ struct SelectedMailboxAwaitMessage {
 }
 
 impl SelectedMailboxAwaitMessage {
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             removal,
@@ -157,7 +166,10 @@ enum SelectedMailboxAwaitSource {
 }
 
 impl SelectedMailboxAwaitSource {
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Message(message) => {
@@ -207,7 +219,10 @@ enum SelectedMailboxAwaitState {
 }
 
 impl SelectedMailboxAwaitState {
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Scanning {
@@ -420,7 +435,10 @@ pub enum OutgoingMonitorTarget {
 impl OutgoingMonitorTarget {
     /// Compile-time ownership contract for monitor targets retained by a
     /// process. These fields are identities, never process-heap terms.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Pid(pid) => {
@@ -483,7 +501,10 @@ pub enum FiberCallTarget {
 
 impl FiberCallTarget {
     /// Compile-time ownership contract for a parked fiber's call target.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Pid(pid) => {
@@ -647,7 +668,10 @@ pub enum FiberDeliver {
 impl FiberDeliver {
     /// Compile-time ownership contract for scheduler-resolved fiber results.
     /// Arbitrary values are detached before entering this record.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::EffectDone
@@ -696,7 +720,10 @@ impl FiberDeliver {
 impl FiberPark {
     /// Compile-time ownership contract for every parked-fiber variant.
     /// Replies that may outlive a slot use one move-only detached owner.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::StartupWaiting | Self::StartupReleased => {}
@@ -849,7 +876,10 @@ impl PendingIntrospect {
 
     /// Compile-time ownership contract for a parked introspection request.
     /// The reply cell's payload is detached by its owning transport type.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             items,
@@ -883,7 +913,10 @@ pub enum GcRequest {
 
 impl GcRequest {
     /// Compile-time ownership contract for a pending collection request.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     pub(crate) fn assert_gc_field_contract(&self) {
         match self {
             Self::Minor | Self::Major => {}
@@ -913,7 +946,10 @@ pub struct PendingSystemGc {
 
 impl PendingSystemGc {
     /// Compile-time ownership contract for deferred system-GC reply metadata.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             requester,
@@ -951,7 +987,10 @@ pub struct PendingInternalSystemCodeCheck {
 }
 
 impl PendingInternalSystemCodeCheck {
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             kind,
@@ -973,7 +1012,10 @@ impl PendingInternalSystemCodeCheck {
 
 impl PendingSystemCodeCheck {
     /// Compile-time ownership contract for deferred code-check metadata.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             requester,
@@ -1063,7 +1105,10 @@ pub struct PendingPurgeScan {
 impl PendingPurgeScan {
     /// Compile-time ownership contract for a parked purge fan-out.
     /// Reply cells carry only detached results.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             module,
@@ -1107,7 +1152,10 @@ pub struct PendingPurgeCompletion {
 
 impl PendingPurgeCompletion {
     /// Compile-time ownership contract for hard-purge lifecycle state.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             waiting,
@@ -1144,7 +1192,10 @@ pub enum PendingPurgePurpose {
 }
 
 impl PendingPurgePurpose {
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Return(shape) => shape.assert_gc_field_contract(),
@@ -1155,7 +1206,10 @@ impl PendingPurgePurpose {
 
 impl PurgeReturnShape {
     /// Compile-time ownership contract for purge result selection.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Boolean | Self::HardPurgeTuple => {}
@@ -1469,7 +1523,10 @@ pub enum ProcessStatus {
 
 impl ProcessStatus {
     /// Compile-time ownership contract for process lifecycle status.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Created
@@ -1521,7 +1578,10 @@ pub struct ExitStatusReason {
 
 impl ExitStatusReason {
     /// Compile-time ownership contract for a lifecycle exit marker.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self { is_normal } = self;
         let _: &bool = is_normal;
@@ -1616,7 +1676,10 @@ pub enum NodeTypeOpt {
 
 impl NodeTypeOpt {
     /// Compile-time ownership contract for the scalar node filter.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::None | Self::Visible | Self::Hidden | Self::All => {}
@@ -1649,7 +1712,10 @@ impl NodeTypeOpt {
 
 impl MonitorNodesOpts {
     /// Compile-time ownership contract for a node-monitor subscription.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             info_map,
@@ -2181,7 +2247,10 @@ impl ProcessFlags {
     /// `seq_trace_token.label` is the only arbitrary term retained here. The
     /// exhaustive owner pattern prevents a future flag from bypassing the
     /// scheduler root inventory.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             trap_exit,
@@ -2322,7 +2391,10 @@ pub enum ProcessPriority {
 
 impl ProcessPriority {
     /// Compile-time ownership contract for the scalar scheduler priority.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Max | Self::High | Self::Normal | Self::Low => {}
@@ -2476,7 +2548,10 @@ pub struct SpawnDefaults {
 
 impl SpawnDefaults {
     /// Compile-time ownership contract for VM-wide spawn defaults.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             fullsweep_after,
@@ -2548,7 +2623,10 @@ thread_local! {
 
 impl SpawnDefaultsStore {
     /// Compile-time ownership contract for the shared spawn-default store.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     pub(crate) fn assert_gc_field_contract(&self) {
         let Self {
             id,
@@ -2808,7 +2886,10 @@ pub enum SpawnIntent {
 impl SpawnIntent {
     /// Compile-time ownership contract for a child entry intent.
     /// Arguments and error payloads are detached at the parent-child boundary.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Mfa {
@@ -2897,7 +2978,10 @@ pub enum AliasMonitorMode {
 
 impl AliasMonitorMode {
     /// Compile-time ownership contract for alias monitor state.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Demonitor | Self::ReplyDemonitor => {}
@@ -3006,7 +3090,10 @@ impl PreparedPortMonitorOrigin<'_> {
 
 impl PortMonitorOut {
     /// Compile-time ownership contract for a process-owned port monitor.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self { port, name } = self;
         let _: &DreamPort = port;
@@ -3078,7 +3165,10 @@ pub struct RefRegistryMap<V> {
 impl<V> RefRegistryMap<V> {
     /// Compile-time ownership contract for the registry's own storage.
     /// The caller remains responsible for linking the value type's contract.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_storage_contract(&self) {
         let Self { domain, entries } = self;
         let _: &VmIdentityDomain = domain;
@@ -3186,7 +3276,10 @@ pub struct RefRegistrySet {
 
 impl RefRegistrySet {
     /// Compile-time ownership contract for reference-only set storage.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self { domain, entries } = self;
         let _: &VmIdentityDomain = domain;
@@ -3277,7 +3370,10 @@ pub struct PidRegistryMap<V> {
 impl<V> PidRegistryMap<V> {
     /// Compile-time ownership contract for the registry's own storage.
     /// The caller remains responsible for linking the value type's contract.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_storage_contract(&self) {
         let Self { domain, entries } = self;
         let _: &VmIdentityDomain = domain;
@@ -3356,7 +3452,10 @@ pub struct PidRegistrySet(PidRegistryMap<()>);
 
 impl PidRegistrySet {
     /// Compile-time ownership contract for pid-only set storage.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     pub(crate) fn assert_gc_field_contract(&self) {
         let Self(inner) = self;
         let _: &PidRegistryMap<()> = inner;
@@ -3450,7 +3549,10 @@ pub struct PortRegistryMap<V> {
 impl<V> PortRegistryMap<V> {
     /// Compile-time ownership contract for the registry's own storage.
     /// The caller remains responsible for linking the value type's contract.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     pub(crate) fn assert_gc_storage_contract(&self) {
         let Self { domain, entries } = self;
         let _: &VmIdentityDomain = domain;
@@ -3509,7 +3611,10 @@ pub struct PortRegistrySet(PortRegistryMap<()>);
 
 impl PortRegistrySet {
     /// Compile-time ownership contract for port-only set storage.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self(inner) = self;
         let _: &PortRegistryMap<()> = inner;
@@ -3972,7 +4077,10 @@ impl ProcessRareState {
     /// inventory. Every remaining field is identity-only or owns detached
     /// storage. The exhaustive pattern makes a newly added field fail to
     /// compile until its ownership is classified here.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self {
             seq_trace_clock,
@@ -4767,7 +4875,10 @@ pub struct CodePin {
 
 impl CodePin {
     /// Compile-time ownership contract for the old-code generation pin.
-    #[allow(dead_code, reason = "This exhaustive ownership contract is checked by compilation, not execution.")]
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
     fn assert_gc_field_contract(&self) {
         let Self { module } = self;
         let _: &AtomIndex = module;

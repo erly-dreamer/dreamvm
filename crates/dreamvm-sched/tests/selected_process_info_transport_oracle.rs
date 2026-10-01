@@ -16,8 +16,6 @@
 //! - `erl_proc_sig_queue.c:6292-6342` preserves same-sender signal order, so
 //!   request then kill observes the target and kill then request does not.
 
-
-
 use std::collections::HashMap;
 #[cfg(feature = "test-observability")]
 use std::future::Future;
@@ -32,9 +30,9 @@ use std::task::{Context, Poll};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_bif_traits::BifVisibility;
 #[cfg(feature = "test-observability")]
 use dreamvm_error::{
     Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeFailureKind, ResumeRecipe,

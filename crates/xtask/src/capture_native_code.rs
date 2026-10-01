@@ -3,13 +3,13 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, FunctionIr};
 use dreamvm_jit_cranelift::{
-    emit_static_module_artifact_with_diagnostics, static_artifact_key, static_bif_abi_fingerprint,
-    NativeDiagnosticBatch,
+    NativeDiagnosticBatch, emit_static_module_artifact_with_diagnostics, static_artifact_key,
+    static_bif_abi_fingerprint,
 };
 use dreamvm_native_code::{
-    helper_abi_fingerprint, ArtifactKeyDigest, ArtifactManifest, ArtifactManifestDecodeLimits,
-    Fingerprint, NativeDiagnosticDirectory, NativeDiagnosticRecord, NativeFunctionIdentity,
-    NativeFunctionRole, RuntimeIdentity,
+    ArtifactKeyDigest, ArtifactManifest, ArtifactManifestDecodeLimits, Fingerprint,
+    NativeDiagnosticDirectory, NativeDiagnosticRecord, NativeFunctionIdentity, NativeFunctionRole,
+    RuntimeIdentity, helper_abi_fingerprint,
 };
 use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};

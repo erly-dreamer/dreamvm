@@ -1872,8 +1872,6 @@ impl CrossSchedSignal {
             | CrossSchedSignal::Exit { target, .. }
             | CrossSchedSignal::GroupLeader { target, .. }
             | CrossSchedSignal::IntrospectReply { target, .. }
-
-
             | CrossSchedSignal::ReleaseSuspend { target, .. }
             | CrossSchedSignal::SetTraceFlags { target, .. } => target,
 
@@ -2166,7 +2164,9 @@ impl ProcessSuspensionReplyFence {
 
     /// Inspect the selected result while folding caller-owned count settlement.
     #[must_use]
-    pub fn result(&self) -> ProcessSuspensionResult { self.result }
+    pub fn result(&self) -> ProcessSuspensionResult {
+        self.result
+    }
 
     /// Complete the caller wait after the reply reaches caller-owned ingress.
     pub fn complete(mut self) {

@@ -11,7 +11,6 @@ use dreamvm_sched::{EntryPoint, Scheduler};
 
 use dreamvm_sched::{RunResult, SchedulerExitReason};
 
-
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "removed_get_stacktrace_probe";
@@ -32,12 +31,8 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-
-
-
 #[derive(Default)]
 struct AtomVisitor(Option<String>);
-
 
 impl OwnedTermVisitor for AtomVisitor {
     type Error = &'static str;
@@ -53,7 +48,6 @@ impl OwnedTermVisitor for AtomVisitor {
     }
 }
 
-
 fn decode_atom(value: OwnedTerm) -> String {
     let mut visitor = AtomVisitor::default();
     value
@@ -61,7 +55,6 @@ fn decode_atom(value: OwnedTerm) -> String {
         .expect("selected removed-MFA result is one atom");
     visitor.0.expect("selected result atom")
 }
-
 
 #[test]
 fn selected_dynamic_get_stacktrace_call_raises_undef() {

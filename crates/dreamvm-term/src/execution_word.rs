@@ -136,7 +136,8 @@ pub use fragment_storage::{
 };
 pub use owned_term_visit::{
     DeferredMagicReferenceSave, MAX_DEFERRED_MAGIC_REFERENCE_SAVES, OwnedTermBoundedVisitEvent,
-    OwnedTermBoundedVisitor, OwnedTermNodeSource, OwnedTermNodePublicationRejection, OwnedTermFunHeader, OwnedTermNativeRecordHeader, OwnedTermRolePath,
+    OwnedTermBoundedVisitor, OwnedTermFunHeader, OwnedTermNativeRecordHeader,
+    OwnedTermNodePublicationRejection, OwnedTermNodeSource, OwnedTermRolePath,
     OwnedTermRolePathRejection, OwnedTermRoleSelection, OwnedTermRoleSelectionFailure,
     OwnedTermRoleSelectionRejection, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorFailure, OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
@@ -175,9 +176,9 @@ pub use region_set::{
     PreparedResidentScalarOverlaySnapshotBatch, PreparedTermBuild, PreparedTermBuildPlan,
     RecoverableOwnedTermTermBuildPreparationFailure, RecoverablePreparedOwnedTermTermBuild,
     RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
-    RegionSetBinarySizeInteger, RegionSetBoundedMapProjection, RegionSetCollectionCommit, RegionSetCollectionExcludedReachability,
-    RegionSetCollectionKind, RegionSetCollectionRejection, RegionSetCollectionReport,
-    RegionSetCollectionRootRange, RegionSetDetachedMailboxCohort,
+    RegionSetBinarySizeInteger, RegionSetBoundedMapProjection, RegionSetCollectionCommit,
+    RegionSetCollectionExcludedReachability, RegionSetCollectionKind, RegionSetCollectionRejection,
+    RegionSetCollectionReport, RegionSetCollectionRootRange, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermDetachRejection, RegionSetDetachedTermInstallCommit,
     RegionSetFragmentDetachCapacityNeed, RegionSetFragmentDetachCommit,

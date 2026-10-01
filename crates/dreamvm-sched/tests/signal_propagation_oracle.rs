@@ -48,14 +48,11 @@ use dreamvm_bif_erlang::BifTable;
 
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 
-
 use dreamvm_error::BifVisibility;
 
 use dreamvm_ir::lower;
 
 use dreamvm_process::SpawnOpts;
-
-
 
 use dreamvm_sched::{CrossSchedSignal, SchedulerExitReason};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -64,19 +61,11 @@ use dreamvm_term::BifResolver;
 
 use dreamvm_term::OwnedTerm;
 
-
-
-
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
-
-
-
-
-
 
 fn selected_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
@@ -114,7 +103,6 @@ fn selected_bif_table() -> BifTable {
     table
 }
 
-
 fn selected_link_residents(
     scheduler: &mut Scheduler,
     left: &dreamvm_term::Pid,
@@ -139,13 +127,6 @@ fn selected_link_residents(
         Some((true, false)),
     );
 }
-
-
-
-
-
-
-
 
 #[test]
 fn selected_process_flag_trap_exit_converts_linked_abnormal_exit() {
@@ -370,7 +351,6 @@ fn selected_nontrapping_linked_exit_cleans_link_and_preserves_kill() {
     );
 }
 
-
 #[test]
 fn selected_direct_kill_owner_exit_publishes_linked_killed() {
     let bifs = selected_bif_table();
@@ -449,8 +429,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - Partner stays alive and never receives any EXIT message.
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // Scenario 2: Linked process exits NORMALLY, partner IS TRAPPING.
 //
@@ -467,8 +445,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - A then matches and exits normally itself (recv any).
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // Scenario 3: Linked process exits ABNORMALLY, partner is NON-TRAPPING.
 //
@@ -483,8 +459,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - A dies with reason `boom` (RunResult::Exception).
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // Scenario 4: Linked process exits ABNORMALLY, partner IS TRAPPING.
 //
@@ -496,8 +470,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - B exits with reason `crash`.
 //   - A receives {'EXIT', B, crash} in mailbox; matches it; exits normally.
 // ---------------------------------------------------------------------------
-
-
 
 // ---------------------------------------------------------------------------
 // Scenario 5: Monitor target exits -> observer receives {'DOWN', Ref, process, Pid, Reason}.
@@ -514,8 +486,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - A is woken, drains -> {'DOWN', R, process, B, oops} in mailbox.
 //   - A then matches the DOWN message and exits normally.
 // ---------------------------------------------------------------------------
-
-
 
 // ---------------------------------------------------------------------------
 // Scenario 6: Demonitor BEFORE target exits -> no DOWN is delivered.
@@ -535,8 +505,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - A stays parked, mailbox remains empty.
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // Scenario 7: Demonitor with `flush: true` AFTER target has already exited
 // (Signal::Down is in-flight in the signal queue).
@@ -554,8 +522,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - Before A drains the DOWN, caller demonitors with flush=true.
 //   - Signal queue is scrubbed; A's mailbox remains empty after draining.
 // ---------------------------------------------------------------------------
-
-
 
 // ---------------------------------------------------------------------------
 // Scenario 8: trap_exit flip MID-LINK -- set trap_exit after linking but
@@ -578,8 +544,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //     {'EXIT', B, bang} in mailbox -> A receives it -> exits normally.
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // Scenario 9: Link-propagated `kill` -> TRAPPABLE (reason stays `kill`).
 //
@@ -599,8 +563,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - A matches it and exits normally.
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // Scenario 10: Multiple monitors on same target -> ALL observers receive DOWN.
 //
@@ -615,8 +577,6 @@ fn selected_direct_kill_owner_exit_publishes_linked_killed() {
 //   - Both A and C receive {'DOWN', _, process, B, done} in their mailboxes.
 //   - Both A and C match the DOWN and exit normally.
 // ---------------------------------------------------------------------------
-
-
 
 // ---------------------------------------------------------------------------
 // Scenario 11: a process with a pending lethal self-exit signal that RETURNS

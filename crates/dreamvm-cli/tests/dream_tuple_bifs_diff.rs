@@ -46,11 +46,9 @@ fn selected_tuple_bifs_match_pinned_otp() {
     };
     let script = tempfile("make-tuple3-diff", ".escript", PROBE);
     let otp = run(Command::new(root.join("bin/escript")).arg(&script));
-    let dream = run(
-        Command::new(PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")))
-            .arg("escript")
-            .arg(&script)
-            .env("DREAM_OTP_ROOT", &root),
-    );
+    let dream = run(Command::new(PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")))
+        .arg("escript")
+        .arg(&script)
+        .env("DREAM_OTP_ROOT", &root));
     assert_eq!(dream, otp);
 }

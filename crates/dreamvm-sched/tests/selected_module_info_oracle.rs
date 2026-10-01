@@ -53,20 +53,15 @@ fn entry(
     )
 }
 
-
-
-
 enum ExpectedScalar {
     Atom(&'static str),
     Nil,
 }
 
-
 struct ScalarVisitor {
     expected: ExpectedScalar,
     seen: bool,
 }
-
 
 impl OwnedTermVisitor for ScalarVisitor {
     type Error = &'static str;
@@ -91,7 +86,6 @@ impl OwnedTermVisitor for ScalarVisitor {
     }
 }
 
-
 fn assert_selected_scalar(value: OwnedTerm, expected: ExpectedScalar) {
     let mut visitor = ScalarVisitor {
         expected,
@@ -102,7 +96,6 @@ fn assert_selected_scalar(value: OwnedTerm, expected: ExpectedScalar) {
         .expect("visit selected module-info result");
     assert!(visitor.seen, "selected module-info result must visit once");
 }
-
 
 fn run_selected(
     scheduler: &mut Scheduler,
@@ -129,7 +122,6 @@ fn run_selected(
     }
     panic!("module_info({key}) exceeded its scheduler budget");
 }
-
 
 #[test]
 fn selected_module_info_fixture_preserves_exact_metadata_results() {

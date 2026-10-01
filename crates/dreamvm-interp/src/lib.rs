@@ -4330,7 +4330,10 @@ struct ResidentEtsHolder {
     match_binding_count: usize,
     match_row_count: usize,
     match_result_steps: Vec<ResidentEtsMatchResultStep>,
-    source_detach: Option<(ResidentEtsDetachSource, dreamvm_gc::ProcessOwnedTermCohortDetachSession)>,
+    source_detach: Option<(
+        ResidentEtsDetachSource,
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    )>,
     insert_batch: Option<selected_ets_insert::Batch>,
     select_delete_table: Option<Arc<ResidentEtsTable>>,
     select_delete: Option<selected_ets_delete::Publication>,
@@ -11815,8 +11818,8 @@ mod selected_resident_yielding_snapshot_tests {
 
     use super::{
         ResidentYieldingBif, ResidentYieldingMapSnapshotSlab, ResidentYieldingMapSnapshotSlot,
-        ResidentYieldingRootSlab, ResidentYieldingRootSlot, ResidentYieldingSemanticPair,
-        ResidentYieldingPortableHash,
+        ResidentYieldingPortableHash, ResidentYieldingRootSlab, ResidentYieldingRootSlot,
+        ResidentYieldingSemanticPair,
     };
     use dreamvm_error::{
         YieldingMapSnapshotDirection, YieldingMapSnapshotRole, YieldingResumeFailure,
@@ -21277,14 +21280,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::Ready => Ok(ResidentEtsAction::Ready),
             ResidentEtsStage::Badarg => Ok(ResidentEtsAction::Badarg),
             ResidentEtsStage::SystemLimit => Ok(ResidentEtsAction::SystemLimit),
-            ResidentEtsStage::MatchResultPlan { .. } => Ok(ResidentEtsAction::AdvanceMatchResultPlan),
-            ResidentEtsStage::FoldCallback { .. }
-                if holder.match_binding_next.is_some() =>
-            {
+            ResidentEtsStage::MatchResultPlan { .. } => {
+                Ok(ResidentEtsAction::AdvanceMatchResultPlan)
+            }
+            ResidentEtsStage::FoldCallback { .. } if holder.match_binding_next.is_some() => {
                 Ok(ResidentEtsAction::ExtractMatchBinding)
             }
             ResidentEtsStage::FoldCallback { .. }
-                if matches!(operation, ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match) =>
+                if matches!(
+                    operation,
+                    ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match
+                ) =>
             {
                 Ok(ResidentEtsAction::AdvanceMatchCandidate)
             }
@@ -21354,7 +21360,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             _ => return Err(ResidentEtsFailure::StaleRequest),
         };
-        if matches!(holder.operation, ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match) {
+        if matches!(
+            holder.operation,
+            ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match
+        ) {
             if holder.match_program.is_none() {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
@@ -21365,9 +21374,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retain the complete source graph across bounded ETS detach steps.
     #[doc(hidden)]
-    pub fn ets_source_detach_installed(&self, request: &ResidentEtsRequest, source: ResidentEtsDetachSource) -> Result<bool, ResidentEtsFailure> {
+    pub fn ets_source_detach_installed(
+        &self,
+        request: &ResidentEtsRequest,
+        source: ResidentEtsDetachSource,
+    ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        match self.resident_ets.as_ref().expect("validated holder").source_detach.as_ref() {
+        match self
+            .resident_ets
+            .as_ref()
+            .expect("validated holder")
+            .source_detach
+            .as_ref()
+        {
             Some((retained, _)) if *retained != source => Err(ResidentEtsFailure::StaleRequest),
             retained => Ok(retained.is_some()),
         }
@@ -21375,10 +21394,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     #[doc(hidden)]
     pub fn start_ets_source_detach(
-        &mut self, request: &ResidentEtsRequest, source: ResidentEtsDetachSource,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease,
-    ) -> Result<Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>, ResidentEtsFailure> {
-        if self.ets_source_detach_installed(request, source)? { return Err(ResidentEtsFailure::StaleRequest); }
+        &mut self,
+        request: &ResidentEtsRequest,
+        source: ResidentEtsDetachSource,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>, ResidentEtsFailure>
+    {
+        if self.ets_source_detach_installed(request, source)? {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
         let word = match source {
             ResidentEtsDetachSource::MatchPattern => self.ets_match_pattern_source_word(request)?,
             ResidentEtsDetachSource::HeirData => self.ets_heir_data_source(request)?,
@@ -21386,44 +21411,79 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsDetachSource::InsertObject => self.ets_insert_source_word(request, false)?,
         };
         let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[word]) {
-            Ok(detach) => detach, Err(failure) => return Ok(Err(failure)),
+            Ok(detach) => detach,
+            Err(failure) => return Ok(Err(failure)),
         };
-        self.resident_ets.as_mut().expect("validated holder").source_detach = Some((source, detach));
+        self.resident_ets
+            .as_mut()
+            .expect("validated holder")
+            .source_detach = Some((source, detach));
         Ok(Ok(()))
     }
 
     #[doc(hidden)]
-    pub fn with_ets_source_detach_mut<R>(&mut self, request: &ResidentEtsRequest,
+    pub fn with_ets_source_detach_mut<R>(
+        &mut self,
+        request: &ResidentEtsRequest,
         use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
     ) -> Result<R, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        let (_, detach) = self.resident_ets.as_mut().expect("validated holder").source_detach.as_mut()
+        let (_, detach) = self
+            .resident_ets
+            .as_mut()
+            .expect("validated holder")
+            .source_detach
+            .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         Ok(use_detach(detach))
     }
 
     #[doc(hidden)]
-    pub fn take_ets_source_detach(&mut self, request: &ResidentEtsRequest)
-        -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentEtsFailure> {
+    pub fn take_ets_source_detach(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        Ok(self.resident_ets.as_mut().expect("validated holder").source_detach.take()
-            .ok_or(ResidentEtsFailure::StaleRequest)?.1)
+        Ok(self
+            .resident_ets
+            .as_mut()
+            .expect("validated holder")
+            .source_detach
+            .take()
+            .ok_or(ResidentEtsFailure::StaleRequest)?
+            .1)
     }
 
     #[doc(hidden)]
-    pub fn finish_ets_source_detach(&mut self, request: &ResidentEtsRequest,
-        source: ResidentEtsDetachSource, cohort: dreamvm_term::OwnedTermCohort,
+    pub fn finish_ets_source_detach(
+        &mut self,
+        request: &ResidentEtsRequest,
+        source: ResidentEtsDetachSource,
+        cohort: dreamvm_term::OwnedTermCohort,
     ) -> Result<(), ResidentEtsFailure> {
-        if let Err(failure) = self.validate_ets_request(request) { return Err(failure); }
-        if cohort.len() != 1 { return Err(ResidentEtsFailure::StaleRequest); }
+        if let Err(failure) = self.validate_ets_request(request) {
+            return Err(failure);
+        }
+        if cohort.len() != 1 {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
         let owned = cohort.into_terms().next().expect("single source cohort");
         let result = match source {
-            ResidentEtsDetachSource::MatchPattern => self.install_ets_match_pattern_source(request, owned),
+            ResidentEtsDetachSource::MatchPattern => {
+                self.install_ets_match_pattern_source(request, owned)
+            }
             ResidentEtsDetachSource::HeirData => self.finish_ets_heir_data_detach(request, owned),
-            ResidentEtsDetachSource::InsertKey => self.install_ets_insert_source(request, true, owned),
-            ResidentEtsDetachSource::InsertObject => self.install_ets_insert_source(request, false, owned),
+            ResidentEtsDetachSource::InsertKey => {
+                self.install_ets_insert_source(request, true, owned)
+            }
+            ResidentEtsDetachSource::InsertObject => {
+                self.install_ets_insert_source(request, false, owned)
+            }
         };
-        result.map_err(|(failure, owned)| { drop(owned); failure })
+        result.map_err(|(failure, owned)| {
+            drop(owned);
+            failure
+        })
     }
 
     /// Return the still-inventoried pattern before its table-independent
@@ -21678,15 +21738,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 self.begin_ets_select_delete_publication(request)?;
                 return Ok(true);
             }
-            if self.resident_ets.as_ref().is_some_and(|holder| holder.operation == ResidentEtsOperation::Match) {
+            if self
+                .resident_ets
+                .as_ref()
+                .is_some_and(|holder| holder.operation == ResidentEtsOperation::Match)
+            {
                 let holder = self.resident_ets.as_mut().expect("validated holder");
-                holder.match_result_steps.try_reserve(2).map_err(|_| ResidentEtsFailure::Allocation)?;
-                holder.match_result_steps.push(ResidentEtsMatchResultStep::Nil);
-                holder.match_result_steps.push(ResidentEtsMatchResultStep::List(holder.match_row_count));
+                holder
+                    .match_result_steps
+                    .try_reserve(2)
+                    .map_err(|_| ResidentEtsFailure::Allocation)?;
+                holder
+                    .match_result_steps
+                    .push(ResidentEtsMatchResultStep::Nil);
+                holder
+                    .match_result_steps
+                    .push(ResidentEtsMatchResultStep::List(holder.match_row_count));
                 holder.key_root = None;
                 holder.match_program = None;
                 holder.stage = ResidentEtsStage::MatchResultPlan {
-                    session: dreamvm_term::SelectedTermBuildSession::with_source_root_count(holder.match_results.len()),
+                    session: dreamvm_term::SelectedTermBuildSession::with_source_root_count(
+                        holder.match_results.len(),
+                    ),
                     next: 0,
                 };
                 return Ok(true);
@@ -21725,7 +21798,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let match_object = self.resident_ets.as_ref().is_some_and(|holder| {
             matches!(
                 holder.operation,
-                ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match | ResidentEtsOperation::SelectDelete
+                ResidentEtsOperation::MatchObject
+                    | ResidentEtsOperation::Match
+                    | ResidentEtsOperation::SelectDelete
             )
         });
         let plan = if match_object {
@@ -22454,14 +22529,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         if !matches!(
             holder.operation,
-            ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match | ResidentEtsOperation::SelectDelete
+            ResidentEtsOperation::MatchObject
+                | ResidentEtsOperation::Match
+                | ResidentEtsOperation::SelectDelete
         ) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         if holder.match_candidate.is_none() {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        if matched && holder.operation != ResidentEtsOperation::Match && holder.match_results.len() >= holder.match_results.capacity() {
+        if matched
+            && holder.operation != ResidentEtsOperation::Match
+            && holder.match_results.len() >= holder.match_results.capacity()
+        {
             return Err(ResidentEtsFailure::Allocation);
         }
         let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
@@ -22497,8 +22577,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if !matches!(holder.operation, ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match)
-            || !matches!(&holder.stage, ResidentEtsStage::FoldCallback { .. })
+        if !matches!(
+            holder.operation,
+            ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match
+        ) || !matches!(&holder.stage, ResidentEtsStage::FoldCallback { .. })
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
@@ -22626,12 +22708,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.operation != ResidentEtsOperation::Match {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let variable = holder.match_binding_next.ok_or(ResidentEtsFailure::StaleRequest)?;
-        let matcher = holder.match_evaluation.as_ref().ok_or(ResidentEtsFailure::StaleRequest)?;
+        let variable = holder
+            .match_binding_next
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let matcher = holder
+            .match_evaluation
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
         let Some(node) = matcher.binding_node(variable) else {
             return Ok(None);
         };
-        matcher.object_program().owned_object_node(node).map(Some)
+        matcher
+            .object_program()
+            .owned_object_node(node)
+            .map(Some)
             .ok_or(ResidentEtsFailure::Projection)
     }
 
@@ -22647,16 +22737,31 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.operation != ResidentEtsOperation::Match {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let variable = holder.match_binding_next.ok_or(ResidentEtsFailure::StaleRequest)?;
-        let matcher = holder.match_evaluation.as_ref().ok_or(ResidentEtsFailure::StaleRequest)?;
+        let variable = holder
+            .match_binding_next
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let matcher = holder
+            .match_evaluation
+            .as_ref()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
         if variable >= matcher.binding_slot_count() {
             if owned.is_some() {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
-            let row_count = holder.match_row_count.checked_add(1).ok_or(ResidentEtsFailure::Allocation)?;
-            holder.match_result_steps.try_reserve(2).map_err(|_| ResidentEtsFailure::Allocation)?;
-            holder.match_result_steps.push(ResidentEtsMatchResultStep::Nil);
-            holder.match_result_steps.push(ResidentEtsMatchResultStep::List(holder.match_binding_count));
+            let row_count = holder
+                .match_row_count
+                .checked_add(1)
+                .ok_or(ResidentEtsFailure::Allocation)?;
+            holder
+                .match_result_steps
+                .try_reserve(2)
+                .map_err(|_| ResidentEtsFailure::Allocation)?;
+            holder
+                .match_result_steps
+                .push(ResidentEtsMatchResultStep::Nil);
+            holder
+                .match_result_steps
+                .push(ResidentEtsMatchResultStep::List(holder.match_binding_count));
             holder.match_row_count = row_count;
             holder.match_binding_next = None;
             self.fcalls = self.fcalls.saturating_sub(1);
@@ -22666,9 +22771,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         if let Some(owned) = owned {
-            holder.match_results.try_reserve(1).map_err(|_| ResidentEtsFailure::Allocation)?;
-            holder.match_result_steps.try_reserve(1).map_err(|_| ResidentEtsFailure::Allocation)?;
-            holder.match_result_steps.push(ResidentEtsMatchResultStep::Root(holder.match_results.len()));
+            holder
+                .match_results
+                .try_reserve(1)
+                .map_err(|_| ResidentEtsFailure::Allocation)?;
+            holder
+                .match_result_steps
+                .try_reserve(1)
+                .map_err(|_| ResidentEtsFailure::Allocation)?;
+            holder
+                .match_result_steps
+                .push(ResidentEtsMatchResultStep::Root(holder.match_results.len()));
             holder.match_results.push(owned);
             holder.match_binding_count += 1;
         }
@@ -22702,9 +22815,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                     ResidentEtsMatchResultStep::Nil | ResidentEtsMatchResultStep::List(_) => {
                         let instruction = match step {
-                            ResidentEtsMatchResultStep::Nil => dreamvm_term::SelectedTermBuildStep::Nil,
-                            ResidentEtsMatchResultStep::List(count) => dreamvm_term::SelectedTermBuildStep::List(count),
-                            ResidentEtsMatchResultStep::Root(_) => unreachable!("root steps are handled above"),
+                            ResidentEtsMatchResultStep::Nil => {
+                                dreamvm_term::SelectedTermBuildStep::Nil
+                            }
+                            ResidentEtsMatchResultStep::List(count) => {
+                                dreamvm_term::SelectedTermBuildStep::List(count)
+                            }
+                            ResidentEtsMatchResultStep::Root(_) => {
+                                unreachable!("root steps are handled above")
+                            }
                         };
                         match session.apply_bounded(instruction, budget)? {
                             dreamvm_term::SelectedTermBuildProgress::Pending { work } => work,
@@ -22726,7 +22845,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 // The immutable recipe and its canonical source cohort survive
                 // refusal. A rejected builder must restart rather than reuse
                 // partially staged nodes or reachability marks.
-                *session = dreamvm_term::SelectedTermBuildSession::with_source_root_count(holder.match_results.len());
+                *session = dreamvm_term::SelectedTermBuildSession::with_source_root_count(
+                    holder.match_results.len(),
+                );
                 *next = 0;
                 return Err(match failure {
                     RegionSetTermBuildRejection::Allocation => ResidentEtsFailure::Allocation,
@@ -22737,9 +22858,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if let Some(plan) = plan {
             let roots = core::mem::take(&mut holder.match_results);
             holder.match_result_steps.clear();
-            holder.stage = ResidentEtsStage::ResultImport { owned: Some(roots), plan: Some(plan) };
+            holder.stage = ResidentEtsStage::ResultImport {
+                owned: Some(roots),
+                plan: Some(plan),
+            };
         }
-        self.fcalls = self.fcalls.saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
+        self.fcalls = self
+            .fcalls
+            .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
         Ok(())
     }
 
@@ -26915,9 +27041,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             .checked_add(1)
                             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
                         Ok(GetMapElementsSettlementAction::BifBoolean(false))
-                    } else if matches!(holder.kind, ResidentMapQueryKind::Bif {
-                        operation: ResidentMapQueryBifOperation::MapsFind, ..
-                    }) {
+                    } else if matches!(
+                        holder.kind,
+                        ResidentMapQueryKind::Bif {
+                            operation: ResidentMapQueryBifOperation::MapsFind,
+                            ..
+                        }
+                    ) {
                         Ok(GetMapElementsSettlementAction::BifAtom("error"))
                     } else {
                         Ok(GetMapElementsSettlementAction::Missing)
@@ -36417,57 +36547,114 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn retain_completed_return(&mut self, root: ProcessWord) {
         assert!(self.completed_return.is_none());
-        self.completed_return = Some(ResidentCompletedReturnHolder { root, detach: None, source: None });
+        self.completed_return = Some(ResidentCompletedReturnHolder {
+            root,
+            detach: None,
+            source: None,
+        });
     }
 
     #[doc(hidden)]
-    pub fn completed_return_installed(&self) -> bool { self.completed_return.is_some() }
+    pub fn completed_return_installed(&self) -> bool {
+        self.completed_return.is_some()
+    }
 
     #[doc(hidden)]
     pub fn completed_return_source_installed(&self) -> Result<bool, ResidentStatelessBifFailure> {
-        Ok(self.completed_return.as_ref().ok_or(ResidentStatelessBifFailure::StaleRequest)?.detach.is_some())
+        Ok(self
+            .completed_return
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            .detach
+            .is_some())
     }
 
     #[doc(hidden)]
-    pub fn start_completed_return_source_detach(&mut self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease,
-    ) -> Result<Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>, ResidentStatelessBifFailure> {
-        let holder = self.completed_return.as_mut().ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if holder.detach.is_some() || holder.source.is_some() { return Err(ResidentStatelessBifFailure::StaleRequest); }
-        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[holder.root]) { Ok(detach) => detach, Err(failure) => return Ok(Err(failure)) };
+    pub fn start_completed_return_source_detach(
+        &mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        ResidentStatelessBifFailure,
+    > {
+        let holder = self
+            .completed_return
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.detach.is_some() || holder.source.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[holder.root]) {
+            Ok(detach) => detach,
+            Err(failure) => return Ok(Err(failure)),
+        };
         holder.detach = Some(detach);
         Ok(Ok(()))
     }
 
     #[doc(hidden)]
-    pub fn with_completed_return_source_detach_mut<R>(&mut self, use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R) -> Result<R, ResidentStatelessBifFailure> {
-        Ok(use_detach(self.completed_return.as_mut().and_then(|holder| holder.detach.as_mut()).ok_or(ResidentStatelessBifFailure::StaleRequest)?))
+    pub fn with_completed_return_source_detach_mut<R>(
+        &mut self,
+        use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
+    ) -> Result<R, ResidentStatelessBifFailure> {
+        Ok(use_detach(
+            self.completed_return
+                .as_mut()
+                .and_then(|holder| holder.detach.as_mut())
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?,
+        ))
     }
 
     #[doc(hidden)]
-    pub fn take_completed_return_source_detach(&mut self) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
-        self.completed_return.as_mut().and_then(|holder| holder.detach.take()).ok_or(ResidentStatelessBifFailure::StaleRequest)
+    pub fn take_completed_return_source_detach(
+        &mut self,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
+        self.completed_return
+            .as_mut()
+            .and_then(|holder| holder.detach.take())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
     }
 
     #[doc(hidden)]
-    pub fn finish_completed_return_source_detach(&mut self, cohort: dreamvm_term::OwnedTermCohort) -> Result<(), ResidentStatelessBifFailure> {
-        let holder = self.completed_return.as_mut().ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if holder.detach.is_some() || holder.source.is_some() || cohort.len() != 1 { return Err(ResidentStatelessBifFailure::StaleRequest); }
+    pub fn finish_completed_return_source_detach(
+        &mut self,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self
+            .completed_return
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.detach.is_some() || holder.source.is_some() || cohort.len() != 1 {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         holder.source = cohort.into_terms().next();
         Ok(())
     }
 
     #[doc(hidden)]
-    pub fn take_completed_return_source(&mut self) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
-        let source = self.completed_return.as_mut().and_then(|holder| holder.source.take()).ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+    pub fn take_completed_return_source(
+        &mut self,
+    ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
+        let source = self
+            .completed_return
+            .as_mut()
+            .and_then(|holder| holder.source.take())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         self.completed_return = None;
         Ok(source)
     }
 
     #[doc(hidden)]
-    pub fn direct_port_source_ready(&self, request: &ResidentPortSettlementRequest) -> Result<bool, ResidentStatelessBifFailure> {
+    pub fn direct_port_source_ready(
+        &self,
+        request: &ResidentPortSettlementRequest,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
-        Ok(self.resident_port_source.as_ref().is_some_and(|holder| holder.source.is_some()))
+        Ok(self
+            .resident_port_source
+            .as_ref()
+            .is_some_and(|holder| holder.source.is_some()))
     }
 
     #[doc(hidden)]
@@ -36478,64 +36665,124 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Park the original port recipe without decoding or publishing its effect.
     #[doc(hidden)]
-    pub fn park_direct_port_request(&mut self, request: ResidentPortSettlementRequest) -> Result<(), ResidentStatelessBifFailure> {
+    pub fn park_direct_port_request(
+        &mut self,
+        request: ResidentPortSettlementRequest,
+    ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_port_call(&request)?;
-        if self.parked_port_request.is_some() { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        if self.parked_port_request.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         self.parked_port_request = Some(request);
         Ok(())
     }
 
     #[doc(hidden)]
-    pub fn direct_port_source_installed(&self, request: &ResidentPortSettlementRequest, argument: usize) -> Result<bool, ResidentStatelessBifFailure> {
+    pub fn direct_port_source_installed(
+        &self,
+        request: &ResidentPortSettlementRequest,
+        argument: usize,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
         match self.resident_port_source.as_ref() {
-            Some(holder) if holder.resume_ip != request.resume_ip || holder.argument != argument => Err(ResidentStatelessBifFailure::StaleRequest),
+            Some(holder)
+                if holder.resume_ip != request.resume_ip || holder.argument != argument =>
+            {
+                Err(ResidentStatelessBifFailure::StaleRequest)
+            }
             holder => Ok(holder.is_some()),
         }
     }
 
     #[doc(hidden)]
-    pub fn start_direct_port_source_detach(&mut self, request: &ResidentPortSettlementRequest, argument: usize,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease,
-    ) -> Result<Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>, ResidentStatelessBifFailure> {
-        if self.direct_port_source_installed(request, argument)? { return Err(ResidentStatelessBifFailure::StaleRequest); }
+    pub fn start_direct_port_source_detach(
+        &mut self,
+        request: &ResidentPortSettlementRequest,
+        argument: usize,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        ResidentStatelessBifFailure,
+    > {
+        if self.direct_port_source_installed(request, argument)? {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         let word = self.direct_port_argument_word(request, argument)?;
-        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[word]) { Ok(detach) => detach, Err(failure) => return Ok(Err(failure)) };
-        self.resident_port_source = Some(ResidentPortSourceHolder { resume_ip: request.resume_ip, argument, detach: Some(detach), source: None });
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[word]) {
+            Ok(detach) => detach,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        self.resident_port_source = Some(ResidentPortSourceHolder {
+            resume_ip: request.resume_ip,
+            argument,
+            detach: Some(detach),
+            source: None,
+        });
         Ok(Ok(()))
     }
 
     #[doc(hidden)]
-    pub fn with_direct_port_source_detach_mut<R>(&mut self, request: &ResidentPortSettlementRequest,
+    pub fn with_direct_port_source_detach_mut<R>(
+        &mut self,
+        request: &ResidentPortSettlementRequest,
         use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
     ) -> Result<R, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
-        let detach = self.resident_port_source.as_mut().and_then(|holder| holder.detach.as_mut()).ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let detach = self
+            .resident_port_source
+            .as_mut()
+            .and_then(|holder| holder.detach.as_mut())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         Ok(use_detach(detach))
     }
 
     #[doc(hidden)]
-    pub fn take_direct_port_source_detach(&mut self, request: &ResidentPortSettlementRequest) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
+    pub fn take_direct_port_source_detach(
+        &mut self,
+        request: &ResidentPortSettlementRequest,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
-        self.resident_port_source.as_mut().and_then(|holder| holder.detach.take()).ok_or(ResidentStatelessBifFailure::StaleRequest)
+        self.resident_port_source
+            .as_mut()
+            .and_then(|holder| holder.detach.take())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
     }
 
     #[doc(hidden)]
-    pub fn finish_direct_port_source_detach(&mut self, request: &ResidentPortSettlementRequest, cohort: dreamvm_term::OwnedTermCohort) -> Result<(), ResidentStatelessBifFailure> {
+    pub fn finish_direct_port_source_detach(
+        &mut self,
+        request: &ResidentPortSettlementRequest,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
-        if cohort.len() != 1 { return Err(ResidentStatelessBifFailure::StaleRequest); }
-        let holder = self.resident_port_source.as_mut().ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if holder.detach.is_some() || holder.source.is_some() { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        if cohort.len() != 1 {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let holder = self
+            .resident_port_source
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.detach.is_some() || holder.source.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         holder.source = cohort.into_terms().next();
         Ok(())
     }
 
     #[doc(hidden)]
-    pub fn take_direct_port_source(&mut self, request: &ResidentPortSettlementRequest) -> Result<Option<dreamvm_term::OwnedTerm>, ResidentStatelessBifFailure> {
+    pub fn take_direct_port_source(
+        &mut self,
+        request: &ResidentPortSettlementRequest,
+    ) -> Result<Option<dreamvm_term::OwnedTerm>, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
-        let Some(holder) = self.resident_port_source.as_mut() else { return Ok(None); };
+        let Some(holder) = self.resident_port_source.as_mut() else {
+            return Ok(None);
+        };
         let source = holder.source.take();
-        if source.is_some() { self.resident_port_source = None; }
+        if source.is_some() {
+            self.resident_port_source = None;
+        }
         Ok(source)
     }
 
@@ -42684,7 +42931,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn optional_resident_yielding_root_storage_extent(&self) -> usize {
         self.yielding_bif.as_ref().map_or(0, |holder| {
-            holder.roots.slots.len().saturating_add(holder.map_snapshots.slots.len())
+            holder
+                .roots
+                .slots
+                .len()
+                .saturating_add(holder.map_snapshots.slots.len())
         })
     }
 
@@ -43667,13 +43918,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
 
                 if let Some(holder) = self.completed_return.as_mut() {
-                    visit(InterpreterExecutionRootRole::ResidentCompletedReturn, &mut holder.root);
+                    visit(
+                        InterpreterExecutionRootRole::ResidentCompletedReturn,
+                        &mut holder.root,
+                    );
                     if let Some(detach) = holder.detach.as_mut() {
-                        detach.visit_roots_mut(|root| visit(InterpreterExecutionRootRole::ResidentCompletedReturn, root));
+                        detach.visit_roots_mut(|root| {
+                            visit(InterpreterExecutionRootRole::ResidentCompletedReturn, root)
+                        });
                     }
                 }
-                if let Some(detach) = self.resident_port_source.as_mut().and_then(|holder| holder.detach.as_mut()) {
-                    detach.visit_roots_mut(|root| visit(InterpreterExecutionRootRole::ResidentPortSource, root));
+                if let Some(detach) = self
+                    .resident_port_source
+                    .as_mut()
+                    .and_then(|holder| holder.detach.as_mut())
+                {
+                    detach.visit_roots_mut(|root| {
+                        visit(InterpreterExecutionRootRole::ResidentPortSource, root)
+                    });
                 }
                 for holder in self
                     .resident_ets
@@ -43681,7 +43943,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .chain(self.parked_resident_ets_folds.iter_mut())
                 {
                     if let Some((_, detach)) = holder.source_detach.as_mut() {
-                        detach.visit_roots_mut(|root| visit(InterpreterExecutionRootRole::ResidentEts, root));
+                        detach.visit_roots_mut(|root| {
+                            visit(InterpreterExecutionRootRole::ResidentEts, root)
+                        });
                     }
                     if let Some(batch) = holder.insert_batch.as_mut() {
                         batch.visit_roots_mut(|root| {
@@ -44037,10 +44301,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             )
                         })
                         .expect("resident NIF callback root count fits usize");
-                    counts[InterpreterExecutionRootRole::ResidentCompletedReturn as usize] = self.completed_return.as_ref()
-                        .map_or(0, |holder| 1 + holder.detach.as_ref().map_or(0, dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count));
-                    counts[InterpreterExecutionRootRole::ResidentPortSource as usize] = self.resident_port_source.as_ref()
-                        .and_then(|holder| holder.detach.as_ref()).map_or(0, dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count);
+                    counts[InterpreterExecutionRootRole::ResidentCompletedReturn as usize] =
+                        self.completed_return.as_ref().map_or(0, |holder| {
+                            1 + holder.detach.as_ref().map_or(
+                                0,
+                                dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count,
+                            )
+                        });
+                    counts[InterpreterExecutionRootRole::ResidentPortSource as usize] = self
+                        .resident_port_source
+                        .as_ref()
+                        .and_then(|holder| holder.detach.as_ref())
+                        .map_or(
+                            0,
+                            dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count,
+                        );
                     counts[InterpreterExecutionRootRole::ResidentEts as usize] = self
                         .resident_ets
                         .iter()
@@ -44050,7 +44325,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .insert_batch
                                 .as_ref()
                                 .map_or(0, selected_ets_insert::Batch::root_count)
-                                + holder.source_detach.as_ref().map_or(0, |(_, detach)| detach.root_count())
+                                + holder
+                                    .source_detach
+                                    .as_ref()
+                                    .map_or(0, |(_, detach)| detach.root_count())
                                 + usize::from(holder.key_root.is_some())
                                 + usize::from(holder.candidate_root.is_some())
                                 + usize::from(holder.default_root.is_some())
@@ -48556,9 +48834,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && holder.missing
             && !holder.result_initialized
             && !holder.result_complete
-            && matches!(holder.kind, ResidentMapQueryKind::Bif {
-                operation: ResidentMapQueryBifOperation::MapsFind, ..
-            })
+            && matches!(
+                holder.kind,
+                ResidentMapQueryKind::Bif {
+                    operation: ResidentMapQueryBifOperation::MapsFind,
+                    ..
+                }
+            )
             && holder.selection.is_none()
             && holder.semantic_root_admission.is_none()
             && holder.semantic_roots.is_empty()
@@ -57696,7 +57978,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                     if matches!(
                         operation,
-                        ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match | ResidentEtsOperation::SelectDelete
+                        ResidentEtsOperation::MatchObject
+                            | ResidentEtsOperation::Match
+                            | ResidentEtsOperation::SelectDelete
                     ) {
                         self.process
                             .resident_ets
@@ -57897,7 +58181,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             Err(error) => return Some(Err(error)),
                         }
                     }
-                    if matches!(operation, ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match) {
+                    if matches!(
+                        operation,
+                        ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match
+                    ) {
                         return Some(Err(InterpError::EtsSettlementRequested {
                             request: self.process.ets_request().unwrap_or_else(|failure| {
                                 panic!("validated ETS holder rejected its request: {failure}")
@@ -67767,8 +68054,6 @@ mod tests {
         assert_eq!(&process.y_stack[1..], &[proof.nil(), proof.nil()]);
     }
 
-
-
     #[cfg(target_pointer_width = "64")]
     struct InlinePanicOnDrop {
         drops: Arc<std::sync::atomic::AtomicUsize>,
@@ -67798,8 +68083,6 @@ mod tests {
             std::task::Poll::Pending
         }
     }
-
-
 
     #[cfg(target_pointer_width = "64")]
     #[test]
@@ -68320,10 +68603,12 @@ mod tests {
             &atom_table,
         );
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let mut admission = process_table.reserve_direct_process(SpawnOpts::default())
+        let mut admission = process_table
+            .reserve_direct_process(SpawnOpts::default())
             .expect("private exact table admission");
         let pid = admission.pid().clone();
-        let mut process = admission.with_initial_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        let mut process =
+            admission.with_initial_term_scope(|scope| Process::new_in_term_scope(pid, scope));
         admission.publish(&mut process_table);
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.module_table = Some(Arc::new(std::collections::HashMap::from([(
@@ -68365,7 +68650,6 @@ mod tests {
     // prototype compile-proved, but the end-to-end wiring (self-identity, the
     // `link` verb, and `monitor`'s ref-mint + table insert).
 
-
     // The env.send name-resolution parity fix (known-issues register): an
     // UNREGISTERED atom dest is badarg exactly as `RegName ! Msg` raises on
     // BEAM; a REGISTERED name delivers; a DEAD PID stays a silent Ok (BEAM's
@@ -68394,11 +68678,9 @@ mod tests {
     // real process, and returns the connected-node snapshot read from the VM
     // node pool (subscribe-then-snapshot).
 
-
     // C7: the `trap_signal` Env verb routes through `ProcessImpl` to arm the
     // SIGNALS classifier bit, record the process as a subscriber of the signal,
     // and request that the scheduler arm the OS watcher.
-
 
     // OTP: init:stop(atom) -> badarg.
     // OTP source: init.erl stop/1 -- only integer and list are accepted;
@@ -71042,8 +71324,7 @@ mod tests {
             ),
             "the hidden on-load completion intercept must pass the pre-filter"
         );
-        for module in dreamvm_bif_os_mon::OS_MON_MODULES.iter()
-        {
+        for module in dreamvm_bif_os_mon::OS_MON_MODULES.iter() {
             assert!(
                 Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module),
                 "{module} has an intercept arm but the pre-filter excludes it"
@@ -71386,11 +71667,13 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let mut admission = process_table.reserve_direct_process(SpawnOpts::default())
+        let mut admission = process_table
+            .reserve_direct_process(SpawnOpts::default())
             .expect("private exact table admission");
         let caller_erl_pid = admission.pid().clone();
-        let mut process = admission.with_initial_term_scope(|scope|
-            Process::new_in_term_scope(caller_erl_pid.clone(), scope));
+        let mut process = admission.with_initial_term_scope(|scope| {
+            Process::new_in_term_scope(caller_erl_pid.clone(), scope)
+        });
         admission.publish(&mut process_table);
         let sender = make_signal_sender_pid(process_table.identity_domain());
 
@@ -71445,9 +71728,14 @@ mod tests {
             "the links_unlinking entry must be cleared once the peer is dead"
         );
         drop(ctx);
-        let resident = process_table.get(&caller_erl_pid).expect("receiver must be alive");
-        assert_eq!(resident.inbox.message_len(), 0, "severed-link kill must not deliver any message");
-
+        let resident = process_table
+            .get(&caller_erl_pid)
+            .expect("receiver must be alive");
+        assert_eq!(
+            resident.inbox.message_len(),
+            0,
+            "severed-link kill must not deliver any message"
+        );
     }
 
     // -----------------------------------------------------------------------

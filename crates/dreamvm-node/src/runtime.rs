@@ -738,7 +738,6 @@ impl DistributionRuntime {
         coordinator: &DistributionWorkerCoordinatorLease,
         limit: usize,
     ) -> usize {
-
         if self.node.selected_dist_outbound_pending() {
             return 0;
         }
@@ -998,7 +997,9 @@ fn publish_worker_ops(
 
     {
         let controls = scheduler.dist_outbox().take_group_leaders();
-        if !controls.is_empty() { publish!(WorkerDistOp::GroupLeaders(controls)); }
+        if !controls.is_empty() {
+            publish!(WorkerDistOp::GroupLeaders(controls));
+        }
     }
 
     let exits = scheduler.dist_outbox().take_exits();

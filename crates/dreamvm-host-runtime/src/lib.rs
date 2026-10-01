@@ -339,7 +339,6 @@ impl RuntimeHostEffects {
         };
         let resident = effects.pid();
         let op = match op {
-
             HostOp::CompleteHostedExitOwned { pid } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExitOwned
             }
@@ -427,7 +426,8 @@ impl RuntimeHostEffects {
     ) -> Option<dreamvm_node_substrate::ResidentHostEffects> {
         match self {
             Self::Trusted(sender) => {
-                dreamvm_node_substrate::ResidentHostEffects::try_bind_current(sender.clone(), pid).ok()
+                dreamvm_node_substrate::ResidentHostEffects::try_bind_current(sender.clone(), pid)
+                    .ok()
             }
             Self::Resident(effects) if effects.pid() == &pid => Some(effects.clone()),
             Self::Resident(_) => None,

@@ -101,9 +101,6 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-
-
-
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Atom(String),
@@ -114,10 +111,8 @@ enum Token {
     End,
 }
 
-
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
-
 
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
@@ -135,7 +130,6 @@ impl OwnedTermVisitor for TokenVisitor {
         Ok(())
     }
 }
-
 
 fn expected_tokens(term: Term) -> Vec<Token> {
     fn push(term: Term, output: &mut Vec<Token>) {
@@ -165,7 +159,6 @@ fn expected_tokens(term: Term) -> Vec<Token> {
     push(term, &mut output);
     output
 }
-
 
 #[test]
 fn selected_init_get_argument_matches_pinned_otp() {

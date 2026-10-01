@@ -274,13 +274,17 @@ impl OwnedTermNodeSource {
         if !lease.belongs_to_vm(store.vm_domain()) {
             return Err(OwnedTermNodePublicationRejection::Projection);
         }
-        let edge = super::persistent_map_store::PersistentNestedStoreEdge::from_shared(Arc::clone(store));
+        let edge =
+            super::persistent_map_store::PersistentNestedStoreEdge::from_shared(Arc::clone(store));
         let (fragment, _) = super::region_set::seal_nested_store_owned_fragment(lease, &edge)
             .map_err(|rejection| match rejection {
-                super::RegionSetFragmentDetachRejection::AllocationFailure => OwnedTermNodePublicationRejection::Storage,
+                super::RegionSetFragmentDetachRejection::AllocationFailure => {
+                    OwnedTermNodePublicationRejection::Storage
+                }
                 _ => OwnedTermNodePublicationRejection::Projection,
             })?;
-        fragment.into_detached_root(0)
+        fragment
+            .into_detached_root(0)
             .map_err(|_| OwnedTermNodePublicationRejection::Projection)?
             .into_owned()
             .map_err(|_| OwnedTermNodePublicationRejection::Projection)
@@ -309,7 +313,6 @@ pub trait OwnedTermBoundedVisitor {
     fn visit_owned_node(&mut self, _node: OwnedTermNodeSource) -> Result<(), Self::Error> {
         Ok(())
     }
-
 }
 
 /// Progress from one work-bounded owned-term projection continuation.
@@ -1131,8 +1134,12 @@ impl OwnedTermVisitCursor {
                 }
                 BoundedVisitWork::Node(PortableNode::Inline(value)) => {
                     if visitor.retain_owned_nodes() {
-                        let owned = OwnedTerm { storage: OwnedTermStorage::Inline(value.clone()) };
-                        if let Err(error) = visitor.visit_owned_node(OwnedTermNodeSource(OwnedTermNodeSourceStorage::Owned(owned))) {
+                        let owned = OwnedTerm {
+                            storage: OwnedTermStorage::Inline(value.clone()),
+                        };
+                        if let Err(error) = visitor.visit_owned_node(OwnedTermNodeSource(
+                            OwnedTermNodeSourceStorage::Owned(owned),
+                        )) {
                             fail!(OwnedTermVisitCursorRejection::Visitor(error), work_charged);
                         }
                     }
@@ -1148,7 +1155,9 @@ impl OwnedTermVisitCursor {
                 }
                 BoundedVisitWork::Node(PortableNode::Store(store)) => {
                     if visitor.retain_owned_nodes() {
-                        let owned = OwnedTermNodeSource(OwnedTermNodeSourceStorage::Store(Arc::clone(&store)));
+                        let owned = OwnedTermNodeSource(OwnedTermNodeSourceStorage::Store(
+                            Arc::clone(&store),
+                        ));
                         if let Err(error) = visitor.visit_owned_node(owned) {
                             fail!(OwnedTermVisitCursorRejection::Visitor(error), work_charged);
                         }
@@ -1176,10 +1185,16 @@ impl OwnedTermVisitCursor {
                     if visitor.retain_owned_nodes() {
                         let root = match owner.select_internal_root(resolved) {
                             Ok(root) => root,
-                            Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                            Err(_) => {
+                                fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                            }
                         };
-                        let owned = OwnedTerm { storage: OwnedTermStorage::FragmentRoot(root) };
-                        if let Err(error) = visitor.visit_owned_node(OwnedTermNodeSource(OwnedTermNodeSourceStorage::Owned(owned))) {
+                        let owned = OwnedTerm {
+                            storage: OwnedTermStorage::FragmentRoot(root),
+                        };
+                        if let Err(error) = visitor.visit_owned_node(OwnedTermNodeSource(
+                            OwnedTermNodeSourceStorage::Owned(owned),
+                        )) {
                             fail!(OwnedTermVisitCursorRejection::Visitor(error), work_charged);
                         }
                     }

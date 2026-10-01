@@ -506,34 +506,27 @@ pub struct DreamNode {
     pool: HashMap<NodeName, PooledPeer>,
     /// Durable selected distribution-send ingress. The retained `IntoIter`
     /// reuses the claimed batch allocation without a second queue allocation.
-
     pub(crate) selected_dist_send_ingress:
         Option<std::vec::IntoIter<crate::driver::DetachedOwnedDistSend>>,
     /// Durable rootless group-control ingress, claimed without reallocating.
-
-    pub(crate) selected_dist_group_leader_ingress: Option<std::vec::IntoIter<dreamvm_process::PendingDistGroupLeader>>,
+    pub(crate) selected_dist_group_leader_ingress:
+        Option<std::vec::IntoIter<dreamvm_process::PendingDistGroupLeader>>,
     /// The sole uninstalled group-control head across resource refusal.
-
     pub(crate) selected_dist_group_leader_head: Option<dreamvm_process::PendingDistGroupLeader>,
     /// Sole selected send head, retained across bounded encoder and transport
     /// drive calls. While present, no later distribution operation may pass it.
-
     pub(crate) selected_dist_send_head: Option<crate::driver::SelectedDistSendHead>,
     /// Durable selected distributed-spawn ingress. The retained iterator owns
     /// the claimed scheduler batch until every request reaches the wire or its
     /// requester receives the terminal local reply.
-
     pub(crate) selected_dist_spawn_ingress: Option<crate::driver::SelectedDistSpawnIngress>,
     /// Sole selected distributed-spawn head retained across bounded ETF and
     /// adapter drive calls.
-
     pub(crate) selected_dist_spawn_head: Option<crate::driver::SelectedDistSpawnHead>,
     /// Durable selected inbound-spawn reply suffix.
-
     pub(crate) selected_dist_spawn_reply_ingress:
         Option<crate::driver::SelectedDistSpawnReplyIngress>,
     /// Sole selected inbound-spawn reply head.
-
     pub(crate) selected_dist_spawn_reply_head: Option<crate::driver::SelectedDistSpawnReplyHead>,
     /// The dialer used for outbound `connect`.
     ///
@@ -823,7 +816,6 @@ pub(crate) enum SelectedNodePreparedSpawnReplyCommitFailure<PublicationError> {
 }
 
 impl DreamNode {
-
     pub(crate) fn selected_dist_send_term_budget(
         &self,
         peer: &NodeName,
@@ -3417,12 +3409,16 @@ impl DreamNode {
     ) -> Result<bool, NodeCoordError> {
         if let Some(peer) = self.pool.get_mut(target_node) {
             let reason = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
-            let generation = trace_token.as_ref().and_then(|token| token.event_generation());
-            let trace_token = trace_token.filter(|token| token.is_current())
+            let generation = trace_token
+                .as_ref()
+                .and_then(|token| token.event_generation());
+            let trace_token = trace_token
+                .filter(|token| token.is_current())
                 .map(|token| owned_seq_trace_to_etf(from, token))
                 .transpose()
                 .map_err(NodeCoordError::Transport)?;
-            let trace_token = trace_token.filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
+            let trace_token =
+                trace_token.filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
             peer.conn
                 .send_exit2_preencoded_priority(from, to, reason, trace_token, priority)
                 .await
@@ -3492,12 +3488,16 @@ impl DreamNode {
                 return Ok(false);
             }
             let reason = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
-            let generation = trace_token.as_ref().and_then(|token| token.event_generation());
-            let trace_token = trace_token.filter(|token| token.is_current())
+            let generation = trace_token
+                .as_ref()
+                .and_then(|token| token.event_generation());
+            let trace_token = trace_token
+                .filter(|token| token.is_current())
                 .map(|token| owned_seq_trace_to_etf(from, token))
                 .transpose()
                 .map_err(NodeCoordError::Transport)?;
-            let trace_token = trace_token.filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
+            let trace_token =
+                trace_token.filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
             peer.conn
                 .send_exit2_alias_preencoded(from, alias, reason, trace_token, priority)
                 .await
@@ -4017,15 +4017,20 @@ impl DreamNode {
         trace_token: Option<OwnedSeqTraceToken>,
     ) -> Result<ReverseExitPeerFailures, NodeCoordError> {
         let reason_etf = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
-        let generation = trace_token.as_ref().and_then(|token| token.event_generation());
-        let token_etf = trace_token.filter(|token| token.is_current())
+        let generation = trace_token
+            .as_ref()
+            .and_then(|token| token.event_generation());
+        let token_etf = trace_token
+            .filter(|token| token.is_current())
             .map(|token| owned_seq_trace_to_etf(pid, token))
             .transpose()
             .map_err(NodeCoordError::Transport)?;
 
         let ReverseExitFanoutAdmission { mut failures } = admission;
         for (peer_name, peer) in &mut self.pool {
-            let live_token = token_etf.as_ref().filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
+            let live_token = token_etf
+                .as_ref()
+                .filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
             if let Err(error) = peer
                 .conn
                 .notify_local_exit(pid, &reason_etf, live_token)
@@ -4717,8 +4722,7 @@ mod tests {
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
     use dreamvm_term::{
-        ExternalNodeLease, NodeIdentityReservation, VmIdentityDomain,
-        VmIdentityLifecycleError,
+        ExternalNodeLease, NodeIdentityReservation, VmIdentityDomain, VmIdentityLifecycleError,
     };
 
     use dreamvm_term::{OwnedTerm, Pid as DreamPid, Ref as DreamRef};
@@ -5248,13 +5252,27 @@ mod tests {
         let mut node = dream_node(&atoms);
         let (peer, mut remote) = attach_test_peer(&mut node, "priority-exit@127.0.0.1", 2).await;
         let from = node.identity_domain().mint_pid(117, 0).unwrap();
-        let to = DreamPid::external(ErlPid::new(Atom::known("priority-exit@127.0.0.1"), 118, 0, 2));
-        let (inbox, _receiver) = dreamvm_resources::DistInbox::new_in_domain(node.identity_domain().clone());
-        crate::driver::flush_dist_exits(&mut node, vec![dreamvm_process::PendingDistExit {
-            target_node: peer, from: from.clone(), to: dreamvm_process::DistExitTarget::Pid(to.clone()),
-            reason: OwnedTerm::portable_atom(Atom::known("authored_priority")),
-            trace_token: None, priority: true,
-        }], &inbox).await;
+        let to = DreamPid::external(ErlPid::new(
+            Atom::known("priority-exit@127.0.0.1"),
+            118,
+            0,
+            2,
+        ));
+        let (inbox, _receiver) =
+            dreamvm_resources::DistInbox::new_in_domain(node.identity_domain().clone());
+        crate::driver::flush_dist_exits(
+            &mut node,
+            vec![dreamvm_process::PendingDistExit {
+                target_node: peer,
+                from: from.clone(),
+                to: dreamvm_process::DistExitTarget::Pid(to.clone()),
+                reason: OwnedTerm::portable_atom(Atom::known("authored_priority")),
+                trace_token: None,
+                priority: true,
+            }],
+            &inbox,
+        )
+        .await;
         assert!(matches!(next_selected_test_message(&mut remote).await,
             erly_erldist::DistMessage::AltactSigSend {
                 from: wire_from, to: erly_erldist::AltactTarget::Pid(wire_to),
@@ -5476,7 +5494,6 @@ mod tests {
             )
             .await
             .expect("the first frame may overshoot the bounded plaintext queue");
-        ;
         assert!(
             node.pool
                 .get(&saturated)
@@ -5573,7 +5590,6 @@ mod tests {
             )
             .await
             .expect("the first frame may overshoot the bounded plaintext queue");
-        ;
         assert!(node.pool.get(&peer).unwrap().conn.pending_write_bytes() >= 16 * 1024 * 1024);
 
         let pending = PendingDistExit {
@@ -5617,8 +5633,7 @@ mod tests {
     }
 
     fn named_node(name: &str, at: &Arc<AtomTable>) -> DreamNode {
-        DreamNode::start(node_name(name), "testcookie", Arc::clone(at))
-            .expect("valid node name")
+        DreamNode::start(node_name(name), "testcookie", Arc::clone(at)).expect("valid node name")
     }
 
     #[test]
@@ -5664,8 +5679,7 @@ mod tests {
         )
         .unwrap();
         let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
-        let (inbox, _receiver) =
-            DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+        let (inbox, _receiver) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
 
         assert_eq!(
             node.begin_net_ticktime_change(20_000, 0, &state),
@@ -5732,12 +5746,8 @@ mod tests {
         let at = atom_table();
         let lo = named_node("node1@host", &at);
         // "node1@host" < "node2@host": lo keeps its inbound from the greater peer.
-        assert!(
-            lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Inbound)
-        );
-        assert!(
-            !lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Outbound)
-        );
+        assert!(lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Inbound));
+        assert!(!lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Outbound));
     }
 
     #[test]

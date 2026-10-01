@@ -55,10 +55,7 @@ use erly_etf::Term as EtfTerm;
 
 use erly_symbols::Atom;
 
-
-
 type FixtureTerm = OwnedTerm;
-
 
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -80,10 +77,8 @@ enum OwnedToken {
     End,
 }
 
-
 #[derive(Default)]
 struct OwnedTokenVisitor(Vec<OwnedToken>);
-
 
 impl OwnedTermVisitor for OwnedTokenVisitor {
     type Error = &'static str;
@@ -112,7 +107,6 @@ impl OwnedTermVisitor for OwnedTokenVisitor {
     }
 }
 
-
 fn owned_tokens(value: OwnedTerm) -> Vec<OwnedToken> {
     let mut visitor = OwnedTokenVisitor::default();
     assert!(
@@ -121,9 +115,6 @@ fn owned_tokens(value: OwnedTerm) -> Vec<OwnedToken> {
     );
     visitor.0
 }
-
-
-
 
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
@@ -161,8 +152,6 @@ fn fixture_bif_table() -> BifTable {
     table.extend_entries(missing);
     table
 }
-
-
 
 fn setup_fixture_function(fixture_name: &str, function: &str) -> (Scheduler, dreamvm_term::Pid) {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
@@ -292,23 +281,19 @@ fn run_fixture_function(fixture_name: &str, function: &str) -> FixtureTerm {
     for _ in 0..5_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry_pid => return value,
-            RunResult::Exception(pid, err) if pid == entry_pid => {
-
-                match err {
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
-                        let (class, flags, reason, stacktrace) = exception.into_parts();
-                        panic!(
-                            "fixture {fixture_name}:{function}/0 entry pid raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
-                            owned_tokens(reason),
-                            owned_tokens(stacktrace),
-                        );
-                    }
-                    other => {
-                        panic!("fixture {fixture_name}:{function}/0 entry pid raised: {other:?}")
-                    }
+            RunResult::Exception(pid, err) if pid == entry_pid => match err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "fixture {fixture_name}:{function}/0 entry pid raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
+                        owned_tokens(reason),
+                        owned_tokens(stacktrace),
+                    );
                 }
-
-            }
+                other => {
+                    panic!("fixture {fixture_name}:{function}/0 entry pid raised: {other:?}")
+                }
+            },
             RunResult::Drained => {
                 consecutive_drains += 1;
                 if consecutive_drains >= 50 {
@@ -327,9 +312,6 @@ fn run_fixture_function(fixture_name: &str, function: &str) -> FixtureTerm {
     panic!("fixture {fixture_name}:{function}/0 entry pid did not exit within 5_000 slots")
 }
 
-
-
-
 fn assert_atom(result: &FixtureTerm, expected: &str, context: &str) {
     assert_eq!(
         result.as_portable_atom().map(|atom| atom.as_str()),
@@ -338,21 +320,13 @@ fn assert_atom(result: &FixtureTerm, expected: &str, context: &str) {
     );
 }
 
-
-
 // ---------------------------------------------------------------------------
 // Closure-spawn scheduling
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // Unlink async protocol
 // ---------------------------------------------------------------------------
-
-
-
-
 
 // ---------------------------------------------------------------------------
 // process_flag(max_heap_size) -- unit-level enforcement
@@ -368,8 +342,6 @@ fn assert_atom(result: &FixtureTerm, expected: &str, context: &str) {
 /// binary.
 #[test]
 fn process_flag_heap_policies_reach_current_gc_consumers() {
-
-
     let functions = ["min_heap_floor", "fullsweep_escalation"];
 
     for function in functions {
@@ -585,23 +557,13 @@ fn selected_process_flag_binary_heap_policies_reach_gc_and_limit_consumers() {
     assert_selected_binary_policy_case("include_shared_true", None, true);
 }
 
-
-
 // ---------------------------------------------------------------------------
 // max_heap_size -- kill=false, error_logger=true (log-only, no kill)
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // F2 regression: max_heap_size kill reason propagated to monitor DOWN messages
 // ---------------------------------------------------------------------------
-
-
-
-
-
-
 
 #[test]
 #[cfg(feature = "test-observability")]
@@ -635,8 +597,6 @@ fn max_heap_size_on_heap_mailbox_flood_is_killed() {
     }
     panic!("on-heap flood victim did not reach its max-heap verdict");
 }
-
-
 
 #[test]
 #[cfg(feature = "test-observability")]

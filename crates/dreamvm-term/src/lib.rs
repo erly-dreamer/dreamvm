@@ -75,11 +75,6 @@ pub use binary_storage::BinaryRefcInfo;
 pub use binary_storage::resident_binary_bit_extent_supported;
 #[doc(hidden)]
 pub use execution_word::{
-    OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure,
-    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure, OwnedTermValueProjectionProgress,
-};
-#[doc(hidden)]
-pub use execution_word::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralRole, ActivatedModuleLiteralSelection,
     ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef, BuiltTerm,
     CanonicalMapBuildBudget, DecodedExecutionWord, DecodedFragmentStorageWord,
@@ -100,14 +95,14 @@ pub use execution_word::{
     ModuleLiteralValueBatchPreparationRejection, ObjectHeader, ObjectKind, ObjectStorageControl,
     ObjectStorageWord, OtpUtfSizingRole, OwnedBinaryBytes, OwnedBitstringBytes,
     OwnedBitstringBytesRejection, OwnedTerm, OwnedTermAtomResolver, OwnedTermBoundedVisitEvent,
-    OwnedTermBoundedVisitor, OwnedTermNodeSource, OwnedTermNodePublicationRejection, OwnedTermCohort, OwnedTermCohortAtomResolver, OwnedTermCohortIter,
+    OwnedTermBoundedVisitor, OwnedTermCohort, OwnedTermCohortAtomResolver, OwnedTermCohortIter,
     OwnedTermCohortPreparationRejection, OwnedTermCohortRejection, OwnedTermFunHeader,
     OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection, OwnedTermIter,
-    OwnedTermNativeRecordHeader, OwnedTermPublicationRejection,
-    OwnedTermResourceProjectionRejection, OwnedTermRolePath, OwnedTermRolePathRejection,
-    OwnedTermRoleSelection, OwnedTermRoleSelectionFailure, OwnedTermRoleSelectionRejection,
-    OwnedTermRootGroup, OwnedTermTermBuildPreparationRejection, OwnedTermVisitCursor,
-    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorFailure,
+    OwnedTermNativeRecordHeader, OwnedTermNodePublicationRejection, OwnedTermNodeSource,
+    OwnedTermPublicationRejection, OwnedTermResourceProjectionRejection, OwnedTermRolePath,
+    OwnedTermRolePathRejection, OwnedTermRoleSelection, OwnedTermRoleSelectionFailure,
+    OwnedTermRoleSelectionRejection, OwnedTermRootGroup, OwnedTermTermBuildPreparationRejection,
+    OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorFailure,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, OwnedTermVisitEvent,
     OwnedTermVisitFailure, OwnedTermVisitor, PersistentRoot, PersistentRootPublicationRejection,
     PortableImmediate, PortableImmediateRejection, PreparedGetMapElementsSelectionBatch,
@@ -168,6 +163,12 @@ pub use execution_word::{
     TermDomainOwner, TermPublicationPhase, TermScopeEpoch, TrapTuple2BuildRejection,
     UniqueFragmentIdentity, UniqueFragmentTransferRejection, ValidatedFragmentStorageProof,
     WordCount, WordOffset, execution_word_proof,
+};
+#[doc(hidden)]
+pub use execution_word::{
+    OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure,
+    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure,
+    OwnedTermValueProjectionProgress,
 };
 #[doc(hidden)]
 pub use execution_word::{

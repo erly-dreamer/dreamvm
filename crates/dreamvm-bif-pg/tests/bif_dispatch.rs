@@ -1,7 +1,5 @@
 //! Source-free async PG client query, concurrency, timeout and closure contracts.
 
-use std::fmt;
-use std::time::Duration;
 use dreamvm_bif_pg::PgScope;
 use erly_erldist::EnqueueError;
 use erly_erldist_tokio::{AsyncAdapter, DFlags, DistEvent, DistMessage};
@@ -10,6 +8,8 @@ use erly_otp_harness::mock::extract_alias;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_pg_tokio::{PgClient, PgClientError};
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+use std::fmt;
+use std::time::Duration;
 
 fn etf_atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(ErlAtom::from_utf8(name.as_bytes()).expect("test atom"))

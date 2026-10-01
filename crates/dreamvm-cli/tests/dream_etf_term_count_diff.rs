@@ -32,6 +32,10 @@ fn etf_term_count_follows_the_byte_envelope() {
     let otp = result_lines(&otp_out);
     let dream = result_lines(&dream_out);
 
-    assert_eq!(otp, vec!["plain|true", "used|true"], "pinned OTP: {otp_out}");
+    assert_eq!(
+        otp,
+        vec!["plain|true", "used|true"],
+        "pinned OTP: {otp_out}"
+    );
     assert_result_lines_match(&dream, &otp, &dream_out, "ETF node count diverged from OTP");
 }

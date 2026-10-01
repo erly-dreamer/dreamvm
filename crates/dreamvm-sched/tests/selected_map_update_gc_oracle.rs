@@ -14,15 +14,13 @@
 //! - `erts_internal_request_system_task_3` in `erl_process.c:11576` and the
 //!   process signal path perform a requested major collection before replying.
 
-
-
 use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_bif_traits::BifVisibility;
+use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_ir::{DreamModule, Instruction, Operand, Register, lower};
 use dreamvm_process::{ProcessPriority, SpawnOpts};
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};

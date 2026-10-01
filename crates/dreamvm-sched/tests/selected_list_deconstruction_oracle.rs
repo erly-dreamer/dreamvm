@@ -1,7 +1,5 @@
 //! Real-BEAM differential for selected cons-cell deconstruction.
 
-
-
 use std::process::Command;
 use std::sync::Arc;
 

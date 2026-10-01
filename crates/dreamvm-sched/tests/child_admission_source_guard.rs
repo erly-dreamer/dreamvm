@@ -235,10 +235,6 @@ fn deleted_child_authority_bridges_do_not_return() {
     }
 }
 
-
-
-
-
 #[test]
 fn resident_effect_generation_survives_the_owner_queue() {
     let root = workspace_root();

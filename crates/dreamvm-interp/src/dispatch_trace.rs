@@ -308,23 +308,39 @@ pub(crate) fn trace_selected_send(site: &str, from: u64, args: BifArgs<'_>) {
     if !send_enabled() {
         return;
     }
-    let (to, msg) = args.with_term_ref_pair(0, 1, |to, msg| {
-        (send_target_summary(to), payload_summary(msg))
-    }).unwrap_or_else(|_| ("term".to_owned(), "term".to_owned()));
+    let (to, msg) = args
+        .with_term_ref_pair(0, 1, |to, msg| {
+            (send_target_summary(to), payload_summary(msg))
+        })
+        .unwrap_or_else(|_| ("term".to_owned(), "term".to_owned()));
     tracing::trace!(target: "dreamvm_interp::send", site, from, to = %to, msg = %msg, "send");
 }
 
 fn send_target_summary(to: TermRef<'_>) -> String {
     match to.class() {
-        Ok(LexicalTermClass::Pid) => to.with_pid(|pid| format!("pid<{}>", pid.id()))
-            .ok().flatten().unwrap_or_else(|| "pid".to_owned()),
-        Ok(LexicalTermClass::Atom) => to.as_atom().ok().flatten()
+        Ok(LexicalTermClass::Pid) => to
+            .with_pid(|pid| format!("pid<{}>", pid.id()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "pid".to_owned()),
+        Ok(LexicalTermClass::Atom) => to
+            .as_atom()
+            .ok()
+            .flatten()
             .map_or_else(|| "term".to_owned(), |atom| format!("name:{atom}")),
         Ok(LexicalTermClass::Tuple { arity: 2 }) => {
-            let name = to.with_tuple_element(0, |value| value.as_atom()).ok().flatten()
-                .and_then(Result::ok).flatten();
-            let node = to.with_tuple_element(1, |value| value.as_atom()).ok().flatten()
-                .and_then(Result::ok).flatten();
+            let name = to
+                .with_tuple_element(0, |value| value.as_atom())
+                .ok()
+                .flatten()
+                .and_then(Result::ok)
+                .flatten();
+            let node = to
+                .with_tuple_element(1, |value| value.as_atom())
+                .ok()
+                .flatten()
+                .and_then(Result::ok)
+                .flatten();
             match (name, node) {
                 (Some(name), Some(node)) => format!("name:{name}@{node}"),
                 _ => "tuple/2".to_owned(),
@@ -340,7 +356,10 @@ fn payload_summary(value: TermRef<'_>) -> String {
     match value.class() {
         Ok(LexicalTermClass::Integer) => "integer".to_owned(),
         Ok(LexicalTermClass::Float) => "float".to_owned(),
-        Ok(LexicalTermClass::Atom) => value.as_atom().ok().flatten()
+        Ok(LexicalTermClass::Atom) => value
+            .as_atom()
+            .ok()
+            .flatten()
             .map_or_else(|| "term".to_owned(), |atom| format!("atom:{atom}")),
         Ok(LexicalTermClass::Reference) => "ref".to_owned(),
         Ok(LexicalTermClass::Function) => "fun".to_owned(),
@@ -348,16 +367,27 @@ fn payload_summary(value: TermRef<'_>) -> String {
         Ok(LexicalTermClass::Resource) => "resource".to_owned(),
         Ok(LexicalTermClass::Pid) => "pid".to_owned(),
         Ok(LexicalTermClass::Tuple { arity }) => {
-            let head = if arity == 0 { None } else {
-                value.with_tuple_element(0, |head| head.as_atom()).ok().flatten()
-                    .and_then(Result::ok).flatten()
+            let head = if arity == 0 {
+                None
+            } else {
+                value
+                    .with_tuple_element(0, |head| head.as_atom())
+                    .ok()
+                    .flatten()
+                    .and_then(Result::ok)
+                    .flatten()
             };
-            head.map_or_else(|| format!("tuple/{arity}"), |head| format!("tuple/{arity}:{head}"))
+            head.map_or_else(
+                || format!("tuple/{arity}"),
+                |head| format!("tuple/{arity}:{head}"),
+            )
         }
         Ok(LexicalTermClass::Map { .. }) => "map".to_owned(),
         Ok(LexicalTermClass::Nil) => "[]".to_owned(),
         Ok(LexicalTermClass::ListCell) => "list".to_owned(),
-        Ok(LexicalTermClass::Binary { bit_len }) if bit_len % 8 == 0 => format!("binary/{}", bit_len / 8),
+        Ok(LexicalTermClass::Binary { bit_len }) if bit_len % 8 == 0 => {
+            format!("binary/{}", bit_len / 8)
+        }
         _ => "term".to_owned(),
     }
 }

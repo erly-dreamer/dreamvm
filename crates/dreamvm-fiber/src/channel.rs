@@ -54,10 +54,7 @@ pub enum Resume {
     /// A mailbox await resolved: the message the scheduler's slot-entry
     /// `take_matching` removed from the inbox, already detached (the fiber
     /// tier spawns with `message_queue_data = off_heap`).
-    Message(
-
-         OwnedTerm,
-    ),
+    Message(OwnedTerm),
     /// A deadline-bearing await expired with no match.
     TimedOut,
     /// A timer (`sleep`) fired.
@@ -86,21 +83,16 @@ pub enum Resume {
     /// Node monitoring was armed, with the subscribe-then-snapshot view.
     NodeSnapshot(Vec<NodeName>),
     /// A crash-isolated BEAM eval returned normally.
-    EvalReturn(
-
-         OwnedTerm,
-    ),
+    EvalReturn(OwnedTerm),
     /// A crash-isolated BEAM eval raised, preserving its exception parts.
     EvalRaised {
         /// Whether the runner raised an `error`, `exit`, or `throw`.
         class: ExceptionClass,
 
         /// Exact canonical owned exception reason.
-
         reason: OwnedTerm,
 
         /// Exact canonical owned stacktrace.
-
         stacktrace: OwnedTerm,
     },
     /// The eval deadline elapsed and the transient runner was cancelled.
@@ -113,16 +105,12 @@ pub enum Resume {
     /// A `call` failed before a reply arrived: the server was not monitorable
     /// (`noproc`) or died mid-call (a `DOWN` reason). The verb maps this to
     /// `CallError`.
-    CallFailed(
-
-         OwnedTerm,
-    ),
+    CallFailed(OwnedTerm),
     /// The runtime does not provide the routing mechanism required by the call
     /// destination (for example, a remote name in a native-only process kernel).
     CallUnroutable,
     /// A `multi_call` scatter/gather finished with one result per input server,
     /// in input order.
-
     MultiCallDone {
         /// The server and its complete scheduler-side result. Duplicate input
         /// pids retain distinct entries.
@@ -130,9 +118,7 @@ pub enum Resume {
     },
 }
 
-impl Resume {
-
-}
+impl Resume {}
 
 /// When an armed timer should fire.
 ///
@@ -172,7 +158,6 @@ pub enum Desire {
     StartupTerminal,
     /// Yield one source-free selected decode slice. The exact session remains
     /// on the coroutine stack and no resident process state is touched.
-
     DecodeYield,
     /// Park on the mailbox until any message arrives (head of queue).
     MailboxAny {
@@ -218,7 +203,6 @@ pub enum Desire {
         function: Atom,
 
         /// Destination-owned argument recipes retained across the suspension.
-
         args: Vec<SelectedEncodeRecipe>,
         /// Relative deadline in monotonic milliseconds.
         deadline_ms: u64,
@@ -229,20 +213,16 @@ pub enum Desire {
     /// `&mut Scheduler`, then resumes with [`Resume::EffectDone`]. Both terms
     /// are already encoded by the verb.
     Send {
-
         /// Canonical selected destination.
-
         dest: dreamvm_messaging::Dest,
 
         /// Destination-owned message recipe.
-
         msg: SelectedEncodeRecipe,
     },
     /// Resolve `module:whereis_name(name)` inside BEAM, then send `msg` to the
     /// returned pid. The scheduler parks the fiber until the callback runner
     /// exits and resumes it with [`Resume::EffectDone`] or
     /// [`Resume::EffectUnroutable`].
-
     ResolveSend {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
@@ -268,7 +248,6 @@ pub enum Desire {
         target: Pid,
 
         /// Destination-owned exit-reason recipe.
-
         reason: SelectedEncodeRecipe,
     },
     /// Establish a process monitor under an already-minted ref.
@@ -294,15 +273,12 @@ pub enum Desire {
     /// code on a sibling scheduler would look in the wrong wheel and report the
     /// timer already gone.
     ArmTimer {
-
         /// Canonical selected timer destination.
-
         dest: dreamvm_messaging::Dest,
         /// When the timer should fire.
         when: TimerDeadline,
 
         /// Destination-owned timer payload recipe.
-
         msg: SelectedEncodeRecipe,
         /// Whether to deliver `{timeout, Ref, Msg}` instead of bare `Msg`.
         wrapped: bool,
@@ -322,20 +298,16 @@ pub enum Desire {
     /// reply), [`Resume::CallFailed`] (the server died / is not monitorable), or
     /// [`Resume::TimedOut`].
     GenCall {
-
         /// Canonical selected server destination.
-
         server: dreamvm_messaging::Dest,
 
         /// Destination-owned request recipe.
-
         req: SelectedEncodeRecipe,
         /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },
     /// Resolve `module:whereis_name(name)` inside BEAM, then start the ordinary
     /// monitored gen_call against the returned pid.
-
     ResolveGenCall {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
@@ -351,7 +323,6 @@ pub enum Desire {
     /// gen_call wire-out) and gather all replies scheduler-side under one shared
     /// `deadline_ms`. Resolves to [`Resume::MultiCallDone`]. The gather rides the
     /// same selective mailbox machinery as `GenCall`, over the whole ref set.
-
     MultiCall {
         /// Canonical selected server destinations.
         servers: Vec<dreamvm_messaging::Dest>,

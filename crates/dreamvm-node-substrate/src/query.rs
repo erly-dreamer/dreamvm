@@ -73,7 +73,13 @@ pub enum AllocatorObservationFailure {
 /// Outcome of an exact scheduler-thread binding control.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SchedulerBindingControlResult { Applied, Stale, Domain, Unsupported, OsFailure }
+pub enum SchedulerBindingControlResult {
+    Applied,
+    Stale,
+    Domain,
+    Unsupported,
+    OsFailure,
+}
 
 /// Shared completion state for one node-wide memory query.
 ///
@@ -658,7 +664,6 @@ pub enum SubstrateQuery {
         target: DreamPid,
 
         /// Source-free selected call-arena root crossing from the dirty worker.
-
         msg: dreamvm_nif::SelectedEncodeSource,
         /// `true` when delivery was admitted and committed.
         reply: Sender<bool>,
@@ -805,7 +810,6 @@ pub enum SubstrateQuery {
     },
 
     /// Apply an admitted binding change on its exact normal scheduler thread.
-
     SchedulerBindChange {
         /// Exact requesting VM domain.
         domain: dreamvm_term::VmIdentityDomain,
@@ -824,7 +828,6 @@ pub enum SubstrateQuery {
     /// The selected caller admits every source role and destination route before
     /// sending any observation. The scheduler validates its VM and home before
     /// committing this sole canonical message arrival.
-
     AllocatorObservation {
         /// Exact VM authority retained by the requesting process.
         domain: dreamvm_term::VmIdentityDomain,
@@ -851,7 +854,6 @@ pub enum SubstrateQuery {
         /// Shared aggregate completed by the last scheduler to contribute.
         aggregation: Arc<MemoryQueryAggregation>,
     },
-
 }
 
 impl SubstrateQuery {
@@ -1056,5 +1058,4 @@ mod tests {
     fn pid(domain: &dreamvm_term::VmIdentityDomain, id: u32) -> dreamvm_term::Pid {
         domain.mint_pid(id, 0).expect("valid local test pid")
     }
-
 }

@@ -1725,7 +1725,6 @@ pub(crate) fn prepare_dist_event_for_recipient(
                 // OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag
                 // -> erts_proc_sig_send_dist_exit resolves the alias owner).
                 (true, AltactTarget::Alias(alias)) => {
-
                     let envelope = compile_selected_exit_envelope(
                         payload,
                         altact_trace_token.as_ref(),

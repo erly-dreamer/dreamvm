@@ -411,11 +411,13 @@ mod tests {
         let admission = state.prepare_auto_connect(peer.clone()).unwrap();
         assert_eq!(state.depth(), 0);
         assert!(!state.is_pending(&peer));
-        assert!(state
-            .identity_domain
-            .snapshot_node_entries(|_| {})
-            .unwrap()
-            .is_empty());
+        assert!(
+            state
+                .identity_domain
+                .snapshot_node_entries(|_| {})
+                .unwrap()
+                .is_empty()
+        );
         drop(admission);
         assert_eq!(state.prepared_auto_connects.load(Ordering::Relaxed), 0);
         state.prepare_auto_connect(peer.clone()).unwrap().commit();
@@ -557,17 +559,19 @@ mod tests {
         let state = Arc::new(ConnectState::new());
         for poison_queue in [true, false] {
             let owner = Arc::clone(&state);
-            assert!(std::thread::spawn(move || {
-                if poison_queue {
-                    let _guard = owner.queue.lock().unwrap();
-                    panic!("poison queue lock");
-                } else {
-                    let _guard = owner.pending_nodes.lock().unwrap();
-                    panic!("poison work index lock");
-                }
-            })
-            .join()
-            .is_err());
+            assert!(
+                std::thread::spawn(move || {
+                    if poison_queue {
+                        let _guard = owner.queue.lock().unwrap();
+                        panic!("poison queue lock");
+                    } else {
+                        let _guard = owner.pending_nodes.lock().unwrap();
+                        panic!("poison work index lock");
+                    }
+                })
+                .join()
+                .is_err()
+            );
             let peer = node_name("recovery@host");
             state.prepare_auto_connect(peer.clone()).unwrap().commit();
             assert!(state.is_pending(&peer));

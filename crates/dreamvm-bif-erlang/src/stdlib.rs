@@ -7094,8 +7094,7 @@ impl ListToBinaryContinuation {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut work = 0usize;
         if self.top_cursor.is_none() {
-            if self.top_form == IolistTopForm::Iodata
-                && context.binary_len(self.source)?.is_some()
+            if self.top_form == IolistTopForm::Iodata && context.binary_len(self.source)?.is_some()
             {
                 if self.result_form == IolistResultForm::Binary {
                     // OTP returns an already whole-byte bitstring directly.

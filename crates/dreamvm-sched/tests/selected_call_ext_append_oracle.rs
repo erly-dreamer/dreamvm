@@ -108,9 +108,6 @@ fn spawn_run(
     )
 }
 
-
-
-
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Atom(String),
@@ -121,10 +118,8 @@ enum Token {
     End,
 }
 
-
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
-
 
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
@@ -142,7 +137,6 @@ impl OwnedTermVisitor for TokenVisitor {
         Ok(())
     }
 }
-
 
 fn expected_tokens(term: Term) -> Vec<Token> {
     fn push(term: Term, output: &mut Vec<Token>) {
@@ -172,7 +166,6 @@ fn expected_tokens(term: Term) -> Vec<Token> {
     push(term, &mut output);
     output
 }
-
 
 #[test]
 fn selected_call_ext_append_matches_pinned_otp() {

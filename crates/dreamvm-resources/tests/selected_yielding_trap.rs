@@ -1,6 +1,5 @@
 //! Real-thread lifecycle evidence for yielding-to-trap admission.
 
-
 use std::sync::mpsc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};

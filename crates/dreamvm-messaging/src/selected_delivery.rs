@@ -348,7 +348,9 @@ impl EnvelopeProbe {
             _ => return Ok(OpenGenServerDeliveryDraft::info()),
         };
         let mut roles = Vec::new();
-        roles.try_reserve_exact(3).map_err(|_| EnvelopeProbeNext::Storage)?;
+        roles
+            .try_reserve_exact(3)
+            .map_err(|_| EnvelopeProbeNext::Storage)?;
         let kind = match (arity, tag.as_str()) {
             (3, "$gen_call" | "system") => {
                 let from_path = root.tuple_field(1).map_err(storage)?;

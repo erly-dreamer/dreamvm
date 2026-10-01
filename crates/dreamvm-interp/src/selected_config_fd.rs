@@ -125,14 +125,23 @@ pub enum InitConfigFdStatus {
 
 impl ConfigFdCall {
     pub(super) fn status(&self) -> InitConfigFdStatus {
-        if self.system_limit { InitConfigFdStatus::SystemLimit }
-        else if self.snapshot.is_none() { InitConfigFdStatus::Snapshot }
-        else if self.sources.is_none() { InitConfigFdStatus::Detach }
-        else if self.map.is_none() { InitConfigFdStatus::Source }
-        else if self.set && !self.map_ready { InitConfigFdStatus::Map }
-        else if self.set && self.result.is_none() { InitConfigFdStatus::UpdatedMapDetach }
-        else if !self.set && self.result.is_none() { InitConfigFdStatus::Lookup }
-        else { InitConfigFdStatus::Publish }
+        if self.system_limit {
+            InitConfigFdStatus::SystemLimit
+        } else if self.snapshot.is_none() {
+            InitConfigFdStatus::Snapshot
+        } else if self.sources.is_none() {
+            InitConfigFdStatus::Detach
+        } else if self.map.is_none() {
+            InitConfigFdStatus::Source
+        } else if self.set && !self.map_ready {
+            InitConfigFdStatus::Map
+        } else if self.set && self.result.is_none() {
+            InitConfigFdStatus::UpdatedMapDetach
+        } else if !self.set && self.result.is_none() {
+            InitConfigFdStatus::Lookup
+        } else {
+            InitConfigFdStatus::Publish
+        }
     }
 }
 
@@ -295,7 +304,11 @@ impl ConfigFdCall {
         if self.map.is_some() {
             return Ok(InitConfigFdSourceAction::Ready);
         }
-        let entries = match self.snapshot.as_ref().ok_or(super::ResidentStatelessBifFailure::StaleRequest)? {
+        let entries = match self
+            .snapshot
+            .as_ref()
+            .ok_or(super::ResidentStatelessBifFailure::StaleRequest)?
+        {
             ConfigFdSnapshot::Canonical { map, .. } => {
                 self.map = Some(map.clone());
                 return Ok(InitConfigFdSourceAction::Ready);

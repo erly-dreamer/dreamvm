@@ -451,5 +451,4 @@ mod tests {
         assert!(sync.optional.is_empty());
         assert!(sync.mandatory.is_empty());
     }
-
 }

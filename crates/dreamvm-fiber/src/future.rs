@@ -223,7 +223,6 @@ type FiberCoroutine = Coroutine<(), (), TrapCompletion>;
 pub struct TestCoroutine(FiberCoroutine);
 
 impl TestCoroutine {
-
     /// Build a selected raw test coroutine returning one direct terminal.
 
     pub fn new<F>(body: F) -> Self
@@ -441,12 +440,7 @@ impl Future for FiberFuture {
         }));
         match resumed {
             Ok(CoroutineResult::Yield(())) => Poll::Pending,
-            Ok(CoroutineResult::Return(outcome)) => {
-
-                {
-                    Poll::Ready(outcome)
-                }
-            }
+            Ok(CoroutineResult::Return(outcome)) => Poll::Ready(outcome),
             Err(payload) => {
                 let msg = payload
                     .downcast_ref::<&str>()

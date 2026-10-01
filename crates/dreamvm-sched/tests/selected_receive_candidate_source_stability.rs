@@ -6,15 +6,13 @@
 //! must carry the same ID once. OTP 29.0.5 authority is
 //! `erts_internal_request_system_task_3` in `erts/emulator/beam/erl_process.c`.
 
-
-
 use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_bif_traits::BifVisibility;
+use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_ir::{DreamModule, Instruction, Operand, Register, lower};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};

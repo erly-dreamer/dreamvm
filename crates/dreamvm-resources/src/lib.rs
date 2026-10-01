@@ -119,9 +119,9 @@ mod erased;
 mod error;
 #[cfg(feature = "fault-inject")]
 pub mod fault_inject;
-pub mod http_delivery;
 #[doc(hidden)]
 pub mod group_leader;
+pub mod http_delivery;
 pub mod inet_control;
 pub mod io_accounting;
 #[doc(hidden)]
@@ -209,11 +209,11 @@ pub use native_panic::{
 #[doc(hidden)]
 pub use native_registration::{
     MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, MAX_PENDING_NATIVE_RESOURCE_FINALIZERS,
-    NativeLoadTimeslice, NativeNifCallCallback, NativeResourceDeclaration, NativeResourceDestructor, NativeResourceDomain,
-    NativeResourceDown, NativeResourceMonitor, NativeResourceOpenError, NativeResourceOpenMode,
-    NativeResourceProcessLiveness, NativeResourceRegistration, NativeResourceRegistrationError,
-    NativeResourceSchedulerLease, NativeResourceSet, NativeResourceTransaction,
-    NativeResourceTypeLease,
+    NativeLoadTimeslice, NativeNifCallCallback, NativeResourceDeclaration,
+    NativeResourceDestructor, NativeResourceDomain, NativeResourceDown, NativeResourceMonitor,
+    NativeResourceOpenError, NativeResourceOpenMode, NativeResourceProcessLiveness,
+    NativeResourceRegistration, NativeResourceRegistrationError, NativeResourceSchedulerLease,
+    NativeResourceSet, NativeResourceTransaction, NativeResourceTypeLease,
 };
 /// Rustler `ResourceArc` compatibility handles.
 ///

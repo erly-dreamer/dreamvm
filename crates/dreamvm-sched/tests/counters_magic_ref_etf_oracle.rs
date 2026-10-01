@@ -10,7 +10,6 @@
 use std::process::Command;
 use std::sync::Arc;
 
-
 use std::collections::HashMap;
 
 use std::sync::Mutex;
@@ -49,7 +48,6 @@ const TARGET_HOME: usize = 1;
 fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atom"))
 }
-
 
 fn unexpected_fixture_bif<'call>(
     call: &mut NativeCall<'call>,
@@ -156,13 +154,7 @@ fn assert_external_call_shape(
                     .atom(dest.function)
                     .is_some_and(|atom| atom.as_str() == target)
                 && dest.arity == arity
-                && {
-
-                    {
-                        dest.bif_ref().is_some() && dest.process_bif_index().is_none()
-                    }
-
-                }
+                && { { dest.bif_ref().is_some() && dest.process_bif_index().is_none() } }
         })
         .count();
     assert_eq!(
@@ -212,16 +204,10 @@ fn run_pinned_otp(function: &str) -> Option<EtfTerm> {
     )
 }
 
-
-
-
-
-
 struct Scenario {
     scheduler: Scheduler,
     module: Arc<ActivatedExecutionModule>,
 }
-
 
 impl Scenario {
     fn new() -> Self {
@@ -280,13 +266,11 @@ impl Scenario {
     }
 }
 
-
 fn run_dream(function: &str) -> EtfTerm {
     let mut scenario = Scenario::new();
     let pid = scenario.spawn(function, &[]);
     scenario.drive_until_exit(&pid)
 }
-
 
 fn run_expired_dream(backend: &str) -> EtfTerm {
     let mut scenario = Scenario::new();
@@ -363,24 +347,20 @@ fn etf_normalized_errors_match_pinned_otp_exactly() {
     assert_eq!(dream, otp, "errors/0 must match pinned OTP exactly");
 }
 
-
 type LocalPidKey = (u32, u32);
 
 type Placement = Arc<Mutex<HashMap<LocalPidKey, usize>>>;
-
 
 fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
     pid.local_parts(domain)
         .expect("the ETF placement table contains only local pids")
 }
 
-
 struct CrossScenario {
     schedulers: Vec<Scheduler>,
     placement: Placement,
     module: Arc<ActivatedExecutionModule>,
 }
-
 
 impl CrossScenario {
     fn new() -> Self {
@@ -506,7 +486,6 @@ impl CrossScenario {
     }
 }
 
-
 fn exit_value<'a>(exits: &'a [(DreamPid, EtfTerm)], pid: &DreamPid) -> &'a EtfTerm {
     &exits
         .iter()
@@ -514,7 +493,6 @@ fn exit_value<'a>(exits: &'a [(DreamPid, EtfTerm)], pid: &DreamPid) -> &'a EtfTe
         .unwrap_or_else(|| panic!("missing ETF fixture exit for {pid:?}"))
         .1
 }
-
 
 #[test]
 fn selected_etf_preserves_live_magic_ref_across_physical_owners() {
@@ -550,7 +528,6 @@ fn selected_etf_preserves_live_magic_ref_across_physical_owners() {
         );
     }
 }
-
 
 fn assert_large_codec_interleaves(
     function: &str,
@@ -618,7 +595,6 @@ fn assert_large_codec_interleaves(
     panic!("large {function} did not interleave with a same-home marker")
 }
 
-
 fn large_etf_term() -> EtfTerm {
     EtfTerm::List {
         elements: (0..LARGE_TERM_COUNT)
@@ -630,7 +606,6 @@ fn large_etf_term() -> EtfTerm {
         tail: Box::new(EtfTerm::Nil),
     }
 }
-
 
 #[test]
 fn selected_large_encode_and_decode_interleave_across_yields() {
@@ -648,7 +623,6 @@ fn selected_large_encode_and_decode_interleave_across_yields() {
     let decoded = assert_large_codec_interleaves("large_decode", vec![binary], "decoded");
     assert_eq!(decoded, EtfTerm::Tuple(vec![atom("decoded"), large]));
 }
-
 
 fn assert_large_codec_survives_major_gc(
     function: &str,
@@ -747,7 +721,6 @@ fn assert_large_codec_survives_major_gc(
     assert_eq!(fields[0], atom(expected_tag));
     result
 }
-
 
 #[test]
 fn selected_large_encode_and_decode_survive_major_gc() {

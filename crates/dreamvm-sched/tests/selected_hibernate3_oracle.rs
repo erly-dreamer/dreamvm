@@ -11,7 +11,6 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 
-
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "hibernate_reclaim";
@@ -31,12 +30,8 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-
-
-
 #[derive(Default)]
 struct OkVisitor(bool);
-
 
 impl OwnedTermVisitor for OkVisitor {
     type Error = &'static str;
@@ -52,7 +47,6 @@ impl OwnedTermVisitor for OkVisitor {
         Ok(())
     }
 }
-
 
 fn assert_ok(value: OwnedTerm) {
     let mut visitor = OkVisitor::default();
@@ -79,8 +73,6 @@ fn dream_hibernate_three_preserves_ordered_args_and_queued_wake() {
     );
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
-
-
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 assert_ok(value);
                 return;

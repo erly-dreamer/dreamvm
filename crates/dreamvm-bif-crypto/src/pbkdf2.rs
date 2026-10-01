@@ -70,7 +70,6 @@ use num_traits::ToPrimitive;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
-
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermNumber,
@@ -78,8 +77,8 @@ use dreamvm_bif_traits::{
 
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 
-use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 use dreamvm_resources::CancelToken;
+use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 
 use dreamvm_term::{
     OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
@@ -89,12 +88,10 @@ use dreamvm_term::{
 const DIRECT_ITERATIONS_MAX: u64 = 100;
 const DIRECT_KEY_LENGTH_MAX: u64 = 64;
 
-
 fn raise<'call>(call: &mut NativeCall<'call>, reason: ExceptionSpec) -> NativeOutcome<'call> {
     call.raise(reason)
         .expect("a rejected PBKDF2 call leaves its exception terminal available")
 }
-
 
 fn nif_badarg(line: i64, argument: i64, message: &'static str) -> ExceptionSpec {
     ExceptionSpec::CryptoNifError {
@@ -106,7 +103,6 @@ fn nif_badarg(line: i64, argument: i64, message: &'static str) -> ExceptionSpec 
     }
 }
 
-
 fn nif_error(line: i64, message: &'static str) -> ExceptionSpec {
     ExceptionSpec::CryptoNifError {
         file: "pbkdf2_hmac.c",
@@ -117,7 +113,6 @@ fn nif_error(line: i64, message: &'static str) -> ExceptionSpec {
     }
 }
 
-
 fn projection_error(error: BifArgAccessRejection) -> ExceptionSpec {
     match error {
         BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
@@ -126,7 +121,6 @@ fn projection_error(error: BifArgAccessRejection) -> ExceptionSpec {
         _ => ExceptionSpec::RustPanic,
     }
 }
-
 
 fn read_positive_u64(
     args: BifArgs<'_>,
@@ -147,7 +141,6 @@ fn read_positive_u64(
     }
 }
 
-
 fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
     match args.with_term_ref(index, |value| value.as_binary_bytes()) {
         Ok(Ok(bytes)) => Ok(bytes),
@@ -156,7 +149,6 @@ fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, Excep
         Err(error) => Err(projection_error(error)),
     }
 }
-
 
 fn return_binary<'call>(
     call: &mut NativeCall<'call>,
@@ -321,11 +313,9 @@ enum WorkError {
 
 type WorkResult = Result<Vec<u8>, WorkError>;
 
-
 struct Pbkdf2ResumeRecipe {
     result: WorkResult,
 }
-
 
 impl Pbkdf2ResumeRecipe {
     fn worker_dead() -> Self {
@@ -334,7 +324,6 @@ impl Pbkdf2ResumeRecipe {
         }
     }
 }
-
 
 impl ResumeRecipe for Pbkdf2ResumeRecipe {
     fn resume(
@@ -359,7 +348,6 @@ impl ResumeRecipe for Pbkdf2ResumeRecipe {
         }
     }
 }
-
 
 fn raise_nif_error_on_resume(
     context: &mut ResumeContext<'_>,
@@ -454,7 +442,6 @@ fn derive_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     #[test]
     fn selected_recipe_exhausts_success_failure_cancel_and_death() {

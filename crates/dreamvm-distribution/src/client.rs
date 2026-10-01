@@ -1656,7 +1656,8 @@ impl PeerConnection {
         reason: EtfTerm,
         trace_token: Option<EtfTerm>,
     ) -> Result<(), DistError> {
-        self.send_exit2_preencoded_priority(from, to, reason, trace_token, false).await
+        self.send_exit2_preencoded_priority(from, to, reason, trace_token, false)
+            .await
     }
 
     /// Preserve requested priority in the exact peer's alternative-action PID exit.
@@ -1676,8 +1677,12 @@ impl PeerConnection {
         let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         let control = if priority && self.negotiated_flags.contains(DFlag::AltactSig) {
             DistMessage::AltactSigSend {
-                from: wire_from, to: AltactTarget::Pid(to.to_erly()), is_exit: true,
-                prio: true, payload: reason, trace_token,
+                from: wire_from,
+                to: AltactTarget::Pid(to.to_erly()),
+                is_exit: true,
+                prio: true,
+                payload: reason,
+                trace_token,
             }
         } else {
             choose_exit2_signal(exit_payload, wire_from, to.to_erly(), reason, trace_token)
@@ -2783,7 +2788,6 @@ mod tests {
         // would find a writable socket and pass whether or not it blocks.
         let mut queued = 0;
         for _ in 0..64 {
-
             {
                 use erly_erldist::PreencodedEtfTerm;
 
@@ -2975,8 +2979,15 @@ mod tests {
                 && atom.as_str() == "payload_reason"
         ));
 
-        peer.send_exit2_preencoded_priority(&from, &target,
-            EtfTerm::Atom(Atom::known("pid_priority_reason")), None, true).await.unwrap();
+        peer.send_exit2_preencoded_priority(
+            &from,
+            &target,
+            EtfTerm::Atom(Atom::known("pid_priority_reason")),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
         assert!(matches!(next_test_message(&mut remote).await,
             DistMessage::AltactSigSend {
                 from: wire_from, to: AltactTarget::Pid(wire_to), is_exit: true,
@@ -3013,7 +3024,11 @@ mod tests {
             .clear(DFlag::ExitPayload)
             .clear(DFlag::AltactSig);
         peer.send_exit2_preencoded_priority(
-            &from, &target, EtfTerm::Atom(Atom::known("legacy_reason")), None, true,
+            &from,
+            &target,
+            EtfTerm::Atom(Atom::known("legacy_reason")),
+            None,
+            true,
         )
         .await
         .unwrap();

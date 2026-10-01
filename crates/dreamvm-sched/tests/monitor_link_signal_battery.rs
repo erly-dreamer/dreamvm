@@ -39,15 +39,13 @@
 //! `make_down_message`, the `ERTS_ML_FLG_NAME` `{Name, node()}` object,
 //! lines ~4946-4959; the `kill -> killed` rewrite for `op == EXIT`).
 
-
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{lower, DreamModule};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_test_toolchain::OtpInstallation;

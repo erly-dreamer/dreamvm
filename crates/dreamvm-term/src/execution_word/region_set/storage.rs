@@ -108,17 +108,17 @@ use super::super::fragment_lifecycle::{
 use super::super::persistent_map::{PersistentMapPairRoot, PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
-    LexicalBoundedMapField, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
-    PersistentMapCensusScratchReport, PersistentMapExternalLeaseObservation,
-    PersistentMapObservation, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
-    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
-    PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
-    PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
-    PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
-    PreparedSemanticOperation, OwnedSemanticPairCursor, OwnedSemanticPairProgress,
-    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
-    SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality,
-    SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
+    LexicalBoundedMapField, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor,
+    OwnedSemanticPairProgress, PersistentMapCensusScratchReport,
+    PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
+    PersistentMapSnapshotBorrowedSelection, PersistentMapSnapshotCheckpoint,
+    PersistentMapSnapshotDirection, PersistentMapSnapshotImport, PersistentMapSnapshotRole,
+    PersistentMapSnapshotSelection, PersistentMapStore, PersistentMapUpdateQueryRoute,
+    PersistentNestedStoreEdge, PersistentSemanticForest, PersistentSemanticPlan,
+    PersistentSemanticPlanBindingSession, PreparedSemanticObject, PreparedSemanticOperation,
+    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
+    SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticObjectHeader,
+    SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
     SemanticWorkspaceScratchBudget, compare_scalars, hash_scalar, lexical_atom_map_scalar,
     lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
     lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
@@ -9827,9 +9827,7 @@ impl PreparedLexicalSemanticWorkspace {
         })
     }
 
-    fn pending_hybrid_base_children(
-        &self,
-    ) -> [Option<PreparedHybridBaseChild>; 3] {
+    fn pending_hybrid_base_children(&self) -> [Option<PreparedHybridBaseChild>; 3] {
         let pair = match self.pair_tasks.last().copied() {
             Some(PreparedLexicalSemanticPairTask::Values { left, right, .. }) => {
                 [Some(left), Some(right)]
@@ -13874,8 +13872,8 @@ impl TermBuildNode {
                     Self::TupleUpdate { fields, .. } => fields.len(),
                     _ => unreachable!("matched tuple family"),
                 }
-                    .checked_add(1)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                .checked_add(1)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?,
             ))),
             Self::Binary { payload, .. } => {
                 let payload = payload
@@ -16305,9 +16303,7 @@ impl SelectedTermBuildMapCensus {
         budget: CanonicalMapBuildBudget,
         builder: &TermBuilder<'static>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
-        if builder.values.len().saturating_add(builder.nodes.len())
-            > budget.maximum_semantic_work
-        {
+        if builder.values.len().saturating_add(builder.nodes.len()) > budget.maximum_semantic_work {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
         let mut seen_values = Vec::new();
@@ -16372,7 +16368,8 @@ impl SelectedTermBuildMapCensus {
                     self.stack
                         .try_reserve(1)
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    self.stack.push(SelectedTermBuildCensusTask::Value(key.value));
+                    self.stack
+                        .push(SelectedTermBuildCensusTask::Value(key.value));
                     self.next_root += 1;
                     work += 1;
                     continue;
@@ -16467,7 +16464,9 @@ struct SelectedTermBuildMapSort {
 }
 
 enum SelectedTermBuildMapPhase {
-    Initialize { next: usize },
+    Initialize {
+        next: usize,
+    },
     Merge {
         width: usize,
         start: usize,
@@ -16475,8 +16474,15 @@ enum SelectedTermBuildMapPhase {
         right: usize,
         output: usize,
     },
-    Copy { width: usize, next: usize },
-    Dedup { read: usize, last: usize, write: usize },
+    Copy {
+        width: usize,
+        next: usize,
+    },
+    Dedup {
+        read: usize,
+        last: usize,
+        write: usize,
+    },
     Children {
         next: usize,
         unique: usize,
@@ -16647,11 +16653,20 @@ impl SelectedTermBuildMapSort {
                         continue;
                     }
                     if left < middle && right < end {
-                        match self.compare(builder, self.indices[left], self.indices[right], budget - work)? {
+                        match self.compare(
+                            builder,
+                            self.indices[left],
+                            self.indices[right],
+                            budget - work,
+                        )? {
                             SelectedTermBuildMapComparison::Pending { work: charged } => {
                                 work += charged.max(1);
                                 self.phase = SelectedTermBuildMapPhase::Merge {
-                                    width, start, left, right, output,
+                                    width,
+                                    start,
+                                    left,
+                                    right,
+                                    output,
                                 };
                                 break;
                             }
@@ -16662,7 +16677,11 @@ impl SelectedTermBuildMapSort {
                                 work += charged;
                                 if work >= budget {
                                     self.phase = SelectedTermBuildMapPhase::Merge {
-                                        width, start, left, right, output,
+                                        width,
+                                        start,
+                                        left,
+                                        right,
+                                        output,
                                     };
                                     break;
                                 }
@@ -16689,7 +16708,11 @@ impl SelectedTermBuildMapSort {
                     output += 1;
                     work += 1;
                     self.phase = SelectedTermBuildMapPhase::Merge {
-                        width, start, left, right, output,
+                        width,
+                        start,
+                        left,
+                        right,
+                        output,
                     };
                 }
                 SelectedTermBuildMapPhase::Copy { width, mut next } => {
@@ -16720,7 +16743,11 @@ impl SelectedTermBuildMapSort {
                         }
                     };
                 }
-                SelectedTermBuildMapPhase::Dedup { mut read, mut last, mut write } => {
+                SelectedTermBuildMapPhase::Dedup {
+                    mut read,
+                    mut last,
+                    mut write,
+                } => {
                     if read >= count {
                         let child_count = write
                             .checked_mul(2)
@@ -16741,7 +16768,12 @@ impl SelectedTermBuildMapSort {
                         continue;
                     }
                     if last + 1 < count {
-                        match self.compare(builder, self.indices[last], self.indices[last + 1], budget - work)? {
+                        match self.compare(
+                            builder,
+                            self.indices[last],
+                            self.indices[last + 1],
+                            budget - work,
+                        )? {
                             SelectedTermBuildMapComparison::Pending { work: charged } => {
                                 work += charged.max(1);
                                 self.phase = SelectedTermBuildMapPhase::Dedup { read, last, write };
@@ -16753,13 +16785,15 @@ impl SelectedTermBuildMapSort {
                             } => {
                                 work += charged;
                                 if work >= budget {
-                                    self.phase = SelectedTermBuildMapPhase::Dedup { read, last, write };
+                                    self.phase =
+                                        SelectedTermBuildMapPhase::Dedup { read, last, write };
                                     break;
                                 }
                                 self.finish_comparison()?;
                                 if ordering == Ordering::Equal {
                                     last += 1;
-                                    self.phase = SelectedTermBuildMapPhase::Dedup { read, last, write };
+                                    self.phase =
+                                        SelectedTermBuildMapPhase::Dedup { read, last, write };
                                     work += 1;
                                     continue;
                                 }
@@ -17143,11 +17177,7 @@ impl SelectedTermBuildSession {
                         source_work,
                     )?;
                     self.pending = Some(SelectedTermBuildPending::MapSort(
-                        SelectedTermBuildMapSort::new(
-                            census.start,
-                            census.pairs,
-                            map_budget,
-                        )?,
+                        SelectedTermBuildMapSort::new(census.start, census.pairs, map_budget)?,
                     ));
                 } else {
                     self.pending = Some(SelectedTermBuildPending::MapCensus(census));
@@ -21707,9 +21737,9 @@ impl RegionSetOwner {
             });
         }
 
-        if let Some(commit) = self.try_install_prepared_single_tuple(
-            &existing_roots, &plan, binary_vheap_base,
-        )? {
+        if let Some(commit) =
+            self.try_install_prepared_single_tuple(&existing_roots, &plan, binary_vheap_base)?
+        {
             return Ok(commit);
         }
 
@@ -21736,7 +21766,10 @@ impl RegionSetOwner {
             // cons writer. Its growth leaves spare capacity for later builds.
             return self
                 .install_prepared_cons_build_growing(
-                    lease, existing_roots, &plan, binary_vheap_base,
+                    lease,
+                    existing_roots,
+                    &plan,
+                    binary_vheap_base,
                 )
                 .map(|(commit, _work)| commit);
         }
@@ -23421,54 +23454,81 @@ impl RegionSetOwner {
         let [TermBuildNode::Tuple { fields }] = plan.nodes.as_slice() else {
             return Ok(None);
         };
-        if plan.cold_descriptors != 0 || plan.young_binary_words != 0
+        if plan.cold_descriptors != 0
+            || plan.young_binary_words != 0
             || plan.active_writable_alias.is_some()
-            || !matches!(plan.values.get(plan.root), Some(PreparedTermBuildValue::Node(0)))
+            || !matches!(
+                plan.values.get(plan.root),
+                Some(PreparedTermBuildValue::Node(0))
+            )
         {
             return Ok(None);
         }
-        let words = fields.len().checked_add(1)
+        let words = fields
+            .len()
+            .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         if plan.direct_words != words
-            || !matches!(plan.node_placements.as_ref(),
-                [TermBuildNodePlacement::Direct { offset: 0, kind: DirectKind::Boxed }])
+            || !matches!(
+                plan.node_placements.as_ref(),
+                [TermBuildNodePlacement::Direct {
+                    offset: 0,
+                    kind: DirectKind::Boxed
+                }]
+            )
             || plan.direct_starts.len() != words
             || plan.direct_starts.first() != Some(&DirectStartShape::Boxed)
-            || plan.direct_starts[1..].iter().any(|shape| *shape != DirectStartShape::Interior)
+            || plan.direct_starts[1..]
+                .iter()
+                .any(|shape| *shape != DirectStartShape::Interior)
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         let mut resolved = Vec::new();
-        resolved.try_reserve_exact(fields.len())
+        resolved
+            .try_reserve_exact(fields.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for value in fields {
             let word = match plan.values.get(*value) {
                 Some(PreparedTermBuildValue::Inline(word)) => *word,
-                Some(PreparedTermBuildValue::ExistingRoot(index)) => *roots.get(*index)
+                Some(PreparedTermBuildValue::ExistingRoot(index)) => *roots
+                    .get(*index)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
             };
             resolved.push(word);
         }
-        let header = ObjectStorageWord::header(ObjectKind::Tuple,
-            u64::try_from(fields.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?)
-            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let header = ObjectStorageWord::header(
+            ObjectKind::Tuple,
+            u64::try_from(fields.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
         let descriptor = source.descriptor;
-        let end = descriptor.young_len.checked_add(words)
+        let end = descriptor
+            .young_len
+            .checked_add(words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if end > descriptor.young_capacity { return Ok(None); }
+        if end > descriptor.young_capacity {
+            return Ok(None);
+        }
         for index in descriptor.young_len..end {
-            if source.start(DirectSpace::Young, index)
-                .map_err(map_term_build_relocation_rejection)? != DirectStartShape::Vacant
+            if source
+                .start(DirectSpace::Young, index)
+                .map_err(map_term_build_relocation_rejection)?
+                != DirectStartShape::Vacant
             {
                 return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
             }
         }
-        let pointer = destination_direct_pointer(source.base, &source.direct,
-            DirectSpace::Young, descriptor.young_len)
-            .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
+        let pointer = destination_direct_pointer(
+            source.base,
+            &source.direct,
+            DirectSpace::Young,
+            descriptor.young_len,
+        )
+        .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
         let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         let base = source.base;
@@ -23480,27 +23540,41 @@ impl RegionSetOwner {
         // follows. Publishing length last makes the tuple reachable atomically
         // while every existing root retains its exact coordinate.
         unsafe {
-            let destination = base.as_ptr().add(direct.young_words_offset)
+            let destination = base
+                .as_ptr()
+                .add(direct.young_words_offset)
                 .cast::<ObjectStorageWord>();
             destination.add(descriptor.young_len).write(header);
             for (offset, word) in resolved.into_iter().enumerate() {
-                destination.add(descriptor.young_len + offset + 1)
+                destination
+                    .add(descriptor.young_len + offset + 1)
                     .write(ObjectStorageWord::execution(word));
             }
             for index in descriptor.young_len..end {
                 let shape = if index == descriptor.young_len {
                     DirectStartShape::Boxed
-                } else { DirectStartShape::Interior };
-                let packed = base.as_ptr().add(direct.young_starts_offset + index / STARTS_PER_BYTE);
+                } else {
+                    DirectStartShape::Interior
+                };
+                let packed = base
+                    .as_ptr()
+                    .add(direct.young_starts_offset + index / STARTS_PER_BYTE);
                 let shift = (index % STARTS_PER_BYTE) * 2;
                 packed.write(packed.read() | ((shape as u8) << shift));
             }
-            base.as_ptr().add(direct.descriptor_offset).cast::<CanonicalDescriptor>()
-                .write(CanonicalDescriptor { young_len: end, ..descriptor });
+            base.as_ptr()
+                .add(direct.descriptor_offset)
+                .cast::<CanonicalDescriptor>()
+                .write(CanonicalDescriptor {
+                    young_len: end,
+                    ..descriptor
+                });
         }
         Ok(Some(RegionSetTermBuildCommit {
-            rewritten_existing_roots: None, exported_root: result,
-            constructed_objects: 1, constructed_words: words,
+            rewritten_existing_roots: None,
+            exported_root: result,
+            constructed_objects: 1,
+            constructed_words: words,
             replacement_young_binary_words: binary_base.young_binary_words,
             replacement_old_binary_words: binary_base.old_binary_words,
             retirement_incident: false,
@@ -23601,16 +23675,24 @@ impl RegionSetOwner {
         // The candidate preserves the source geometry and adds this plan's
         // selected extents. Multiple validation/copy/publication walks share
         // one conservative precharge rather than postcommit accounting.
-        let record_bytes = DescriptorRecordKind::ALL.iter()
+        let record_bytes = DescriptorRecordKind::ALL
+            .iter()
             .map(|kind| kind.layout().size().saturating_add(kind.layout().align()))
-            .max().unwrap_or(0);
+            .max()
+            .unwrap_or(0);
         // Match the ordinary installer shape, whose complete source cohort
         // has no local-root bound from the yielding fast path.
         let cons_growth_words = if plan.nodes.len() <= 64
             && plan.cold_descriptors == 0
             && plan.young_binary_words == 0
-            && plan.nodes.iter().all(|node| matches!(node, TermBuildNode::Cons { .. }))
-            && source.descriptor.young_len.checked_add(plan.direct_words)
+            && plan
+                .nodes
+                .iter()
+                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
+            && source
+                .descriptor
+                .young_len
+                .checked_add(plan.direct_words)
                 .is_some_and(|needed| needed > source.descriptor.young_capacity)
         {
             Self::cons_build_growth_capacity(source.descriptor, plan.direct_words)?
@@ -23618,14 +23700,23 @@ impl RegionSetOwner {
         } else {
             0
         };
-        let added = cons_growth_words.saturating_mul(16)
+        let added = cons_growth_words
+            .saturating_mul(16)
             .saturating_add(plan.direct_words.saturating_mul(16))
-            .saturating_add(plan.cold_descriptors.saturating_mul(
-                record_bytes.saturating_add(size_of::<ColdDescriptorSlot>())))
+            .saturating_add(
+                plan.cold_descriptors
+                    .saturating_mul(record_bytes.saturating_add(size_of::<ColdDescriptorSlot>())),
+            )
             .saturating_add(existing_root_count.saturating_mul(8))
             .saturating_add(plan.nodes.len().saturating_mul(8))
             .saturating_add(plan.values.len().saturating_mul(8));
-        charge(source.allocation.size().saturating_add(added).saturating_mul(8));
+        charge(
+            source
+                .allocation
+                .size()
+                .saturating_add(added)
+                .saturating_mul(8),
+        );
         let mut plan_children = 0_usize;
         for node in &plan.nodes {
             plan_children = plan_children.saturating_add(node.selected_census_child_count()?);
@@ -28631,8 +28722,7 @@ impl RegionSetOwner {
             }
             *slot = rank;
         }
-        if ranks[..replacement_pair_count].contains(&usize::MAX)
-        {
+        if ranks[..replacement_pair_count].contains(&usize::MAX) {
             return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
         }
         let semantics = CanonicalTokenSemantics {
@@ -28950,7 +29040,8 @@ impl RegionSetOwner {
         hash: MapKeyHash64,
         candidate: usize,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
-    ) -> Result<PreparedMapUpdateCandidateRoute<'receipt>, PreparedMapUpdateSemanticPlanRejection> {
+    ) -> Result<PreparedMapUpdateCandidateRoute<'receipt>, PreparedMapUpdateSemanticPlanRejection>
+    {
         let plan = match self.revalidate_map_update_semantic_plan(
             lease,
             receipt,
@@ -46989,10 +47080,7 @@ type PreparedB5ReachabilityTrace = (
 fn new_b5_reachability_trace(
     source: &LiveB5Source<'_>,
     root_bound: usize,
-) -> Result<
-    PreparedB5ReachabilityTrace,
-    B5RelocationRejection,
-> {
+) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
     let traversal_bound = b5_trace_traversal_bound(source, root_bound)?;
     let mut pending = Vec::new();
     pending
@@ -68405,42 +68493,55 @@ mod tests {
             let nil = builder.nil()?;
             let result = builder.cons(entry, nil)?;
             builder.select_result(result)
-        }).unwrap();
+        })
+        .unwrap();
         let mut charged = 0_usize;
-        owner.charge_term_build_attempt(&domain.lease, 3, &plan, |work| {
-            charged = charged.saturating_add(work);
-        }).unwrap();
+        owner
+            .charge_term_build_attempt(&domain.lease, 3, &plan, |work| {
+                charged = charged.saturating_add(work);
+            })
+            .unwrap();
         let source_bytes = owner.requested_bytes().unwrap();
-        let record_bytes = size_of::<ColdDescriptorSlot>()
-            + size_of::<ResidentFlatMapDescriptor>();
+        let record_bytes = size_of::<ColdDescriptorSlot>() + size_of::<ResidentFlatMapDescriptor>();
         assert!(charged >= source_bytes.saturating_add(record_bytes));
         assert_eq!(owner_projection_state(&owner), before);
         // Ordinary cons growth retains arbitrary source cohorts. Declaring
         // more source roles must not suppress its geometric destination charge.
-        let cons_plan = |role_count| PreparedTermBuildPlan::build(role_count, |builder, _| {
-            let value = builder.small(17)?;
-            let nil = builder.nil()?;
-            let result = builder.cons(value, nil)?;
-            builder.select_result(result)
-        }).unwrap();
+        let cons_plan = |role_count| {
+            PreparedTermBuildPlan::build(role_count, |builder, _| {
+                let value = builder.small(17)?;
+                let nil = builder.nil()?;
+                let result = builder.cons(value, nil)?;
+                builder.select_result(result)
+            })
+            .unwrap()
+        };
         let small_cohort = cons_plan(1);
         let large_cohort = cons_plan(66);
         assert!(!large_cohort.is_bounded_cons_build());
         let mut small_charge = 0usize;
         let mut large_charge = 0usize;
-        owner.charge_term_build_attempt(&domain.lease, 66, &small_cohort, |work| {
-            small_charge = small_charge.saturating_add(work);
-        }).unwrap();
-        owner.charge_term_build_attempt(&domain.lease, 66, &large_cohort, |work| {
-            large_charge = large_charge.saturating_add(work);
-        }).unwrap();
+        owner
+            .charge_term_build_attempt(&domain.lease, 66, &small_cohort, |work| {
+                small_charge = small_charge.saturating_add(work);
+            })
+            .unwrap();
+        owner
+            .charge_term_build_attempt(&domain.lease, 66, &large_cohort, |work| {
+                large_charge = large_charge.saturating_add(work);
+            })
+            .unwrap();
         assert_eq!(large_charge, small_charge);
         assert_eq!(owner_projection_state(&owner), before);
         let foreign = Domain::new();
         let mut foreign_charge = 0;
-        assert!(owner.charge_term_build_attempt(&foreign.lease, 3, &plan, |work| {
-            foreign_charge += work;
-        }).is_err());
+        assert!(
+            owner
+                .charge_term_build_attempt(&foreign.lease, 3, &plan, |work| {
+                    foreign_charge += work;
+                })
+                .is_err()
+        );
         assert_eq!(foreign_charge, 0);
         assert_eq!(owner_projection_state(&owner), before);
         owner.close();
@@ -68456,21 +68557,24 @@ mod tests {
         let old = owner
             .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
             .unwrap();
-        let make_plan = || PreparedTermBuildPlan::build(2, |builder, roots| {
-            let head = builder.existing(roots.get(0).unwrap())?;
-            let mut tail = builder.existing(roots.get(1).unwrap())?;
-            for _ in 0..8 {
-                tail = builder.cons(head, tail)?;
-            }
-            builder.select_result(tail)
-        })
-        .unwrap();
+        let make_plan = || {
+            PreparedTermBuildPlan::build(2, |builder, roots| {
+                let head = builder.existing(roots.get(0).unwrap())?;
+                let mut tail = builder.existing(roots.get(1).unwrap())?;
+                for _ in 0..8 {
+                    tail = builder.cons(head, tail)?;
+                }
+                builder.select_result(tail)
+            })
+            .unwrap()
+        };
         let plan = make_plan();
         assert!(plan.is_bounded_cons_build());
         let appended_plan = make_plan()
             .prepare_same_vm_process_term_build_with_transient_pins(
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-                0, 2,
+                0,
+                2,
             )
             .unwrap();
         let plan = plan
@@ -68494,9 +68598,7 @@ mod tests {
         // uses the same roots as the selected cohort, as ordinary source pins
         // would be appended and rebound by the GC facade.
         let grown = owner
-            .install_prepared_term_build(
-                &domain.lease, Box::new([young, old]), base, plan,
-            )
+            .install_prepared_term_build(&domain.lease, Box::new([young, old]), base, plan)
             .unwrap();
         let rewritten = grown.rewritten_existing_roots.unwrap();
         let identity = owner.root_scan_identity(&domain.lease).unwrap();
@@ -68524,19 +68626,29 @@ mod tests {
         assert_eq!(appended.replacement_young_binary_words, 71);
         owner
             .with_owner_term_ref(appended.exported_root, |list| {
-                assert_eq!(list.visit_list(32, |_| true).unwrap(), RegionSetListVisit::Proper { elements: 17 });
+                assert_eq!(
+                    list.visit_list(32, |_| true).unwrap(),
+                    RegionSetListVisit::Proper { elements: 17 }
+                );
             })
             .unwrap();
         // A one-tuple ordinary result uses spare capacity without moving an
         // unselected nested list or changing binary heap accounting.
-        let tuple_plan = || PreparedTermBuildPlan::build(1, |builder, roots| {
-            let nested = builder.existing(roots.get(0).unwrap())?;
-            let scalar = builder.small(29)?;
-            let result = builder.tuple(&[nested, scalar])?;
-            builder.select_result(result)
-        }).unwrap().prepare_same_vm_process_term_build_with_transient_pins(
-            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() }, 0, 1,
-        ).unwrap();
+        let tuple_plan = || {
+            PreparedTermBuildPlan::build(1, |builder, roots| {
+                let nested = builder.existing(roots.get(0).unwrap())?;
+                let scalar = builder.small(29)?;
+                let result = builder.tuple(&[nested, scalar])?;
+                builder.select_result(result)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0,
+                1,
+            )
+            .unwrap()
+        };
         let before_tuple = owner.root_scan_identity(&domain.lease).unwrap();
         let before_state = owner_projection_state(&owner);
         let mut malformed = tuple_plan();
@@ -68545,25 +68657,46 @@ mod tests {
             _ => unreachable!(),
         };
         malformed.values[field] = PreparedTermBuildValue::ExistingRoot(9);
-        assert!(owner.install_prepared_term_build(
-            &domain.lease, Box::new([first, preserved_old]), base, malformed,
-        ).is_err());
+        assert!(
+            owner
+                .install_prepared_term_build(
+                    &domain.lease,
+                    Box::new([first, preserved_old]),
+                    base,
+                    malformed,
+                )
+                .is_err()
+        );
         assert_eq!(owner_projection_state(&owner), before_state);
-        let tuple = owner.install_prepared_term_build(
-            &domain.lease, Box::new([first, preserved_old]), base, tuple_plan(),
-        ).unwrap();
+        let tuple = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([first, preserved_old]),
+                base,
+                tuple_plan(),
+            )
+            .unwrap();
         assert!(tuple.rewritten_existing_roots.is_none());
         assert!(before_tuple.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
         assert_eq!(tuple.replacement_young_binary_words, 71);
         assert_eq!(tuple.replacement_old_binary_words, 83);
-        owner.shallow_validate_root_word(&before_tuple, preserved_old).unwrap();
-        owner.with_owner_term_ref(tuple.exported_root, |value| {
-            assert_eq!(value.tuple_arity().unwrap(), Some(2));
-            value.with_tuple_element(0, |nested| {
-                assert_eq!(nested.visit_list(32, |_| true).unwrap(),
-                    RegionSetListVisit::Proper { elements: 9 });
-            }).unwrap().unwrap();
-        }).unwrap();
+        owner
+            .shallow_validate_root_word(&before_tuple, preserved_old)
+            .unwrap();
+        owner
+            .with_owner_term_ref(tuple.exported_root, |value| {
+                assert_eq!(value.tuple_arity().unwrap(), Some(2));
+                value
+                    .with_tuple_element(0, |nested| {
+                        assert_eq!(
+                            nested.visit_list(32, |_| true).unwrap(),
+                            RegionSetListVisit::Proper { elements: 9 }
+                        );
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
         owner.close();
     }
 
@@ -69873,7 +70006,9 @@ mod tests {
                 .unwrap();
         }
         while matches!(
-            session.apply_bounded(SelectedTermBuildStep::Tuple(128), 7).unwrap(),
+            session
+                .apply_bounded(SelectedTermBuildStep::Tuple(128), 7)
+                .unwrap(),
             SelectedTermBuildProgress::Pending { .. }
         ) {}
         for step in [
@@ -69945,15 +70080,15 @@ mod tests {
             .apply_bounded(SelectedTermBuildStep::Small(2), 7)
             .unwrap();
         let rejection = match session.apply_bounded(
-                SelectedTermBuildStep::Map {
-                    pair_count: 1,
-                    budget,
-                },
-                7,
-            ) {
-                Ok(_) => panic!("the selected census must retain the direct budget"),
-                Err(rejection) => rejection,
-            };
+            SelectedTermBuildStep::Map {
+                pair_count: 1,
+                budget,
+            },
+            7,
+        ) {
+            Ok(_) => panic!("the selected census must retain the direct budget"),
+            Err(rejection) => rejection,
+        };
         assert_eq!(rejection, RegionSetTermBuildRejection::Capacity);
     }
 
@@ -78602,7 +78737,10 @@ mod tests {
         let many_edge = PersistentNestedStoreEdge::from_shared(many);
         let (many_fragment, many_report) =
             seal_nested_store_owned_fragment(&domain.lease, &many_edge).unwrap();
-        assert_eq!(many_report.published_words_scanned, report.published_words_scanned);
+        assert_eq!(
+            many_report.published_words_scanned,
+            report.published_words_scanned
+        );
         assert_eq!(many_report.objects_indexed, report.objects_indexed);
         assert_eq!(many_report.roots_checked, report.roots_checked);
         drop(many_fragment);
@@ -78610,7 +78748,11 @@ mod tests {
         drop(edge);
         drop(store);
         assert!(probe.upgrade().is_some());
-        let owned = fragment.into_detached_root(0).unwrap().into_owned().unwrap();
+        let owned = fragment
+            .into_detached_root(0)
+            .unwrap()
+            .into_owned()
+            .unwrap();
         assert!(probe.upgrade().is_some());
         drop(owned);
         assert!(probe.upgrade().is_none());
@@ -81725,16 +81867,27 @@ mod tests {
             "MapSchedule",
         ] {
             assert!(
-                capacity_needs.iter().any(|need| matches!((expected, need),
-                    ("Traversal", RegionSetPortableHashCapacityNeed::Traversal { .. })
-                    | ("ResidentRoots", RegionSetPortableHashCapacityNeed::ResidentRoots { .. })
-                    | ("MapFrames", RegionSetPortableHashCapacityNeed::MapFrames { .. })
-                    | ("MapEntries", RegionSetPortableHashCapacityNeed::MapEntries { .. })
-                    | (
+                capacity_needs.iter().any(|need| matches!(
+                    (expected, need),
+                    (
+                        "Traversal",
+                        RegionSetPortableHashCapacityNeed::Traversal { .. }
+                    ) | (
+                        "ResidentRoots",
+                        RegionSetPortableHashCapacityNeed::ResidentRoots { .. }
+                    ) | (
+                        "MapFrames",
+                        RegionSetPortableHashCapacityNeed::MapFrames { .. }
+                    ) | (
+                        "MapEntries",
+                        RegionSetPortableHashCapacityNeed::MapEntries { .. }
+                    ) | (
                         "MapSemanticRoots",
                         RegionSetPortableHashCapacityNeed::MapSemanticRoots { .. },
+                    ) | (
+                        "MapSchedule",
+                        RegionSetPortableHashCapacityNeed::MapSchedule { .. }
                     )
-                    | ("MapSchedule", RegionSetPortableHashCapacityNeed::MapSchedule { .. })
                 )),
                 "Hybrid progression must expose the {expected} capacity boundary"
             );

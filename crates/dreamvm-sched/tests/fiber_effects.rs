@@ -112,9 +112,6 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, Arc<ActivatedExecutio
     (sched, sibling)
 }
 
-
-
-
 fn via_probe_dest(target: DreamPid) -> Dest {
     Dest::via(
         erly_symbols::Atom::known("fiber_via_registry"),
@@ -123,16 +120,10 @@ fn via_probe_dest(target: DreamPid) -> Dest {
     .expect("the selected via name has a bounded encode recipe")
 }
 
-
-
-
 fn global_probe_dest(target: DreamPid) -> Dest {
     Dest::global((target, erly_symbols::Atom::known("resolver_probe")))
         .expect("the selected global name has a bounded encode recipe")
 }
-
-
-
 
 fn unavailable_via_dest() -> Dest {
     Dest::via(
@@ -141,9 +132,6 @@ fn unavailable_via_dest() -> Dest {
     )
     .expect("the selected missing name has a bounded encode recipe")
 }
-
-
-
 
 fn blocking_via_dest() -> Dest {
     Dest::via(

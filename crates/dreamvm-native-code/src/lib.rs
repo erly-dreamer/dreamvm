@@ -142,8 +142,8 @@ pub use diagnostics::{
     SyntheticSourceKind,
 };
 pub use helper::{
-    FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, NativeHelper,
-    UnknownHelperOrdinal, helper_abi_fingerprint,
+    FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, NativeHelper, UnknownHelperOrdinal,
+    helper_abi_fingerprint,
 };
 pub use live_code_index::{
     NativeLiveCodeAddressRange, NativeLiveCodeEntry, NativeLiveCodeIndex, NativeLiveCodeIndexError,

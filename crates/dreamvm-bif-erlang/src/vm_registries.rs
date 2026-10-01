@@ -1038,7 +1038,10 @@ impl VmRegistries {
     /// # Errors
     ///
     /// Returns `Err(())` if queue geometry overflows or storage cannot be reserved.
-    #[allow(clippy::result_unit_err, reason = "the existing admission contract exposes only capacity refusal")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing admission contract exposes only capacity refusal"
+    )]
     pub fn reserve_selected_trace_session_retirement(
         self: &Arc<Self>,
     ) -> Result<SelectedTraceSessionRetirementReservation, ()> {
@@ -1092,7 +1095,10 @@ impl VmRegistries {
     /// # Errors
     ///
     /// Returns `Err(())` if the waker lock is poisoned or storage cannot be reserved.
-    #[allow(clippy::result_unit_err, reason = "the existing startup contract exposes only registration refusal")]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing startup contract exposes only registration refusal"
+    )]
     pub fn register_selected_trace_session_retirement_waker(
         &self,
         wake: Arc<dyn Fn() + Send + Sync>,

@@ -501,7 +501,9 @@ mod tests {
         queue.note_frame_queued(None, 1200);
         assert!(queue.is_busy());
         assert!(queue.take_parks().is_empty());
-        queue.reserve_prepared_frame_notifications(Some(&caller)).unwrap();
+        queue
+            .reserve_prepared_frame_notifications(Some(&caller))
+            .unwrap();
         queue.note_group_leader_control_queued(&caller, 100);
         assert_eq!(queue.take_parks(), vec![(caller.clone(), dist_port())]);
         assert_eq!(queue.take_suspends(), vec![(caller, dist_port())]);

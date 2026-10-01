@@ -1834,7 +1834,8 @@ impl dreamvm_error::ResumeRecipe for TtyReadResumeRecipe {
                 })
             }
         }?;
-        if result.returned() && rearm
+        if result.returned()
+            && rearm
             && let Some(arm) = arm
         {
             arm.arm();

@@ -124,7 +124,7 @@ pub enum SocketMessage {
     /// A typed BINARY-mode frame produced by the socket BIF crate's length/line
     /// framing machine (active-mode `{packet, N | line | sunrm | tpkt | asn1 |
     /// cdr | fcgi}` delivery). The destination builds the exact payload shape:
-/// a binary when `header == 0`, a proper byte list when `header > data.len()`,
+    /// a binary when `header == 0`, a proper byte list when `header > data.len()`,
     /// or an improper byte-list prefix with a binary tail otherwise.
     ///
     /// Keeping bytes and the header split typed lets the selected scheduler

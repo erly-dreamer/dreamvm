@@ -192,7 +192,6 @@ impl Drop for SupervisedErpcHost {
 }
 
 impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
-
     /// Consume selected mailbox ownership even though erpc has no mailbox
     /// protocol. The typed request channel remains the only request ingress.
 

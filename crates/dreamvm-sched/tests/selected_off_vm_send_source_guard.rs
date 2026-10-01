@@ -1,10 +1,8 @@
 //! Source laws for selected off-VM fire-and-forget sends.
 
-
 use std::sync::Arc;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-
 
 use dreamvm_nif::__private::{BuiltTerm, RegionSetTermBuildRejection};
 
@@ -167,11 +165,9 @@ fn node_detached_reply_retains_one_scoped_source_until_scheduler_settlement() {
     );
 }
 
-
 struct RetrySelectedReply {
     attempts: Arc<AtomicUsize>,
 }
-
 
 impl Encode for RetrySelectedReply {
     fn encode_selected<'build>(
@@ -184,7 +180,6 @@ impl Encode for RetrySelectedReply {
         context.signed(97)
     }
 }
-
 
 fn selected_reply_source<T: Encode + Send + 'static>(
     value: T,
@@ -203,7 +198,6 @@ fn selected_reply_source<T: Encode + Send + 'static>(
         .map(|(_, source)| source)
         .unwrap_or_else(|_| panic!("an unscoped capability retains one reply source"))
 }
-
 
 #[test]
 fn selected_host_reply_carrier_retries_the_exact_source() {
@@ -234,9 +228,7 @@ fn selected_host_reply_carrier_retries_the_exact_source() {
     assert!(!retirement_incident);
 }
 
-
 struct CountSelectedReplyDrop(Arc<AtomicUsize>);
-
 
 impl Encode for CountSelectedReplyDrop {
     fn encode_selected<'build>(
@@ -247,13 +239,11 @@ impl Encode for CountSelectedReplyDrop {
     }
 }
 
-
 impl Drop for CountSelectedReplyDrop {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
-
 
 #[test]
 fn selected_host_reply_carrier_retires_the_unprepared_source_once() {

@@ -1,7 +1,5 @@
 //! Real-BEAM differential for selected shallow `update_record` execution.
 
-
-
 use std::process::Command;
 use std::sync::Arc;
 

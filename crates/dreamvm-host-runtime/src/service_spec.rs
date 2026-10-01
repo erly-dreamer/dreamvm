@@ -43,7 +43,6 @@ mod sealed {
 /// separate constructors.
 #[doc(hidden)]
 pub trait IntoServiceInit<T>: sealed::Sealed<T> {
-
     /// Produce the service or a move-only reason for resident construction.
     #[doc(hidden)]
 
@@ -54,7 +53,6 @@ impl<T> IntoServiceInit<T> for T
 where
     T: TypedGenServer,
 {
-
     fn into_service_init(self) -> Result<T, SelectedNativeExitSource> {
         Ok(self)
     }

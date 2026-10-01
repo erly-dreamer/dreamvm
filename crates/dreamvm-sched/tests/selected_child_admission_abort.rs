@@ -1,16 +1,16 @@
 //! Selected child-admission rollback through one owned owner-exit reason.
 
-#![cfg(all (feature = "beam" , feature = "test-observability"))]
+#![cfg(all(feature = "beam", feature = "test-observability"))]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
 };
-use dreamvm_bif_traits::BifVisibility;
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture};
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::RustProcess;

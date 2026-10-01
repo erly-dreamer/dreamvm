@@ -6979,7 +6979,6 @@ impl ActiveBeamResidentScope<'_> {
         pid: &Pid,
     ) -> Result<Option<dreamvm_process::ProcessHeapObservation>, ResidentSeatError> {
         if self.addresses_pid(pid) {
-
             return Ok(None);
         }
         let Some(address) = self.address_by_pid(pid)? else {
@@ -8631,9 +8630,8 @@ mod tests {
     ) -> Task<crate::LatencyPolicy> {
         let module = crate::portable_return_test_module("active_beam_lease");
         let activated = crate::activate_test_module_for_table(table, module);
-        let interp = heap.with_term_scope(|scope| {
-            InterpreterProcess::new_in_term_scope(pid.clone(), scope)
-        });
+        let interp =
+            heap.with_term_scope(|scope| InterpreterProcess::new_in_term_scope(pid.clone(), scope));
         Task::new(pid.clone(), interp, activated)
     }
 
@@ -9091,41 +9089,65 @@ mod tests {
         let mut fixture = Fixture::with_limit(2);
         let (parent, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
         fixture.store.fail_next_beam_child_publication = true;
-        let mut parent_lease = fixture.store
+        let mut parent_lease = fixture
+            .store
             .lease_pid(&parent)
             .unwrap()
             .expect("the parent is resident");
-        parent_lease.with_active_beam(|scope| {
-            let (_, mut heap, _, mut resident) = scope.into_parts();
-            let mut metadata = resident.process_mut().prepare_selected_seq_trace_default().unwrap();
-            metadata.selected_replace_flag(dreamvm_process::SeqTraceFlag::Send, true);
-            metadata.selected_replace_serial(3, 7);
-            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-                let label = builder.small(41)?;
-                builder.select_result(label)
-            }).unwrap();
-            let label = match heap.try_bounded_cons_build(
-                fixture.table.term_domain_lease(),
-                plan,
-                Vec::new(),
-                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
-            ).unwrap() {
-                dreamvm_gc::ProcessRegionConsBuildAttempt::Appended(label) => label,
-                dreamvm_gc::ProcessRegionConsBuildAttempt::NeedsGrowth(_) => {
-                    panic!("an immediate token label needs no heap growth")
-                }
-            };
-            resident.process_mut().commit_selected_seq_trace_token(label, metadata, heap.nil(), true);
-        }).unwrap();
+        parent_lease
+            .with_active_beam(|scope| {
+                let (_, mut heap, _, mut resident) = scope.into_parts();
+                let mut metadata = resident
+                    .process_mut()
+                    .prepare_selected_seq_trace_default()
+                    .unwrap();
+                metadata.selected_replace_flag(dreamvm_process::SeqTraceFlag::Send, true);
+                metadata.selected_replace_serial(3, 7);
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let label = builder.small(41)?;
+                    builder.select_result(label)
+                })
+                .unwrap();
+                let label = match heap
+                    .try_bounded_cons_build(
+                        fixture.table.term_domain_lease(),
+                        plan,
+                        Vec::new(),
+                        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                    )
+                    .unwrap()
+                {
+                    dreamvm_gc::ProcessRegionConsBuildAttempt::Appended(label) => label,
+                    dreamvm_gc::ProcessRegionConsBuildAttempt::NeedsGrowth(_) => {
+                        panic!("an immediate token label needs no heap growth")
+                    }
+                };
+                resident.process_mut().commit_selected_seq_trace_token(
+                    label,
+                    metadata,
+                    heap.nil(),
+                    true,
+                );
+            })
+            .unwrap();
         let observe_token = |scope: ActiveBeamLeaseScope<'_>| {
             let (_, mut heap, _, resident) = scope.into_parts();
-            let (label, metadata) = resident.process().selected_seq_trace_snapshot(&mut heap)
-                .unwrap().unwrap().expect("the parent retains a nonempty selected token");
+            let (label, metadata) = resident
+                .process()
+                .selected_seq_trace_snapshot(&mut heap)
+                .unwrap()
+                .unwrap()
+                .expect("the parent retains a nonempty selected token");
             let nil = heap.nil();
-            let label = heap.with_pinned_term_ref_pair(&label, nil, |label, _| label.as_small())
+            let label = heap
+                .with_pinned_term_ref_pair(&label, nil, |label, _| label.as_small())
                 .unwrap();
-            (label, metadata.selected_flag_bits(), metadata.selected_serial_pair(),
-                metadata.selected_sender(&parent))
+            (
+                label,
+                metadata.selected_flag_bits(),
+                metadata.selected_serial_pair(),
+                metadata.selected_sender(&parent),
+            )
         };
         let prior_token = parent_lease.with_active_beam(observe_token).unwrap();
         assert_eq!(prior_token, (Some(41), 1, (3, 7), parent.clone()));
@@ -9146,11 +9168,15 @@ mod tests {
                 .rare_opt()
                 .is_none_or(|rare| rare.links.is_empty())
         );
-        assert_eq!(parent_lease.with_active_beam(observe_token).unwrap(), prior_token);
+        assert_eq!(
+            parent_lease.with_active_beam(observe_token).unwrap(),
+            prior_token
+        );
         assert!(!parent_lease.has_pending(PendingResidentKind::Spawn));
         parent_lease.finish_parked();
-        let retry = ProcessState::reserve_child_process(&mut fixture.table, SpawnOpts::default(), 0)
-            .expect("failed publication restores the +P claim");
+        let retry =
+            ProcessState::reserve_child_process(&mut fixture.table, SpawnOpts::default(), 0)
+                .expect("failed publication restores the +P claim");
         drop(retry);
         assert_eq!(fixture.store.index.len(), 1);
     }
@@ -10367,7 +10393,8 @@ mod tests {
             .store
             .nominate_pending_service(&pid, 3, 30)
             .expect("taskless Service nomination");
-        let owner_exit = fixture.store
+        let owner_exit = fixture
+            .store
             .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
             .expect("owner-exit capacity was reserved at admission");
         let mut lease = fixture

@@ -45,7 +45,6 @@ fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atom is UTF-8"))
 }
 
-
 fn unexpected_fixture_bif<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -59,8 +58,6 @@ fn fixture_bif_table() -> BifTable {
     let _encoding_anchor = dreamvm_bif_file::NativeNameEncoding::Utf8;
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
-
-    ;
 
     // Scheduler construction lowers embedded support modules too. Any
     // canonical erlang row absent from both real providers gets a closed test
@@ -130,13 +127,7 @@ fn assert_list_dir_call_shape(module: &DreamModule, wrapper: &str, arity: u32, t
                     .atom(dest.function)
                     .is_some_and(|value| value.as_str() == "list_dir")
                 && dest.arity == 1
-                && {
-
-                    {
-                        dest.bif_ref().is_none() && dest.process_bif_index().is_some()
-                    }
-
-                }
+                && { { dest.bif_ref().is_none() && dest.process_bif_index().is_some() } }
         })
         .count();
     assert_eq!(
@@ -251,16 +242,10 @@ fn run_pinned_otp_mode(dir: &Path, mode: &str) -> (EtfTerm, EtfTerm) {
     (fields[0].clone(), fields[1].clone())
 }
 
-
-
-
-
-
 struct Scenario {
     scheduler: Scheduler,
     module: Arc<ActivatedExecutionModule>,
 }
-
 
 impl Scenario {
     fn new(mode: &str) -> Self {

@@ -976,7 +976,6 @@ impl SchedulerRuntime {
         let ack = QuiescenceAck::new();
         let mut marker = HostOp::QuiescenceFence { ack: ack.clone() };
         loop {
-
             match self.ingress_tx.try_send(marker) {
                 Ok(()) => break,
                 Err(error) if error.is_full() => {
@@ -1334,7 +1333,7 @@ fn park_for_resident_action_if_needed(result: &RunResult, scheduler: &mut Schedu
     true
 }
 
-#[cfg(not (feature = "beam"))]
+#[cfg(not(feature = "beam"))]
 fn park_for_resident_action_if_needed(_result: &RunResult, _scheduler: &mut Scheduler) -> bool {
     false
 }

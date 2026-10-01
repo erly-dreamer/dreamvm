@@ -65,7 +65,8 @@ impl ResidentRustlerCallHolder {
     }
 
     fn matches(&self, call: &ResidentProcessBifCall) -> bool {
-        self.bif == call.bif && self.resume_ip == call.resume_ip
+        self.bif == call.bif
+            && self.resume_ip == call.resume_ip
             && self.owner.same_activated_generation(&call.owner)
             && self.selected.arity as usize == call.argument_count
     }
@@ -80,14 +81,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         capability: dreamvm_resources::LoadedResourceCallCapability,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_invocation(call, current_owner)?;
-        if self.resident_rustler_call.is_some()
-            || selected.arity as usize != call.argument_count
-        {
+        if self.resident_rustler_call.is_some() || selected.arity as usize != call.argument_count {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        let generation = self.next_resident_stateless_bif_generation
+        let generation = self
+            .next_resident_stateless_bif_generation
             .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
-        self.next_resident_stateless_bif_generation = generation.get().checked_add(1)
+        self.next_resident_stateless_bif_generation = generation
+            .get()
+            .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
         self.resident_rustler_call = Some(ResidentRustlerCallHolder {
             generation,
@@ -98,7 +100,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             capability,
             argument_sources: Vec::new(),
             stage: if call.argument_count == 0 {
-                ResidentRustlerCallStage::CallbackReady { arguments: Vec::new() }
+                ResidentRustlerCallStage::CallbackReady {
+                    arguments: Vec::new(),
+                }
             } else {
                 ResidentRustlerCallStage::AwaitingDetach
             },
@@ -110,7 +114,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         call: &ResidentProcessBifCall,
         current_owner: &ExecutionModuleDispatchBorrow,
-    ) -> Result<Option<dreamvm_process::process_bif::SelectedRustlerCall>, ResidentStatelessBifFailure> {
+    ) -> Result<
+        Option<dreamvm_process::process_bif::SelectedRustlerCall>,
+        ResidentStatelessBifFailure,
+    > {
         let Some(holder) = self.resident_rustler_call.as_ref() else {
             return Ok(None);
         };
@@ -123,14 +130,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn resident_rustler_call_mut(
         &mut self,
         call: &ResidentProcessBifCall,
     ) -> Result<&mut ResidentRustlerCallHolder, ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(call)?;
-        self.resident_rustler_call.as_mut()
+        self.resident_rustler_call
+            .as_mut()
             .filter(|holder| holder.matches(call))
             .ok_or(ResidentStatelessBifFailure::StaleRequest)
     }
@@ -156,8 +163,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         call: &ResidentProcessBifCall,
     ) -> Result<bool, ResidentStatelessBifFailure> {
-        Ok(matches!(self.resident_rustler_call_mut(call)?.stage,
-            ResidentRustlerCallStage::AwaitingDetach | ResidentRustlerCallStage::Detaching(_)))
+        Ok(matches!(
+            self.resident_rustler_call_mut(call)?.stage,
+            ResidentRustlerCallStage::AwaitingDetach | ResidentRustlerCallStage::Detaching(_)
+        ))
     }
 
     /// Inspect the argument detach phase under the withdrawn call authority.
@@ -180,19 +189,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         call: &ResidentProcessBifCall,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
-    ) -> Result<Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>, ResidentStatelessBifFailure> {
-        if !matches!(self.resident_rustler_call_mut(call)?.stage, ResidentRustlerCallStage::AwaitingDetach) {
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        ResidentStatelessBifFailure,
+    > {
+        if !matches!(
+            self.resident_rustler_call_mut(call)?.stage,
+            ResidentRustlerCallStage::AwaitingDetach
+        ) {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         let mut roots = Vec::new();
-        roots.try_reserve_exact(call.argument_count)
+        roots
+            .try_reserve_exact(call.argument_count)
             .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
         for index in 0..call.argument_count {
             roots.push(self.direct_process_bif_argument_word(call, index)?);
         }
         match scope.start_owned_term_cohort_detach(lease, &roots) {
             Ok(session) => {
-                self.resident_rustler_call_mut(call)?.stage = ResidentRustlerCallStage::Detaching(session);
+                self.resident_rustler_call_mut(call)?.stage =
+                    ResidentRustlerCallStage::Detaching(session);
                 Ok(Ok(()))
             }
             Err(failure) => Ok(Err(failure)),
@@ -224,7 +241,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let ResidentRustlerCallStage::Detaching(session) =
             core::mem::replace(&mut holder.stage, ResidentRustlerCallStage::AwaitingDetach)
-        else { unreachable!("the exact detach stage is checked before withdrawal") };
+        else {
+            unreachable!("the exact detach stage is checked before withdrawal")
+        };
         Ok(session)
     }
 
@@ -269,8 +288,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         call: &ResidentProcessBifCall,
     ) -> Result<bool, ResidentStatelessBifFailure> {
-        Ok(matches!(self.resident_rustler_call_mut(call)?.stage,
-            ResidentRustlerCallStage::Detached(_) | ResidentRustlerCallStage::Documents { .. }))
+        Ok(matches!(
+            self.resident_rustler_call_mut(call)?.stage,
+            ResidentRustlerCallStage::Detached(_) | ResidentRustlerCallStage::Documents { .. }
+        ))
     }
 
     /// Identify a callback that has not entered its body.
@@ -279,8 +300,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         call: &ResidentProcessBifCall,
     ) -> Result<bool, ResidentStatelessBifFailure> {
-        Ok(matches!(self.resident_rustler_call_mut(call)?.stage,
-            ResidentRustlerCallStage::CallbackReady { .. }))
+        Ok(matches!(
+            self.resident_rustler_call_mut(call)?.stage,
+            ResidentRustlerCallStage::CallbackReady { .. }
+        ))
     }
 
     /// Advance one bounded source-document slice without repeating the callback.
@@ -289,33 +312,53 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         call: &ResidentProcessBifCall,
     ) -> Result<(bool, usize), (ResidentStatelessBifFailure, usize)> {
-        use dreamvm_bif_traits::{NifLoadTermDocumentProgress as Progress,
+        use dreamvm_bif_traits::{
             NifLoadTermDocumentCapacityRequest as Capacity,
+            NifLoadTermDocumentProgress as Progress,
+            NifLoadTermDocumentRejection as DocumentRejection,
             NifLoadTermDocumentSessionRejection as Rejection,
-            NifLoadTermDocumentRejection as DocumentRejection};
-        let holder = self.resident_rustler_call_mut(call).map_err(|failure| (failure, 0))?;
+        };
+        let holder = self
+            .resident_rustler_call_mut(call)
+            .map_err(|failure| (failure, 0))?;
         if let ResidentRustlerCallStage::Detached(cohort) = &holder.stage {
             let count = cohort.len();
-            holder.argument_sources.try_reserve_exact(count)
+            holder
+                .argument_sources
+                .try_reserve_exact(count)
                 .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
             let mut sources = std::collections::VecDeque::new();
             let mut arguments = Vec::new();
-            sources.try_reserve_exact(count)
+            sources
+                .try_reserve_exact(count)
                 .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
-            arguments.try_reserve_exact(count)
+            arguments
+                .try_reserve_exact(count)
                 .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
-            let ResidentRustlerCallStage::Detached(cohort) = core::mem::replace(
-                &mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
-            else { unreachable!("the exact source cohort is checked before transfer") };
+            let ResidentRustlerCallStage::Detached(cohort) =
+                core::mem::replace(&mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
+            else {
+                unreachable!("the exact source cohort is checked before transfer")
+            };
             sources.extend(cohort.into_terms());
-            holder.stage = ResidentRustlerCallStage::Documents { sources, session: None, arguments };
+            holder.stage = ResidentRustlerCallStage::Documents {
+                sources,
+                session: None,
+                arguments,
+            };
             return Ok((false, 0));
         }
         if matches!(holder.stage, ResidentRustlerCallStage::CallbackReady { .. }) {
             return Ok((true, 0));
         }
-        let ResidentRustlerCallStage::Documents { sources, session, arguments } = &mut holder.stage
-        else { return Err((ResidentStatelessBifFailure::StaleRequest, 0)); };
+        let ResidentRustlerCallStage::Documents {
+            sources,
+            session,
+            arguments,
+        } = &mut holder.stage
+        else {
+            return Err((ResidentStatelessBifFailure::StaleRequest, 0));
+        };
         if session.is_none() {
             match sources.pop_front() {
                 Some(source) => *session = Some(OwnedTermDocumentSession::new(source)),
@@ -329,42 +372,64 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
         }
-        let active = session.take().expect("a document slice retains its exact source session");
+        let active = session
+            .take()
+            .expect("a document slice retains its exact source session");
         match active.resume(64) {
-            Progress::Pending { session: active, work_charged } => {
+            Progress::Pending {
+                session: active,
+                work_charged,
+            } => {
                 *session = Some(active);
                 Ok((false, work_charged))
             }
-            Progress::NeedCapacity { session: active, request, work_charged } => {
-                match request {
-                    Capacity::CursorWork(required) => match active.reserve_cursor_capacity(required) {
-                        Ok(active) => { *session = Some(active); Ok((false, work_charged)) }
-                        Err(failure) => {
-                            *session = Some(failure.session);
-                            Err((ResidentStatelessBifFailure::HolderAllocation, work_charged))
-                        }
-                    },
-                    Capacity::DocumentWork(_) => {
+            Progress::NeedCapacity {
+                session: active,
+                request,
+                work_charged,
+            } => match request {
+                Capacity::CursorWork(required) => match active.reserve_cursor_capacity(required) {
+                    Ok(active) => {
                         *session = Some(active);
+                        Ok((false, work_charged))
+                    }
+                    Err(failure) => {
+                        *session = Some(failure.session);
                         Err((ResidentStatelessBifFailure::HolderAllocation, work_charged))
                     }
+                },
+                Capacity::DocumentWork(_) => {
+                    *session = Some(active);
+                    Err((ResidentStatelessBifFailure::HolderAllocation, work_charged))
                 }
-            }
-            Progress::Ready { source, document, work_charged } => {
+            },
+            Progress::Ready {
+                source,
+                document,
+                work_charged,
+            } => {
                 let node = document.root();
                 // Argument storage is admitted before withdrawing the cohort.
-                arguments.push(std::sync::Arc::new(dreamvm_bif_traits::NifCallTermDocument::Bounded {
-                    document: std::sync::Arc::new(document), node,
-                }));
+                arguments.push(std::sync::Arc::new(
+                    dreamvm_bif_traits::NifCallTermDocument::Bounded {
+                        document: std::sync::Arc::new(document),
+                        node,
+                    },
+                ));
                 holder.argument_sources.push(source);
                 Ok((false, work_charged))
             }
-            Progress::Failed { source, rejection, work_charged } => {
+            Progress::Failed {
+                source,
+                rejection,
+                work_charged,
+            } => {
                 // Restore the source to its already admitted seat before rejection.
                 sources.push_front(source);
                 let failure = match rejection {
-                    Rejection::Storage | Rejection::Document(DocumentRejection::Storage) =>
-                        ResidentStatelessBifFailure::HolderAllocation,
+                    Rejection::Storage | Rejection::Document(DocumentRejection::Storage) => {
+                        ResidentStatelessBifFailure::HolderAllocation
+                    }
                     _ => ResidentStatelessBifFailure::Dispatch,
                 };
                 Err((failure, work_charged))
@@ -382,12 +447,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches!(holder.stage, ResidentRustlerCallStage::CallbackReady { .. }) {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        let ResidentRustlerCallStage::CallbackReady { arguments } = core::mem::replace(
-            &mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
-        else { unreachable!("the callback phase is checked before withdrawal") };
+        let ResidentRustlerCallStage::CallbackReady { arguments } =
+            core::mem::replace(&mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
+        else {
+            unreachable!("the callback phase is checked before withdrawal")
+        };
         Ok(ResidentRustlerCallInvocation {
             generation: holder.generation,
-            selected: holder.selected, capability: holder.capability.clone(), arguments,
+            selected: holder.selected,
+            capability: holder.capability.clone(),
+            arguments,
             argument_sources: core::mem::take(&mut holder.argument_sources),
         })
     }
@@ -413,7 +482,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         holder.argument_sources = invocation.argument_sources;
         holder.stage = ResidentRustlerCallStage::CallbackComplete {
-            arguments: invocation.arguments, outcome, effects: effects.into(),
+            arguments: invocation.arguments,
+            outcome,
+            effects: effects.into(),
         };
         Ok(())
     }
@@ -439,7 +510,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self.resident_rustler_call_mut(call)?;
         if holder.generation != generation
             || !matches!(holder.stage, ResidentRustlerCallStage::CallbackRunning)
-        { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         // Authored arguments remain in the existing execution root inventory
         // until the catchable exception terminal is admitted.
         drop(self.resident_rustler_call.take());
@@ -457,7 +530,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self.resident_rustler_call_mut(call)?;
         if holder.generation != generation
             || !matches!(holder.stage, ResidentRustlerCallStage::CallbackRunning)
-        { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         holder.stage = ResidentRustlerCallStage::DirtyWaiting { receiver };
         Ok(())
     }
@@ -468,18 +543,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: dreamvm_error::RustlerCallResumeRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        let parked = self.parked_direct_process_bif_trap.as_ref()
+        let parked = self
+            .parked_direct_process_bif_trap
+            .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if parked.stage != ParkedResidentProcessBifTrapStage::Awaiting {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         self.validate_direct_process_bif_call(&parked.call)?;
-        let holder = self.resident_rustler_call.as_mut()
-            .filter(|holder| holder.generation == request.generation() && holder.matches(&parked.call))
+        let holder = self
+            .resident_rustler_call
+            .as_mut()
+            .filter(|holder| {
+                holder.generation == request.generation() && holder.matches(&parked.call)
+            })
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let ResidentRustlerCallStage::DirtyWaiting { receiver } = &holder.stage
-        else { return Err(ResidentStatelessBifFailure::StaleRequest); };
-        let completion = receiver.try_recv()
+        let ResidentRustlerCallStage::DirtyWaiting { receiver } = &holder.stage else {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        };
+        let completion = receiver
+            .try_recv()
             .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
             .ok_or(ResidentStatelessBifFailure::Dispatch)?;
         let invocation = completion.invocation;
@@ -488,14 +571,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || invocation.argument_sources.len() != holder.selected.arity as usize
             || invocation.selected.callback as usize != holder.selected.callback as usize
             || invocation.selected.schedule != holder.selected.schedule
-            || !invocation.capability.identity_domain().same_vm(holder.capability.identity_domain())
-        { return Err(ResidentStatelessBifFailure::StaleRequest); }
+            || !invocation
+                .capability
+                .identity_domain()
+                .same_vm(holder.capability.identity_domain())
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         holder.argument_sources = invocation.argument_sources;
         holder.stage = ResidentRustlerCallStage::CallbackComplete {
-            arguments: invocation.arguments, outcome: completion.outcome,
+            arguments: invocation.arguments,
+            outcome: completion.outcome,
             effects: std::collections::VecDeque::new(),
         };
-        self.parked_direct_process_bif_trap.as_mut()
+        self.parked_direct_process_bif_trap
+            .as_mut()
             .expect("a validated Rustler receipt retains its parked call")
             .stage = ParkedResidentProcessBifTrapStage::RustlerReady;
         Ok(())
@@ -504,18 +594,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Validate the restored Rustler purpose before republishing its caller.
     #[doc(hidden)]
     pub fn finish_parked_rustler_call_resume(&self) -> bool {
-        let Some(parked) = self.parked_direct_process_bif_trap.as_ref() else { return false; };
+        let Some(parked) = self.parked_direct_process_bif_trap.as_ref() else {
+            return false;
+        };
         parked.stage == ParkedResidentProcessBifTrapStage::RustlerReady
-            && self.resident_rustler_call.as_ref().is_some_and(|holder|
+            && self.resident_rustler_call.as_ref().is_some_and(|holder| {
                 holder.matches(&parked.call)
-                    && matches!(holder.stage, ResidentRustlerCallStage::CallbackComplete { .. }))
+                    && matches!(
+                        holder.stage,
+                        ResidentRustlerCallStage::CallbackComplete { .. }
+                    )
+            })
     }
 
     /// Retire a failed worker receipt while its original inputs remain roots.
     #[doc(hidden)]
     pub fn retire_failed_parked_rustler_call(&mut self) {
-        let Some(parked) = self.parked_direct_process_bif_trap.as_ref() else { return; };
-        if self.resident_rustler_call.as_ref().is_some_and(|holder| holder.matches(&parked.call)) {
+        let Some(parked) = self.parked_direct_process_bif_trap.as_ref() else {
+            return;
+        };
+        if self
+            .resident_rustler_call
+            .as_ref()
+            .is_some_and(|holder| holder.matches(&parked.call))
+        {
             drop(self.resident_rustler_call.take());
         }
     }
@@ -534,17 +636,33 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if matches!(holder.stage, ResidentRustlerCallStage::Terminal { .. }) {
             return Ok(());
         }
-        let ResidentRustlerCallStage::CallbackComplete { arguments, outcome, effects } = &holder.stage
-        else { return Err(ResidentStatelessBifFailure::StaleRequest); };
-        if !effects.is_empty() { return Err(ResidentStatelessBifFailure::Dispatch); }
+        let ResidentRustlerCallStage::CallbackComplete {
+            arguments,
+            outcome,
+            effects,
+        } = &holder.stage
+        else {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        };
+        if !effects.is_empty() {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
         use dreamvm_bif_traits::{NifCallOutcome as Outcome, NifCallTermDocument as Document};
         let (document, raises, reason_code) = match outcome {
             Outcome::Return(document) => (document.clone(), false, 0),
             outcome => {
                 let (reason, code) = match outcome {
                     Outcome::Raise(reason) => (reason.clone(), 0),
-                    Outcome::BadArg => (std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known("badarg"))), 3),
-                    Outcome::Panicked => (std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known("nif_panicked"))), 0),
+                    Outcome::BadArg => (
+                        std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known("badarg"))),
+                        3,
+                    ),
+                    Outcome::Panicked => (
+                        std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known(
+                            "nif_panicked",
+                        ))),
+                        0,
+                    ),
                     Outcome::Return(_) => unreachable!("returns use the first terminal branch"),
                 };
                 let mut args = Vec::new();
@@ -552,32 +670,49 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 args.extend(arguments.iter().cloned());
                 let mut roles = Vec::new();
-                roles.try_reserve_exact(4)
+                roles
+                    .try_reserve_exact(4)
                     .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 roles.push(reason);
-                roles.push(std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known(module))));
-                roles.push(std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known(function))));
-                roles.push(std::sync::Arc::new(Document::flat_list(args,
-                    std::sync::Arc::new(Document::Nil))));
+                roles.push(std::sync::Arc::new(Document::Atom(
+                    erly_symbols::Atom::known(module),
+                )));
+                roles.push(std::sync::Arc::new(Document::Atom(
+                    erly_symbols::Atom::known(function),
+                )));
+                roles.push(std::sync::Arc::new(Document::flat_list(
+                    args,
+                    std::sync::Arc::new(Document::Nil),
+                )));
                 (std::sync::Arc::new(Document::Tuple(roles)), true, code)
             }
         };
-        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&document)
-            .map_err(|failure| {
+        let recipe =
+            dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&document).map_err(|failure| {
                 let (owned, rejection, incident) = failure.into_parts();
                 drop(owned);
-                let resource = incident.is_none() && matches!(rejection,
-                    Some(dreamvm_nif::SelectedEncodeRejection::Storage)
-                    | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
-                        dreamvm_term::RegionSetTermBuildRejection::Allocation
-                        | dreamvm_term::RegionSetTermBuildRejection::Capacity)));
+                let resource = incident.is_none()
+                    && matches!(
+                        rejection,
+                        Some(dreamvm_nif::SelectedEncodeRejection::Storage)
+                            | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                                dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                    | dreamvm_term::RegionSetTermBuildRejection::Capacity
+                            ))
+                    );
                 drop(incident);
-                if resource { ResidentStatelessBifFailure::HolderAllocation }
-                else { ResidentStatelessBifFailure::Dispatch }
+                if resource {
+                    ResidentStatelessBifFailure::HolderAllocation
+                } else {
+                    ResidentStatelessBifFailure::Dispatch
+                }
             })?;
         let (owned, plan) = recipe.into_parts();
         holder.stage = ResidentRustlerCallStage::Terminal {
-            raises, reason_code, owned: Some(owned), plan: Some(plan),
+            raises,
+            reason_code,
+            owned: Some(owned),
+            plan: Some(plan),
         };
         Ok(())
     }
@@ -587,12 +722,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn take_resident_rustler_terminal_plan(
         &mut self,
         call: &ResidentProcessBifCall,
-    ) -> Result<(bool, u8, Vec<OwnedTerm>, PreparedTermBuildPlan), ResidentStatelessBifFailure> {
+    ) -> Result<(bool, u8, Vec<OwnedTerm>, PreparedTermBuildPlan), ResidentStatelessBifFailure>
+    {
         let holder = self.resident_rustler_call_mut(call)?;
-        let ResidentRustlerCallStage::Terminal { raises, reason_code, owned, plan } = &mut holder.stage
-        else { return Err(ResidentStatelessBifFailure::StaleRequest); };
-        if owned.is_none() || plan.is_none() { return Err(ResidentStatelessBifFailure::StaleRequest); }
-        Ok((*raises, *reason_code, owned.take().unwrap(), plan.take().unwrap()))
+        let ResidentRustlerCallStage::Terminal {
+            raises,
+            reason_code,
+            owned,
+            plan,
+        } = &mut holder.stage
+        else {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        };
+        if owned.is_none() || plan.is_none() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok((
+            *raises,
+            *reason_code,
+            owned.take().unwrap(),
+            plan.take().unwrap(),
+        ))
     }
 
     /// Restore a refused destination packet without replaying the callback.
@@ -604,9 +754,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         recipe: PreparedTermBuildPlan,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self.resident_rustler_call_mut(call)?;
-        let ResidentRustlerCallStage::Terminal { owned, plan, .. } = &mut holder.stage
-        else { return Err(ResidentStatelessBifFailure::StaleRequest); };
-        if owned.is_some() || plan.is_some() { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        let ResidentRustlerCallStage::Terminal { owned, plan, .. } = &mut holder.stage else {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        };
+        if owned.is_some() || plan.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         *owned = Some(sources);
         *plan = Some(recipe);
         Ok(())
@@ -615,8 +768,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Retire the exact installed terminal packet after its terminal advances.
     #[doc(hidden)]
     pub fn retire_installed_resident_rustler_terminal(&mut self) {
-        debug_assert!(matches!(self.resident_rustler_call.as_ref().map(|holder| &holder.stage),
-            Some(ResidentRustlerCallStage::Terminal { owned: None, plan: None, .. })));
+        debug_assert!(matches!(
+            self.resident_rustler_call
+                .as_ref()
+                .map(|holder| &holder.stage),
+            Some(ResidentRustlerCallStage::Terminal {
+                owned: None,
+                plan: None,
+                ..
+            })
+        ));
         drop(self.resident_rustler_call.take());
     }
 }

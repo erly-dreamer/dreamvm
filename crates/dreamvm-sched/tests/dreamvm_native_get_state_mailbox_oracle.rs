@@ -61,7 +61,6 @@ fn list(elements: impl IntoIterator<Item = EtfTerm>) -> EtfTerm {
     }
 }
 
-
 fn selected_control_document(
     term: &EtfTerm,
     identity_domain: &VmIdentityDomain,
@@ -92,7 +91,6 @@ fn selected_control_document(
     };
     Arc::new(document)
 }
-
 
 fn unexpected_fixture_bif<'call>(
     call: &mut NativeCall<'call>,
@@ -184,13 +182,7 @@ fn assert_get_state_call_shape(
                     .atom(dest.function)
                     .is_some_and(|value| value.as_str() == "get_state")
                 && dest.arity == get_state_arity
-                && {
-
-                    {
-                        dest.bif_ref().is_none() && dest.process_bif_index().is_some()
-                    }
-
-                }
+                && { { dest.bif_ref().is_none() && dest.process_bif_index().is_some() } }
         })
         .count();
     assert_eq!(
@@ -211,16 +203,10 @@ enum Completion {
     },
 }
 
-
-
-
-
-
 struct Scenario {
     scheduler: Scheduler,
     module: Arc<ActivatedExecutionModule>,
 }
-
 
 impl Scenario {
     fn new() -> Self {
@@ -290,8 +276,6 @@ impl Scenario {
     }
 
     fn send(&mut self, target: &dreamvm_term::Pid, message: &EtfTerm) {
-
-
         {
             let message = selected_control_document(message, self.scheduler.vm_identity_domain());
             assert!(
@@ -352,15 +336,12 @@ impl Scenario {
             let result = self.scheduler.run_one();
             drove = true;
             match result {
-
-
                 RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == observed => {
                     return Some(Completion::Returned(
                         dreamvm_etf::owned_to_etf(value)
                             .expect("observed selected result projects to ETF"),
                     ));
                 }
-
 
                 RunResult::Exception(
                     pid,

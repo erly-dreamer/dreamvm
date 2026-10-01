@@ -82,10 +82,8 @@
 mod backend;
 mod certificate_result;
 
-
 mod cipher_selected;
 mod der;
-
 
 mod exor;
 mod extensions;
@@ -111,9 +109,7 @@ mod pbkdf2;
 
 mod pkey_selected;
 
-
 mod pki_selected;
-
 
 mod rand_selected;
 
@@ -126,9 +122,6 @@ mod streaming_selected;
 mod supports;
 
 mod trap_resume;
-
-
-
 
 pub use pki_selected::decode_otp_certificate_deep_etf;
 

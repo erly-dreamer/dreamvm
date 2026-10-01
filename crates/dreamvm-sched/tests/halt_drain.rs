@@ -48,7 +48,10 @@ fn exception_description(error: dreamvm_interp::InterpError) -> String {
         dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
             "class={:?}, reason_atom={:?}, exception={exception:?}",
             exception.class(),
-            exception.reason().as_portable_atom().map(|atom| atom.as_str().to_owned()),
+            exception
+                .reason()
+                .as_portable_atom()
+                .map(|atom| atom.as_str().to_owned()),
         ),
         other => format!("{other:?}"),
     }
@@ -965,7 +968,8 @@ fn halt_caller_must_not_deliver_down_to_monitor_observer() {
         match sched.run_one() {
             RunResult::Exited(_, _, ref v) => {
                 // If the observer returns `got_down`, the DOWN signal was delivered.
-                if v.as_portable_atom().is_some_and(|a| a.as_str() == "got_down")
+                if v.as_portable_atom()
+                    .is_some_and(|a| a.as_str() == "got_down")
                 {
                     observer_got_down = true;
                 }

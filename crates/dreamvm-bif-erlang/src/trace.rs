@@ -47,9 +47,8 @@ use dreamvm_trace::flags as trace_flags;
 use dreamvm_trace::message::SystemMonitorSnapshot;
 
 use dreamvm_trace::registry::{
-    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MetaTracer, MfaKey,
-    OnLoadPattern, ProfilePatternState, SESSION_DEFAULT, SessionMap, TraceRegistry,
-    monotonic_micros,
+    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MetaTracer, MfaKey, OnLoadPattern,
+    ProfilePatternState, SESSION_DEFAULT, SessionMap, TraceRegistry, monotonic_micros,
 };
 
 use dreamvm_trace::registry::{
@@ -1245,17 +1244,12 @@ fn classify_selected_trace4_root_item(
         return Ok(SelectedTrace4RootItem::BadOption);
     }
     if arity == 3 {
-        return with_selected_trace4_tuple_child(
-            context,
-            head,
-            1,
-            |context, module| {
-                Ok(context.atom_identity(module)?.map_or(
-                    SelectedTrace4RootItem::BadOption,
-                    SelectedTrace4RootItem::Module,
-                ))
-            },
-        );
+        return with_selected_trace4_tuple_child(context, head, 1, |context, module| {
+            Ok(context.atom_identity(module)?.map_or(
+                SelectedTrace4RootItem::BadOption,
+                SelectedTrace4RootItem::Module,
+            ))
+        });
     }
     with_selected_trace4_tuple_child(context, head, 1, |context, target| {
         Ok(match context.etf_identity(target)? {

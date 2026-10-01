@@ -212,8 +212,6 @@ fn native_callback_delivers_exit_shape_on_a_raise() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
-
 #[test]
 
 fn selected_unresolvable_target_closes_until_lifecycle_parity_lands() {

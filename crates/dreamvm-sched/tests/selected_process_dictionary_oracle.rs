@@ -2,9 +2,7 @@
 
 use std::process::Command;
 
-
 use std::sync::Arc;
-
 
 use dreamvm_atom_table::AtomTable;
 
@@ -20,9 +18,7 @@ use dreamvm_process::SpawnOpts;
 
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 
-
 use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
-
 
 const FIXTURE: &str = "selected_process_dictionary";
 
@@ -37,7 +33,6 @@ const PROCESS_DICTIONARY_MFAS: [(&str, &str, u32); 7] = [
     ("erlang", "get_keys", 0),
     ("erlang", "get_keys", 1),
 ];
-
 
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
@@ -119,12 +114,8 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-
-
-
 #[derive(Default)]
 struct AtomVisitor(Option<String>);
-
 
 impl OwnedTermVisitor for AtomVisitor {
     type Error = &'static str;
@@ -139,7 +130,6 @@ impl OwnedTermVisitor for AtomVisitor {
         }
     }
 }
-
 
 #[test]
 fn selected_process_dictionary_matches_exact_otp_semantics() {

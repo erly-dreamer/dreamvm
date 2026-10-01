@@ -133,9 +133,6 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
         .expect("placement only tracks pids owned by this VM")
 }
 
-
-
-
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -247,11 +244,6 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     pid
 }
 
-
-
-
-
-
 fn run_until_exit_value(sched: &mut Scheduler, pid: &DreamPid) -> OwnedTerm {
     for _ in 0..64 {
         match sched.run_one() {
@@ -334,7 +326,6 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     // retains its raw-Term compatibility seam. The selected build enters the
     // production NIF callback delivery route, which owns a detached document
     // until P's ArrivalIngress and exact resident Action install it.
-
 
     let routed = ProcessKernel::test_selected_nif_callback_send(
         &mut scheds[SCHED_Q],
@@ -652,7 +643,6 @@ fn idle_owner_park_wakes_on_actual_sibling_route() {
         let elapsed = started.elapsed();
         let value = run_until_exit_value(&mut owner, &victim);
 
-
         let consumed_exact_message = value
             .as_portable_atom()
             .is_some_and(|atom| atom.as_str() == "park_event_wake");
@@ -682,7 +672,6 @@ fn idle_owner_park_wakes_on_actual_sibling_route() {
         send_go_rx
             .recv()
             .expect("coordinator releases sibling send");
-
 
         let routed = ProcessKernel::test_selected_nif_callback_send(
             &mut sibling,

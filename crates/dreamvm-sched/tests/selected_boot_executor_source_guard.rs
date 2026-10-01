@@ -256,7 +256,6 @@ fn selected_seed_failure_has_a_typed_boot_diagnostic() {
     );
 }
 
-
 #[test]
 fn selected_concurrent_canonical_seed_writers_publish_once() {
     use std::sync::{Arc, Barrier, mpsc};

@@ -2604,10 +2604,7 @@ impl<'scope> ProcessTermContext<'scope> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
-    ) -> Result<
-        Option<ResidentNativeOwnedMatch>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
         self.take_native_mailbox_matching_owned_with_mode(process, lease, refs, false)
     }
 
@@ -2619,10 +2616,7 @@ impl<'scope> ProcessTermContext<'scope> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
-    ) -> Result<
-        Option<ResidentNativeOwnedMatch>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
         self.take_native_mailbox_matching_owned_with_mode(process, lease, refs, true)
     }
 
@@ -2632,10 +2626,7 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
         strict_gen_call: bool,
-    ) -> Result<
-        Option<ResidentNativeOwnedMatch>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
         take_native_mailbox_message_owned_from(
             process,
             self,
@@ -9877,10 +9868,7 @@ mod native_mailbox_tests {
         heap: &mut ProcessHeap,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
-    ) -> Result<
-        Option<ResidentNativeOwnedMatch>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
         heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .take_native_mailbox_matching_owned_with_kind(process, lease, refs)
@@ -9892,10 +9880,7 @@ mod native_mailbox_tests {
         heap: &mut ProcessHeap,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
-    ) -> Result<
-        Option<ResidentNativeOwnedMatch>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
         heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .take_native_gen_call_matching_owned_with_kind(process, lease, refs)

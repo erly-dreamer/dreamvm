@@ -46,11 +46,8 @@ use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerRunValue};
 
 use dreamvm_term::BifResolver;
 
-
 static EXTERNAL_COMPARATOR_TRANSCRIPT: std::sync::Mutex<Vec<(i64, i64)>> =
     std::sync::Mutex::new(Vec::new());
-
-
 
 #[derive(Debug, Default)]
 struct CapturedDispatch {
@@ -61,11 +58,9 @@ struct CapturedDispatch {
     outcome: Option<String>,
 }
 
-
 struct DispatchVisitor {
     captured: CapturedDispatch,
 }
-
 
 impl tracing::field::Visit for DispatchVisitor {
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
@@ -88,11 +83,9 @@ impl tracing::field::Visit for DispatchVisitor {
     fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
 }
 
-
 struct DispatchSubscriber {
     events: std::sync::Arc<std::sync::Mutex<Vec<CapturedDispatch>>>,
 }
-
 
 impl tracing::Subscriber for DispatchSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
@@ -127,7 +120,6 @@ impl tracing::Subscriber for DispatchSubscriber {
 
     fn exit(&self, _span: &tracing::span::Id) {}
 }
-
 
 fn capture_dispatches<T>(run: impl FnOnce() -> T) -> (T, Vec<CapturedDispatch>) {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -222,9 +214,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     ));
     p
 }
-
-
-
 
 fn fixture_bif_table() -> BifTable {
     fn fixture_bif<'call>(
@@ -422,9 +411,6 @@ fn setup_with_preloads(
     (sched, entry)
 }
 
-
-
-
 fn direct_entry(sched: &Scheduler, function: dreamvm_term::AtomIndex, arg: i64) -> EntryPoint {
     let argument = u8::try_from(arg).expect("autoload fixtures use one small integer argument");
     sched
@@ -466,7 +452,6 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
     let deadline = Instant::now() + WALL_BUDGET;
     while productive_slots < PRODUCTIVE_SLOT_BUDGET {
         if Instant::now() >= deadline {
-
             let entry_status = sched
                 .test_with_resident(entry, |process| {
                     format!(
@@ -571,7 +556,6 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
 fn expect_int(outcome: Outcome, want: i64, what: &str) {
     match outcome {
         Outcome::Exited(v) => {
-
             #[cfg(feature = "term-heap-kernel-migration")]
             assert_eq!(
                 v.as_portable_small(),
@@ -589,7 +573,6 @@ fn expect_int(outcome: Outcome, want: i64, what: &str) {
 fn expect_atom(outcome: Outcome, want: &str, what: &str) {
     match outcome {
         Outcome::Exited(value) => {
-
             #[cfg(feature = "term-heap-kernel-migration")]
             assert_eq!(
                 value.as_portable_atom().map(|atom| atom.as_str()),
@@ -661,7 +644,6 @@ fn assert_apply2_route(
         if tail { "tail" } else { "non-tail" }
     );
 }
-
 
 fn assert_apply3_entry_route(
     owner: &dreamvm_code_server::ActivatedExecutionModule,
@@ -1105,7 +1087,6 @@ fn apply_2_external_stateless_bif_resumes_its_continuation() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 fn run_apply3_stateless_case(tail: bool) {
     let Some(erlc) = erlc_path() else {
@@ -1602,7 +1583,6 @@ fn custom_error_handler_wins_before_target_autoload() {
         "the available target must begin unloaded"
     );
 
-
     let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
 
     expect_int(outcome, 101, "custom handler before target autoload");
@@ -1690,7 +1670,6 @@ fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
         "the target-module handler fixture must begin loaded"
     );
 
-
     let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
 
     expect_int(
@@ -1713,10 +1692,6 @@ fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-
-
-
 
 /// An external comparator supplied to `lists:sort/2` must park while its
 /// module is loaded, then resume the exact callback once. The fixture callback
@@ -1786,8 +1761,6 @@ fn external_fun_comparator_autoload_parks_then_resumes_once() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-
 
 /// A missing external comparator owner attempts auto-load, then raises the
 /// catchable external-MFA `undef` terminal with the original callback
@@ -1881,7 +1854,6 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
         "the exact current generation must lack the requested export"
     );
 
-
     let (observed, dispatches) = capture_dispatches(|| drive_observing_waits(&mut sched, &entry));
 
     expect_int(
@@ -1969,7 +1941,6 @@ fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
         "d1b_tail_absent",
         "-module(d1b_tail_absent).\n-export([other/0]).\nother() -> ok.\n",
     );
-
 
     let caller_source = "-module(d1b_tail_custom_caller).\n-export([run/1, tail/1]).\n\
          -compile({no_inline, [tail/1]}).\n\
@@ -2308,7 +2279,6 @@ fn apply_local_fun_ignores_configured_external_handler() {
     let dir = unique_tmpdir("apply-local-handler");
     std::fs::create_dir_all(&dir).unwrap();
 
-
     let source = "-module(d1b_apply_local_source).\n-export([make/0]).\n\
          make() -> fun local/2.\n\
          local(_, _) -> unexpected.\n";
@@ -2356,7 +2326,6 @@ fn apply_local_fun_ignores_configured_external_handler() {
         Outcome::Raised(error) => panic!("local-fun producer raised: {error}"),
         Outcome::DriveFailed(detail) => panic!("local-fun producer did not finish: {detail}"),
     };
-
 
     let source = erly_symbols::Atom::from_utf8(b"d1b_apply_local_source").unwrap();
     {

@@ -179,12 +179,8 @@ fn committed_comparison_fixtures_retain_every_native_dispatch_site() {
     );
 }
 
-
-
-
 #[derive(Default)]
 struct BoolVisitor(Option<bool>);
-
 
 impl OwnedTermVisitor for BoolVisitor {
     type Error = &'static str;
@@ -205,7 +201,6 @@ impl OwnedTermVisitor for BoolVisitor {
     }
 }
 
-
 fn decode_bool(value: OwnedTerm) -> bool {
     let mut visitor = BoolVisitor::default();
     value
@@ -213,7 +208,6 @@ fn decode_bool(value: OwnedTerm) -> bool {
         .expect("selected compare result has one boolean atom");
     visitor.0.expect("selected compare result visits one atom")
 }
-
 
 fn run_selected_bool(
     scheduler: &mut Scheduler,
@@ -253,7 +247,6 @@ fn run_selected_bool(
     panic!("selected compare fixture exceeded its scheduler budget")
 }
 
-
 #[test]
 fn selected_compare_fixture_matches_beam_equivalent_equality() {
     let (mut scheduler, owner) = scenario();
@@ -278,7 +271,6 @@ fn selected_compare_fixture_matches_beam_equivalent_equality() {
         ));
     }
 }
-
 
 fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     assert!(
@@ -305,7 +297,6 @@ fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     }
     panic!("comparison GC requester exceeded its cleanup budget")
 }
-
 
 #[test]
 fn selected_nested_hybrid_comparison_survives_collection_while_pair_is_live() {

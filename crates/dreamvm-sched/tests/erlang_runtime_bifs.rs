@@ -3873,10 +3873,6 @@ fn pdict_return_shapes_match_otp_via_apply() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
-
-
-
 /// Non-runtime intercept families must also be visible from the ordinary
 /// dynamic-apply sites, not only from direct `CallExt` and native HO callback
 /// application.

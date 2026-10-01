@@ -130,9 +130,6 @@ fn portable_hash_fixture_matches_pinned_otp() {
     );
 }
 
-
-
-
 fn spawn_selected(
     scheduler: &mut Scheduler,
     owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -149,7 +146,6 @@ fn spawn_selected(
         SpawnOpts::default(),
     )
 }
-
 
 fn run_selected(
     scheduler: &mut Scheduler,
@@ -178,7 +174,6 @@ fn run_selected(
     panic!("portable hash fixture exceeded its scheduler budget")
 }
 
-
 #[test]
 fn selected_portable_hash_fixture_matches_pinned_results() {
     let (mut scheduler, owner) = scenario();
@@ -187,7 +182,6 @@ fn selected_portable_hash_fixture_matches_pinned_results() {
         assert_eq!(actual, expected, "portable_hash_sites:{function}");
     }
 }
-
 
 fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     assert!(
@@ -205,7 +199,6 @@ fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     }
     panic!("portable hash GC requester exceeded its cleanup budget")
 }
-
 
 #[test]
 fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
@@ -277,7 +270,6 @@ fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
     assert!(scheduler.vm_registries().gc_accounting.totals().0 > collections_before);
     stop_gc_requester(&mut scheduler, &requester);
 }
-
 
 #[test]
 fn process_death_cancels_a_live_portable_hash_holder() {

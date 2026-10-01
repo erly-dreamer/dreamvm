@@ -1,17 +1,17 @@
 //! Executable retry evidence for selected resident Action ownership.
 
-#![cfg(all (feature = "beam" , feature = "test-observability"))]
+#![cfg(all(feature = "beam", feature = "test-observability"))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
     NifCallTermDocument,
 };
-use dreamvm_bif_traits::BifVisibility;
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{

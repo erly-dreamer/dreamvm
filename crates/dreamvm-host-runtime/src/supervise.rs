@@ -15,8 +15,7 @@
 //! log-only; DREAM does not invent an owner for them.
 
 use dreamvm_node_substrate::{
-    HostOpSender, ResidentHostEffects, SupervisedHostTaskOutcome,
-    SupervisedHostTaskRole,
+    HostOpSender, ResidentHostEffects, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
 };
 use std::any::Any;
 use std::future::Future;

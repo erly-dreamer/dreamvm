@@ -158,7 +158,6 @@ impl MagicPayload {
         }
     }
 
-
     /// Borrow the program as `&T`, or `None` if it is not a `T`.
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
         self.opaque().downcast_ref::<T>()

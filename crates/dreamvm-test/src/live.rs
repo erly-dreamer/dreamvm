@@ -684,7 +684,6 @@ mod tests {
             .expect("runtime builds");
 
         for value in 0_i64..256 {
-
             rt.block_on(vm.node().send(vm.sink(), value))
                 .expect("idle-VM sink send accepted before fence");
             vm.drain();

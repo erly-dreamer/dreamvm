@@ -87,8 +87,8 @@ fn bench_gen_server_ping_pong(c: &mut Criterion) {
     let sizes: &[(i64, &str)] = &[(10, "n10"), (100, "n100"), (1_000, "n1000")];
 
     for &(n, label) in sizes {
-        let arg = OwnedTerm::portable_small(n)
-            .expect("ping-pong count is a portable small integer");
+        let arg =
+            OwnedTerm::portable_small(n).expect("ping-pong count is a portable small integer");
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
             b.iter_batched(
                 || (),

@@ -426,9 +426,14 @@ fn lower_selected_semantic_call(
     let mut arity = 0_usize;
     for input in &user_fn.sig.inputs {
         let FnArg::Typed(param) = input else {
-            return Err(syn::Error::new_spanned(input, "Rustler NIFs cannot receive self"));
+            return Err(syn::Error::new_spanned(
+                input,
+                "Rustler NIFs cannot receive self",
+            ));
         };
-        if is_rustler_env_type(&param.ty) { continue; }
+        if is_rustler_env_type(&param.ty) {
+            continue;
+        }
         let pattern = &param.pat;
         let ty = &param.ty;
         let index = syn::Index::from(arity);
@@ -448,9 +453,12 @@ fn lower_selected_semantic_call(
     // Conditional compilation governs both generated halves. Declaration
     // attributes stay on the canonical provider rather than registering the
     // source-free callback as another NIF.
-    let callback_attrs: Vec<_> = attrs.iter().filter(|attribute| {
-        attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr")
-    }).collect();
+    let callback_attrs: Vec<_> = attrs
+        .iter()
+        .filter(|attribute| {
+            attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr")
+        })
+        .collect();
     let visibility = &user_fn.vis;
     let scheduler = match schedule {
         RustlerSchedule::Normal => quote! { Normal },

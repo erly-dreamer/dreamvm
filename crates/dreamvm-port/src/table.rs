@@ -3868,7 +3868,6 @@ impl PortTable {
     }
 
     fn record_busy_suspend(&mut self, pid: DreamPid, port: DreamPort) {
-
         self.busy_suspends.push_back(SelectedBusyPortSuspend {
             source: (pid, port),
             recipients: None,
