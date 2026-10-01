@@ -911,9 +911,7 @@ impl ResidentBody {
     fn set_min_bin_vheap_size(&mut self, value: usize, vm_floor: usize) -> usize {
         let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
 
-        let prior = self.heap.set_min_bin_vheap_size(rounded);
-
-        prior
+        self.heap.set_min_bin_vheap_size(rounded)
     }
 
     fn assert_gc_field_contract(&self) {
@@ -1872,8 +1870,7 @@ impl ResidentStore {
 
     #[cfg(feature = "beam")]
     pub(crate) fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
-        let pending = self.pending_fiber_apply_cancels.drain().collect();
-        pending
+        self.pending_fiber_apply_cancels.drain().collect()
     }
 
     /// Queue one BEAM runner abandoned by an exiting fiber.
@@ -2764,7 +2761,6 @@ impl ResidentStore {
             .count()
     }
 
-
     #[cfg(not(feature = "beam"))]
     pub(crate) fn resident_startup_drive_allowed(
         &self,
@@ -3487,13 +3483,12 @@ impl ResidentStore {
             .map(|address| {
                 self.prevalidate_pending_owner_exit_address(*address)
                     .expect("an indexed owner-exit retry retains its exact authority");
-                let deadline = self
-                    .resident_body(*address)
+
+                self.resident_body(*address)
                     .pending_owner_exit
                     .as_ref()
                     .expect("an indexed owner-exit retry retains its attachment")
-                    .retry_not_before_ms();
-                deadline
+                    .retry_not_before_ms()
             })
             .min()
     }
@@ -5357,7 +5352,7 @@ impl<'store> RunLease<'store> {
             .is_fiber
             .then_some(crate::spawn_child::ChildExecutionKind::BeamFiber);
 
-        return Ok(heap.with_term_scope(|heap_scope| {
+        Ok(heap.with_term_scope(|heap_scope| {
             run(ActiveBeamLeaseScope {
                 task: execution.as_mut(),
                 heap_scope,
@@ -5382,7 +5377,7 @@ impl<'store> RunLease<'store> {
                     _thread_bound: PhantomData,
                 },
             })
-        }));
+        }))
     }
 
     /// Consume one native selected GC scope beside its pending Action token.
@@ -5883,7 +5878,9 @@ impl<'store> RunLease<'store> {
 
     /// Keep an exact selected startup close armed for physical halt cleanup.
     pub(crate) fn startup_terminal_is_selected(&self) -> bool {
-        self.body().startup_cleanup.as_ref()
+        self.body()
+            .startup_cleanup
+            .as_ref()
             .is_some_and(ExactChildCleanup::terminal_is_selected)
     }
 
@@ -7237,12 +7234,7 @@ impl ActiveBeamResidentScope<'_> {
             .pending_action
             .members
             .contains(&self.address.slot)
-            && self
-                .store
-                .pending_action
-                .order
-                .iter()
-                .any(|address| *address == self.address)
+            && self.store.pending_action.order.contains(&self.address)
     }
 
     /// Retire the active resident's exact action after its transaction settles.

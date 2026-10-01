@@ -855,7 +855,7 @@ fn settle_running_pending_send<'scope>(
 ) -> PendingResidentMaterializationAttempt {
     match active_kernel.settle_running_selected_send(
         task,
-        &mut heap_scope,
+        heap_scope,
         &mut slot.io.port_table,
         pending,
     ) {
@@ -911,11 +911,7 @@ fn settle_running_non_send_materialization<'scope>(
 ) -> PendingResidentMaterializationAttempt {
     match pending {
         PendingResidentMaterialization::Operand(request) => {
-            match active_kernel.install_running_operand_materialization(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel.install_running_operand_materialization(task, heap_scope, request) {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -932,8 +928,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::ListDeconstruction(request) => {
-            match active_kernel.install_running_list_deconstruction(task, &mut heap_scope, request)
-            {
+            match active_kernel.install_running_list_deconstruction(task, heap_scope, request) {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -950,11 +945,8 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::TupleElement(request) => {
-            match active_kernel.install_running_tuple_element_projection(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel.install_running_tuple_element_projection(task, heap_scope, request)
+            {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -971,11 +963,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::UpdateRecord(request) => {
-            match active_kernel.install_running_update_record_materialization(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel
+                .install_running_update_record_materialization(task, heap_scope, request)
+            {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -992,11 +982,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::PersistentTerm(request) => {
-            match active_kernel.install_running_persistent_term_settlement(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel
+                .install_running_persistent_term_settlement(task, heap_scope, request)
+            {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1013,7 +1001,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::Ets(request) => {
-            match active_kernel.install_running_ets_settlement(task, &mut heap_scope, request) {
+            match active_kernel.install_running_ets_settlement(task, heap_scope, request) {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1032,7 +1020,7 @@ fn settle_running_non_send_materialization<'scope>(
         PendingResidentMaterialization::NifInit(request) => {
             match active_kernel.settle_running_resident_nif_init(
                 task,
-                &mut heap_scope,
+                heap_scope,
                 &slot.env.code_server,
                 request,
             ) {
@@ -1060,11 +1048,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::SelectVal(request) => {
-            match active_kernel.install_running_select_val_materialization(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel
+                .install_running_select_val_materialization(task, heap_scope, request)
+            {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1081,11 +1067,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::PutRecord(request) => {
-            match active_kernel.install_running_put_record_materialization(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel
+                .install_running_put_record_materialization(task, heap_scope, request)
+            {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1102,11 +1086,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::ModuleInfo(request) => {
-            match active_kernel.install_running_module_info_materialization(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel
+                .install_running_module_info_materialization(task, heap_scope, request)
+            {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1123,11 +1105,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::TracePatternSource(request) => {
-            match active_kernel.install_running_selected_trace_pattern_source(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel
+                .install_running_selected_trace_pattern_source(task, heap_scope, request)
+            {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1165,8 +1145,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::FiberEval(pending) => {
-            match active_kernel.prepare_running_selected_fiber_eval(task, &mut heap_scope, pending)
-            {
+            match active_kernel.prepare_running_selected_fiber_eval(task, heap_scope, pending) {
                 crate::process_kernel::RunningResidentFiberEvalSettlement::Ready(request) => {
                     PendingResidentMaterializationAttempt::FiberEval(request)
                 }
@@ -1183,11 +1162,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::FiberResolver(pending) => {
-            match active_kernel.prepare_running_selected_fiber_resolver(
-                task,
-                &mut heap_scope,
-                pending,
-            ) {
+            match active_kernel.prepare_running_selected_fiber_resolver(task, heap_scope, pending) {
                 crate::process_kernel::RunningResidentFiberResolverSettlement::Ready(request) => {
                     PendingResidentMaterializationAttempt::FiberResolver(request)
                 }
@@ -1204,7 +1179,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::FiberExit(pending) => {
-            match active_kernel.settle_running_selected_fiber_exit(task, &mut heap_scope, pending) {
+            match active_kernel.settle_running_selected_fiber_exit(task, heap_scope, pending) {
                 crate::process_kernel::RunningResidentFiberExitSettlement::Ready(deliver) => {
                     PendingResidentMaterializationAttempt::FiberDeliver(deliver)
                 }
@@ -1221,8 +1196,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::FiberTimerArm(pending) => {
-            match active_kernel.prepare_running_selected_fiber_timer(task, &mut heap_scope, pending)
-            {
+            match active_kernel.prepare_running_selected_fiber_timer(task, heap_scope, pending) {
                 crate::process_kernel::RunningResidentFiberTimerSettlement::Ready(deliver) => {
                     PendingResidentMaterializationAttempt::FiberDeliver(deliver)
                 }
@@ -1239,11 +1213,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::FiberGenCall(pending) => {
-            match active_kernel.prepare_running_selected_fiber_gen_call(
-                task,
-                &mut heap_scope,
-                pending,
-            ) {
+            match active_kernel.prepare_running_selected_fiber_gen_call(task, heap_scope, pending) {
                 crate::process_kernel::RunningResidentFiberGenCallSettlement::Send(pending) => {
                     PendingResidentMaterializationAttempt::Retry(
                         PendingResidentMaterialization::Send(pending),
@@ -1267,7 +1237,7 @@ fn settle_running_non_send_materialization<'scope>(
         PendingResidentMaterialization::FiberMultiCall(pending) => {
             match active_kernel.prepare_running_selected_fiber_multi_call(
                 task,
-                &mut heap_scope,
+                heap_scope,
                 pending,
                 dreamvm_timer::now_ms(),
             ) {
@@ -1314,8 +1284,7 @@ fn settle_running_non_send_materialization<'scope>(
             unreachable!("selected send materialization uses its own small frame")
         }
         PendingResidentMaterialization::InetControl(pending) => {
-            match active_kernel.drive_running_selected_inet_control(task, &mut heap_scope, pending)
-            {
+            match active_kernel.drive_running_selected_inet_control(task, heap_scope, pending) {
                 crate::process_kernel::RunningResidentInetControlSettlement::Send(pending) => {
                     PendingResidentMaterializationAttempt::Retry(
                         PendingResidentMaterialization::Send(pending),
@@ -1340,11 +1309,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::ReceiveRemoval(pending) => {
-            match active_kernel.settle_running_resident_receive_removal(
-                task,
-                &mut heap_scope,
-                pending,
-            ) {
+            match active_kernel.settle_running_resident_receive_removal(task, heap_scope, pending) {
                 RunningResidentMaterialization::Installed => {
                     let _ = active_kernel.complete_receive_removal_service();
                     PendingResidentMaterializationAttempt::Installed
@@ -1378,8 +1343,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::WritableConstruction(request) => {
-            match active_kernel.settle_running_writable_construction(task, &mut heap_scope, request)
-            {
+            match active_kernel.settle_running_writable_construction(task, heap_scope, request) {
                 crate::process_kernel::RunningWritableConstructionSettlement::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1399,11 +1363,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::WritableConstructionException(request) => {
-            match active_kernel.install_running_writable_construction_exception(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel
+                .install_running_writable_construction_exception(task, heap_scope, request)
+            {
                 crate::process_kernel::RunningWritableConstructionException::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1425,11 +1387,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::WritableInitialization(request) => {
-            match active_kernel.install_running_writable_initialization(
-                task,
-                &mut heap_scope,
-                request,
-            ) {
+            match active_kernel.install_running_writable_initialization(task, heap_scope, request) {
                 crate::process_kernel::RunningWritableInitialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1451,7 +1409,7 @@ fn settle_running_non_send_materialization<'scope>(
                 );
                 active_kernel.install_running_resident_stateless_bif(
                     task,
-                    &mut heap_scope,
+                    heap_scope,
                     &slot.env.bifs.bif_table,
                     request,
                 )
@@ -1473,8 +1431,7 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::DistSpawn(pending) => {
-            match active_kernel.install_running_selected_dist_spawn(task, &mut heap_scope, pending)
-            {
+            match active_kernel.install_running_selected_dist_spawn(task, heap_scope, pending) {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1520,10 +1477,11 @@ impl Scheduler {
                     stacktrace,
                     caught_reason.clone(),
                 );
-                if !delivered && log_if_undelivered {
-                    if let Some(report) = emulator_report {
-                        self.emit_selected_uncaught_error_report(report);
-                    }
+                if !delivered
+                    && log_if_undelivered
+                    && let Some(report) = emulator_report
+                {
+                    self.emit_selected_uncaught_error_report(report);
                 }
             }
             PostBeamSlotEffect::Autoload { .. } => {
@@ -3849,14 +3807,13 @@ impl Scheduler {
                     let process = active_kernel.process();
                     process.has_pending_system_gc() && process.flags.gc_request.is_none()
                 };
-                if completed_gc_waiting && !terminal_signal_pending && !service_retry_pending {
-                    if active_kernel
+                if completed_gc_waiting && !terminal_signal_pending && !service_retry_pending
+                    && active_kernel
                         .complete_running_selected_system_gc(task, &mut heap_scope)
                         .is_err()
                     {
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                     }
-                }
                 if !terminal_signal_pending
                     && !service_retry_pending
                     && !active_kernel.process().has_pending_system_gc()
@@ -7680,14 +7637,13 @@ impl Scheduler {
 
                 }
 
-                if did_gc_cell.get() {
-                    if active_kernel
+                if did_gc_cell.get()
+                    && active_kernel
                         .complete_running_selected_system_gc(task, &mut heap_scope)
                         .is_err()
                     {
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                     }
-                }
 
                 // A successful system-GC notification is causally after the
                 // collection and its accounting update. `deliver_send` handles
@@ -8405,10 +8361,11 @@ impl Scheduler {
                         caught_reason.clone(),
                     );
 
-                    if !delivered && log_if_undelivered {
-                        if let Some(report) = emulator_report {
-                            self.emit_selected_uncaught_error_report(report);
-                        }
+                    if !delivered
+                        && log_if_undelivered
+                        && let Some(report) = emulator_report
+                    {
+                        self.emit_selected_uncaught_error_report(report);
                     }
                 }
                 PostBeamSlotEffect::Autoload { pid, module } => {
@@ -9511,7 +9468,10 @@ mod suspended_signal_service_tests {
         );
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
 
-        let route = sched.kernel.state().prepare_resident_delivery_route(&target)
+        let route = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&target)
             .expect("the current target route reserves")
             .expect("the suspended target remains live");
         let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
@@ -9519,12 +9479,22 @@ mod suspended_signal_service_tests {
         roles.push(dreamvm_term::OwnedTerm::portable_small(42).unwrap());
         let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
             .expect("the exact request role is sealed");
-        let delivery = route.prepare_system_task(roles, requester.clone(),
-            SystemTaskKind::GarbageCollect { mode: GcRequest::Major }, None)
+        let delivery = route
+            .prepare_system_task(
+                roles,
+                requester.clone(),
+                SystemTaskKind::GarbageCollect {
+                    mode: GcRequest::Major,
+                },
+                None,
+            )
             .expect("the current producer binds the task to its target");
-        let queued = sched.kernel.with_resident_owner(|owner| {
-            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-        }).expect("the task publishes without a retirement incident");
+        let queued = sched
+            .kernel
+            .with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            })
+            .expect("the task publishes without a retirement incident");
         assert!(queued, "a live suspended target accepts the system task");
         let reds_before = reductions_of(&sched, &target);
 
@@ -9546,10 +9516,17 @@ mod suspended_signal_service_tests {
             erly_etf::Term::Integer(42),
             erly_etf::Term::Atom(Atom::known("true")),
         ]);
-        let reply = sched.test_take_mailbox_message(&requester).unwrap()
+        let reply = sched
+            .test_take_mailbox_message(&requester)
+            .unwrap()
             .expect("the requester receives the GC result");
         assert_eq!(dreamvm_etf::owned_to_etf(reply).unwrap(), expected_reply);
-        assert!(sched.test_take_mailbox_message(&requester).unwrap().is_none());
+        assert!(
+            sched
+                .test_take_mailbox_message(&requester)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             reductions_of(&sched, &target) > reds_before,
             "the collection's reduction cost is charged to the parked process"
@@ -9557,7 +9534,13 @@ mod suspended_signal_service_tests {
 
         // A second pass over the same resident must find nothing to serve.
         sched.service_suspended_process_signals(&target);
-        assert!(sched.test_take_mailbox_message(&requester).unwrap().is_none(), "no double service");
+        assert!(
+            sched
+                .test_take_mailbox_message(&requester)
+                .unwrap()
+                .is_none(),
+            "no double service"
+        );
     }
 
     /// An untrappable exit reaching a suspended parked process tears it down
@@ -9642,26 +9625,56 @@ mod suspended_signal_service_tests {
         );
 
         let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
-            peer.clone(), dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
-            vec![dreamvm_term::OwnedTerm::portable_atom(Atom::known("die"))], None, false,
-        ).expect("the direct exit retains its selected reason");
-        let delivery = sched.kernel.state().prepare_resident_delivery_route(&target)
-            .unwrap().unwrap().prepare_signal_recipe(recipe)
+            peer.clone(),
+            dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+            vec![dreamvm_term::OwnedTerm::portable_atom(Atom::known("die"))],
+            None,
+            false,
+        )
+        .expect("the direct exit retains its selected reason");
+        let delivery = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap()
+            .prepare_signal_recipe(recipe)
             .unwrap_or_else(|_| panic!("the actual target route binds its exit"));
-        assert!(sched.kernel.with_resident_owner(|owner| {
-            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-        }).unwrap());
+        assert!(
+            sched
+                .kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap()
+        );
         let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
             dreamvm_term::OwnedTerm::portable_small(7).unwrap(),
-        ).into_local_message(false, dreamvm_resources::SelectedMessageFrom::Process(peer.clone()));
-        let delivery = sched.kernel.state().prepare_resident_delivery_route(&target)
-            .unwrap().unwrap().prepare_user_message(message)
+        )
+        .into_local_message(
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(peer.clone()),
+        );
+        let delivery = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap()
+            .prepare_user_message(message)
             .unwrap_or_else(|_| panic!("the actual target route binds its user message"));
-        assert!(sched.kernel.with_resident_owner(|owner| {
-            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-        }).unwrap());
-        sched.kernel.exit_process_owned(&peer,
-            Some(dreamvm_term::OwnedTerm::portable_atom(Atom::known("bye"))));
+        assert!(
+            sched
+                .kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap()
+        );
+        sched.kernel.exit_process_owned(
+            &peer,
+            Some(dreamvm_term::OwnedTerm::portable_atom(Atom::known("bye"))),
+        );
         sched.drain_resident_signal_wakeups();
 
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
@@ -9669,17 +9682,29 @@ mod suspended_signal_service_tests {
             !sched.has_runnable_work(),
             "converting signals for a held process publishes no wake"
         );
-        let mailbox: Vec<_> = std::iter::from_fn(|| sched.test_take_mailbox_message(&target).unwrap())
-            .map(|message| dreamvm_etf::owned_to_etf(message).unwrap()).collect();
+        let mailbox: Vec<_> =
+            std::iter::from_fn(|| sched.test_take_mailbox_message(&target).unwrap())
+                .map(|message| dreamvm_etf::owned_to_etf(message).unwrap())
+                .collect();
         assert_eq!(mailbox.len(), 3, "all three arrivals are mailbox entries");
-        assert_eq!(mailbox, vec![
-            erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(Atom::known("EXIT")),
-                erly_etf::Term::Pid(peer.to_erly()), erly_etf::Term::Atom(Atom::known("die"))]),
-            erly_etf::Term::Integer(7),
-            erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(Atom::known("DOWN")),
-                erly_etf::Term::Reference(mref.to_erly()), erly_etf::Term::Atom(Atom::known("process")),
-                erly_etf::Term::Pid(peer.to_erly()), erly_etf::Term::Atom(Atom::known("bye"))]),
-        ]);
+        assert_eq!(
+            mailbox,
+            vec![
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("EXIT")),
+                    erly_etf::Term::Pid(peer.to_erly()),
+                    erly_etf::Term::Atom(Atom::known("die"))
+                ]),
+                erly_etf::Term::Integer(7),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("DOWN")),
+                    erly_etf::Term::Reference(mref.to_erly()),
+                    erly_etf::Term::Atom(Atom::known("process")),
+                    erly_etf::Term::Pid(peer.to_erly()),
+                    erly_etf::Term::Atom(Atom::known("bye"))
+                ]),
+            ]
+        );
     }
 
     /// A message delivered under the hold cannot wake the target; the last
@@ -9706,13 +9731,27 @@ mod suspended_signal_service_tests {
 
         let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
             dreamvm_term::OwnedTerm::portable_small(1).unwrap(),
-        ).into_local_message(false, dreamvm_resources::SelectedMessageFrom::Process(suspender.clone()));
-        let delivery = sched.kernel.state().prepare_resident_delivery_route(&target)
-            .unwrap().unwrap().prepare_user_message(message)
+        )
+        .into_local_message(
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(suspender.clone()),
+        );
+        let delivery = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap()
+            .prepare_user_message(message)
             .unwrap_or_else(|_| panic!("the held target retains its message route"));
-        assert!(sched.kernel.with_resident_owner(|owner| {
-            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-        }).unwrap());
+        assert!(
+            sched
+                .kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap()
+        );
         sched.drain_resident_signal_wakeups();
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         assert!(
@@ -9732,8 +9771,11 @@ mod suspended_signal_service_tests {
                 .expect("the resumed target remains seated"),
             Some(0)
         );
-        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 1,
-            "the rescheduled resident owns exactly one runnable queue seat");
+        assert_eq!(
+            sched.kernel.residents.run_queue_observer().len(),
+            1,
+            "the rescheduled resident owns exactly one runnable queue seat"
+        );
 
         sched.drain_resident_signal_wakeups();
         assert_eq!(sched.kernel.residents.run_queue_observer().len(), 1);
@@ -9743,6 +9785,9 @@ mod suspended_signal_service_tests {
             matches!(slot, RunResult::Exited(ref p, crate::SchedulerExitReason::Normal, _) if p == &target),
             "the resumed receive consumes the retained message: {slot:?}"
         );
-        assert!(!sched.has_runnable_work(), "the single resume leaves no duplicate runnable task");
+        assert!(
+            !sched.has_runnable_work(),
+            "the single resume leaves no duplicate runnable task"
+        );
     }
 }

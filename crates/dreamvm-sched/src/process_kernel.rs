@@ -97,18 +97,17 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_fiber::{Desire, TimerDeadline};
 use dreamvm_fiber::{FiberFuture, Resume};
 
+#[cfg(any(not(feature = "beam"), test))]
+use dreamvm_node_substrate::HostMonitorTarget;
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::{
     BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, MemoryQueryAggregation,
     ProcessListQueryAggregation, SystemInfoQueryAggregation, SystemInfoShared,
 };
 use dreamvm_node_substrate::{
-    EvalHandle, EvalPending, HostOp, LiveNodeIdentity, ProcessEffectError,
-    ProcessEffectOutcome, ReplyScope, SendDest, SubstrateQuery, SupervisedHostTaskOutcome,
-    SupervisedHostTaskRole,
+    EvalHandle, EvalPending, HostOp, LiveNodeIdentity, ProcessEffectError, ProcessEffectOutcome,
+    ReplyScope, SendDest, SubstrateQuery, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
 };
-#[cfg(any(not(feature = "beam"), test))]
-use dreamvm_node_substrate::HostMonitorTarget;
 
 use dreamvm_node_substrate::{OffVmCallSource, SelectedOffVmCallSealFailure};
 
@@ -8489,7 +8488,8 @@ impl PendingSelectedOwnerExitClaim<'_> {
         let closing = lease.prepare_closing_disposition(&prepared.closing, &prepared.owner_exit);
         lease.clear_pending_service();
         lease.body_mut().deferred_owner_exit = Some(prepared);
-        let _ = self.retry
+        let _ = self
+            .retry
             .take()
             .expect("deferred work retains its reserved retry index");
         lease.finish_parked_closing(closing);
@@ -11599,7 +11599,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '
                 self.base
                     .resident
                     .settle_running_selected_send_with_progress(
-                        &mut **task,
+                        &mut task,
                         self.heap,
                         self.ports,
                         pending,
@@ -12768,7 +12768,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::PendingResidentExceptionFromEvent;
         use dreamvm_trace::registry::SelectedTraceDestination;
 
-        let Some(vm) = self.vm_registries.as_deref() else {
+        let Some(vm) = self.vm_registries else {
             let mut first: Option<crate::host_attachment::HostPanic> = Some(Box::new(
                 "selected exception-from settlement lacks its explicit VM registry authority",
             ));
@@ -12906,7 +12906,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let vm = self
             .vm_registries
-            .as_deref()
             .expect("one selected trace has VM authority");
         if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm) != expected_generation {
             return RunningResidentExceptionFromSettlement::Settled(
@@ -13024,7 +13023,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::SelectedCallTraceEmissionFailure as Failure;
         use dreamvm_trace::registry::SelectedTraceDestination;
 
-        let current_provider_generation = match self.vm_registries.as_deref() {
+        let current_provider_generation = match self.vm_registries {
             Some(vm) => dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
             None => return RunningResidentMaterialization::Fatal(Failure::ProgramGeneration),
         };
@@ -13205,7 +13204,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
         if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(
             self.vm_registries
-                .as_deref()
                 .expect("one selected route has VM authority"),
         ) != current_provider_generation
         {
@@ -13572,8 +13570,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> RunningResidentFiberRelationshipSettlement {
         use crate::task::PendingResidentFiberRelationship as Pending;
         use dreamvm_process::{
-            DistMonitorTarget, FiberDeliver, OutgoingMonitorTarget,
-            PendingDistDemonitor, PendingDistLink, PendingDistMonitor, PendingDistUnlink,
+            DistMonitorTarget, FiberDeliver, OutgoingMonitorTarget, PendingDistDemonitor,
+            PendingDistLink, PendingDistMonitor, PendingDistUnlink,
         };
 
         if !self.process().flags.is_fiber {
@@ -14304,7 +14302,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentFiberExitPayload as Payload, PendingResidentSeqTraceSend,
         };
 
-        let vm = match self.vm_registries.clone() {
+        let vm = match self.vm_registries {
             Some(vm) => vm,
             None => {
                 if let Some(incident) = retire_selected_send_values(pending) {
@@ -15853,7 +15851,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::SelectedSendFailure as Failure;
 
         let target = crate::task::PendingResidentSendTarget::from(target);
-        let Some(vm) = self.vm_registries.as_deref() else {
+        let Some(vm) = self.vm_registries else {
             return RustHostResidentSendPreflightOutcome::Fatal {
                 target,
                 failure: Failure::ProgramGeneration,
@@ -16772,7 +16770,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if let Some(value) = value {
                 vm.system_flags.commit_trace_control_word_after(
                     value,
-                    |prior| Ok::<_, Failure>(prior),
+                    Ok::<_, Failure>,
                     |prior| {
                         task.interp
                             .publish_selected_call_trace_control_word_result(request, prior)
@@ -17343,7 +17341,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::SelectedSendFailure as Failure;
         use dreamvm_process::ResidentSendTraceOperation;
 
-        let vm_registries = match self.vm_registries.clone() {
+        let vm_registries = match self.vm_registries {
             Some(vm) => vm,
             None => {
                 let failure = self.abort_pending_nif_init_send(
@@ -17519,8 +17517,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } => {
                 let ordinary_trace_count = routes
                     .len()
-                    .checked_mul(1 + usize::from(additional_trace_target.is_some()))
-                    .unwrap_or(usize::MAX);
+                    .saturating_mul(1 + usize::from(additional_trace_target.is_some()));
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -19267,9 +19264,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> std::thread::Result<()> {
         Self::commit_prepared_selected_send_traces_with_authority(
             context,
-            port_table
-                .as_deref_mut()
-                .map(|table| table.trace_commit_authority()),
+            port_table.map(|table| table.trace_commit_authority()),
             ordinary,
             seq_trace,
         )
@@ -20083,12 +20078,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
         payload: crate::task::PendingResidentSendPayload,
     ) -> RunningResidentSendSettlement {
-        use crate::task::{
-            PendingResidentSendPayload,
-        };
+        use crate::task::PendingResidentSendPayload;
         use dreamvm_interp::SelectedSendFailure as Failure;
 
-        let provider_generation = match self.vm_registries.as_deref() {
+        let provider_generation = match self.vm_registries {
             Some(vm) => dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
             None => {
                 let failure = self.abort_selected_send_completion(
@@ -20722,11 +20715,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if !established {
             self.process_mut()
                 .take_selected_process_monitor_origin(reply_ref);
-            if let PendingResidentFiberMonitorAdmission::Routed { demonitor, .. } = monitor {
-                if let Some(incident) = retire_selected_send_values(demonitor.take()) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                    return SelectedNativeFiberPrepublication::Fatal(Failure::Publication);
-                }
+            if let PendingResidentFiberMonitorAdmission::Routed { demonitor, .. } = monitor
+                && let Some(incident) = retire_selected_send_values(demonitor.take())
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+                return SelectedNativeFiberPrepublication::Fatal(Failure::Publication);
             }
             return SelectedNativeFiberPrepublication::CompleteNoProcess;
         }
@@ -21159,10 +21152,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     };
                     pins.push(pin);
-                    PreparedTermBuildPlan::build(1, move |builder, roots| build(builder, roots))
+                    PreparedTermBuildPlan::build(1, build)
                 }
                 dreamvm_error::MailboxResumeTerminal::RootlessBuild { build } => {
-                    PreparedTermBuildPlan::build(0, move |builder, roots| build(builder, roots))
+                    PreparedTermBuildPlan::build(0, build)
                 }
             };
         let plan = match plan {
@@ -22911,7 +22904,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                     .map_err(|_| Failure::RootInventory)
                     .and_then(core::convert::identity);
-                return match built {
+                match built {
                     Ok(results) => match task.interp.finish_map_take_wrap(&request, results) {
                         Ok(()) => RunningMapUpdateSettlement::Continue,
                         Err(failure) => RunningMapUpdateSettlement::Fatal(failure),
@@ -22926,7 +22919,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         };
                         RunningMapUpdateSettlement::Fatal(failure)
                     }
-                };
+                }
             }
             Action::QueryReady => match task.interp.finish_map_update_settlement(&request) {
                 Ok(()) => RunningMapUpdateSettlement::Completed,
@@ -23060,46 +23053,43 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .expect("a refused outer inventory did not consume promotion"),
                     ),
                 };
-                let commit =
-                    match attempt {
-                        PointAttempt::Committed(commit) => commit,
-                        PointAttempt::Retry(promotion) => {
-                            if let Some(promotion) = promotion {
-                                if let Err(failure) = task.interp.restore_map_update_flat_promotion(
-                                    &request, selection, promotion,
-                                ) {
-                                    let failure =
-                                        match task.interp.abort_map_update_settlement(request) {
-                                            Ok(()) => failure,
-                                            Err(abort) => abort,
-                                        };
-                                    return RunningMapUpdateSettlement::Fatal(failure);
-                                }
-                            }
-                            return RunningMapUpdateSettlement::Retry {
-                                allocation_retry: true,
-                            };
-                        }
-                        PointAttempt::Fatal(failure, promotion) => {
-                            if let Some(promotion) = promotion {
-                                if let Err(restore) = task.interp.restore_map_update_flat_promotion(
-                                    &request, selection, promotion,
-                                ) {
-                                    let restore =
-                                        match task.interp.abort_map_update_settlement(request) {
-                                            Ok(()) => restore,
-                                            Err(abort) => abort,
-                                        };
-                                    return RunningMapUpdateSettlement::Fatal(restore);
-                                }
-                            }
+                let commit = match attempt {
+                    PointAttempt::Committed(commit) => commit,
+                    PointAttempt::Retry(promotion) => {
+                        if let Some(promotion) = promotion
+                            && let Err(failure) = task
+                                .interp
+                                .restore_map_update_flat_promotion(&request, selection, promotion)
+                        {
                             let failure = match task.interp.abort_map_update_settlement(request) {
                                 Ok(()) => failure,
                                 Err(abort) => abort,
                             };
                             return RunningMapUpdateSettlement::Fatal(failure);
                         }
-                    };
+                        return RunningMapUpdateSettlement::Retry {
+                            allocation_retry: true,
+                        };
+                    }
+                    PointAttempt::Fatal(failure, promotion) => {
+                        if let Some(promotion) = promotion
+                            && let Err(restore) = task
+                                .interp
+                                .restore_map_update_flat_promotion(&request, selection, promotion)
+                        {
+                            let restore = match task.interp.abort_map_update_settlement(request) {
+                                Ok(()) => restore,
+                                Err(abort) => abort,
+                            };
+                            return RunningMapUpdateSettlement::Fatal(restore);
+                        }
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        return RunningMapUpdateSettlement::Fatal(failure);
+                    }
+                };
                 if commit.retirement_incident {
                     let failure = match task.interp.abort_map_update_settlement(request) {
                         Ok(()) => Failure::InvalidInstruction,
@@ -26562,9 +26552,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_gc::{
-            ProcessRegionTermBuildPreparationFailure as PreparationFailure,
-        };
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         if plan.is_bounded_cons_build() {
@@ -27989,10 +27977,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )?;
                         retirement_incident_report = retirement_incident;
                         region_published = true;
-                        let installed = task
-                            .interp
-                            .finish_resident_stateless_bif_return_build(target, built);
-                        installed
+
+                        task.interp
+                            .finish_resident_stateless_bif_return_build(target, built)
                     });
                 report_running_resident_stateless_build_retirement(
                     retirement_incident_report,
@@ -28583,7 +28570,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ("invalid", 0, false)
                             }
                             dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
-                                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData => {
+                            | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData => {
                                 ("invalid", 0, false)
                             }
                             dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
@@ -29022,12 +29009,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .monitor_nodes_refcounts
                     .iter()
                     .any(|(candidate, _)| *candidate == options);
-                let has_delivery = self
-                    .process()
-                    .flags
-                    .monitor_nodes
-                    .iter()
-                    .any(|candidate| *candidate == options);
+                let has_delivery = self.process().flags.monitor_nodes.contains(&options);
                 let prior = self
                     .process()
                     .flags
@@ -29368,14 +29350,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(failure);
                     }
                 };
-            if cancel {
-                if let Some(reference) = reference.as_ref() {
-                    let cancelled = self.context.state.timers_mut().cancel(reference, now);
-                    assert_eq!(
-                        cancelled, remaining,
-                        "one scheduler owns a local async timer access"
-                    );
-                }
+            if cancel && let Some(reference) = reference.as_ref() {
+                let cancelled = self.context.state.timers_mut().cancel(reference, now);
+                assert_eq!(
+                    cancelled, remaining,
+                    "one scheduler owns a local async timer access"
+                );
             }
             built.built.publish_into(&mut output[0]);
             self.process_mut()
@@ -29390,14 +29370,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
-        if cancel {
-            if let Some(reference) = reference.as_ref() {
-                let cancelled = self.context.state.timers_mut().cancel(reference, now);
-                assert_eq!(
-                    cancelled, remaining,
-                    "one scheduler owns a local async timer access"
-                );
-            }
+        if cancel && let Some(reference) = reference.as_ref() {
+            let cancelled = self.context.state.timers_mut().cancel(reference, now);
+            assert_eq!(
+                cancelled, remaining,
+                "one scheduler owns a local async timer access"
+            );
         }
         task.interp
             .finish_direct_process_bif_return_atom(heap_scope, call, &ok)
@@ -29441,70 +29419,69 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             )
             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
-        let payload =
-            if request.kind == dreamvm_timer::DeliveryKind::Wrapped {
-                // OTP erl_hl_timer.c seals {timeout, Ref, Msg} before creating
-                // the timer. Detachment above retains the exact application
-                // graph; this private same-VM build cannot move resident roots.
-                let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
-                    erly_symbols::Atom::known("timeout"),
-                    timer_ref.clone(),
-                    payload,
-                )) {
-                    Ok(recipe) => recipe,
-                    Err(failure) => {
-                        for role in failure.owned_roles {
-                            if let Some(incident) = retire_selected_send_values(role) {
-                                crate::host_attachment::retire_panic_contained(incident);
-                            }
-                        }
-                        if let Some(incident) = retire_selected_send_values(failure.source.2) {
+        let payload = if request.kind == dreamvm_timer::DeliveryKind::Wrapped {
+            // OTP erl_hl_timer.c seals {timeout, Ref, Msg} before creating
+            // the timer. Detachment above retains the exact application
+            // graph; this private same-VM build cannot move resident roots.
+            let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
+                erly_symbols::Atom::known("timeout"),
+                timer_ref.clone(),
+                payload,
+            )) {
+                Ok(recipe) => recipe,
+                Err(failure) => {
+                    for role in failure.owned_roles {
+                        if let Some(incident) = retire_selected_send_values(role) {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
-                        return Err(ResidentStatelessBifFailure::TerminalInstall);
                     }
-                };
-                let (owned, plan) = recipe.into_parts();
-                let atoms = self.context.state.arc_atom_table();
-                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                    self.context.state.term_domain_lease(),
-                    owned,
-                    plan,
-                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                ) {
-                    Ok((payload, retirement_incident)) => {
-                        report_running_resident_stateless_build_retirement(
-                            retirement_incident,
-                            "start-timer-envelope",
-                        );
-                        payload
+                    if let Some(incident) = retire_selected_send_values(failure.source.2) {
+                        crate::host_attachment::retire_panic_contained(incident);
                     }
-                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                        // This synchronous BIF terminal consumes precommit
-                        // refusal; no timer or return reference is published.
-                        for role in owned {
-                            if let Some(incident) = retire_selected_send_values(role) {
-                                crate::host_attachment::retire_panic_contained(incident);
-                            }
-                        }
-                        if let Some(incident) = retire_selected_send_values(plan) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        return Err(ResidentStatelessBifFailure::TerminalInstall);
-                    }
-                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
-                        retirement_incident,
-                    }) => {
-                        report_running_resident_stateless_build_retirement(
-                            retirement_incident,
-                            "start-timer-envelope",
-                        );
-                        return Err(ResidentStatelessBifFailure::TerminalInstall);
-                    }
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }
-            } else {
-                payload
             };
+            let (owned, plan) = recipe.into_parts();
+            let atoms = self.context.state.arc_atom_table();
+            match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.context.state.term_domain_lease(),
+                owned,
+                plan,
+                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            ) {
+                Ok((payload, retirement_incident)) => {
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "start-timer-envelope",
+                    );
+                    payload
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    // This synchronous BIF terminal consumes precommit
+                    // refusal; no timer or return reference is published.
+                    for role in owned {
+                        if let Some(incident) = retire_selected_send_values(role) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    if let Some(incident) = retire_selected_send_values(plan) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                }) => {
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "start-timer-envelope",
+                    );
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }
+            }
+        } else {
+            payload
+        };
         let result_ref = timer_ref.clone();
         let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
@@ -30149,13 +30126,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } => {
                 self.process_mut()
                     .commit_selected_process_unlink(target.clone(), id);
-                if let Some(delivery) = delivery {
-                    if !dreamvm_process::commit_prepared_resident_signal_delivery(
+                if let Some(delivery) = delivery
+                    && !dreamvm_process::commit_prepared_resident_signal_delivery(
                         &mut self.context,
                         delivery,
-                    )? {
-                        self.process_mut().take_selected_process_link(&target);
-                    }
+                    )?
+                {
+                    self.process_mut().take_selected_process_link(&target);
                 }
                 if let Some(distribution) = distribution {
                     self.context.state.commit_selected_dist_unlink(distribution);
@@ -30548,7 +30525,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let RegName::Pid(tracee) = target else {
             return Ok((Vec::new(), None, 0));
         };
-        let Some(vm) = self.vm_registries.as_deref() else {
+        let Some(vm) = self.vm_registries else {
             return Ok((Vec::new(), None, 0));
         };
         let routes = dreamvm_bif_erlang::trace::snapshot_selected_proc_routes(vm, &tracee)
@@ -30745,17 +30722,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let Some((label, _)) = snapshot else {
                 return Ok(None);
             };
-            if let Some(index) = match_label_argument {
-                if !task
+            if let Some(index) = match_label_argument
+                && !task
                     .interp
                     .exact_equal_direct_process_bif_pinned_argument(
                         &call, heap_scope, &label, index,
                     )?
                     .map_err(|_| Failure::ForeignOperand)?
                     .map_err(projection_failure)?
-                {
-                    return Ok(None);
-                }
+            {
+                return Ok(None);
             }
             let Some(prepared) = self.process().prepare_selected_seq_trace_print() else {
                 return Ok(None);
@@ -32577,10 +32553,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     _ => unreachable!("only spawn default flags enter the default transaction"),
                 },
                 |prior| {
-                    if let Flag::MaxHeapSize { size, .. } = &flag_for_result {
-                        if *size != 0 && *size < prior.min_heap_size {
-                            return Err(DefaultFailure::Badarg);
-                        }
+                    if let Flag::MaxHeapSize { size, .. } = &flag_for_result
+                        && *size != 0
+                        && *size < prior.min_heap_size
+                    {
+                        return Err(DefaultFailure::Badarg);
                     }
                     let prior = prior.clone();
                     let flag_for_result = flag_for_result.clone();
@@ -32841,28 +32818,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 drop(built.built);
                 continue;
             }
-            if let Flag::SequentialTracer(Some(pid)) = &flag {
-                if !vm.system_flags.accepts_system_logger_pid(pid)
-                    || !self.context.is_alive_observed(pid)
-                {
-                    drop(setter);
-                    drop(built.built);
-                    return self.settle_running_direct_process_bif(
-                        task,
-                        heap_scope,
-                        process_table,
-                        port_table,
-                        call,
-                        ResidentStatelessBifInvocation::Synchronous {
-                            terminal: ResidentStatelessBifStagedTerminal::Exception {
-                                spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
-                                value: None,
-                            },
-                            retained_pins: Vec::new(),
+            if let Flag::SequentialTracer(Some(pid)) = &flag
+                && (!vm.system_flags.accepts_system_logger_pid(pid)
+                    || !self.context.is_alive_observed(pid))
+            {
+                drop(setter);
+                drop(built.built);
+                return self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::Exception {
+                            spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                            value: None,
                         },
-                        None,
-                    );
-                }
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                );
             }
             task.interp
                 .finish_direct_process_bif_return_build(call, built.built)?;
@@ -32965,7 +32941,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let target_node =
                 target_node.expect("the exact canonical node was parsed before admission");
-            let vm = self.vm_registries.as_deref().ok_or(Failure::Dispatch)?;
+            let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
             let connect = if vm.connected_node_entry(&node).is_none() {
                 Some(
                     vm.connect_state
@@ -33802,7 +33778,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 spec,
                                 dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
                                     | dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
-                                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
+                                    | dreamvm_bif_traits::ExceptionSpec::SocketInvalidData
                             );
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
@@ -36668,7 +36644,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )?;
                 return Ok(PreparedSelectedProcessMonitor::Immediate { origin, down });
             }
-            let vm = self.vm_registries.as_deref().ok_or(Failure::Dispatch)?;
+            let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
             let connect = if vm.connected_node_entry(&node).is_none() {
                 Some(
                     vm.connect_state
@@ -43559,12 +43535,12 @@ impl ProcessKernel {
             return Err(RustHostGcBlock::NativeFiber);
         }
         let attachment = match purpose {
-            crate::host_attachment::RustHostEffectPurpose::Live => {
-                match retained_send {
-                    Some(key) => host_attachments.exact_retained_send_root_authority(pid, directory, key),
-                    None => host_attachments.exact_active_root_authority(pid, directory),
+            crate::host_attachment::RustHostEffectPurpose::Live => match retained_send {
+                Some(key) => {
+                    host_attachments.exact_retained_send_root_authority(pid, directory, key)
                 }
-            }
+                None => host_attachments.exact_active_root_authority(pid, directory),
+            },
             crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
                 host_attachments.exact_callback_root_authority(pid, directory)
             }
@@ -47276,7 +47252,7 @@ impl ProcessKernel {
                         let retirement_incident =
                             match install_selected_device_apply_mailbox_message(
                                 &mut heap_scope,
-                                &term_lease,
+                                term_lease,
                                 inventory,
                                 &atom_table,
                                 &mut owned,
@@ -47384,7 +47360,7 @@ impl ProcessKernel {
                         let retirement_incident =
                             match install_selected_device_apply_mailbox_message(
                                 &mut heap_scope,
-                                &term_lease,
+                                term_lease,
                                 inventory,
                                 &atom_table,
                                 &mut owned,
@@ -47487,21 +47463,20 @@ impl ProcessKernel {
                 let postcommit_failure = postcommit_failure.or_else(|| {
                     inject_postcommit_failure.then_some(ResidentSeatError::RecoveryPending)
                 });
-                let postcommit_failure = if postcommit_failure.is_none()
-                    && wake == ResidentDeliveryWake::Owner
-                {
-                    // Direct device publication has no arrival Action. Its
-                    // restored owner needs the same service handoff to observe
-                    // the committed reply. A refusal is postcommit, never retry.
-                    self.nominate_pending_resident_service(
-                        &outcome.target,
-                        0,
-                        dreamvm_timer::now_ms(),
-                    )
-                    .err()
-                } else {
-                    postcommit_failure
-                };
+                let postcommit_failure =
+                    if postcommit_failure.is_none() && wake == ResidentDeliveryWake::Owner {
+                        // Direct device publication has no arrival Action. Its
+                        // restored owner needs the same service handoff to observe
+                        // the committed reply. A refusal is postcommit, never retry.
+                        self.nominate_pending_resident_service(
+                            &outcome.target,
+                            0,
+                            dreamvm_timer::now_ms(),
+                        )
+                        .err()
+                    } else {
+                        postcommit_failure
+                    };
                 SelectedDeviceApplyPublication::Published {
                     outcome,
                     postcommit_failure,
@@ -47886,7 +47861,7 @@ impl ProcessKernel {
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let mut retained_zero_roots = None;
                 let installer = heap_scope.prepare_guarded_owned_term_term_build(
-                    &term_lease,
+                    term_lease,
                     &mut owned,
                     &mut plan,
                     |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
@@ -50718,13 +50693,13 @@ impl ProcessKernel {
         {
             prepared.force_immediate = reason.is_kill() || mode.force_immediate();
             lease.finish_parked();
-            return Ok(ResidentTerminalStart::Ready(SelectedResidentTerminal {
+            Ok(ResidentTerminalStart::Ready(SelectedResidentTerminal {
                 prepared,
                 reason,
                 halted: false,
                 retry: Some(retry),
-            }));
-        };
+            }))
+        }
     }
 
     /// Select one exact halt terminal without running a host callback.
@@ -50760,20 +50735,19 @@ impl ProcessKernel {
         };
 
         {
-            let startup_selected =
-                if prepared.startup_selected
+            let startup_selected = if prepared.startup_selected
+                || lease.retire_completed_startup_terminal()
+                || lease.startup_terminal_is_selected()
+            {
+                true
+            } else {
+                let reason = dreamvm_process::SelectedStartupCloseReason::from_owned(
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+                );
+                lease.select_owned_startup_terminal(reason)
                     || lease.retire_completed_startup_terminal()
                     || lease.startup_terminal_is_selected()
-                {
-                    true
-                } else {
-                    let reason = dreamvm_process::SelectedStartupCloseReason::from_owned(
-                        OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
-                    );
-                    lease.select_owned_startup_terminal(reason)
-                        || lease.retire_completed_startup_terminal()
-                        || lease.startup_terminal_is_selected()
-                };
+            };
             if !startup_selected {
                 lease.finish_parked();
                 return Err(ResidentTerminalPrepareError::StartupTerminalChanged);
@@ -52013,7 +51987,10 @@ impl ProcessKernel {
                     return PendingWorkOverflowReasonBuild::Retry;
                 }
                 let native_owner = TaskNativeOwnerAuthority {
-                    absence: NativeOwnerAbsence { host_attachments, fibers },
+                    absence: NativeOwnerAbsence {
+                        host_attachments,
+                        fibers,
+                    },
                 };
                 let term_lease = state.term_domain_lease();
                 let atom_table = state.arc_atom_table();
@@ -52022,18 +51999,32 @@ impl ProcessKernel {
                     let (task, mut heap_scope, store, mut resident) = scope.into_parts();
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let root_plan = RootCountPlan::running(
-                        resident.process(), &task.interp, x_extent, y_extent,
+                        resident.process(),
+                        &task.interp,
+                        x_extent,
+                        y_extent,
                     );
                     let root_map = root_plan.terminal_term_build_root_map().map_err(|_| ())?;
-                    let authorities = BeamResidentRootAuthorities { state: state_roots, store };
+                    let authorities = BeamResidentRootAuthorities {
+                        state: state_roots,
+                        store,
+                    };
                     let mut task_roots = task.split_gc_roots();
                     let scope = RootScope::split_running(
-                        resident.process_mut(), &mut task_roots, native_owner,
-                        x_extent, y_extent, authorities,
+                        resident.process_mut(),
+                        &mut task_roots,
+                        native_owner,
+                        x_extent,
+                        y_extent,
+                        authorities,
                     );
                     let inventory = RunningRootInventory::new(scope, root_plan);
                     build_pending_work_overflow_reason(
-                        &mut heap_scope, term_lease, &atom_table, root_map, source,
+                        &mut heap_scope,
+                        term_lease,
+                        &atom_table,
+                        root_map,
+                        source,
                         |admission| inventory.admit(admission),
                     )
                 });
@@ -52045,8 +52036,7 @@ impl ProcessKernel {
                 selected.replace_reason(built.0);
                 built.1
             }
-            ResidentExecutionKind::Fiber
-            | ResidentExecutionKind::PendingSpawn => {
+            ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn => {
                 return PendingWorkOverflowReasonBuild::Retry;
             }
         };
@@ -53451,8 +53441,7 @@ impl ProcessKernel {
         )
         .with_pid_directory(self.state().pid_directory_handle());
 
-        let sender = sender.with_selected_ingress_gate(self.selected_ingress_gate.clone());
-        sender
+        sender.with_selected_ingress_gate(self.selected_ingress_gate.clone())
     }
 
     /// Select the trusted ingress owned by one exact live resident.
@@ -55145,14 +55134,13 @@ impl ProcessKernel {
                     Ok(reservation) => reservation,
                     Err(()) => return retry(self, from, alias, message),
                 };
-                if let Some(sender) = reservation.and_then(|reservation| reservation.commit()) {
-                    if let Err(incident) =
+                if let Some(sender) = reservation.and_then(|reservation| reservation.commit())
+                    && let Err(incident) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             sender.send_owned(message.clone());
                         }))
-                    {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
                 }
             }
             Err(()) => return retry(self, from, alias, message),
@@ -58676,10 +58664,10 @@ impl ProcessKernel {
     fn process_memory_bytes(&self, pid: &DreamPid) -> Option<usize> {
         {
             let heap = self.residents.process_heap_observation(pid).ok()??;
-            return self.with_resident(pid, |process| {
+            self.with_resident(pid, |process| {
                 heap.heap_bytes
                     .saturating_add(process.inbox.message_len().saturating_mul(8))
-            });
+            })
         }
     }
 
@@ -61065,32 +61053,27 @@ impl ProcessKernel {
                             ));
                         }
                         // Count refusal generates no asynchronous status reply.
-                        if result == Result::SystemLimit {
-                            if let Some(tag) = tag_reply.take() {
-                                if let Err(incident) =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        drop(tag)
-                                    }))
-                                {
-                                    crate::host_attachment::retire_panic_contained(incident);
-                                }
-                            }
+                        if result == Result::SystemLimit
+                            && let Some(tag) = tag_reply.take()
+                            && let Err(incident) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tag)))
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
                         }
                     }
                     let mut incident = None;
-                    if let Some(tag) = tag_reply {
-                        if let Err(error) = self.with_resident_owner(|owner| {
+                    if let Some(tag) = tag_reply
+                        && let Err(error) = self.with_resident_owner(|owner| {
                             dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag)
-                        }) {
-                            incident = Some(error);
-                        }
+                        })
+                    {
+                        incident = Some(error);
                     }
                     if let Err(error) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
-                    }) {
-                        if let Some(previous) = incident.replace(error) {
-                            crate::host_attachment::retire_panic_contained(previous);
-                        }
+                    }) && let Some(previous) = incident.replace(error)
+                    {
+                        crate::host_attachment::retire_panic_contained(previous);
                     }
                     if let Some(incident) = incident {
                         std::panic::resume_unwind(incident);
@@ -62717,7 +62700,7 @@ impl ProcessKernel {
             let inventory = RunningRootInventory::new(scope, root_plan);
             let mut retained_zero_roots = None;
             let installer = heap_scope.prepare_guarded_owned_term_term_build(
-                &term_lease,
+                term_lease,
                 &mut owned,
                 &mut plan,
                 |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
@@ -62912,7 +62895,7 @@ impl ProcessKernel {
             let inventory = RunningRootInventory::new(scope, root_plan);
             let mut retained_zero_roots = None;
             let installer = heap_scope.prepare_guarded_owned_term_term_build(
-                &term_lease,
+                term_lease,
                 &mut owned,
                 &mut plan,
                 |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
@@ -64697,7 +64680,7 @@ impl ProcessKernel {
             return Ok(None);
         };
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let driven = lease.with_exact_resident(|resident, mut heap_scope| {
+            lease.with_exact_resident(|resident, mut heap_scope| {
                 let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
                 let mut context = ResidentCallbackContext {
                     state: &mut self.state,
@@ -64712,9 +64695,7 @@ impl ProcessKernel {
                     run,
                 );
                 (value, context.current_disposition.get())
-            });
-
-            driven
+            })
         }));
         let (value, disposition) = match driven {
             Ok(value) => value,
@@ -74268,14 +74249,14 @@ mod tests {
         assert_eq!(kernel.prepared_selected_native_timers.len(), 1);
 
         kernel.exit_process(&owner, ExitReason::Kill);
-        let due = kernel.pending_owner_exit_retry_deadline()
+        let due = kernel
+            .pending_owner_exit_retry_deadline()
             .expect("the selected kill reason retains its owner terminal");
         let terminal = match kernel.drive_due_pending_owner_exit(due) {
             Some(PendingSelectedOwnerExitDrive::Prepared(terminal)) => terminal,
             _ => panic!("the rootless timer owner completes its selected kill terminal"),
         };
         kernel.finish_prepared_selected_resident_terminal(terminal);
-
 
         assert!(!kernel.contains_resident(&owner));
         assert!(kernel.selected_native_timer_owners.is_empty());

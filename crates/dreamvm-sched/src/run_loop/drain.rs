@@ -13,20 +13,20 @@ use dreamvm_error::{
 use dreamvm_etf::{SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession};
 use dreamvm_fiber::{Desire, Resume, TimerDeadline};
 use dreamvm_interp::{LatencyPolicy, SchedulingPolicy};
-#[cfg(test)]
-use dreamvm_node_substrate::{ResidentHostOp, SendDest};
 use dreamvm_node_substrate::{
     BreakInfoKind, HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError,
     ProcessEffectOutcome, SpawnReplyResponse, SubstrateQuery,
 };
+#[cfg(test)]
+use dreamvm_node_substrate::{ResidentHostOp, SendDest};
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::MonitorObject;
 use dreamvm_process::{
     DistMonitorTarget, DistSpawnReplyResult, ExitReason, FiberDeliver, FiberPark,
-    OffVmRemoteAction, OffVmRemoteChannelTarget, OutgoingMonitorTarget,
-    PendingDistLink, PendingDistMonitor,
-    PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor, PidRouteRelation,
-    ProcessStatus, RegName, ResolvedPidRoute, ResolvedPidRouteState, RoutedPidSignal, SpawnOpts,
+    OffVmRemoteAction, OffVmRemoteChannelTarget, OutgoingMonitorTarget, PendingDistLink,
+    PendingDistMonitor, PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor,
+    PidRouteRelation, ProcessStatus, RegName, ResolvedPidRoute, ResolvedPidRouteState,
+    RoutedPidSignal, SpawnOpts,
 };
 
 use dreamvm_resources::cross_sched::CrossSchedSignal;
@@ -996,7 +996,6 @@ impl Scheduler {
             execution_kind,
             Some(crate::resident_store::ResidentExecutionKind::Beam)
         ) {
-
             self.drain_taskless_process_work_with_service(pid, may_service_selected_tasks);
             let _ = self.route_fiber_trap_wake(pid);
 
@@ -1876,7 +1875,7 @@ impl Scheduler {
             {
                 return ParkedFoldOutcome::Yielded;
             }
-            return ParkedFoldOutcome::Drained;
+            ParkedFoldOutcome::Drained
         }
     }
 
@@ -2112,7 +2111,6 @@ impl Scheduler {
                 dreamvm_process::PendingWorkKind::PendingMessages,
                 limit,
             );
-            return;
         }
     }
 
@@ -2985,7 +2983,6 @@ impl Scheduler {
     /// Fold queued signals into the mailbox of a native process that has no
     /// interpreter loop of its own. Rust hosts and fibers share this path.
     fn drain_native_process_signals(&mut self, pid: &DreamPid) {
-
         self.kernel
             .drain_selected_process_signals_with_ports(pid, None, &mut self.io.port_table);
 
@@ -3427,7 +3424,6 @@ impl Scheduler {
                         if let Some(close) = runtime_slot
                             .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
                         {
-
                             if current {
                                 self.finish_claimed_owner_child_close(&pid, generation, close);
                             } else {
@@ -3718,7 +3714,10 @@ impl Scheduler {
             } => {
                 let op = match op {
                     dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned => {
-                        if self.kernel.hosted_terminal_effect_matches(&subject, generation, false) {
+                        if self
+                            .kernel
+                            .hosted_terminal_effect_matches(&subject, generation, false)
+                        {
                             self.apply_host_op(HostOp::CompleteHostedExitOwned { pid: subject });
                         }
                         return;
@@ -3727,7 +3726,10 @@ impl Scheduler {
                         role,
                         outcome,
                     } => {
-                        if self.kernel.hosted_terminal_effect_matches(&subject, generation, true) {
+                        if self
+                            .kernel
+                            .hosted_terminal_effect_matches(&subject, generation, true)
+                        {
                             self.apply_host_op(HostOp::SupervisedHostTaskStopped {
                                 pid: subject,
                                 role,
@@ -3736,8 +3738,12 @@ impl Scheduler {
                         }
                         return;
                     }
-                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackSendSource { dest, source } => {
-                        self.kernel.accept_hosted_callback_send_source(subject, generation, dest, source);
+                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackSendSource {
+                        dest,
+                        source,
+                    } => {
+                        self.kernel
+                            .accept_hosted_callback_send_source(subject, generation, dest, source);
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } => {
@@ -3793,8 +3799,11 @@ impl Scheduler {
                             .commit_selected_native_timer(subject, generation, ref_);
                         return;
                     }
-                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackCancelNativeTimer { ref_ } => {
-                        self.kernel.cancel_hosted_callback_timer(subject, generation, ref_);
+                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackCancelNativeTimer {
+                        ref_,
+                    } => {
+                        self.kernel
+                            .cancel_hosted_callback_timer(subject, generation, ref_);
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack } => {
@@ -4193,7 +4202,6 @@ impl Scheduler {
         {
             Ok(()) => {}
             Err(sender) => {
-
                 sender.server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(
                     "noproc",
                 )));
@@ -6182,12 +6190,11 @@ impl Scheduler {
 
             // A pid needs one source cursor slot before its bounded scalar
             // visit. Capacity refusal retains the exact returned owner.
-            let session = match OwnedDecodeSession::<DreamPid>::new(result)
-                .reserve_cursor_capacity(1)
-            {
-                Ok(session) => session,
-                Err(failure) => return Err(failure.session.into_source()),
-            };
+            let session =
+                match OwnedDecodeSession::<DreamPid>::new(result).reserve_cursor_capacity(1) {
+                    Ok(session) => session,
+                    Err(failure) => return Err(failure.session.into_source()),
+                };
             let first = session.resume(1);
             let session = match first {
                 OwnedDecodeProgress::Ready { source, value, .. } => {
@@ -6480,7 +6487,6 @@ impl Scheduler {
                 .with_resident_ops(|residents| residents.monitor(watcher, target, ref_.clone()))
                 .is_none()
             {
-
                 match self.kernel.publish_selected_immediate_monitor_down(
                     &watcher_key,
                     &ref_,
@@ -6708,7 +6714,6 @@ impl Scheduler {
                     ..
                 } => self.terminate_process_immediately(&from_key, ExitReason::SystemLimit),
             }
-            return;
         }
     }
 
@@ -8279,9 +8284,8 @@ impl Scheduler {
                 .filter(|entry| entry.target.node_atom().as_str() == node.as_str())
                 .map(|entry| entry.ref_.clone()),
         );
-        let inbound_name_monitors = state
-            .snapshot_selected_inbound_name_monitors_for_peer(&node)
-            .map_err(|()| ())?;
+        let inbound_name_monitors =
+            state.snapshot_selected_inbound_name_monitors_for_peer(&node)?;
 
         let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
             self.io
@@ -10013,7 +10017,6 @@ impl Scheduler {
                 continue;
             };
             if self.kernel.with_resident(&owner, |_| ()).is_some() {
-
                 self.kernel
                     .publish_selected_message_envelope(&owner, message.message, true)
                     .expect("a selected registered message publishes under its destination owner");
@@ -11716,7 +11719,7 @@ impl Scheduler {
         // builds its result term during this poll, so it must allocate
         // into the resuming process's young region, not off-slot.
         let Some(polled) = self.kernel.with_resident_mut(pid, |proc| {
-            let polled = dreamvm_resources::native_trap::collect_resume_effects(|| {
+            dreamvm_resources::native_trap::collect_resume_effects(|| {
                 if let Some(fut) = proc.pending_trap.as_mut() {
                     fut.as_mut().poll(&mut noop_cx)
                 } else {
@@ -11726,8 +11729,7 @@ impl Scheduler {
                     // abandon path.
                     std::task::Poll::Pending
                 }
-            });
-            polled
+            })
         }) else {
             return;
         };
@@ -12153,7 +12155,12 @@ mod selected_apply_route_fail_close_tests {
             .collect()
     }
 
-    fn assert_device_apply_message(message: &erly_etf::Term, token: u64, result_atom: &str, raised: bool) {
+    fn assert_device_apply_message(
+        message: &erly_etf::Term,
+        token: u64,
+        result_atom: &str,
+        raised: bool,
+    ) {
         let erly_etf::Term::Tuple(fields) = message else {
             panic!("device apply-result publication must be one tuple")
         };
@@ -12162,7 +12169,10 @@ mod selected_apply_route_fail_close_tests {
             &fields[0],
             erly_etf::Term::Atom(atom) if atom.as_str() == "$file_io_apply_result"
         ));
-        assert_eq!(fields[1], erly_etf::Term::SmallInteger(u8::try_from(token).unwrap()));
+        assert_eq!(
+            fields[1],
+            erly_etf::Term::SmallInteger(u8::try_from(token).unwrap())
+        );
         let result = if raised {
             let erly_etf::Term::Tuple(exit) = &fields[2] else {
                 panic!("a raised tokenizer result must retain the catch tuple")

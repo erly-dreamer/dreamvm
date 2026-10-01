@@ -237,8 +237,8 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         if pid.local_parts(identity_domain).is_none() {
             return false;
         }
-        let alive = self.kernel.resident_is_alive_observed(pid);
-        alive
+
+        self.kernel.resident_is_alive_observed(pid)
     }
 
     fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
@@ -6696,13 +6696,22 @@ mod tests {
             .expect("live requester")
             .prepare_introspect_reply(ack)
             .expect("prepared reply fence");
-        let request = sched.kernel.state().prepare_resident_delivery_route(&child)
-            .unwrap().expect("the pending child retains its exact route")
+        let request = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&child)
+            .unwrap()
+            .expect("the pending child retains its exact route")
             .prepare_introspect_request(IntrospectItems::CurrentFunction, reply, false)
             .unwrap();
-        assert!(sched.kernel.with_resident_owner(|owner| {
-            dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
-        }).unwrap());
+        assert!(
+            sched
+                .kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
+                })
+                .unwrap()
+        );
         sched.wake_for_signal(child.clone());
         let mut context = Context::from_waker(Waker::noop());
         assert!(
@@ -6925,8 +6934,12 @@ mod tests {
         };
 
         assert!(accepted, "mailbox publication precedes the wake incident");
-        assert!(matches!(receiver.kernel.drain_selected_resident_staging(&target, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
+        assert!(matches!(
+            receiver
+                .kernel
+                .drain_selected_resident_staging(&target, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
         assert_eq!(
             receiver
                 .test_with_resident(&target, |process| process.inbox.message_len())
@@ -6961,25 +6974,33 @@ mod tests {
     }
 
     fn start_selected_test_timer(
-        sched: &mut Scheduler, pid: DreamPid, deadline: u64,
-        payload: OwnedTerm, kind: dreamvm_timer::DeliveryKind,
+        sched: &mut Scheduler,
+        pid: DreamPid,
+        deadline: u64,
+        payload: OwnedTerm,
+        kind: dreamvm_timer::DeliveryKind,
     ) -> DreamRef {
         let reference = sched.kernel.state().reserve_selected_timer_ref();
         let payload = if kind == dreamvm_timer::DeliveryKind::Wrapped {
             // The selected wheel receives the complete envelope from its
             // producer. This fixture's wrapped payload is one scalar.
-            let value = payload.as_portable_small().expect("the timer fixture payload is scalar");
+            let value = payload
+                .as_portable_small()
+                .expect("the timer fixture payload is scalar");
             let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
                 let tag = builder.atom(erly_symbols::Atom::known("timeout"))?;
                 let timer = builder.reference(reference.clone())?;
                 let message = builder.small(value)?;
                 let result = builder.tuple(&[tag, timer, message])?;
                 builder.select_result(result)
-            }).unwrap();
+            })
+            .unwrap();
             let (envelope, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-                sched.kernel.state().term_domain_lease(), plan,
+                sched.kernel.state().term_domain_lease(),
+                plan,
                 |atom: erly_symbols::Atom| sched.atom_table().intern(atom.as_str()),
-            ).unwrap();
+            )
+            .unwrap();
             assert!(!incident);
             envelope
         } else {
@@ -6987,8 +7008,14 @@ mod tests {
         };
         let state = sched.kernel.state_mut();
         state.reserve_selected_timer_insertion().unwrap();
-        state.commit_selected_timer(reference.clone(), deadline,
-            dreamvm_timer::SelectedTimerDestination::Pid(pid), payload, kind)
+        state
+            .commit_selected_timer(
+                reference.clone(),
+                deadline,
+                dreamvm_timer::SelectedTimerDestination::Pid(pid),
+                payload,
+                kind,
+            )
             .unwrap_or_else(|_| panic!("the prepared fixture timer commits once"));
         reference
     }
@@ -7746,12 +7773,18 @@ mod tests {
             .expect("the test port fits this scheduler VM");
         let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("port_failure"));
         let delivery = match sched.kernel.state().prepare_resident_port_exit(
-            &pid, &pid, &port, dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason),
+            &pid,
+            &pid,
+            &port,
+            dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason),
         ) {
             dreamvm_process::PreparedResidentPortExit::Ready(delivery) => delivery,
             _ => panic!("the live port owner accepts its prepared exit"),
         };
-        sched.kernel.commit_selected_natural_port_exit(delivery).unwrap();
+        sched
+            .kernel
+            .commit_selected_natural_port_exit(delivery)
+            .unwrap();
         sched.drain_taskless_process_work(&pid);
 
         assert!(!sched.is_alive(&pid));
@@ -8474,8 +8507,13 @@ mod tests {
         // Register a due-now timer targeting the parked process. Delay 0 means
         // `now_ms()` (any value) is already >= the deadline.
         let now = dreamvm_timer::now_ms();
-        let timer_ref = start_selected_test_timer(&mut sched, target_pid.clone(), now,
-            OwnedTerm::portable_small(99).unwrap(), dreamvm_timer::DeliveryKind::Wrapped);
+        let timer_ref = start_selected_test_timer(
+            &mut sched,
+            target_pid.clone(),
+            now,
+            OwnedTerm::portable_small(99).unwrap(),
+            dreamvm_timer::DeliveryKind::Wrapped,
+        );
 
         // Concurrent activity: a worker queued while expiry advances, then
         // driven to completion beside the awakened target.
@@ -8492,24 +8530,39 @@ mod tests {
         // slice can run the target and park its taskless body again.
         for _ in 0..64 {
             sched.test_expire_timers(dreamvm_timer::now_ms());
-            if !sched.kernel.has_pending_selected_timer_delivery() { break; }
+            if !sched.kernel.has_pending_selected_timer_delivery() {
+                break;
+            }
         }
         assert!(!sched.kernel.has_pending_selected_timer_delivery());
         sched.test_drain_resident_signal_wakeups();
-        assert!(sched.test_with_resident(&target_pid, |process| {
-            process.status == ProcessStatus::Runnable
-        }).expect("target remains resident"), "timeout delivery wakes the parked target");
+        assert!(
+            sched
+                .test_with_resident(&target_pid, |process| {
+                    process.status == ProcessStatus::Runnable
+                })
+                .expect("target remains resident"),
+            "timeout delivery wakes the parked target"
+        );
         for _ in 0..16 {
-            if !sched.test_contains_resident(&worker_pid) { break; }
+            if !sched.test_contains_resident(&worker_pid) {
+                break;
+            }
             let _ = sched.run_one();
         }
-        assert!(!sched.test_contains_resident(&worker_pid), "the concurrent worker completes");
+        assert!(
+            !sched.test_contains_resident(&worker_pid),
+            "the concurrent worker completes"
+        );
 
         // The target's mailbox must now hold {timeout, Ref, 99}.
         let mut received = None;
         for _ in 0..64 {
             match sched.test_take_mailbox_message(&target_pid) {
-                Ok(message) => { received = message; break; }
+                Ok(message) => {
+                    received = message;
+                    break;
+                }
                 Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
                     dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
                 )) => {}
@@ -8517,15 +8570,21 @@ mod tests {
             }
         }
         let message = received.expect("the parked target receives the complete timer message");
-        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(message).unwrap(),
             erly_etf::Term::Tuple(vec![
                 erly_etf::Term::Atom(erly_symbols::Atom::known("timeout")),
                 erly_etf::Term::Reference(timer_ref.to_erly()),
                 erly_etf::Term::SmallInteger(99),
-            ]));
-        assert!(sched.test_take_mailbox_message(&target_pid).unwrap().is_none());
+            ])
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&target_pid)
+                .unwrap()
+                .is_none()
+        );
         sched.terminate_process(&target_pid, dreamvm_process::ExitReason::Kill);
-
     }
 
     #[test]
@@ -9412,29 +9471,46 @@ mod tests {
         let from = make_erl_pid_remote("remote@host");
         let from_dream = DreamPid::external(from);
 
-        sched.test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.flags.trap_exit = true;
-            process.try_reserve_selected_process_link().unwrap();
-            process.commit_selected_process_link(from_dream.clone());
-        }).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.flags.trap_exit = true;
+                process.try_reserve_selected_process_link().unwrap();
+                process.commit_selected_process_link(from_dream.clone());
+            })
+            .unwrap();
 
         sched.dist_inbox_sender().push(DistEvent::Exit {
             to: resident_pid(&sched, &pid),
             from: from_dream.clone(),
             envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
-                dreamvm_resources::SelectedEtfExitReason::Kill, None),
+                dreamvm_resources::SelectedEtfExitReason::Kill,
+                None,
+            ),
             link_exit: true,
         });
         let _ = sched.run_one();
 
-        assert!(sched.is_alive(&pid), "a trapping peer survives a linked kill");
-        let exit = sched.test_take_mailbox_message(&pid).unwrap().expect("linked kill is trapped");
-        assert_eq!(dreamvm_etf::owned_to_etf(exit).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
-            erly_etf::Term::Pid(from_dream.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("kill")),
-        ]));
-        assert_eq!(sched.test_with_resident(&pid, |process| process.selected_process_link_state(&from_dream)), Some((false, false)));
+        assert!(
+            sched.is_alive(&pid),
+            "a trapping peer survives a linked kill"
+        );
+        let exit = sched
+            .test_take_mailbox_message(&pid)
+            .unwrap()
+            .expect("linked kill is trapped");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(exit).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+                erly_etf::Term::Pid(from_dream.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("kill")),
+            ])
+        );
+        assert_eq!(
+            sched.test_with_resident(&pid, |process| process
+                .selected_process_link_state(&from_dream)),
+            Some((false, false))
+        );
         assert!(sched.test_take_mailbox_message(&pid).unwrap().is_none());
     }
 
@@ -9493,10 +9569,12 @@ mod tests {
         });
         let _ = sched.run_one();
 
-        sched.test_with_resident(&pid, |process| {
-            assert_eq!(process.selected_process_link_state(&remote), (true, false));
-            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
-        }).unwrap();
+        sched
+            .test_with_resident(&pid, |process| {
+                assert_eq!(process.selected_process_link_state(&remote), (true, false));
+                assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+            })
+            .unwrap();
         assert!(sched.has_runnable_work());
         assert!(sched.dist_outbox().take_relationship_noprocs().is_empty());
     }
@@ -9553,10 +9631,15 @@ mod tests {
         });
         let _ = sched.run_one();
 
-        sched.test_with_resident(&pid, |process| {
-            assert_eq!(process.rare_opt().unwrap().monitors_in.get(&ref_), Some(&remote));
-            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
-        }).unwrap();
+        sched
+            .test_with_resident(&pid, |process| {
+                assert_eq!(
+                    process.rare_opt().unwrap().monitors_in.get(&ref_),
+                    Some(&remote)
+                );
+                assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+            })
+            .unwrap();
         assert!(sched.has_runnable_work());
         assert!(sched.dist_outbox().take_relationship_noprocs().is_empty());
     }
@@ -9715,12 +9798,14 @@ mod tests {
             sched.dist_outbox().take_relationship_noprocs().is_empty(),
             "a live name-target monitor must NOT push a noproc reply"
         );
-        sched.test_with_resident(&target, |process| {
-            let rare = process.rare_opt().unwrap();
-            assert_eq!(rare.monitors_in.get(&ref_), Some(&remote));
-            assert_eq!(rare.name_monitors_in.get(&ref_), Some(&name_idx));
-            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
-        }).unwrap();
+        sched
+            .test_with_resident(&target, |process| {
+                let rare = process.rare_opt().unwrap();
+                assert_eq!(rare.monitors_in.get(&ref_), Some(&remote));
+                assert_eq!(rare.name_monitors_in.get(&ref_), Some(&name_idx));
+                assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+            })
+            .unwrap();
         assert!(sched.has_runnable_work());
     }
 
@@ -9746,29 +9831,41 @@ mod tests {
             .unwrap();
         let from = make_erl_pid_remote("remote@host");
         let remote = DreamPid::external(from);
-        sched.test_with_resident_mut_preserving_membership(&target, |process| {
-            process.flags.trap_exit = true;
-            assert_eq!(process.selected_process_link_state(&remote), (false, false));
-        }).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.flags.trap_exit = true;
+                assert_eq!(process.selected_process_link_state(&remote), (false, false));
+            })
+            .unwrap();
         let recipe = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
             &erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
-            sched.vm_identity_domain(), dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024),
-        ).expect("the named exit prepares its semantic reason before ingress");
+            sched.vm_identity_domain(),
+            dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024),
+        )
+        .expect("the named exit prepares its semantic reason before ingress");
         sched.dist_inbox_sender().push(DistEvent::RegExit {
             name: "exit_target".to_string(),
             from: remote.clone(),
             envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
-                dreamvm_resources::SelectedEtfExitReason::abnormal(recipe), None),
+                dreamvm_resources::SelectedEtfExitReason::abnormal(recipe),
+                None,
+            ),
         });
         let _ = sched.run_one();
 
         assert!(sched.is_alive(&target));
-        let exit = sched.test_take_mailbox_message(&target).unwrap().expect("the direct name exit is trapped");
-        assert_eq!(dreamvm_etf::owned_to_etf(exit).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
-            erly_etf::Term::Pid(remote.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
-        ]));
+        let exit = sched
+            .test_take_mailbox_message(&target)
+            .unwrap()
+            .expect("the direct name exit is trapped");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(exit).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+                erly_etf::Term::Pid(remote.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
+            ])
+        );
         assert!(sched.test_take_mailbox_message(&target).unwrap().is_none());
     }
 
@@ -9784,53 +9881,108 @@ mod tests {
         let name_idx = atom_table.intern("token_exit_target").unwrap();
         let mut sched = make_scheduler_with_atom_table(atom_table);
         let named = spawn_waiting_pid(&mut sched);
-        sched.test_with_resident_ops(|residents| residents.register_name(name_idx, named.clone())).unwrap();
+        sched
+            .test_with_resident_ops(|residents| residents.register_name(name_idx, named.clone()))
+            .unwrap();
         let owner = spawn_waiting_pid(&mut sched);
         let alias_ref = make_local_ref(&sched, 91);
-        sched.test_with_resident_ops(|residents| residents.insert_alias(alias_ref.clone(), owner.clone()));
+        sched.test_with_resident_ops(|residents| {
+            residents.insert_alias(alias_ref.clone(), owner.clone())
+        });
         for pid in [&named, &owner] {
-            sched.test_with_resident_mut_preserving_membership(pid, |process| process.flags.trap_exit = true).unwrap();
+            sched
+                .test_with_resident_mut_preserving_membership(pid, |process| {
+                    process.flags.trap_exit = true
+                })
+                .unwrap();
         }
 
         let from = DreamPid::external(make_erl_pid_remote("remote@host"));
         let limits = dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024);
         let reason = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
-            &erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")), sched.vm_identity_domain(), limits,
-        ).expect("the exit reason compiles before ingress");
+            &erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
+            sched.vm_identity_domain(),
+            limits,
+        )
+        .expect("the exit reason compiles before ingress");
         let label = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
-            &erly_etf::Term::Integer(77), sched.vm_identity_domain(), limits,
-        ).expect("the exact wire label compiles before ingress");
+            &erly_etf::Term::Integer(77),
+            sched.vm_identity_domain(),
+            limits,
+        )
+        .expect("the exact wire label compiles before ingress");
         let token = dreamvm_resources::SelectedEtfSeqTraceToken::new(
-            Arc::new(label), 0, 4, false, false, false, false, false, false, Some(from.clone()),
+            Arc::new(label),
+            0,
+            4,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(from.clone()),
         );
         let envelope = dreamvm_resources::SelectedEtfExitEnvelope::new(
-            dreamvm_resources::SelectedEtfExitReason::abnormal(reason), Some(token),
+            dreamvm_resources::SelectedEtfExitReason::abnormal(reason),
+            Some(token),
         );
         sched.dist_inbox_sender().push(DistEvent::RegExit {
-            name: "token_exit_target".to_string(), from: from.clone(), envelope: envelope.clone(),
+            name: "token_exit_target".to_string(),
+            from: from.clone(),
+            envelope: envelope.clone(),
         });
         sched.dist_inbox_sender().push(DistEvent::AliasExit {
-            alias: alias_ref, from: from.clone(), envelope, priority: false,
+            alias: alias_ref,
+            from: from.clone(),
+            envelope,
+            priority: false,
         });
         let _ = sched.run_one();
 
         for (pid, what) in [(&named, "RegExit"), (&owner, "AliasExit")] {
-            let message = sched.test_take_mailbox_message(pid).unwrap()
+            let message = sched
+                .test_take_mailbox_message(pid)
+                .unwrap()
                 .unwrap_or_else(|| panic!("{what} must deliver its trapped EXIT"));
-            assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
-                erly_etf::Term::Pid(from.to_erly()),
-                erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
-            ]));
-            let mut lease = sched.kernel.residents.lease_pid(pid).unwrap().expect("the trapping target survives");
-            let observed = lease.with_taskless_gc_scope(|process, mut heap, _| {
-                let (label, metadata) = process.selected_seq_trace_snapshot(&mut heap)
-                    .unwrap().unwrap().unwrap_or_else(|| panic!("{what} must retain its nonempty wire token"));
-                let nil = heap.nil();
-                let label = heap.with_pinned_term_ref_pair(&label, nil, |label, _| label.as_small()).unwrap();
-                (label, metadata.selected_flag_bits(), metadata.selected_serial_pair(), metadata.selected_sender(pid))
-            }).unwrap();
-            assert_eq!(observed, (Some(77), 0, (0, 4), from.clone()), "{what} installs the exact token");
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(message).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+                    erly_etf::Term::Pid(from.to_erly()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
+                ])
+            );
+            let mut lease = sched
+                .kernel
+                .residents
+                .lease_pid(pid)
+                .unwrap()
+                .expect("the trapping target survives");
+            let observed = lease
+                .with_taskless_gc_scope(|process, mut heap, _| {
+                    let (label, metadata) = process
+                        .selected_seq_trace_snapshot(&mut heap)
+                        .unwrap()
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{what} must retain its nonempty wire token"));
+                    let nil = heap.nil();
+                    let label = heap
+                        .with_pinned_term_ref_pair(&label, nil, |label, _| label.as_small())
+                        .unwrap();
+                    (
+                        label,
+                        metadata.selected_flag_bits(),
+                        metadata.selected_serial_pair(),
+                        metadata.selected_sender(pid),
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                observed,
+                (Some(77), 0, (0, 4), from.clone()),
+                "{what} installs the exact token"
+            );
             lease.finish_parked();
             assert!(sched.test_take_mailbox_message(pid).unwrap().is_none());
         }
@@ -9880,30 +10032,56 @@ mod tests {
         let observer = spawn_waiting_pid(&mut sched);
         let alias_ref = make_local_ref(&sched, 81);
         let monitor_ref = make_local_ref(&sched, 82);
-        sched.test_with_resident_mut_preserving_membership(&owner, |process| process.flags.trap_exit = true).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&owner, |process| {
+                process.flags.trap_exit = true
+            })
+            .unwrap();
         sched.test_with_resident_ops(|residents| {
             residents.insert_alias(alias_ref.clone(), owner.clone());
-            residents.monitor(&observer, &owner, monitor_ref.clone()).expect("the alias owner is monitored");
+            residents
+                .monitor(&observer, &owner, monitor_ref.clone())
+                .expect("the alias owner is monitored");
         });
         sched.dist_inbox_sender().push(DistEvent::AliasExit {
             alias: alias_ref.clone(),
             from: DreamPid::external(make_erl_pid_remote("remote@host")),
             envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
-                dreamvm_resources::SelectedEtfExitReason::Kill, None),
+                dreamvm_resources::SelectedEtfExitReason::Kill,
+                None,
+            ),
             priority: false,
         });
         let _ = sched.run_one();
-        assert!(!sched.is_alive(&owner), "direct alias kill remains untrappable");
-        assert!(sched.test_with_resident_ops(|residents| residents.resolve_alias(&alias_ref)).is_none());
-        let down = sched.test_take_mailbox_message(&observer).unwrap().expect("the monitor observes the killed owner");
-        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
-            erly_etf::Term::Reference(monitor_ref.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
-            erly_etf::Term::Pid(owner.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("killed")),
-        ]));
-        assert!(sched.test_take_mailbox_message(&observer).unwrap().is_none());
+        assert!(
+            !sched.is_alive(&owner),
+            "direct alias kill remains untrappable"
+        );
+        assert!(
+            sched
+                .test_with_resident_ops(|residents| residents.resolve_alias(&alias_ref))
+                .is_none()
+        );
+        let down = sched
+            .test_take_mailbox_message(&observer)
+            .unwrap()
+            .expect("the monitor observes the killed owner");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(down).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                erly_etf::Term::Reference(monitor_ref.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                erly_etf::Term::Pid(owner.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("killed")),
+            ])
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&observer)
+                .unwrap()
+                .is_none()
+        );
     }
     /// `apply_dist_events` with `DistEvent::AliasExit` for a deregistered alias
     /// is a silent no-op.
@@ -9949,20 +10127,37 @@ mod tests {
             message: selected_dist_test_message(&primary, 42),
         });
         let _ = primary.run_one();
-        assert_eq!(sibling.test_with_resident(&owner, |process| process.inbox.message_len()), Some(0),
-            "the foreign scheduler cannot fold the alias owner's staged arrival");
+        assert_eq!(
+            sibling.test_with_resident(&owner, |process| process.inbox.message_len()),
+            Some(0),
+            "the foreign scheduler cannot fold the alias owner's staged arrival"
+        );
         let _ = sibling.run_one();
-        assert_eq!(sibling.test_take_mailbox_message(&owner).unwrap()
-            .expect("the sibling owner receives the alias payload").as_portable_small(), Some(42));
+        assert_eq!(
+            sibling
+                .test_take_mailbox_message(&owner)
+                .unwrap()
+                .expect("the sibling owner receives the alias payload")
+                .as_portable_small(),
+            Some(42)
+        );
         assert!(sibling.test_take_mailbox_message(&owner).unwrap().is_none());
-        assert_eq!(sibling.test_with_resident_ops(|residents| residents.resolve_alias(&alias_ref)), Some(owner));
+        assert_eq!(
+            sibling.test_with_resident_ops(|residents| residents.resolve_alias(&alias_ref)),
+            Some(owner)
+        );
     }
 
     fn selected_test_off_vm_call_source(value: i64) -> dreamvm_node_substrate::OffVmCallSource {
         struct Request(i64);
         impl dreamvm_node_substrate::SelectedOffVmCallRecipe for Request {
-            fn try_seal(self: Box<Self>) -> Result<
-                (Vec<dreamvm_term::OwnedTerm>, dreamvm_term::PreparedTermBuildPlan),
+            fn try_seal(
+                self: Box<Self>,
+            ) -> Result<
+                (
+                    Vec<dreamvm_term::OwnedTerm>,
+                    dreamvm_term::PreparedTermBuildPlan,
+                ),
                 dreamvm_node_substrate::SelectedOffVmCallRecipeSealFailure,
             > {
                 let value = self.0;
@@ -9971,7 +10166,9 @@ mod tests {
                     builder.select_result(request)
                 }) {
                     Ok(plan) => Ok((Vec::new(), plan)),
-                    Err(_) => Err(dreamvm_node_substrate::SelectedOffVmCallRecipeSealFailure::Retry(self)),
+                    Err(_) => {
+                        Err(dreamvm_node_substrate::SelectedOffVmCallRecipeSealFailure::Retry(self))
+                    }
                 }
             }
         }
@@ -9982,7 +10179,10 @@ mod tests {
     fn alias_send_completes_established_remote_call_once_and_queues_cleanup() {
         use std::sync::{Arc, Mutex};
 
-        use dreamvm_process::{CompletionSender, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelDemonitor};
+        use dreamvm_process::{
+            CompletionSender, OffVmRemoteAction, OffVmRemoteChannelTarget,
+            PendingOffVmRemoteChannelDemonitor,
+        };
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
         let alias = make_local_ref(&sched, 83);
@@ -9990,48 +10190,57 @@ mod tests {
         let target = ErlPid::new(peer, 8, 0, 0);
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        sched.eval_handle().try_request_call(
-            alias.clone(),
-            CompletionSender::new_monitored_owned(move |outcome| {
-                outcomes_w.lock().expect("outcome lock").push(
-                    outcome.map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
-                        .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap())
-                )
-            }),
-            dreamvm_node_substrate::SendDest::RemotePid(DreamPid::external(target.clone())),
-            selected_test_off_vm_call_source(1),
-        ).expect("the selected off-VM call enters bounded ingress");
+        sched
+            .eval_handle()
+            .try_request_call(
+                alias.clone(),
+                CompletionSender::new_monitored_owned(move |outcome| {
+                    outcomes_w.lock().expect("outcome lock").push(
+                        outcome
+                            .map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                            .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap()),
+                    )
+                }),
+                dreamvm_node_substrate::SendDest::RemotePid(DreamPid::external(target.clone())),
+                selected_test_off_vm_call_source(1),
+            )
+            .expect("the selected off-VM call enters bounded ingress");
         let _ = sched.run_one();
         let mut monitors = sched.dist_outbox().take_off_vm_channel_monitors();
         assert_eq!(monitors.len(), 1);
         let call = monitors.pop().unwrap();
         assert_eq!(call.ref_, alias);
-        assert_eq!(call.target, OffVmRemoteChannelTarget::Pid(DreamPid::external(target.clone())));
+        assert_eq!(
+            call.target,
+            OffVmRemoteChannelTarget::Pid(DreamPid::external(target.clone()))
+        );
         assert!(sched.has_channel_alias(&alias));
         assert!(sched.dist_outbox().establish_off_vm_channel_monitor(&call));
         let OffVmRemoteAction::Call { payload, admission } = call.action else {
             panic!("the admitted call retains its selected request send");
         };
-        sched.dist_outbox().commit_off_vm_channel_call(admission, payload);
+        sched
+            .dist_outbox()
+            .commit_off_vm_channel_call(admission, payload);
 
         // A reply and the target's monitor exit may arrive in one peer poll.
         // The reply wins by wire order; the later exit finds a spent alias.
         let reply = selected_dist_test_message_with_priority(&sched, 42, true);
         sched.dist_inbox_sender().push(DistEvent::AliasSend {
-                alias: local_fixture_ref(&sched, &alias),
-                message: reply,
-            });
+            alias: local_fixture_ref(&sched, &alias),
+            message: reply,
+        });
         sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
-                recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
-                ref_: local_fixture_ref(&sched, &alias),
-                from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(target)),
-                reason: dreamvm_resources::SelectedEtfExitReason::Normal,
-            });
+            recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
+            ref_: local_fixture_ref(&sched, &alias),
+            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(target)),
+            reason: dreamvm_resources::SelectedEtfExitReason::Normal,
+        });
         let late = selected_dist_test_message_with_priority(&sched, 99, true);
         sched.dist_inbox_sender().push(DistEvent::AliasSend {
-                alias: local_fixture_ref(&sched, &alias),
-                message: late,
-            });
+            alias: local_fixture_ref(&sched, &alias),
+            message: late,
+        });
         let _ = sched.run_one();
 
         assert_eq!(
@@ -10079,11 +10288,13 @@ mod tests {
             by: remote.clone(),
         });
         let _ = sched.run_one();
-        sched.test_with_resident(&target, |process| {
-            let rare = process.rare_opt().unwrap();
-            assert_eq!(rare.monitors_in.get(&ref_), Some(&remote));
-            assert_eq!(rare.name_monitors_in.get(&ref_), Some(&name_idx));
-        }).unwrap();
+        sched
+            .test_with_resident(&target, |process| {
+                let rare = process.rare_opt().unwrap();
+                assert_eq!(rare.monitors_in.get(&ref_), Some(&remote));
+                assert_eq!(rare.name_monitors_in.get(&ref_), Some(&name_idx));
+            })
+            .unwrap();
         assert!(sched.test_with_resident_ops(|residents| residents.unregister_name(&name_idx)));
         let registered_replacement = resident_pid(&sched, &replacement);
         sched
@@ -10098,11 +10309,13 @@ mod tests {
             ref_: ref_.clone(),
         });
         let _ = sched.run_one();
-        sched.test_with_resident(&target, |process| {
-            let rare = process.rare_opt().unwrap();
-            assert!(!rare.monitors_in.contains_key(&ref_));
-            assert!(!rare.name_monitors_in.contains_key(&ref_));
-        }).unwrap();
+        sched
+            .test_with_resident(&target, |process| {
+                let rare = process.rare_opt().unwrap();
+                assert!(!rare.monitors_in.contains_key(&ref_));
+                assert!(!rare.name_monitors_in.contains_key(&ref_));
+            })
+            .unwrap();
         assert_eq!(
             sched
                 .test_with_resident(&replacement, |process| process.inbox.signal_len())
@@ -10157,9 +10370,14 @@ mod tests {
             by: remote.clone(),
         });
         let _ = sched.run_one();
-        sched.test_with_resident(&watched, |process| {
-            assert_eq!(process.rare_opt().unwrap().monitors_in.get(&ref_), Some(&remote));
-        }).unwrap();
+        sched
+            .test_with_resident(&watched, |process| {
+                assert_eq!(
+                    process.rare_opt().unwrap().monitors_in.get(&ref_),
+                    Some(&remote)
+                );
+            })
+            .unwrap();
 
         sched.dist_inbox_sender().push(DistEvent::DemonitorP {
             to: resident_pid(&sched, &watched),
@@ -10203,7 +10421,6 @@ mod tests {
 
     #[test]
     fn direct_dist_monitor_routes_to_sibling_owner_via_directory() {
-
         let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
         let mut primary = schedulers.remove(0);
@@ -10223,13 +10440,23 @@ mod tests {
             by: watcher.clone(),
         });
         let _ = primary.run_one();
-        assert!(sibling.test_with_resident(&target, |process| process.rare_opt()
-            .is_some_and(|rare| rare.monitors_in.contains_key(&ref_))).is_some_and(|present| !present),
-            "the receiving scheduler cannot fold the sibling's monitor");
+        assert!(
+            sibling
+                .test_with_resident(&target, |process| process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.monitors_in.contains_key(&ref_)))
+                .is_some_and(|present| !present),
+            "the receiving scheduler cannot fold the sibling's monitor"
+        );
         let _ = sibling.run_one();
-        sibling.test_with_resident(&target, |process| {
-            assert_eq!(process.rare_opt().unwrap().monitors_in.get(&ref_), Some(&watcher));
-        }).unwrap();
+        sibling
+            .test_with_resident(&target, |process| {
+                assert_eq!(
+                    process.rare_opt().unwrap().monitors_in.get(&ref_),
+                    Some(&watcher)
+                );
+            })
+            .unwrap();
         assert!(
             primary.dist_outbox().take_relationship_noprocs().is_empty(),
             "a live sibling target must not produce noproc"
@@ -10256,11 +10483,14 @@ mod tests {
         });
         let _ = primary.run_one();
 
-        assert_eq!(primary.dist_outbox().take_relationship_noprocs(), vec![
-            dreamvm_process::PendingDistRelationshipNoproc::Monitor {
-                local: dead, watcher, ref_,
-            }
-        ]);
+        assert_eq!(
+            primary.dist_outbox().take_relationship_noprocs(),
+            vec![dreamvm_process::PendingDistRelationshipNoproc::Monitor {
+                local: dead,
+                watcher,
+                ref_,
+            }]
+        );
     }
 
     #[test]
@@ -10289,14 +10519,20 @@ mod tests {
         });
         let _ = primary.run_one();
 
-        assert_eq!(primary.dist_outbox().take_relationship_noprocs(), vec![
-            dreamvm_process::PendingDistRelationshipNoproc::Monitor {
-                local: target.clone(), watcher, ref_,
-            }
-        ]);
+        assert_eq!(
+            primary.dist_outbox().take_relationship_noprocs(),
+            vec![dreamvm_process::PendingDistRelationshipNoproc::Monitor {
+                local: target.clone(),
+                watcher,
+                ref_,
+            }]
+        );
         assert_eq!(
             sibling
-                .test_with_resident(&target, |process| (process.inbox.signal_len(), process.has_staged_arrival()))
+                .test_with_resident(&target, |process| (
+                    process.inbox.signal_len(),
+                    process.has_staged_arrival()
+                ))
                 .expect("closed target remains resident for the race"),
             (0, false),
             "failed producer admission must not install a monitor"
@@ -10327,11 +10563,16 @@ mod tests {
         });
         let _ = primary.run_one();
 
-        assert_eq!(primary.dist_outbox().take_relationship_noprocs(), vec![
-            dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
-                name: erly_symbols::Atom::known("absent_server"), watcher, ref_,
-            }
-        ]);
+        assert_eq!(
+            primary.dist_outbox().take_relationship_noprocs(),
+            vec![
+                dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
+                    name: erly_symbols::Atom::known("absent_server"),
+                    watcher,
+                    ref_,
+                }
+            ]
+        );
         assert!(
             primary.dist_outbox().take_name_monitor_binds().is_empty(),
             "an absent name cannot publish a monitor binding"
@@ -10368,18 +10609,26 @@ mod tests {
         });
         let _ = primary.run_one();
 
-        assert_eq!(primary.dist_outbox().take_relationship_noprocs(), vec![
-            dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
-                name: erly_symbols::Atom::known("closing_server"), watcher, ref_,
-            }
-        ]);
+        assert_eq!(
+            primary.dist_outbox().take_relationship_noprocs(),
+            vec![
+                dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
+                    name: erly_symbols::Atom::known("closing_server"),
+                    watcher,
+                    ref_,
+                }
+            ]
+        );
         assert!(
             primary.dist_outbox().take_name_monitor_binds().is_empty(),
             "failed producer admission cannot queue a connection binding"
         );
         assert_eq!(
             sibling
-                .test_with_resident(&target, |process| (process.inbox.signal_len(), process.has_staged_arrival()))
+                .test_with_resident(&target, |process| (
+                    process.inbox.signal_len(),
+                    process.has_staged_arrival()
+                ))
                 .expect("closed target remains resident for the race"),
             (0, false),
             "failed producer admission must not install a monitor"
@@ -10388,7 +10637,6 @@ mod tests {
 
     #[test]
     fn direct_dist_link_routes_to_sibling_owner_via_directory() {
-
         let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
         let mut primary = schedulers.remove(0);
@@ -10403,11 +10651,18 @@ mod tests {
             from: linker.clone(),
         });
         let _ = primary.run_one();
-        assert_eq!(sibling.test_with_resident(&target, |process| process.selected_process_link_state(&linker)),
-            Some((false, false)), "the receiving scheduler cannot fold the sibling's link");
+        assert_eq!(
+            sibling.test_with_resident(&target, |process| process
+                .selected_process_link_state(&linker)),
+            Some((false, false)),
+            "the receiving scheduler cannot fold the sibling's link"
+        );
         let _ = sibling.run_one();
-        assert_eq!(sibling.test_with_resident(&target, |process| process.selected_process_link_state(&linker)),
-            Some((true, false)));
+        assert_eq!(
+            sibling.test_with_resident(&target, |process| process
+                .selected_process_link_state(&linker)),
+            Some((true, false))
+        );
         assert!(
             primary.dist_outbox().take_relationship_noprocs().is_empty(),
             "a live sibling target must not produce noproc"
@@ -10416,7 +10671,6 @@ mod tests {
 
     #[test]
     fn direct_dist_demonitor_routes_to_sibling_owner_via_directory() {
-
         let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
         let mut primary = schedulers.remove(0);
@@ -10429,26 +10683,39 @@ mod tests {
         let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
         primary.dist_inbox_sender().push(DistEvent::MonitorP {
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
-            to: resident_target.clone(), ref_: ref_.clone(), by: watcher.clone(),
+            to: resident_target.clone(),
+            ref_: ref_.clone(),
+            by: watcher.clone(),
         });
         let _ = primary.run_one();
         let _ = sibling.run_one();
-        sibling.test_with_resident(&target, |process| {
-            assert_eq!(process.rare_opt().unwrap().monitors_in.get(&ref_), Some(&watcher));
-        }).unwrap();
+        sibling
+            .test_with_resident(&target, |process| {
+                assert_eq!(
+                    process.rare_opt().unwrap().monitors_in.get(&ref_),
+                    Some(&watcher)
+                );
+            })
+            .unwrap();
         primary.dist_inbox_sender().push(DistEvent::DemonitorP {
             to: resident_target.clone(),
             ref_: ref_.clone(),
         });
         let _ = primary.run_one();
-        sibling.test_with_resident(&target, |process| {
-            assert!(process.rare_opt().unwrap().monitors_in.contains_key(&ref_),
-                "the original binding remains until its owner drains");
-        }).unwrap();
+        sibling
+            .test_with_resident(&target, |process| {
+                assert!(
+                    process.rare_opt().unwrap().monitors_in.contains_key(&ref_),
+                    "the original binding remains until its owner drains"
+                );
+            })
+            .unwrap();
         let _ = sibling.run_one();
-        sibling.test_with_resident(&target, |process| {
-            assert!(!process.rare_opt().unwrap().monitors_in.contains_key(&ref_));
-        }).unwrap();
+        sibling
+            .test_with_resident(&target, |process| {
+                assert!(!process.rare_opt().unwrap().monitors_in.contains_key(&ref_));
+            })
+            .unwrap();
     }
 
     /// A distribution monitor exit folds into the subscribed watcher's DOWN
@@ -10462,10 +10729,14 @@ mod tests {
         let watched = make_erl_pid_remote("remote@host");
         let watched_pid = DreamPid::external(watched.clone());
         let ref_ = make_local_ref(&sched, 77);
-        sched.test_with_resident_mut_preserving_membership(&watcher_pid, |process| {
-            process.try_reserve_selected_process_monitor_origin().unwrap();
-            process.commit_selected_process_monitor_origin(ref_.clone(), watched_pid.clone());
-        }).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&watcher_pid, |process| {
+                process
+                    .try_reserve_selected_process_monitor_origin()
+                    .unwrap();
+                process.commit_selected_process_monitor_origin(ref_.clone(), watched_pid.clone());
+            })
+            .unwrap();
 
         sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
             recipient: dreamvm_resources::DistMonitorRecipient::Process(resident_pid(
@@ -10478,21 +10749,36 @@ mod tests {
         });
         let _ = sched.run_one();
 
-        let down = sched.test_take_mailbox_message(&watcher_pid).unwrap()
+        let down = sched
+            .test_take_mailbox_message(&watcher_pid)
+            .unwrap()
             .expect("the subscribed watcher receives DOWN");
-        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
-            erly_etf::Term::Reference(ref_.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
-            erly_etf::Term::Pid(watched_pid.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("normal")),
-        ]));
-        sched.test_with_resident(&watcher_pid, |process| {
-            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
-            assert!(!process.rare_opt().unwrap().monitors_out.contains_key(&ref_));
-        }).unwrap();
-        assert!(sched.has_runnable_work(), "the watcher remains scheduled after its bounded slice");
-        assert!(sched.test_take_mailbox_message(&watcher_pid).unwrap().is_none());
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(down).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                erly_etf::Term::Reference(ref_.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                erly_etf::Term::Pid(watched_pid.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("normal")),
+            ])
+        );
+        sched
+            .test_with_resident(&watcher_pid, |process| {
+                assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+                assert!(!process.rare_opt().unwrap().monitors_out.contains_key(&ref_));
+            })
+            .unwrap();
+        assert!(
+            sched.has_runnable_work(),
+            "the watcher remains scheduled after its bounded slice"
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&watcher_pid)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// `apply_dist_events` with `DistEvent::MonitorPExit` to a dead watcher
@@ -10515,7 +10801,10 @@ mod tests {
         });
         assert!(matches!(sched.run_one(), RunResult::Drained));
 
-        assert!(!sched.has_runnable_work(), "a dead watcher creates no runnable work");
+        assert!(
+            !sched.has_runnable_work(),
+            "a dead watcher creates no runnable work"
+        );
         assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
     }
 
@@ -10530,17 +10819,20 @@ mod tests {
         let watched = make_erl_pid_remote("remote@host");
         let reason = erly_etf::Term::Atom(erly_symbols::Atom::known("noproc"));
         let recipe = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
-            &reason, sched.vm_identity_domain(),
+            &reason,
+            sched.vm_identity_domain(),
             dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024),
-        ).expect("the exact channel reason compiles before ingress");
+        )
+        .expect("the exact channel reason compiles before ingress");
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
         sched.test_insert_channel_alias(
             ref_.clone(),
             CompletionSender::new_monitored_owned(move |outcome| {
                 outcomes_w.lock().expect("outcome lock").push(
-                    outcome.map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
-                        .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                    outcome
+                        .map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                        .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap()),
                 )
             }),
         );
@@ -10553,20 +10845,22 @@ mod tests {
         });
         let _ = sched.run_one();
 
-        assert_eq!(
-            *outcomes.lock().expect("outcome lock"),
-            vec![Err(reason)]
-        );
+        assert_eq!(*outcomes.lock().expect("outcome lock"), vec![Err(reason)]);
         assert!(!sched.has_channel_alias(&ref_));
         sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
             recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
             ref_: ref_.clone(),
-            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(make_erl_pid_remote("remote@host"))),
+            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(
+                make_erl_pid_remote("remote@host"),
+            )),
             reason: dreamvm_resources::SelectedEtfExitReason::Normal,
         });
         let _ = sched.run_one();
-        assert_eq!(outcomes.lock().expect("outcome lock").len(), 1,
-            "a retired channel alias cannot complete its one-shot sender twice");
+        assert_eq!(
+            outcomes.lock().expect("outcome lock").len(),
+            1,
+            "a retired channel alias cannot complete its one-shot sender twice"
+        );
         assert!(
             sched
                 .dist_outbox()
@@ -10594,8 +10888,9 @@ mod tests {
                 ref_.clone(),
                 CompletionSender::new_monitored_owned(move |outcome| {
                     outcomes_w.lock().expect("outcome lock").push(
-                        outcome.map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
-                            .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                        outcome
+                            .map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                            .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap()),
                     )
                 }),
                 dreamvm_node_substrate::SendDest::RemotePid(DreamPid::external(ErlPid::new(
@@ -10606,7 +10901,10 @@ mod tests {
             .expect("off-VM call enters the scheduler");
         let _ = sched.run_one();
 
-        assert!(sched.has_channel_alias(&ref_), "the admitted call awaits connection establishment");
+        assert!(
+            sched.has_channel_alias(&ref_),
+            "the admitted call awaits connection establishment"
+        );
         assert!(outcomes.lock().expect("outcome lock").is_empty());
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
             node: erly_symbols::NodeName::parse("remote@host").unwrap(),
@@ -10658,28 +10956,53 @@ mod tests {
         let dead = absent_local_pid(&sched, &make_erl_pid_remote("nonode@nohost"));
         while sched.env.atom_table().len() < sched.env.atom_table().capacity() {
             let suffix = sched.env.atom_table().len();
-            sched.env.atom_table().intern(&format!("dead_name_monitor_cap_sentinel_{suffix}"))
+            sched
+                .env
+                .atom_table()
+                .intern(&format!("dead_name_monitor_cap_sentinel_{suffix}"))
                 .expect("each remaining atom-table slot must be fillable");
         }
 
-        sched.cross_sched_inbox_sender().send(CrossSchedSignal::Monitor {
-            target: dead, from: watcher.clone(), mref: ref_.clone(), registered_name: Some(name.clone()),
-        });
+        sched
+            .cross_sched_inbox_sender()
+            .send(CrossSchedSignal::Monitor {
+                target: dead,
+                from: watcher.clone(),
+                mref: ref_.clone(),
+                registered_name: Some(name.clone()),
+            });
         let _ = sched.run_one();
-        let down = sched.test_take_mailbox_message(&watcher).unwrap().expect("the dead target publishes noproc DOWN");
-        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
-            erly_etf::Term::Reference(ref_.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
-            erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(name.atom().clone()), erly_etf::Term::Atom(node)]),
-            erly_etf::Term::Atom(noproc.atom().clone()),
-        ]));
-        assert_eq!(sched.test_with_resident(&watcher, |process| process.status.clone()),
-            Some(dreamvm_process::ProcessStatus::Runnable));
-        assert!(sched.has_runnable_work(), "the watcher is queued after its bounded slice");
+        let down = sched
+            .test_take_mailbox_message(&watcher)
+            .unwrap()
+            .expect("the dead target publishes noproc DOWN");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(down).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                erly_etf::Term::Reference(ref_.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(name.atom().clone()),
+                    erly_etf::Term::Atom(node)
+                ]),
+                erly_etf::Term::Atom(noproc.atom().clone()),
+            ])
+        );
+        assert_eq!(
+            sched.test_with_resident(&watcher, |process| process.status.clone()),
+            Some(dreamvm_process::ProcessStatus::Runnable)
+        );
+        assert!(
+            sched.has_runnable_work(),
+            "the watcher is queued after its bounded slice"
+        );
         assert!(sched.test_take_mailbox_message(&watcher).unwrap().is_none());
-        assert_eq!(sched.env.atom_table().len(), sched.env.atom_table().capacity(),
-            "dead-target name projection cannot require new atom admission");
+        assert_eq!(
+            sched.env.atom_table().len(),
+            sched.env.atom_table().capacity(),
+            "dead-target name projection cannot require new atom admission"
+        );
     }
     /// A dead worker target monitored by a remote watcher must publish the
     /// relationship failure to the distribution coordinator. Routing a local
@@ -10694,12 +11017,14 @@ mod tests {
         let ref_ = make_local_ref(&sched, 92);
         let dead_local = absent_local_pid(&sched, &dead);
         sched.claim_test_resident_home();
-        sched.cross_sched_inbox_sender().send(CrossSchedSignal::Monitor {
-            target: dead_local.clone(),
-            from: DreamPid::external(watcher.clone()),
-            mref: ref_.clone(),
-            registered_name: None,
-        });
+        sched
+            .cross_sched_inbox_sender()
+            .send(CrossSchedSignal::Monitor {
+                target: dead_local.clone(),
+                from: DreamPid::external(watcher.clone()),
+                mref: ref_.clone(),
+                registered_name: None,
+            });
         assert!(matches!(sched.run_one(), RunResult::Drained));
 
         assert_eq!(
@@ -10726,11 +11051,13 @@ mod tests {
         let pid = spawn_waiting_dist_beam(&mut sched);
         let from = make_erl_pid_remote("remote@host");
         let remote = DreamPid::external(from);
-        sched.test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.try_reserve_selected_process_link().unwrap();
-            process.commit_selected_process_link(remote.clone());
-            assert_eq!(process.selected_process_link_state(&remote), (true, false));
-        }).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.try_reserve_selected_process_link().unwrap();
+                process.commit_selected_process_link(remote.clone());
+                assert_eq!(process.selected_process_link_state(&remote), (true, false));
+            })
+            .unwrap();
 
         sched.dist_inbox_sender().push(DistEvent::Unlink {
             to: resident_pid(&sched, &pid),
@@ -10739,10 +11066,12 @@ mod tests {
         });
         let _ = sched.run_one();
 
-        sched.test_with_resident(&pid, |process| {
-            assert_eq!(process.selected_process_link_state(&remote), (false, false));
-            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
-        }).unwrap();
+        sched
+            .test_with_resident(&pid, |process| {
+                assert_eq!(process.selected_process_link_state(&remote), (false, false));
+                assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+            })
+            .unwrap();
         assert!(sched.has_runnable_work());
     }
 
@@ -10784,20 +11113,43 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let subscriber = sched.test_admit_resident(SpawnOpts::default());
         let unsubscribed = sched.test_admit_resident(SpawnOpts::default());
-        sched.test_with_resident_mut_preserving_membership(&subscriber, |process| {
-            process.flags.monitor_nodes.push(dreamvm_process::MonitorNodesOpts::BARE);
-        }).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
+                process
+                    .flags
+                    .monitor_nodes
+                    .push(dreamvm_process::MonitorNodesOpts::BARE);
+            })
+            .unwrap();
         sched.dist_inbox_sender().push(DistEvent::NodeUp {
-            is_hidden: false, node: erly_symbols::NodeName::parse("peer@host").unwrap(), connection_id: None,
+            is_hidden: false,
+            node: erly_symbols::NodeName::parse("peer@host").unwrap(),
+            connection_id: None,
         });
         let _ = sched.run_one();
-        let message = sched.test_take_mailbox_message(&subscriber).unwrap().expect("the subscriber receives nodeup");
-        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("nodeup")),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("peer@host")),
-        ]));
-        assert!(sched.test_take_mailbox_message(&subscriber).unwrap().is_none());
-        assert!(sched.test_take_mailbox_message(&unsubscribed).unwrap().is_none());
+        let message = sched
+            .test_take_mailbox_message(&subscriber)
+            .unwrap()
+            .expect("the subscriber receives nodeup");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(message).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("nodeup")),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("peer@host")),
+            ])
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&subscriber)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sched
+                .test_take_mailbox_message(&unsubscribed)
+                .unwrap()
+                .is_none()
+        );
     }
     /// The OS-signal drain fans `{notify, SigAtom}` out to native
     /// `Env::trap_signal` subscribers and services the watcher-arm request.
@@ -10824,15 +11176,21 @@ mod tests {
         sched.vm_registries().os_signal_inbox.push("sigwinch");
         drain_os_signal_queue(&mut sched);
 
-        assert!(matches!(sched.kernel.drain_selected_resident_staging(&sub, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
-        let message = sched.test_take_mailbox_message(&sub).unwrap()
+        assert!(matches!(
+            sched.kernel.drain_selected_resident_staging(&sub, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        let message = sched
+            .test_take_mailbox_message(&sub)
+            .unwrap()
             .expect("the trap_signal subscriber receives its notification");
-        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(message).unwrap(),
             erly_etf::Term::Tuple(vec![
                 erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
                 erly_etf::Term::Atom(erly_symbols::Atom::known("sigwinch")),
-            ]));
+            ])
+        );
         assert!(sched.test_take_mailbox_message(&sub).unwrap().is_none());
     }
 
@@ -10849,8 +11207,10 @@ mod tests {
         }
 
         fn message_count(scheduler: &mut Scheduler, pid: &DreamPid) -> usize {
-            assert!(matches!(scheduler.kernel.drain_selected_resident_staging(pid, None),
-                crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
+            assert!(matches!(
+                scheduler.kernel.drain_selected_resident_staging(pid, None),
+                crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+            ));
             scheduler
                 .test_with_resident(pid, |process| process.inbox.message_len())
                 .expect("subscriber remains live")
@@ -10914,10 +11274,14 @@ mod tests {
         vm_b.vm_registries().os_signal_inbox.push("sigterm");
         drain_os_signal_queue(&mut vm_b);
         drain_os_signal_queue(&mut vm_a);
-        assert!(matches!(vm_a.kernel.drain_selected_resident_staging(&server_a, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
-        assert!(matches!(vm_b.kernel.drain_selected_resident_staging(&server_b, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
+        assert!(matches!(
+            vm_a.kernel.drain_selected_resident_staging(&server_a, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        assert!(matches!(
+            vm_b.kernel.drain_selected_resident_staging(&server_b, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
         assert_eq!(
             vm_a.test_with_resident(&server_a, |process| process.inbox.message_len())
                 .unwrap(),
@@ -10954,18 +11318,31 @@ mod tests {
         // Both messages commit before their routed wake callbacks report the
         // injected incidents. A later drive must not replay either event.
         drain_os_signal_queue(&mut sender);
-        assert!(matches!(receiver.kernel.drain_selected_resident_staging(&subscriber, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
+        assert!(matches!(
+            receiver
+                .kernel
+                .drain_selected_resident_staging(&subscriber, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
         for signal in ["sigterm", "sigcont"] {
-            let message = receiver.test_take_mailbox_message(&subscriber).unwrap()
+            let message = receiver
+                .test_take_mailbox_message(&subscriber)
+                .unwrap()
                 .expect("the sibling subscriber receives each ordered notification");
-            assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(message).unwrap(),
                 erly_etf::Term::Tuple(vec![
                     erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
                     erly_etf::Term::Atom(erly_symbols::Atom::known(signal)),
-                ]));
+                ])
+            );
         }
-        assert!(receiver.test_take_mailbox_message(&subscriber).unwrap().is_none());
+        assert!(
+            receiver
+                .test_take_mailbox_message(&subscriber)
+                .unwrap()
+                .is_none()
+        );
         assert!(!sender.vm_registries().os_signal_inbox.has_pending());
         assert!(sender.io.pending_selected_os_signal.is_none());
     }
@@ -11013,16 +11390,29 @@ mod tests {
         drop(first);
 
         drain_os_signal_queue(&mut survivor);
-        assert!(matches!(survivor.kernel.drain_selected_resident_staging(&subscriber, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }));
-        let message = survivor.test_take_mailbox_message(&subscriber).unwrap()
+        assert!(matches!(
+            survivor
+                .kernel
+                .drain_selected_resident_staging(&subscriber, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        let message = survivor
+            .test_take_mailbox_message(&subscriber)
+            .unwrap()
             .expect("the surviving subscriber receives the retained notification");
-        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(message).unwrap(),
             erly_etf::Term::Tuple(vec![
                 erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
                 erly_etf::Term::Atom(erly_symbols::Atom::known("sigterm")),
-            ]));
-        assert!(survivor.test_take_mailbox_message(&subscriber).unwrap().is_none());
+            ])
+        );
+        assert!(
+            survivor
+                .test_take_mailbox_message(&subscriber)
+                .unwrap()
+                .is_none()
+        );
         assert!(!survivor.vm_registries().os_signal_inbox.has_pending());
     }
 
@@ -11182,19 +11572,43 @@ mod tests {
         ));
     }
 
-    fn assert_selected_node_info_message(sched: &mut Scheduler, pid: &DreamPid, tag: &str, node: &str, info: erly_etf::Term) {
-        let message = sched.test_take_mailbox_message(pid).unwrap().expect("the subscribed node notification arrives");
+    fn assert_selected_node_info_message(
+        sched: &mut Scheduler,
+        pid: &DreamPid,
+        tag: &str,
+        node: &str,
+        info: erly_etf::Term,
+    ) {
+        let message = sched
+            .test_take_mailbox_message(pid)
+            .unwrap()
+            .expect("the subscribed node notification arrives");
         let message = dreamvm_etf::owned_to_etf(message).unwrap();
         let erly_etf::Term::Tuple(fields) = &message else {
             panic!("the node notification is a tuple");
         };
         assert_eq!(fields.len(), 3);
-        assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known(tag)));
-        assert_eq!(fields[1], erly_etf::Term::Atom(erly_symbols::Atom::known(node)));
+        assert_eq!(
+            fields[0],
+            erly_etf::Term::Atom(erly_symbols::Atom::known(tag))
+        );
+        assert_eq!(
+            fields[1],
+            erly_etf::Term::Atom(erly_symbols::Atom::known(node))
+        );
         match (&fields[2], &info) {
             (erly_etf::Term::Map(actual), erly_etf::Term::Map(expected)) => {
-                assert_eq!(actual.len(), expected.len(), "Info contains exactly the requested keys");
-                for pair in expected { assert!(actual.contains(pair), "Info retains the exact key and value: {pair:?}"); }
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "Info contains exactly the requested keys"
+                );
+                for pair in expected {
+                    assert!(
+                        actual.contains(pair),
+                        "Info retains the exact key and value: {pair:?}"
+                    );
+                }
             }
             (actual, expected) => assert_eq!(actual, expected),
         }
@@ -11283,7 +11697,6 @@ mod tests {
             })
             .unwrap();
 
-
         sched.dist_inbox_sender().push(DistEvent::NodeUp {
             is_hidden: false,
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
@@ -11292,16 +11705,43 @@ mod tests {
         let _ = sched.run_one();
 
         let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
-        assert_selected_node_info_message(&mut sched, &map_sub, "nodeup", "peer@host",
-            erly_etf::Term::Map(vec![(atom("connection_id"), erly_etf::Term::SmallInteger(42))]));
-        assert_selected_node_info_message(&mut sched, &nt_sub, "nodeup", "peer@host",
-            erly_etf::Term::Map(vec![(atom("node_type"), atom("visible"))]));
-        assert_selected_node_info_message(&mut sched, &empty_sub, "nodeup", "peer@host",
-            erly_etf::Term::Map(vec![]));
-        assert_selected_node_info_message(&mut sched, &list_sub, "nodeup", "peer@host",
-            erly_etf::Term::List { elements: vec![erly_etf::Term::Tuple(vec![
-                atom("connection_id"), erly_etf::Term::SmallInteger(42),
-            ])], tail: Box::new(erly_etf::Term::Nil) });
+        assert_selected_node_info_message(
+            &mut sched,
+            &map_sub,
+            "nodeup",
+            "peer@host",
+            erly_etf::Term::Map(vec![(
+                atom("connection_id"),
+                erly_etf::Term::SmallInteger(42),
+            )]),
+        );
+        assert_selected_node_info_message(
+            &mut sched,
+            &nt_sub,
+            "nodeup",
+            "peer@host",
+            erly_etf::Term::Map(vec![(atom("node_type"), atom("visible"))]),
+        );
+        assert_selected_node_info_message(
+            &mut sched,
+            &empty_sub,
+            "nodeup",
+            "peer@host",
+            erly_etf::Term::Map(vec![]),
+        );
+        assert_selected_node_info_message(
+            &mut sched,
+            &list_sub,
+            "nodeup",
+            "peer@host",
+            erly_etf::Term::List {
+                elements: vec![erly_etf::Term::Tuple(vec![
+                    atom("connection_id"),
+                    erly_etf::Term::SmallInteger(42),
+                ])],
+                tail: Box::new(erly_etf::Term::Nil),
+            },
+        );
         for pid in [&map_sub, &nt_sub, &empty_sub, &list_sub] {
             assert!(sched.test_take_mailbox_message(pid).unwrap().is_none());
         }
@@ -11378,7 +11818,6 @@ mod tests {
             })
             .unwrap();
 
-
         // A HIDDEN peer joins.
         sched.dist_inbox_sender().push(DistEvent::NodeUp {
             is_hidden: true,
@@ -11387,13 +11826,24 @@ mod tests {
         });
         let _ = sched.run_one();
 
-        assert!(sched.test_take_mailbox_message(&visible_sub).unwrap().is_none());
+        assert!(
+            sched
+                .test_take_mailbox_message(&visible_sub)
+                .unwrap()
+                .is_none()
+        );
         let hidden_info = erly_etf::Term::Map(vec![(
             erly_etf::Term::Atom(erly_symbols::Atom::known("node_type")),
             erly_etf::Term::Atom(erly_symbols::Atom::known("hidden")),
         )]);
         for pid in [&hidden_sub, &all_sub] {
-            assert_selected_node_info_message(&mut sched, pid, "nodeup", "hidden@host", hidden_info.clone());
+            assert_selected_node_info_message(
+                &mut sched,
+                pid,
+                "nodeup",
+                "hidden@host",
+                hidden_info.clone(),
+            );
             assert!(sched.test_take_mailbox_message(pid).unwrap().is_none());
         }
 
@@ -11408,9 +11858,20 @@ mod tests {
         });
         let _ = sched.run_one();
 
-        assert!(sched.test_take_mailbox_message(&visible_sub).unwrap().is_none());
+        assert!(
+            sched
+                .test_take_mailbox_message(&visible_sub)
+                .unwrap()
+                .is_none()
+        );
         for pid in [&hidden_sub, &all_sub] {
-            assert_selected_node_info_message(&mut sched, pid, "nodedown", "hidden@host", hidden_info.clone());
+            assert_selected_node_info_message(
+                &mut sched,
+                pid,
+                "nodedown",
+                "hidden@host",
+                hidden_info.clone(),
+            );
             assert!(sched.test_take_mailbox_message(pid).unwrap().is_none());
         }
     }
@@ -11457,30 +11918,38 @@ mod tests {
         // subscriber sees every nodedown regardless of node, so the one mailbox
         // ends with two messages we can contrast directly.
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
-                is_hidden: false,
-                node: erly_symbols::NodeName::parse("forced@host").unwrap(),
-                cause: dreamvm_resources::DistInboxNodeDownCause::Disconnect,
-                notify_node_observers: true,
-                link_pairs: vec![],
-                local_monitors: vec![],
-            });
+            is_hidden: false,
+            node: erly_symbols::NodeName::parse("forced@host").unwrap(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::Disconnect,
+            notify_node_observers: true,
+            link_pairs: vec![],
+            local_monitors: vec![],
+        });
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
-                is_hidden: false,
-                node: erly_symbols::NodeName::parse("dropped@host").unwrap(),
-                cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
-                notify_node_observers: true,
-                link_pairs: vec![],
-                local_monitors: vec![],
-            });
+            is_hidden: false,
+            node: erly_symbols::NodeName::parse("dropped@host").unwrap(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            notify_node_observers: true,
+            link_pairs: vec![],
+            local_monitors: vec![],
+        });
         let _ = sched.run_one();
 
         let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
-        for (node, reason) in [("forced@host", "disconnect"), ("dropped@host", "connection_closed")] {
-            assert_selected_node_info_message(&mut sched, &sub, "nodedown", node,
+        for (node, reason) in [
+            ("forced@host", "disconnect"),
+            ("dropped@host", "connection_closed"),
+        ] {
+            assert_selected_node_info_message(
+                &mut sched,
+                &sub,
+                "nodedown",
+                node,
                 erly_etf::Term::Map(vec![
                     (atom("node_type"), atom("visible")),
                     (atom("nodedown_reason"), atom(reason)),
-                ]));
+                ]),
+            );
         }
         assert!(sched.test_take_mailbox_message(&sub).unwrap().is_none());
     }
@@ -11538,10 +12007,23 @@ mod tests {
         let _ = sched.run_one();
 
         let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
-        assert_selected_node_info_message(&mut sched, &sub, "nodeup", "peer@host",
-            erly_etf::Term::Map(vec![(atom("connection_id"), erly_etf::Term::SmallInteger(42))]));
-        assert_selected_node_info_message(&mut sched, &sub, "nodeup", "peer@host",
-            erly_etf::Term::Map(vec![(atom("node_type"), atom("visible"))]));
+        assert_selected_node_info_message(
+            &mut sched,
+            &sub,
+            "nodeup",
+            "peer@host",
+            erly_etf::Term::Map(vec![(
+                atom("connection_id"),
+                erly_etf::Term::SmallInteger(42),
+            )]),
+        );
+        assert_selected_node_info_message(
+            &mut sched,
+            &sub,
+            "nodeup",
+            "peer@host",
+            erly_etf::Term::Map(vec![(atom("node_type"), atom("visible"))]),
+        );
         assert!(sched.test_take_mailbox_message(&sub).unwrap().is_none());
     }
 
@@ -11563,51 +12045,102 @@ mod tests {
         let subscriber = sched.test_admit_resident(SpawnOpts::default());
         let remote = DreamPid::external(make_erl_pid_remote("gone@host"));
         let monitor_ref = make_local_ref(&sched, 202);
-        sched.test_with_resident_mut_preserving_membership(&subscriber, |process| {
-            process.flags.monitor_nodes.push(dreamvm_process::MonitorNodesOpts::BARE);
-        }).unwrap();
-        sched.test_with_resident_mut_preserving_membership(&linker, |process| {
-            process.flags.trap_exit = true;
-            process.try_reserve_selected_process_link().unwrap();
-            process.commit_selected_process_link(remote.clone());
-        }).unwrap();
-        sched.test_with_resident_mut_preserving_membership(&watcher, |process| {
-            process.try_reserve_selected_process_monitor_origin().unwrap();
-            process.commit_selected_process_monitor_origin(monitor_ref.clone(), remote.clone());
-        }).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
+                process
+                    .flags
+                    .monitor_nodes
+                    .push(dreamvm_process::MonitorNodesOpts::BARE);
+            })
+            .unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&linker, |process| {
+                process.flags.trap_exit = true;
+                process.try_reserve_selected_process_link().unwrap();
+                process.commit_selected_process_link(remote.clone());
+            })
+            .unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&watcher, |process| {
+                process
+                    .try_reserve_selected_process_monitor_origin()
+                    .unwrap();
+                process.commit_selected_process_monitor_origin(monitor_ref.clone(), remote.clone());
+            })
+            .unwrap();
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
-            is_hidden: false, node: erly_symbols::NodeName::parse("gone@host").unwrap(),
+            is_hidden: false,
+            node: erly_symbols::NodeName::parse("gone@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
-            notify_node_observers: true, link_pairs: vec![(linker.clone(), remote.clone())],
-            local_monitors: vec![(dreamvm_resources::DistMonitorRecipient::Process(watcher.clone()),
-                monitor_ref.clone(), dreamvm_resources::DistMonitorObject::Pid(remote.clone()))],
+            notify_node_observers: true,
+            link_pairs: vec![(linker.clone(), remote.clone())],
+            local_monitors: vec![(
+                dreamvm_resources::DistMonitorRecipient::Process(watcher.clone()),
+                monitor_ref.clone(),
+                dreamvm_resources::DistMonitorObject::Pid(remote.clone()),
+            )],
         });
         let _ = sched.run_one();
         let reason = erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"));
-        let exit = sched.test_take_mailbox_message(&linker).unwrap().expect("the linked peer receives EXIT");
-        assert_eq!(dreamvm_etf::owned_to_etf(exit).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
-            erly_etf::Term::Pid(remote.to_erly()), reason.clone(),
-        ]));
-        let down = sched.test_take_mailbox_message(&watcher).unwrap().expect("the monitor receives DOWN");
-        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
-            erly_etf::Term::Reference(monitor_ref.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
-            erly_etf::Term::Pid(remote.to_erly()), reason,
-        ]));
-        let notification = sched.test_take_mailbox_message(&subscriber).unwrap().expect("the subscriber receives nodedown");
-        assert_eq!(dreamvm_etf::owned_to_etf(notification).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("nodedown")),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("gone@host")),
-        ]));
+        let exit = sched
+            .test_take_mailbox_message(&linker)
+            .unwrap()
+            .expect("the linked peer receives EXIT");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(exit).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+                erly_etf::Term::Pid(remote.to_erly()),
+                reason.clone(),
+            ])
+        );
+        let down = sched
+            .test_take_mailbox_message(&watcher)
+            .unwrap()
+            .expect("the monitor receives DOWN");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(down).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                erly_etf::Term::Reference(monitor_ref.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                erly_etf::Term::Pid(remote.to_erly()),
+                reason,
+            ])
+        );
+        let notification = sched
+            .test_take_mailbox_message(&subscriber)
+            .unwrap()
+            .expect("the subscriber receives nodedown");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(notification).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("nodedown")),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("gone@host")),
+            ])
+        );
         for pid in [&linker, &watcher, &subscriber] {
-            assert!(sched.test_take_mailbox_message(pid).unwrap().is_none(), "each subscription completes once");
+            assert!(
+                sched.test_take_mailbox_message(pid).unwrap().is_none(),
+                "each subscription completes once"
+            );
         }
-        assert_eq!(sched.test_with_resident(&linker, |process| process.selected_process_link_state(&remote)), Some((false, false)));
-        sched.test_with_resident(&watcher, |process| {
-            assert!(!process.rare_opt().unwrap().monitors_out.contains_key(&monitor_ref));
-        }).unwrap();
+        assert_eq!(
+            sched.test_with_resident(&linker, |process| process
+                .selected_process_link_state(&remote)),
+            Some((false, false))
+        );
+        sched
+            .test_with_resident(&watcher, |process| {
+                assert!(
+                    !process
+                        .rare_opt()
+                        .unwrap()
+                        .monitors_out
+                        .contains_key(&monitor_ref)
+                );
+            })
+            .unwrap();
     }
     #[test]
     fn replacement_cleanup_retires_monitors_without_notifying_node_observers() {
@@ -11615,29 +12148,42 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let watcher = sched.test_admit_resident(SpawnOpts::default());
         let subscriber = sched.test_admit_resident(SpawnOpts::default());
-        sched.test_with_resident_mut_preserving_membership(&subscriber, |process| {
-            process.flags.monitor_nodes.push(dreamvm_process::MonitorNodesOpts::BARE);
-        }).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
+                process
+                    .flags
+                    .monitor_nodes
+                    .push(dreamvm_process::MonitorNodesOpts::BARE);
+            })
+            .unwrap();
         let remote = DreamPid::external(make_erl_pid_remote("peer@host"));
         let process_ref = make_local_ref(&sched, 203);
         let channel_ref = make_local_ref(&sched, 204);
-        sched.test_with_resident_mut_preserving_membership(&watcher, |process| {
-            process.try_reserve_selected_process_monitor_origin().unwrap();
-            process.commit_selected_process_monitor_origin(process_ref.clone(), remote.clone());
-        }).unwrap();
+        sched
+            .test_with_resident_mut_preserving_membership(&watcher, |process| {
+                process
+                    .try_reserve_selected_process_monitor_origin()
+                    .unwrap();
+                process.commit_selected_process_monitor_origin(process_ref.clone(), remote.clone());
+            })
+            .unwrap();
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        sched.eval_handle().try_request_call(
-            channel_ref.clone(),
-            dreamvm_process::CompletionSender::new_monitored_owned(move |outcome| {
-                outcomes_w.lock().expect("outcome lock").push(
-                    outcome.map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
-                        .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap())
-                )
-            }),
-            dreamvm_node_substrate::SendDest::RemotePid(remote.clone()),
-            selected_test_off_vm_call_source(1),
-        ).expect("the off-VM call enters selected ingress");
+        sched
+            .eval_handle()
+            .try_request_call(
+                channel_ref.clone(),
+                dreamvm_process::CompletionSender::new_monitored_owned(move |outcome| {
+                    outcomes_w.lock().expect("outcome lock").push(
+                        outcome
+                            .map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                            .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap()),
+                    )
+                }),
+                dreamvm_node_substrate::SendDest::RemotePid(remote.clone()),
+                selected_test_off_vm_call_source(1),
+            )
+            .expect("the off-VM call enters selected ingress");
         let _ = sched.run_one();
         let mut monitors = sched.dist_outbox().take_off_vm_channel_monitors();
         assert_eq!(monitors.len(), 1);
@@ -11647,36 +12193,66 @@ mod tests {
         let dreamvm_process::OffVmRemoteAction::Call { payload, admission } = call.action else {
             panic!("the selected call retains its request admission");
         };
-        sched.dist_outbox().commit_off_vm_channel_call(admission, payload);
+        sched
+            .dist_outbox()
+            .commit_off_vm_channel_call(admission, payload);
 
         sched.dist_inbox_sender().push(DistEvent::NodeDown {
             node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
-            is_hidden: false, notify_node_observers: false, link_pairs: vec![],
+            is_hidden: false,
+            notify_node_observers: false,
+            link_pairs: vec![],
             local_monitors: vec![
-                (dreamvm_resources::DistMonitorRecipient::Process(watcher.clone()), process_ref.clone(),
-                    dreamvm_resources::DistMonitorObject::Pid(remote.clone())),
-                (dreamvm_resources::DistMonitorRecipient::ChannelAlias, channel_ref.clone(),
-                    dreamvm_resources::DistMonitorObject::Pid(remote.clone())),
+                (
+                    dreamvm_resources::DistMonitorRecipient::Process(watcher.clone()),
+                    process_ref.clone(),
+                    dreamvm_resources::DistMonitorObject::Pid(remote.clone()),
+                ),
+                (
+                    dreamvm_resources::DistMonitorRecipient::ChannelAlias,
+                    channel_ref.clone(),
+                    dreamvm_resources::DistMonitorObject::Pid(remote.clone()),
+                ),
             ],
         });
         let _ = sched.run_one();
-        let down = sched.test_take_mailbox_message(&watcher).unwrap().expect("the process monitor receives DOWN");
-        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
-            erly_etf::Term::Reference(process_ref.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
-            erly_etf::Term::Pid(remote.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")),
-        ]));
-        assert_eq!(*outcomes.lock().expect("outcome lock"),
-            vec![Err(erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")))]);
+        let down = sched
+            .test_take_mailbox_message(&watcher)
+            .unwrap()
+            .expect("the process monitor receives DOWN");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(down).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                erly_etf::Term::Reference(process_ref.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                erly_etf::Term::Pid(remote.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")),
+            ])
+        );
+        assert_eq!(
+            *outcomes.lock().expect("outcome lock"),
+            vec![Err(erly_etf::Term::Atom(erly_symbols::Atom::known(
+                "noconnection"
+            )))]
+        );
         assert!(!sched.has_channel_alias(&channel_ref));
         assert!(sched.test_take_mailbox_message(&watcher).unwrap().is_none());
-        assert!(sched.test_take_mailbox_message(&subscriber).unwrap().is_none(),
-            "connection replacement must not look like an observable nodedown");
-        assert!(sched.dist_outbox().take_off_vm_channel_demonitors().is_empty(),
-            "terminal cleanup does not emit a demonitor");
+        assert!(
+            sched
+                .test_take_mailbox_message(&subscriber)
+                .unwrap()
+                .is_none(),
+            "connection replacement must not look like an observable nodedown"
+        );
+        assert!(
+            sched
+                .dist_outbox()
+                .take_off_vm_channel_demonitors()
+                .is_empty(),
+            "terminal cleanup does not emit a demonitor"
+        );
     }
     // -----------------------------------------------------------------------
     // drain_dist_inbox tests (task #5 chunk 3)
@@ -11762,7 +12338,8 @@ mod tests {
             dreamvm_term::OwnedTerm::portable_small(7).unwrap(),
             false,
         );
-        let (target, source) = reply.into_unscoped_node_reply_source(99_i64)
+        let (target, source) = reply
+            .into_unscoped_node_reply_source(99_i64)
             .unwrap_or_else(|_| panic!("the fixture reply capability is unscoped"));
         let tx = sched.host_op_sender();
         tx.send_selected_reply_source(pid.clone(), target, source)
@@ -11786,10 +12363,17 @@ mod tests {
             1,
             "HostOp::Reply must enqueue the reply term into the caller's mailbox"
         );
-        let reply = sched.test_take_mailbox_message(&pid).unwrap().expect("the tagged reply arrives");
-        assert_eq!(dreamvm_etf::owned_to_etf(reply).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::SmallInteger(7), erly_etf::Term::SmallInteger(99),
-        ]));
+        let reply = sched
+            .test_take_mailbox_message(&pid)
+            .unwrap()
+            .expect("the tagged reply arrives");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reply).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::SmallInteger(7),
+                erly_etf::Term::SmallInteger(99),
+            ])
+        );
         // `spawn_waiting_pid` creates a taskless resident without a scheduler
         // task. The reply route is under test here; runnable scheduling is not.
         // A real task is woken by `drain_resident_signal_wakeups`, while a taskless
@@ -11813,15 +12397,30 @@ mod tests {
             .unwrap();
         let stage_exit = |sched: &mut Scheduler, target: &DreamPid| {
             let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
-                sender_pid.clone(), dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
-                vec![OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"))], None, false,
-            ).unwrap();
-            let route = sched.kernel.state().prepare_resident_delivery_route(target).unwrap().unwrap();
-            let delivery = route.prepare_signal_recipe(recipe)
+                sender_pid.clone(),
+                dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+                vec![OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"))],
+                None,
+                false,
+            )
+            .unwrap();
+            let route = sched
+                .kernel
+                .state()
+                .prepare_resident_delivery_route(target)
+                .unwrap()
+                .unwrap();
+            let delivery = route
+                .prepare_signal_recipe(recipe)
                 .unwrap_or_else(|_| panic!("the exact target accepts its exit recipe"));
-            assert!(sched.kernel.with_resident_owner(|owner| {
-                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-            }).unwrap());
+            assert!(
+                sched
+                    .kernel
+                    .with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    })
+                    .unwrap()
+            );
         };
         stage_exit(&mut sched, &signal_limited);
 
@@ -11859,9 +12458,12 @@ mod tests {
         let pid = spawn_waiting_pid(&mut sched);
 
         let tx = sched.host_op_sender();
-        tx.send_selected_host_source(pid.clone(), SendDest::LocalPid(pid.clone()),
-            SelectedHostSendSource::from_typed(42_i64))
-            .unwrap_or_else(|_| panic!("the exact resident generation accepts its send"));
+        tx.send_selected_host_source(
+            pid.clone(),
+            SendDest::LocalPid(pid.clone()),
+            SelectedHostSendSource::from_typed(42_i64),
+        )
+        .unwrap_or_else(|_| panic!("the exact resident generation accepts its send"));
 
         let _ = sched.run_one();
 
@@ -11872,8 +12474,14 @@ mod tests {
             1,
             "HostOp::Send LocalPid must land in the target mailbox"
         );
-        assert_eq!(sched.test_take_mailbox_message(&pid).unwrap()
-            .expect("the host payload arrives").as_portable_small(), Some(42));
+        assert_eq!(
+            sched
+                .test_take_mailbox_message(&pid)
+                .unwrap()
+                .expect("the host payload arrives")
+                .as_portable_small(),
+            Some(42)
+        );
     }
 
     #[test]
@@ -11893,13 +12501,18 @@ mod tests {
 
         sched
             .host_op_sender()
-            .send_selected_host_source(sender.clone(), SendDest::LocalPid(target.clone()),
-                SelectedHostSendSource::from_typed(42_i64))
+            .send_selected_host_source(
+                sender.clone(),
+                SendDest::LocalPid(target.clone()),
+                SelectedHostSendSource::from_typed(42_i64),
+            )
             .unwrap_or_else(|_| panic!("the exact native sender generation accepts its send"));
         let _ = sched.run_one();
 
-        let events: Vec<_> = std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
-            .map(|event| dreamvm_etf::owned_to_etf(event).unwrap()).collect();
+        let events: Vec<_> =
+            std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
+                .map(|event| dreamvm_etf::owned_to_etf(event).unwrap())
+                .collect();
         assert!(
             events.iter().any(|event| {
                 matches!(event, erly_etf::Term::Tuple(fields)
@@ -11927,20 +12540,28 @@ mod tests {
             .expect("native sender exists");
 
         let capability = dreamvm_messaging::ReplyTo::from_selected_parts(
-            caller.clone(), make_local_ref(&sched, 7),
-            dreamvm_term::OwnedTerm::portable_small(7).unwrap(), false,
+            caller.clone(),
+            make_local_ref(&sched, 7),
+            dreamvm_term::OwnedTerm::portable_small(7).unwrap(),
+            false,
         );
-        let (target, source) = capability.into_unscoped_node_reply_source(42_i64)
+        let (target, source) = capability
+            .into_unscoped_node_reply_source(42_i64)
             .unwrap_or_else(|_| panic!("the fixture reply capability is unscoped"));
-        let reply = erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(7), erly_etf::Term::SmallInteger(42)]);
+        let reply = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::SmallInteger(7),
+            erly_etf::Term::SmallInteger(42),
+        ]);
         sched
             .host_op_sender()
             .send_selected_reply_source(sender.clone(), target, source)
             .unwrap_or_else(|_| panic!("the exact native sender generation accepts its reply"));
         let _ = sched.run_one();
 
-        let events: Vec<_> = std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
-            .map(|event| dreamvm_etf::owned_to_etf(event).unwrap()).collect();
+        let events: Vec<_> =
+            std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
+                .map(|event| dreamvm_etf::owned_to_etf(event).unwrap())
+                .collect();
         assert!(
             events.iter().any(|event| {
                 matches!(event, erly_etf::Term::Tuple(fields)
@@ -12015,32 +12636,56 @@ mod tests {
         });
 
         let tx = sched.host_op_sender();
-        tx.send_selected_native_exit_source(host.clone(), SelectedNativeExitSource::rust_panic("kaboom"))
-            .unwrap_or_else(|_| panic!("the exact native generation accepts its panic terminal"));
+        tx.send_selected_native_exit_source(
+            host.clone(),
+            SelectedNativeExitSource::rust_panic("kaboom"),
+        )
+        .unwrap_or_else(|_| panic!("the exact native generation accepts its panic terminal"));
 
         let _ = sched.run_one();
 
-        assert!(!sched.is_alive(&host), "the native panic terminal closes its owner");
+        assert!(
+            !sched.is_alive(&host),
+            "the native panic terminal closes its owner"
+        );
         let reason = erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(erly_symbols::Atom::known("rust_panic")),
             erly_etf::Term::Binary(b"kaboom".to_vec()),
         ]);
-        let exit = sched.test_take_mailbox_message(&linked).unwrap()
+        let exit = sched
+            .test_take_mailbox_message(&linked)
+            .unwrap()
             .expect("the linked peer receives its trapped EXIT");
-        assert_eq!(dreamvm_etf::owned_to_etf(exit).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
-            erly_etf::Term::Pid(host.to_erly()), reason.clone(),
-        ]));
-        assert!(sched.test_take_mailbox_message(&linked).unwrap().is_none(), "one link emits one EXIT");
-        let down = sched.test_take_mailbox_message(&monitor).unwrap()
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(exit).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+                erly_etf::Term::Pid(host.to_erly()),
+                reason.clone(),
+            ])
+        );
+        assert!(
+            sched.test_take_mailbox_message(&linked).unwrap().is_none(),
+            "one link emits one EXIT"
+        );
+        let down = sched
+            .test_take_mailbox_message(&monitor)
+            .unwrap()
             .expect("the monitoring peer receives its DOWN");
-        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
-            erly_etf::Term::Reference(mref.to_erly()),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
-            erly_etf::Term::Pid(host.to_erly()), reason,
-        ]));
-        assert!(sched.test_take_mailbox_message(&monitor).unwrap().is_none(), "one monitor emits one DOWN");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(down).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                erly_etf::Term::Reference(mref.to_erly()),
+                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                erly_etf::Term::Pid(host.to_erly()),
+                reason,
+            ])
+        );
+        assert!(
+            sched.test_take_mailbox_message(&monitor).unwrap().is_none(),
+            "one monitor emits one DOWN"
+        );
     }
 
     /// A selected normal native termination exits the pid normally: a
@@ -12062,7 +12707,10 @@ mod tests {
             .unwrap_or_else(|_| panic!("the exact native generation accepts its normal terminal"));
 
         let _ = sched.run_one();
-        assert!(!sched.is_alive(&host), "the normal terminal closes its owner");
+        assert!(
+            !sched.is_alive(&host),
+            "the normal terminal closes its owner"
+        );
 
         // A non-trapping peer consumes a normal linked exit without a message
         // or process death. Assert the public outcome after the scheduler has
@@ -12105,9 +12753,17 @@ mod tests {
         );
     }
 
-    fn selected_bounded_test_send(sched: &Scheduler, pid: &DreamPid, value: i64) -> dreamvm_node_substrate::HostOp {
-        let generation = sched.kernel.state().pid_directory_handle()
-            .directory_generation(pid).expect("the admitted sender has an exact directory generation");
+    fn selected_bounded_test_send(
+        sched: &Scheduler,
+        pid: &DreamPid,
+        value: i64,
+    ) -> dreamvm_node_substrate::HostOp {
+        let generation = sched
+            .kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(pid)
+            .expect("the admitted sender has an exact directory generation");
         dreamvm_node_substrate::HostOp::Resident {
             subject: pid.clone(),
             generation,
@@ -12129,7 +12785,7 @@ mod tests {
         // blocks the test thread.
         let tx = sched.host_op_bounded_sender();
         tx.try_send(selected_bounded_test_send(&sched, &pid, 42))
-        .expect("under-capacity send must not block");
+            .expect("under-capacity send must not block");
 
         let _ = sched.run_one();
 
@@ -12140,8 +12796,14 @@ mod tests {
             1,
             "an op on the bounded external-ingress lane must drain + deliver like a first-party op"
         );
-        assert_eq!(sched.test_take_mailbox_message(&pid).unwrap()
-            .expect("the bounded payload arrives").as_portable_small(), Some(42));
+        assert_eq!(
+            sched
+                .test_take_mailbox_message(&pid)
+                .unwrap()
+                .expect("the bounded payload arrives")
+                .as_portable_small(),
+            Some(42)
+        );
     }
 
     /// Both `HostOp` lanes drain in a single `run_one` once external ingress is
@@ -12159,9 +12821,14 @@ mod tests {
         let first_party = sched.host_op_sender();
 
         first_party
-            .send_selected_host_source(pid.clone(), SendDest::LocalPid(pid.clone()),
-                SelectedHostSendSource::from_typed(1_i64))
-            .unwrap_or_else(|_| panic!("the exact resident generation accepts its first-party send"));
+            .send_selected_host_source(
+                pid.clone(),
+                SendDest::LocalPid(pid.clone()),
+                SelectedHostSendSource::from_typed(1_i64),
+            )
+            .unwrap_or_else(|_| {
+                panic!("the exact resident generation accepts its first-party send")
+            });
         bounded
             .try_send(selected_bounded_test_send(&sched, &pid, 2))
             .expect("under-capacity send must not block");
@@ -12177,10 +12844,18 @@ mod tests {
         );
         let mut values = Vec::new();
         while let Some(message) = sched.test_take_mailbox_message(&pid).unwrap() {
-            values.push(message.as_portable_small().expect("the payload is an immediate integer"));
+            values.push(
+                message
+                    .as_portable_small()
+                    .expect("the payload is an immediate integer"),
+            );
         }
         values.sort_unstable();
-        assert_eq!(values, vec![1, 2], "each lane delivers its distinct payload exactly once");
+        assert_eq!(
+            values,
+            vec![1, 2],
+            "each lane delivers its distinct payload exactly once"
+        );
     }
 
     /// The bounded external-ingress lane is capped at `EXTERNAL_INGRESS_BOUND`
@@ -12211,7 +12886,7 @@ mod tests {
         let overflow = 2usize;
         for n in 0..(EXTERNAL_INGRESS_BOUND + overflow) {
             tx.try_send(selected_bounded_test_send(&sched, &pid, n as i64))
-            .expect("widened test buffer holds the whole burst");
+                .expect("widened test buffer holds the whole burst");
         }
 
         // One drain pass takes AT MOST the cap; the remainder is left buffered.
@@ -12241,7 +12916,6 @@ mod tests {
     /// the bound" a single extra op; the drain under test is the real one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn external_ingress_awaits_until_drained() {
-
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
 
         // Shrink the lane so one extra operation exercises backpressure.
@@ -12292,12 +12966,26 @@ mod tests {
             2,
             "both accepted external-ingress ops must be delivered once drained"
         );
-        assert_eq!(sched.test_take_mailbox_message(&pid).unwrap()
-            .expect("the first accepted op arrives").as_portable_small(), Some(1));
-        assert_eq!(sched.test_take_mailbox_message(&pid).unwrap()
-            .expect("the resumed producer's op arrives").as_portable_small(), Some(3));
-        assert!(sched.test_take_mailbox_message(&pid).unwrap().is_none(),
-            "the rejected op cannot arrive");
+        assert_eq!(
+            sched
+                .test_take_mailbox_message(&pid)
+                .unwrap()
+                .expect("the first accepted op arrives")
+                .as_portable_small(),
+            Some(1)
+        );
+        assert_eq!(
+            sched
+                .test_take_mailbox_message(&pid)
+                .unwrap()
+                .expect("the resumed producer's op arrives")
+                .as_portable_small(),
+            Some(3)
+        );
+        assert!(
+            sched.test_take_mailbox_message(&pid).unwrap().is_none(),
+            "the rejected op cannot arrive"
+        );
     }
 
     fn publish_native_test_message(scheduler: &mut Scheduler, target: &DreamPid, value: i64) {
@@ -12890,8 +13578,13 @@ mod tests {
         let waker = registry.waker();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
-            start_selected_test_timer(&mut sched, pid, deadline, OwnedTerm::portable_nil(),
-                dreamvm_timer::DeliveryKind::ReceiveTimeout);
+            start_selected_test_timer(
+                &mut sched,
+                pid,
+                deadline,
+                OwnedTerm::portable_nil(),
+                dreamvm_timer::DeliveryKind::ReceiveTimeout,
+            );
             sched.park_until_next_timer();
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -12958,8 +13651,13 @@ mod tests {
         let inbox_notify = sched.scheduler_inbox_notify();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
-            start_selected_test_timer(&mut sched, pid, deadline, OwnedTerm::portable_nil(),
-                dreamvm_timer::DeliveryKind::ReceiveTimeout);
+            start_selected_test_timer(
+                &mut sched,
+                pid,
+                deadline,
+                OwnedTerm::portable_nil(),
+                dreamvm_timer::DeliveryKind::ReceiveTimeout,
+            );
             sched.park_until_next_timer();
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -13029,8 +13727,13 @@ mod tests {
         let parked_domain = Arc::clone(&domain);
         let parked_callbacks = Arc::clone(&callbacks);
         let park = tokio::task::spawn_blocking(move || {
-            start_selected_test_timer(&mut sched, pid, deadline, OwnedTerm::portable_nil(),
-                dreamvm_timer::DeliveryKind::ReceiveTimeout);
+            start_selected_test_timer(
+                &mut sched,
+                pid,
+                deadline,
+                OwnedTerm::portable_nil(),
+                dreamvm_timer::DeliveryKind::ReceiveTimeout,
+            );
             sched.park_until_next_timer();
             let pending_before_drain = parked_domain.has_pending_finalizers();
             let callbacks_before_drain =
@@ -13104,7 +13807,9 @@ mod tests {
         // park_for_io yields to tokio so the reader task can deliver its byte.
         // After it returns, selected delivery must publish the data mailbox.
         let got_data = tokio::task::spawn_blocking(move || {
-            sched.kernel.claim_resident_home()
+            sched
+                .kernel
+                .claim_resident_home()
                 .expect("the I/O worker claims the moved scheduler before delivery");
             // One park is enough: the echo reader fires immediately.
             // Give it a 50 ms cap in case the system is slow.
@@ -13115,9 +13820,13 @@ mod tests {
                     sched.drain_taskless_process_work(&owner);
                     let message = match sched.test_take_mailbox_message(&owner) {
                         Ok(message) => message,
-                        Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
-                        )) => continue,
+                        Err(
+                            crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
+                                    ..
+                                },
+                            ),
+                        ) => continue,
                         Err(failure) => panic!("port mailbox detach failed: {failure:?}"),
                     };
                     if let Some(message) = message {
@@ -13125,10 +13834,11 @@ mod tests {
                         if let erly_etf::Term::Tuple(fields) = &message
                             && fields.len() == 2
                             && fields[0] == erly_etf::Term::Port(port.to_erly())
-                            && fields[1] == erly_etf::Term::Tuple(vec![
-                                erly_etf::Term::Atom(erly_symbols::Atom::known("data")),
-                                erly_etf::Term::Binary(b"idle-drain-test\n".to_vec()),
-                            ])
+                            && fields[1]
+                                == erly_etf::Term::Tuple(vec![
+                                    erly_etf::Term::Atom(erly_symbols::Atom::known("data")),
+                                    erly_etf::Term::Binary(b"idle-drain-test\n".to_vec()),
+                                ])
                         {
                             return true;
                         }

@@ -121,9 +121,9 @@ pub fn capture_current_mask(
                 ids.push(cpu as u32);
             }
         }
-        return owner
+        owner
             .retain_initial_mask(home, ids)
-            .map_err(|_| BindingApplyFailure::Owner);
+            .map_err(|_| BindingApplyFailure::Owner)
     }
     #[cfg(not(target_os = "linux"))]
     Err(BindingApplyFailure::Unsupported)
@@ -259,11 +259,10 @@ fn bind_current_scheduler_thread(
             if policy == "unbound" {
                 None
             } else {
-                let topology = cpu_topology::validate_cpu_topology(
-                    vm.system_flags.cpu_topology_snapshot(),
-                )
-                    .ok()?
-                    .or_else(cpu_topology::detect)?;
+                let topology =
+                    cpu_topology::validate_cpu_topology(vm.system_flags.cpu_topology_snapshot())
+                        .ok()?
+                        .or_else(cpu_topology::detect)?;
                 prepare_bindings(
                     &vm.scheduler_bindings,
                     home,

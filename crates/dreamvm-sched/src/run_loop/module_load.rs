@@ -132,7 +132,6 @@ impl Scheduler {
         {
             BeginFlight::Leader(flight) => flight,
             BeginFlight::Waiting => return AutoloadRequest::Parked,
-
         };
 
         match self.submit_autoload_preparation(module.clone(), flight) {
@@ -172,7 +171,6 @@ impl Scheduler {
         {
             BeginFlight::Leader(flight) => flight,
             BeginFlight::Waiting => return AutoloadRequest::Parked,
-
         };
 
         match self.submit_autoload_preparation(module.clone(), flight) {
@@ -641,12 +639,9 @@ impl Scheduler {
     }
 
     fn wake_autoload_waiter(&mut self, waiter: DreamPid) {
-
         {
             let _ = self.kernel.publish_selected_autoload_ready(&waiter);
-            return;
         }
-
     }
 
     pub(crate) fn finish_autoload_coordinator(
@@ -663,15 +658,7 @@ impl Scheduler {
         let completion = match phase {
             dreamvm_interp::OnLoadCoordinatorPhase::PublishReady => {
                 match self.publish_pending_on_load(module.clone()) {
-                    Ok(result)
-                        if {
-
-
-                            {
-                                crate::code_service::code_value_is_true(&result)
-                            }
-                        } =>
-                    {
+                    Ok(result) if { { crate::code_service::code_value_is_true(&result) } } => {
                         AutoloadCompletion::Loaded
                     }
                     Ok(result) => AutoloadCompletion::Failed(format!(
@@ -1225,7 +1212,9 @@ mod tests {
         };
         let prepared = prepared_fixture(&scheduler, "on_load_ok");
         let AutoloadActivationAttempt::Staged(_pending) = scheduler.activate_autoload_candidate(
-            Arc::clone(&prepared.candidate), prepared.info.clone(), None,
+            Arc::clone(&prepared.candidate),
+            prepared.info.clone(),
+            None,
         ) else {
             panic!("the exact pending fixture activation must stage");
         };
@@ -1278,8 +1267,6 @@ mod tests {
         ));
     }
 
-
-
     #[test]
     fn current_wrapper_without_a_native_binding_is_never_published_ready() {
         let mut scheduler = Scheduler::new(
@@ -1292,9 +1279,9 @@ mod tests {
             .atom_table
             .intern(info.name.as_str())
             .expect("wrapper module atom belongs to the scheduler VM");
-        let AutoloadActivationAttempt::Staged(staged) = scheduler.activate_autoload_candidate(
-            Arc::clone(&current), info, None,
-        ) else {
+        let AutoloadActivationAttempt::Staged(staged) =
+            scheduler.activate_autoload_candidate(Arc::clone(&current), info, None)
+        else {
             panic!("the exact wrapper activation must stage");
         };
         let current_token = staged.token;
