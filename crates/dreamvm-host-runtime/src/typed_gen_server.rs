@@ -697,7 +697,9 @@ pub enum TypedCallDispatch<S> {
     },
 }
 
-struct SelectedTypedReply {
+/// Opaque deferred reply carried by typed call-set dispatch.
+#[doc(hidden)]
+pub struct SelectedTypedReply {
     publish: Box<dyn FnOnce(&mut DreamSubstrateTx) + Send + 'static>,
 }
 
