@@ -59,7 +59,7 @@ use std::process::Command;
 
 /// Features `dreamvm build` always enables on the assembled crate's
 /// `dreamvm-cli` dependency, whatever the runtime profile.
-const CLI_BASE_FEATURES: &[&str] = &["unsafe-arena", "unsafe-jit", "alloc-jemalloc"];
+const CLI_BASE_FEATURES: &[&str] = &["alloc-jemalloc"];
 
 /// The generated crate's package name, fixed by `generate_cargo_toml`.
 const ASSEMBLED_PACKAGE: &str = "dreamvm-assembled";

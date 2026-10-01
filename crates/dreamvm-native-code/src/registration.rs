@@ -160,33 +160,6 @@ impl StaticArtifactProvider {
         )
     }
 
-    fn check_requirements(
-        &self,
-        required: ArtifactAbiRequirements,
-    ) -> Result<(), ArtifactProviderCompatibilityError> {
-        self.runtime_ctx
-            .check(required.runtime_ctx())
-            .map_err(ArtifactProviderCompatibilityError::RuntimeCtx)?;
-        self.code_ctx
-            .check(required.code_ctx())
-            .map_err(ArtifactProviderCompatibilityError::CodeCtx)?;
-        self.native_frame
-            .check(required.native_frame())
-            .map_err(ArtifactProviderCompatibilityError::NativeFrame)?;
-        if !self.helper_catalog.supports(required.helper_catalog()) {
-            return Err(ArtifactProviderCompatibilityError::HelperCatalog {
-                required: required.helper_catalog(),
-                provided: self.helper_catalog,
-            });
-        }
-        if self.helper_count < required.helper_count() {
-            return Err(ArtifactProviderCompatibilityError::HelperCount {
-                required: required.helper_count(),
-                provided: self.helper_count,
-            });
-        }
-        Ok(())
-    }
 }
 
 /// Early catalog classification of one inert static registration.
@@ -540,16 +513,16 @@ impl StaticArtifactRegistration {
                 beam,
                 encoding_version,
             } => {
-                return Ok(StaticArtifactCandidate::Fallback {
+                Ok(StaticArtifactCandidate::Fallback {
                     beam,
                     reason: CandidateFallback::InactiveKeyEncoding { encoding_version },
-                });
+                })
             }
             ArtifactKeyPrefix::UnsupportedProduct { beam, discriminant } => {
-                return Ok(StaticArtifactCandidate::Fallback {
+                Ok(StaticArtifactCandidate::Fallback {
                     beam,
                     reason: CandidateFallback::UnsupportedProduct { discriminant },
-                });
+                })
             }
             ArtifactKeyPrefix::Current { beam } => Ok(StaticArtifactCandidate::Fallback {
                 beam,
@@ -970,25 +943,6 @@ mod tests {
         )
     }
 
-    fn manifest_with_dimensions(
-        base: &ArtifactManifest,
-        dimensions: ArtifactDimensions,
-    ) -> ArtifactManifest {
-        let key = PersistentArtifactKey::try_new(
-            dreamvm_loader::BeamSourceIdentity::RawBeam(base.key().beam()),
-            dimensions,
-        )
-        .expect("raw fixture source remains persistent");
-        ArtifactManifest::try_new(
-            key,
-            base.object(),
-            base.abi(),
-            base.definitions().to_vec(),
-            base.rejected_entries().to_vec(),
-            base.relocations().to_vec(),
-        )
-        .expect("candidate dimensions preserve the structural manifest")
-    }
 
     #[test]
     fn classification_leaves_inactive_and_unsupported_products_untouched() {
