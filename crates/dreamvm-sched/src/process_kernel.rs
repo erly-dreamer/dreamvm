@@ -48266,6 +48266,13 @@ impl ProcessKernel {
                 return Err(failure);
             }
         };
+        // A direct import has no arrival Action. Its trace holder must remain
+        // discoverable even when the native host is already runnable and no
+        // delivery wake is needed. Retain the pre-sized Service while the
+        // exact destination lease still owns the committed mailbox root.
+        if lease.process().has_selected_receive_trace_holder() {
+            lease.retain_immediate_general_service();
+        }
         finish_selected_lease_disposition(lease, disposition)
             .map_err(|_| ResidentMailboxPublicationFailure::Resident)?;
         if wake == ResidentDeliveryWake::Owner {
