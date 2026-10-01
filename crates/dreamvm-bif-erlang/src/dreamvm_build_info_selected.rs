@@ -142,6 +142,8 @@ fn install_failure<'call>(
 }
 
 /// Return executable provenance directly into the call's destination heap.
+///
+/// stability: experimental
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "build_info", arity = 0, cost = 1)]
 pub fn bif_dreamvm_build_info_0_selected<'call>(
     call: &mut NativeCall<'call>,
