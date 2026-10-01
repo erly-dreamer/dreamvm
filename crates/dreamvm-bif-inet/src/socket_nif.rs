@@ -4923,6 +4923,174 @@ fn selected_set_controller<'call>(
     outcome
 }
 
+enum SelectedOptionLevel {
+    Otp,
+    Native(i32),
+    IntegerRange,
+}
+
+fn selected_option_level(args: BifArgs<'_>) -> Result<SelectedOptionLevel, ExceptionSpec> {
+    match selected_socket_atom_arg(args, 1)? {
+        Some(atom) if atom.as_str() == "otp" => Ok(SelectedOptionLevel::Otp),
+        Some(atom) if atom.as_str() == "socket" => Ok(SelectedOptionLevel::Native(libc::SOL_SOCKET)),
+        Some(_) => Err(ExceptionSpec::Badarg),
+        None => Ok(match selected_socket_option_number(args, 1)? {
+            Some(level) => SelectedOptionLevel::Native(level),
+            None => SelectedOptionLevel::IntegerRange,
+        }),
+    }
+}
+
+fn selected_plain_option(level: i32, number: i32) -> Option<&'static PlainOpt> {
+    OPTION_LEVELS.iter().flat_map(|(_, options)| options.iter())
+        .find(|option| option.hosted && option.sys_level == level && option.sys_opt == number)
+}
+
+enum SelectedOptionValue {
+    Bool(bool),
+    Integer(i64),
+    String(Vec<u8>),
+}
+
+fn selected_option_string(value: TermRef<'_>, max: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
+    if let Some(length) = value.binary_len().map_err(selected_option_projection_failure)? {
+        let length = length.min(max.saturating_sub(1));
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| ExceptionSpec::SystemLimit)?;
+        bytes.resize(length, 0);
+        if !value.copy_binary_window(0, &mut bytes).map_err(selected_option_projection_failure)? {
+            return Err(ExceptionSpec::RustPanic);
+        }
+        if let Some(nul) = bytes.iter().position(|byte| *byte == 0) { bytes.truncate(nul); }
+        return Ok(Some(bytes));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(max).map_err(|_| ExceptionSpec::SystemLimit)?;
+    let mut invalid = false;
+    let visited = value.visit_list(max, |item| {
+        let TermRefListItem::Element(element) = item else { invalid = true; return false; };
+        let Some(byte) = element.as_small().and_then(|value| u8::try_from(value).ok()) else {
+            invalid = true;
+            return false;
+        };
+        bytes.push(byte);
+        true
+    }).map_err(selected_option_projection_failure)?;
+    Ok(if !invalid && bytes.len() < max && matches!(visited, TermRefListVisit::Proper { .. }) {
+        Some(bytes)
+    } else { None })
+}
+
+fn selected_option_payload(value: TermRef<'_>, shape: OptShape) -> Result<Option<Vec<u8>>, ExceptionSpec> {
+    let integer = match shape {
+        OptShape::Str { max, .. } => return selected_option_string(value, max),
+        OptShape::Bool => match value.as_atom().map_err(selected_option_projection_failure)? {
+            Some(atom) if atom.as_str() == "true" => Some(1),
+            Some(atom) if atom.as_str() == "false" => Some(0),
+            _ => None,
+        },
+        OptShape::Int | OptShape::Uint => match value.integer_sign_magnitude()
+            .map_err(selected_option_projection_failure)? {
+            TermIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).ok(),
+            TermIntegerSignMagnitude::Negative(value) => i64::try_from(value).ok().and_then(i64::checked_neg),
+            _ => None,
+        },
+    };
+    let Some(integer) = integer else { return Ok(None); };
+    let encoded = if shape == OptShape::Uint {
+        u32::try_from(integer).ok().map(u32::to_ne_bytes)
+    } else {
+        i32::try_from(integer).ok().map(i32::to_ne_bytes)
+    };
+    let Some(encoded) = encoded else { return Ok(None); };
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(encoded.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
+    bytes.extend_from_slice(&encoded);
+    Ok(Some(bytes))
+}
+
+fn selected_plain_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    slot: &Slot, level: i32, number: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(option) = selected_plain_option(level, number) else {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    };
+    let size = match option.shape {
+        OptShape::Str { max, strip_nul: false } => max + 1,
+        OptShape::Str { max, .. } => max,
+        _ => std::mem::size_of::<libc::c_int>(),
+    };
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() { return selected_socket_raise(call, ExceptionSpec::SystemLimit); }
+    bytes.resize(size, 0);
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    let length = match crate::raw_sockopt::raw_getsockopt_into_ordinal(slot.primary_fd, level, number, &mut bytes) {
+        Ok(length) => length,
+        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+    };
+    drop(state);
+    bytes.truncate(length);
+    let value = match option.shape {
+        OptShape::Str { strip_nul, .. } => {
+            if strip_nul && bytes.last() == Some(&0) { bytes.pop(); }
+            SelectedOptionValue::String(bytes)
+        }
+        _ => {
+            let Ok(bytes) = <[u8; 4]>::try_from(bytes.as_slice()) else {
+                return selected_socket_raise(call, ExceptionSpec::RustPanic);
+            };
+            match option.shape {
+                OptShape::Bool => SelectedOptionValue::Bool(i32::from_ne_bytes(bytes) != 0),
+                OptShape::Uint => SelectedOptionValue::Integer(i64::from(u32::from_ne_bytes(bytes))),
+                _ => SelectedOptionValue::Integer(i64::from(i32::from_ne_bytes(bytes))),
+            }
+        }
+    };
+    call.return_built(args, &[], move |builder| {
+        let value = match value {
+            SelectedOptionValue::Bool(value) => builder.atom(Atom::known(if value { "true" } else { "false" }))?,
+            SelectedOptionValue::Integer(value) => builder.signed_integer(value)?,
+            SelectedOptionValue::String(bytes) => {
+                let mut list = builder.nil()?;
+                for byte in bytes.into_iter().rev() {
+                    let byte = builder.small(i64::from(byte))?;
+                    list = builder.cons(byte, list)?;
+                }
+                list
+            }
+        };
+        let ok = builder.atom(Atom::known("ok"))?;
+        let result = builder.tuple(&[ok, value])?;
+        builder.select(result)
+    }).unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+fn selected_plain_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    slot: &Slot, level: i32, number: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(option) = selected_plain_option(level, number).filter(|option| option.access == OptAccess::ReadWrite) else {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    };
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    let payload = match args.with_term_ref(3, |value| selected_option_payload(value, option.shape)) {
+        Ok(Ok(Some(payload))) => payload,
+        Ok(Ok(None)) => return selected_open_result(call, args, "invalid", "value"),
+        Ok(Err(exception)) => return selected_socket_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) =>
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit),
+        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let result = crate::raw_sockopt::raw_setsockopt_ordinal(slot.primary_fd, level, number, &payload);
+    drop(state);
+    match result {
+        Ok(()) => call.return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure))),
+        Err(error) => selected_open_result(call, args, "error", io_reason(&error)),
+    }
+}
+
 /// The OTP wrapper passes the descriptor-local `rcvbuf` option as level
 /// `otp`, number 1004, native flag zero. Installing `ok` before mutation
 /// keeps a failed result terminal from changing the listener's option state.
@@ -4961,12 +5129,17 @@ pub fn bif_ps_nif_setopt_5_selected<'call>(
         Ok(None) => return selected_socket_integer_range(call, args, 2),
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    let level = match selected_socket_atom_arg(args, 1) {
+    let level = match selected_option_level(args) {
         Ok(level) => level,
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    if native != 0 || level.as_ref().is_none_or(|level| level.as_str() != "otp") {
+    if native != 0 {
         return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    match level {
+        SelectedOptionLevel::Native(level) => return selected_plain_set(call, args, &slot, level, option),
+        SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),
+        SelectedOptionLevel::Otp => {}
     }
     if option == 1003 {
         return selected_set_controller(call, args, &registry, key, &slot);
@@ -5060,12 +5233,14 @@ pub fn bif_ps_nif_getopt_3_selected<'call>(
         Ok(None) => return selected_socket_integer_range(call, args, 2),
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    let level = match selected_socket_atom_arg(args, 1) {
+    let level = match selected_option_level(args) {
         Ok(level) => level,
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    if level.as_ref().is_none_or(|level| level.as_str() != "otp") {
-        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    match level {
+        SelectedOptionLevel::Native(level) => return selected_plain_get(call, args, &slot, level, option),
+        SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),
+        SelectedOptionLevel::Otp => {}
     }
     if option == 1008 {
         let fd = {

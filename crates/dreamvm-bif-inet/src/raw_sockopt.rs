@@ -75,16 +75,24 @@ pub fn disconnect_datagram_peer(fd: impl AsFd) -> io::Result<()> {
 /// returns `EINVAL`). DREAM passes the bytes directly from the Erlang binary
 /// term without interpretation, matching OTP's pass-through semantics.
 pub fn raw_setsockopt(fd: impl AsFd, level: i32, optname: i32, val: &[u8]) -> io::Result<()> {
-    // SAFETY: `fd.as_fd()` gives a borrowed fd valid for the call duration.
+    raw_setsockopt_ordinal(fd.as_fd().as_raw_fd(), level, optname, val)
+}
+
+/// Apply an option to an Erlang descriptor ordinal without claiming a Rust
+/// borrow or ownership. The kernel validates the ordinal on every call.
+pub(crate) fn raw_setsockopt_ordinal(fd: i32, level: i32, optname: i32, val: &[u8]) -> io::Result<()> {
+    let length = libc::socklen_t::try_from(val.len())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // `val.as_ptr()` is a valid pointer to `val.len()` initialised bytes.
-    // The kernel copies the bytes; no aliasing beyond the call.
+    // SAFETY: the kernel validates fd and copies only the initialized slice;
+    // no pointer or descriptor borrow escapes the syscall.
     let ret = unsafe {
         libc::setsockopt(
-            fd.as_fd().as_raw_fd(),
+            fd,
             level,
             optname,
             val.as_ptr() as *const libc::c_void,
-            val.len() as libc::socklen_t,
+            length,
         )
     };
     if ret == 0 {
@@ -113,13 +121,25 @@ pub fn raw_getsockopt_into(
     optname: i32,
     buf: &mut [u8],
 ) -> io::Result<usize> {
-    let mut optlen = buf.len() as libc::socklen_t;
+    raw_getsockopt_into_ordinal(fd.as_fd().as_raw_fd(), level, optname, buf)
+}
+
+/// Read into a bounded initialized buffer while the kernel validates an
+/// Erlang descriptor ordinal. This does not manufacture a BorrowedFd.
+pub(crate) fn raw_getsockopt_into_ordinal(
+    fd: i32,
+    level: i32,
+    optname: i32,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let mut optlen = libc::socklen_t::try_from(buf.len())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: same argument as `raw_setsockopt`. `buf` is a valid mutable
     // buffer of `buf.len()` bytes; the kernel writes at most `optlen` bytes and
     // updates `optlen` to the actual length written. No aliasing beyond call.
     let ret = unsafe {
         libc::getsockopt(
-            fd.as_fd().as_raw_fd(),
+            fd,
             level,
             optname,
             buf.as_mut_ptr() as *mut libc::c_void,

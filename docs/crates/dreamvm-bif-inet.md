@@ -1385,7 +1385,10 @@ claims that the behavior is permanently out of scope.
 The workspace denies unsafe code by default. This crate grants
 module-scoped exceptions in these files:
 
-- `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`;
+- `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`.
+  Borrowed-descriptor entry points and nonowning ordinal overloads share the
+  syscall implementation; the kernel validates ordinals without a fabricated
+  Rust descriptor lifetime;
 - `socket_descriptor.rs` for descriptor adoption, original-ordinal metadata,
   nonowning descriptor syscalls, and owned epoll/kqueue readiness registrations.
   Safe descriptor wrappers require an ownership or borrow lifetime that an
