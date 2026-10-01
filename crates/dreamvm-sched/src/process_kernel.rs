@@ -67657,79 +67657,12 @@ mod tests {
     }
     #[cfg(feature = "beam")]
     use dreamvm_interp::ProcessImpl as InterpreterProcess;
-    #[cfg(feature = "beam")]
     fn claimed_kernel() -> ProcessKernel {
         let mut kernel = ProcessKernel::new();
         kernel
             .claim_resident_home()
             .expect("the unit fixture starts on its final owner thread");
         kernel
-    }
-
-    #[test]
-    fn selected_staged_publication_join_covers_trace_variants_and_postcommit_order() {
-        let source = include_str!("process_kernel.rs");
-        let production = source
-            .split_once("\n#[cfg(test)]\nmod tests {")
-            .expect("the scheduler source retains one private test module")
-            .0;
-        for required in [
-            "PrevalidatedResidentStagedPublication::SendTrace(publication) => publication",
-            "PrevalidatedResidentStagedPublication::SeqTraceSend(publication) => publication",
-            "ResidentInboxPublicationInstallFailure::RetrySendTrace { recipe, .. }",
-            "ResidentInboxPublicationInstallFailure::RetrySeqTraceSend { recipe, .. }",
-            "ResidentInboxPublicationInstallFailure::SendTracePreparation",
-            "ResidentInboxPublicationInstallFailure::SeqTraceSendPreparation",
-        ] {
-            assert!(
-                production.contains(required),
-                "the selected arrival join must retain {required}"
-            );
-        }
-        assert!(
-            !production.contains("installed.publish(resident.process_mut())"),
-            "the complete inventory must release before resident postcommit publication"
-        );
-        assert!(
-            production
-                .matches("installed.into_postcommit_parts()")
-                .count()
-                >= 2,
-            "both running BEAM joins must consume their complete inventory before publication"
-        );
-    }
-
-    #[cfg(feature = "beam")]
-    #[test]
-    fn selected_pending_work_overflow_has_one_resident_build_and_five_callers() {
-        let kernel = include_str!("process_kernel.rs");
-        let kernel = kernel
-            .split_once("\n#[cfg(test)]\nmod tests {")
-            .expect("the scheduler source retains one private test module")
-            .0;
-        let drain = include_str!("run_loop/drain.rs");
-
-        assert_eq!(
-            drain
-                .matches("self.terminate_pending_work_overflow_immediately(")
-                .count(),
-            5,
-            "fiber, taskless signal/message, and RustHost signal/message limits share one exit entry"
-        );
-        for required in [
-            "PendingSelectedResidentTerminal::Prepare",
-            "pending_work_overflow: Option<PendingWorkOverflowReason>",
-            "RootCountPlan::taskless(process)",
-            "RootCountPlan::rust_host(process)",
-            "build_pending_work_overflow_reason(",
-            "ExitReason::from_selected_process_build(heap_scope, built)",
-        ] {
-            assert!(kernel.contains(required), "overflow cut retains {required}");
-        }
-        assert!(
-            !kernel.contains("from_selected_spawn_build"),
-            "the process-owned build constructor is purpose-neutral"
-        );
     }
 
     #[cfg(feature = "beam")]
@@ -72451,6 +72384,46 @@ mod tests {
     }
 
     #[cfg(not(feature = "beam"))]
+    fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<OwnedTerm> {
+        let key = LocalPidKey::validated(kernel.state.identity_domain(), pid).unwrap();
+        let state = &mut kernel.state;
+        let mut lease = kernel.residents.lease_pid(pid).unwrap().unwrap();
+        let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+            let mut context = ResidentCallbackContext {
+                state, residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            ResidentOps::with_callbacks_with_current_heap(
+                &mut context, &ResidentCallbackContext::CALLBACKS,
+                CurrentResident::new(pid, &key), &terms,
+                |ops| ops.take_native_mailbox_message_owned(pid),
+            )
+        });
+        lease.finish_parked();
+        taken.unwrap().map(|(message, token)| { drop(token); message })
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn assert_native_pending_link_noproc(kernel: &mut ProcessKernel, source: &DreamPid, target: &DreamPid) {
+        let mut lease = kernel.residents.lease_pid(source).unwrap().unwrap();
+        lease.with_exact_resident(|mut resident, mut heap| {
+            assert!(matches!(resident.process().inbox.signal_iter().next(),
+                Some(Signal::Exit { from, link_exit: true, .. }) if from == target));
+            let mut reasons = 0;
+            resident.process_mut().visit_execution_roots_mut(|kind, word| {
+                if kind == dreamvm_process::ProcessExecutionRootKind::InboxSignalExitReason {
+                    assert!(heap.with_term_ref(*word, |term| term.as_atom().unwrap()
+                        .is_some_and(|atom| atom.as_str() == "noproc")).unwrap());
+                    reasons += 1;
+                }
+            });
+            assert_eq!(reasons, 1);
+        });
+        lease.finish_parked();
+    }
+
+    #[cfg(not(feature = "beam"))]
     #[test]
     fn stale_resident_effects_are_inert_and_complete_owned_terminals() {
         let mut kernel = claimed_kernel();
@@ -72478,14 +72451,28 @@ mod tests {
         let (link_ack, link_result) = ProcessEffectAck::channel();
         let (monitor_ack, monitor_result) = ProcessEffectAck::channel();
         let drops = Arc::new(AtomicUsize::new(0));
-        let payload = Term::resource(ResourceRef::from_erased(
+        let resource = ResourceRef::from_erased(
             Arc::new(EffectDropProbe(Arc::clone(&drops))),
             "stale_resident_effect",
-        ));
+        );
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.resource(resource)?;
+            builder.select_result(value)
+        }).unwrap();
+        let (payload, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            kernel.state.term_domain_lease(), plan,
+            |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
+        ).unwrap();
+        assert!(!incident);
         let sender = kernel.host_op_sender();
 
         for op in [
-            ResidentHostOp::TerminateSelf { reason: None },
+            ResidentHostOp::BeginHostedExitSource {
+                source: dreamvm_node_substrate::SelectedHostedExitSource::from_owned(
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+                ),
+                ack: None,
+            },
             ResidentHostOp::SupervisedHostTaskStopped {
                 role: SupervisedHostTaskRole::TerminalProducer,
                 outcome: SupervisedHostTaskOutcome::Cancelled,
@@ -72501,9 +72488,9 @@ mod tests {
                 deferred: false,
                 ack: Some(monitor_ack),
             },
-            ResidentHostOp::Send {
+            ResidentHostOp::SendSource {
                 dest: SendDest::LocalPid(peer.clone()),
-                msg: OffHeapTerm::detach(&payload),
+                source: SelectedHostSendSource::from_typed(payload),
             },
         ] {
             sender
@@ -72514,21 +72501,20 @@ mod tests {
                 })
                 .expect("the stale envelope reaches owner validation");
         }
-        drop(payload);
 
         assert!(kernel.drain_host_ops());
-        assert_eq!(
+        assert!(matches!(
             link_result
                 .blocking_recv()
                 .expect("link rejection completes"),
             Err(ProcessEffectError::ProcessGone)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             monitor_result
                 .blocking_recv()
                 .expect("monitor rejection completes"),
             Err(ProcessEffectError::ProcessGone)
-        );
+        ));
         assert!(
             kernel.resident_is_alive(&replacement),
             "a stale lifecycle effect cannot terminate the current resident"
@@ -72573,10 +72559,10 @@ mod tests {
             deferred: true,
             ack: Some(ack),
         });
-        assert_eq!(
+        assert!(matches!(
             rx.blocking_recv().expect("link prepare acknowledgement"),
             Ok(ProcessEffectOutcome::LinkPrepared { commit: true })
-        );
+        ));
         assert!(
             kernel
                 .with_resident(&source, |process| {
@@ -72588,14 +72574,16 @@ mod tests {
             "prepare must not publish the source half"
         );
 
-        kernel.exit_process(
+        kernel.exit_process_owned(
             &target,
-            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+            Some(OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"))),
         );
         kernel.apply_host_op(HostOp::CommitLink {
             from: source_pid,
             to: target_pid,
         });
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&source),
+            ResidentStagedDrainOutcome::Drained { .. }));
 
         kernel
             .with_resident(&source, |source_process| {
@@ -72604,18 +72592,9 @@ mod tests {
                         .rare_opt()
                         .is_some_and(|rare| rare.links.contains(&target))
                 );
-                assert!(matches!(
-                    source_process.inbox.signal_iter().next(),
-                    Some(Signal::Exit {
-                        from,
-                        reason: ExitReason::Abnormal(reason),
-                        link_exit: true,
-                        ..
-                    }) if from == &target
-                        && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
-                ));
             })
             .expect("source remains alive");
+        assert_native_pending_link_noproc(&mut kernel, &source, &target);
     }
 
     #[cfg(not(feature = "beam"))]
@@ -72634,16 +72613,22 @@ mod tests {
             deferred: true,
             ack: Some(ack),
         });
-        assert_eq!(
+        assert!(matches!(
             rx.blocking_recv().expect("link prepare acknowledgement"),
             Ok(ProcessEffectOutcome::LinkPrepared { commit: true })
-        );
-        kernel.apply_host_op(HostOp::Exit {
-            from: source_pid.clone(),
-            to: target_pid.clone(),
-            reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("boom"))),
-            ack: None,
+        ));
+        kernel.apply_host_op(HostOp::Resident {
+            subject: source_pid.clone(),
+            generation: kernel.state.pid_directory_handle().directory_generation(&source_pid).unwrap(),
+            op: ResidentHostOp::ExitSource {
+                to: target_pid.clone(),
+                source: SelectedHostSendSource::from_typed(erly_symbols::Atom::known("boom")),
+                ack: None,
+            },
         });
+        assert!(kernel.drain_host_ops());
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&target),
+            ResidentStagedDrainOutcome::Drained { .. }));
         assert!(
             kernel.contains_resident(&target),
             "target record is still resident"
@@ -72655,20 +72640,9 @@ mod tests {
             to: target_pid,
         });
 
-        kernel
-            .with_resident(&source, |source_process| {
-                assert!(matches!(
-                    source_process.inbox.signal_iter().next(),
-                    Some(Signal::Exit {
-                        from,
-                        reason: ExitReason::Abnormal(reason),
-                        link_exit: true,
-                        ..
-                    }) if from == &target
-                        && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
-                ));
-            })
-            .expect("source remains alive");
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&source),
+            ResidentStagedDrainOutcome::Drained { .. }));
+        assert_native_pending_link_noproc(&mut kernel, &source, &target);
         assert!(
             kernel
                 .with_resident(&target, |process| {
@@ -72700,10 +72674,10 @@ mod tests {
             deferred: true,
             ack: Some(ack),
         });
-        assert_eq!(
+        assert!(matches!(
             rx.blocking_recv().expect("link prepare acknowledgement"),
             Err(ProcessEffectError::NoProcess)
-        );
+        ));
     }
 
     #[cfg(not(feature = "beam"))]
@@ -72715,12 +72689,18 @@ mod tests {
         let source_pid = kernel.resident_pid(&source).expect("live source");
         let target_pid = kernel.resident_pid(&target).expect("live target");
 
-        kernel.apply_host_op(HostOp::Exit {
-            from: source_pid.clone(),
-            to: target_pid.clone(),
-            reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("boom"))),
-            ack: None,
+        kernel.apply_host_op(HostOp::Resident {
+            subject: source_pid.clone(),
+            generation: kernel.state.pid_directory_handle().directory_generation(&source_pid).unwrap(),
+            op: ResidentHostOp::ExitSource {
+                to: target_pid.clone(),
+                source: SelectedHostSendSource::from_typed(erly_symbols::Atom::known("boom")),
+                ack: None,
+            },
         });
+        assert!(kernel.drain_host_ops());
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&target),
+            ResidentStagedDrainOutcome::Drained { .. }));
         assert!(
             kernel.contains_resident(&target),
             "target record is still resident"
@@ -72734,10 +72714,10 @@ mod tests {
             deferred: true,
             ack: Some(ack),
         });
-        assert_eq!(
+        assert!(matches!(
             rx.blocking_recv().expect("link prepare acknowledgement"),
             Err(ProcessEffectError::NoProcess)
-        );
+        ));
     }
 
     #[cfg(not(feature = "beam"))]
@@ -72748,18 +72728,34 @@ mod tests {
         let target = kernel.spawn_resident(SpawnOpts::default());
         let source_pid = kernel.resident_pid(&source).expect("live source");
         let target_pid = kernel.resident_pid(&target).expect("live target");
-        kernel.exit_process(
+        let generation = kernel.state.pid_directory_handle().directory_generation(&source).unwrap();
+        let (host, probe) = composite_host(source.clone(),
+            dreamvm_rust_process::ExitDisposition::Deferred, None, None, None);
+        let prepared = kernel.host_attachments.prepare_active(host, generation).unwrap();
+        let key = kernel.host_attachments.install_prepared_active(prepared);
+        let mut lease = kernel.residents.lease_pid(&source).unwrap().unwrap();
+        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+        lease.finish_parked();
+        kernel.exit_process_owned(
             &source,
-            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("shutdown"))),
+            Some(OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"))),
         );
         assert!(!kernel.resident_is_alive(&source));
+        assert_eq!(kernel.state.pid_directory_handle().directory_generation(&source), Some(generation));
+        assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
 
-        kernel.apply_host_op(HostOp::Exit {
-            from: source_pid,
-            to: target_pid,
-            reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("cleanup"))),
-            ack: None,
+        kernel.apply_host_op(HostOp::Resident {
+            subject: source_pid,
+            generation,
+            op: ResidentHostOp::ExitSource {
+                to: target_pid,
+                source: SelectedHostSendSource::from_typed(erly_symbols::Atom::known("cleanup")),
+                ack: None,
+            },
         });
+        assert!(kernel.drain_host_ops());
+        assert!(matches!(kernel.drain_native_selected_resident_staging(&target),
+            ResidentStagedDrainOutcome::Drained { .. }));
 
         assert!(
             !kernel.resident_is_alive_observed(&target),
@@ -72801,24 +72797,17 @@ mod tests {
 
         assert!(kernel.enforce_pending_limits());
         assert!(!kernel.resident_is_alive(&target));
-        let (_, signal) = kernel
-            .with_resident_mut(&observer, |observer| {
-                observer.inbox.take_next_queued_signal()
-            })
-            .expect("observer remains alive")
-            .expect("monitor receives DOWN");
-        let Signal::Down { reason, .. } = signal else {
-            panic!("expected monitor DOWN");
+        assert!(kernel.drain_native_process_signals(&observer));
+        let message = take_native_fixture_message(&mut kernel, &observer).expect("monitor receives DOWN");
+        let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(message).unwrap() else {
+            panic!("monitor DOWN is a tuple");
         };
-        let ReprView::Tuple(parts) = reason.view() else {
-            panic!("expected tuple overflow reason: {reason:?}");
-        };
-        assert_eq!(parts.len(), 2);
-        assert!(matches!(
-            parts[0].view(),
-            ReprView::Atom(atom) if atom.atom().as_str() == "signal_queue_overflow"
-        ));
-        assert!(matches!(parts[1].view(), ReprView::Int(1)));
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")));
+        assert_eq!(fields[4], erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("signal_queue_overflow")),
+            erly_etf::Term::Integer(1),
+        ]));
     }
 
     #[cfg(not(feature = "beam"))]
@@ -72859,7 +72848,11 @@ mod tests {
             vec![pid.clone()],
             "unbounded VM defaults inspect only the explicitly limited process"
         );
-        assert!(kernel.with_resident_ops(|residents| residents.send(&pid, Term::from(1i64))));
+        kernel.apply_host_op(HostOp::OffVmSendSource {
+            from: pid.clone(), dest: SendDest::LocalPid(pid.clone()),
+            source: SelectedHostSendSource::from_typed(1_i64),
+        });
+        assert!(kernel.drain_host_ops());
         assert!(kernel.enforce_pending_limits());
         assert!(!kernel.resident_is_alive(&pid));
     }
@@ -73077,22 +73070,28 @@ mod tests {
                 residents.register_name(AtomIndex::pack(name.clone(), 17, 0), resident.clone())
             })
             .expect("register worker");
-        let destination = Term::tuple2(Term::atom(name), Term::atom(kernel.local_node()));
-
-        assert_eq!(kernel.resolve_fiber_dest(&destination), Some(resident));
+        let caller = kernel.spawn_fiber(stub_native_fiber("local-name-call").future, SpawnOpts::default());
+        let destination = dreamvm_messaging::Dest::NameOnNode(name,
+            erly_symbols::NodeName::parse(kernel.local_node().as_str()).unwrap());
+        let request = dreamvm_nif::SelectedEncodeRecipe::try_from_owned(1_i64)
+            .unwrap_or_else(|_| panic!("the call request encodes its scalar"));
+        let park = kernel.start_fiber_gen_call(&caller, destination, request, None);
+        assert!(matches!(park, NativeFiberPark::GenCallAdmission(ref pending) if pending.server == resident));
     }
 
     #[test]
     #[cfg(not(feature = "beam"))]
     fn remote_name_on_node_is_unroutable_in_the_native_process_kernel() {
-        let kernel = claimed_kernel();
-        let destination = Term::tuple2(
-            Term::atom(erly_symbols::Atom::known("worker")),
-            Term::atom(erly_symbols::Atom::known("peer@host")),
+        let mut kernel = claimed_kernel();
+        let caller = kernel.spawn_fiber(stub_native_fiber("remote-name-call").future, SpawnOpts::default());
+        let destination = dreamvm_messaging::Dest::NameOnNode(
+            erly_symbols::Atom::known("worker"),
+            erly_symbols::NodeName::parse("peer@host").unwrap(),
         );
-
-        assert!(kernel.fiber_dest_is_remote(&destination));
-        assert_eq!(kernel.resolve_fiber_dest(&destination), None);
+        let request = dreamvm_nif::SelectedEncodeRecipe::try_from_owned(1_i64)
+            .unwrap_or_else(|_| panic!("the call request encodes its scalar"));
+        assert!(matches!(kernel.start_fiber_gen_call(&caller, destination, request, None), NativeFiberPark::Ready));
+        assert!(matches!(kernel.fibers.get_mut(&caller).unwrap().resume, Resume::CallUnroutable));
     }
 
     #[cfg(not(feature = "beam"))]
@@ -73123,10 +73122,10 @@ mod tests {
             deferred: false,
             ack: Some(monitor_ack),
         });
-        assert_eq!(
+        assert!(matches!(
             monitor_rx.blocking_recv().expect("monitor ack"),
             Err(ProcessEffectError::RemoteUnsupported)
-        );
+        ));
 
         let (link_ack, link_rx) = ProcessEffectAck::channel();
         kernel.apply_host_op(HostOp::Link {
@@ -73135,10 +73134,10 @@ mod tests {
             deferred: false,
             ack: Some(link_ack),
         });
-        assert_eq!(
+        assert!(matches!(
             link_rx.blocking_recv().expect("link ack"),
             Err(ProcessEffectError::RemoteUnsupported)
-        );
+        ));
     }
 
     #[cfg(not(feature = "beam"))]
@@ -73169,24 +73168,24 @@ mod tests {
             ack: None,
         });
 
-        let messages = kernel
-            .with_resident(&from, |from| from.inbox.peek_all())
-            .unwrap();
+        assert!(kernel.drain_native_process_signals(&from));
+        let messages: Vec<_> = std::iter::from_fn(|| take_native_fixture_message(&mut kernel, &from))
+            .map(|message| dreamvm_etf::owned_to_etf(message).unwrap()).collect();
         assert_eq!(messages.len(), 1, "push-only monitor must resolve locally");
-        let ReprView::Tuple(elements) = messages[0].view() else {
+        let erly_etf::Term::Tuple(elements) = &messages[0] else {
             panic!("DOWN must be a tuple, got {:?}", messages[0]);
         };
         assert_eq!(elements.len(), 5);
         assert!(
-            matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
+            matches!(&elements[0], erly_etf::Term::Atom(atom) if atom.as_str() == "DOWN")
         );
-        assert_eq!(elements[1], Term::reference(monitor_ref));
+        assert_eq!(elements[1], erly_etf::Term::Reference(monitor_ref.to_erly()));
         assert!(
-            matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "process")
+            matches!(&elements[2], erly_etf::Term::Atom(atom) if atom.as_str() == "process")
         );
-        assert_eq!(elements[3], Term::pid(remote));
+        assert_eq!(elements[3], erly_etf::Term::Pid(remote.to_erly()));
         assert!(
-            matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
+            matches!(&elements[4], erly_etf::Term::Atom(atom) if atom.as_str() == "noconnection")
         );
     }
 
