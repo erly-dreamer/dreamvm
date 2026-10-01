@@ -47198,8 +47198,8 @@ impl ProcessKernel {
     /// Publish one selected file-device apply result under destination roots.
     ///
     /// Temporary immutable roles and their semantic plan stay in recoverable
-    /// options until complete root admission. The mailbox reservation and a
-    /// one-pid wake batch are allocation-complete before installation. A
+    /// options until complete root admission. The mailbox reservation and
+    /// resident owner-service capacity are reserved before installation. A
     /// result can therefore retry only before publication; membership failure
     /// after `publish_reserved_messages` is reported as postcommit and the
     /// already-visible message is never replayed.
@@ -47549,7 +47549,21 @@ impl ProcessKernel {
                 let postcommit_failure = postcommit_failure.or_else(|| {
                     inject_postcommit_failure.then_some(ResidentSeatError::RecoveryPending)
                 });
-                let _ = wake;
+                let postcommit_failure = if postcommit_failure.is_none()
+                    && wake == ResidentDeliveryWake::Owner
+                {
+                    // Direct device publication has no arrival Action. Its
+                    // restored owner needs the same service handoff to observe
+                    // the committed reply. A refusal is postcommit, never retry.
+                    self.nominate_pending_resident_service(
+                        &outcome.target,
+                        0,
+                        dreamvm_timer::now_ms(),
+                    )
+                    .err()
+                } else {
+                    postcommit_failure
+                };
                 SelectedDeviceApplyPublication::Published {
                     outcome,
                     postcommit_failure,
@@ -48700,7 +48714,13 @@ impl ProcessKernel {
         };
         finish_selected_lease_disposition(lease, disposition)
             .map_err(ResidentMailboxPublicationFailure::Resident)?;
-        let _ = wake;
+        if wake == ResidentDeliveryWake::Owner {
+            // A direct import has no arrival Action to nominate its owner
+            // service. Publish the same handoff only after the exact seat is
+            // restored, so a parked fiber observes the committed message.
+            self.nominate_pending_resident_service(&outcome.target, 0, dreamvm_timer::now_ms())
+                .expect("a published mailbox retains its pre-reserved owner Service seat");
+        }
         Ok(Some(outcome))
     }
 
