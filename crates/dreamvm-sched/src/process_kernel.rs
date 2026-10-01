@@ -2051,6 +2051,9 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 }
 
 #[cfg(feature = "beam")]
+// Keep exact allocation-complete relationship and signal carriers inline;
+// boxing adds a refusal after preparation.
+#[allow(clippy::large_enum_variant)]
 enum PreparedSelectedProcessBifRelationship {
     GroupLeader {
         operation: dreamvm_process::PendingDistGroupLeader,
@@ -2101,6 +2104,9 @@ enum PreparedSelectedProcessBifRelationship {
 }
 
 #[cfg(feature = "beam")]
+// Keep exact allocation-complete relationship and signal carriers inline;
+// boxing adds a refusal after preparation.
+#[allow(clippy::large_enum_variant)]
 enum PreparedSelectedRelationshipTraceEvent {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
@@ -2114,6 +2120,9 @@ struct PreparedSelectedRelationshipTrace {
 }
 
 #[cfg(feature = "beam")]
+// Keep exact allocation-complete relationship and signal carriers inline;
+// boxing adds a refusal after preparation.
+#[allow(clippy::large_enum_variant)]
 enum PreparedSelectedCallerRelationship {
     Noop,
     Priority {
@@ -2138,6 +2147,9 @@ enum PreparedSelectedCallerRelationship {
 }
 
 #[cfg(feature = "beam")]
+// Keep exact allocation-complete relationship and signal carriers inline;
+// boxing adds a refusal after preparation.
+#[allow(clippy::large_enum_variant)]
 enum PreparedSelectedCallerLinkRoute {
     Local {
         delivery: dreamvm_process::PreparedResidentSignalDelivery,
@@ -2268,6 +2280,9 @@ struct PreparedSelectedProcessMonitorOptions {
 }
 
 #[cfg(feature = "beam")]
+// Keep exact allocation-complete relationship and signal carriers inline;
+// boxing adds a refusal after preparation.
+#[allow(clippy::large_enum_variant)]
 enum PreparedSelectedProcessMonitor {
     SelfTarget,
     Immediate {
@@ -2321,6 +2336,9 @@ pub(crate) struct PreparedSelectedProcessBifPublication {
 }
 
 #[cfg(feature = "beam")]
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningSelectedProcessBifEffectCommit {
     Committed,
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
@@ -2334,6 +2352,9 @@ enum SelectedSeqTraceDestination<'trace> {
 }
 
 #[cfg(feature = "beam")]
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningSelectedProcessBifSettlement {
     Continue,
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
@@ -2362,6 +2383,9 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 
 /// Scheduler disposition of one selected lexical port call.
 #[cfg(feature = "beam")]
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningSelectedPortSettlement {
     /// Resume the original call after one bounded source detach step.
     Retry {
@@ -3427,16 +3451,6 @@ fn finish_selected_staged_action_lease(
             }
         }
     }
-}
-
-struct ResidentDeliveryOutcome {
-    target: DreamPid,
-    admission: ResidentMessageAdmission,
-    wake: ResidentDeliveryWake,
-    #[cfg(feature = "test-observability")]
-    mailbox_state: dreamvm_process::message_observation::MailboxTargetState,
-    #[cfg(feature = "test-observability")]
-    copied_token_label: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5198,6 +5212,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
 pub const NATIVE_SCHEDULER_STACK_SIZE: usize = 2 * 1024 * 1024;
 
 /// Work observed during one native process-kernel drive pass.
+#[cfg(not(feature = "beam"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunResult {
     /// No immediately runnable work remained.
@@ -5366,6 +5381,10 @@ impl FileDeviceServiceContext<'_, '_> {
     }
 
     /// Classify one selected file-device mailbox without lending raw authority.
+    ///
+    /// # Errors
+    /// Returns an authority refusal if the resident lookup cannot access the
+    /// exact scheduler-owned mailbox.
     pub fn mailbox_is_resident(
         &self,
         pid: &DreamPid,
@@ -5381,6 +5400,11 @@ impl FileDeviceServiceContext<'_, '_> {
     /// A rejected Store lease or cohort detach leaves the mailbox entry
     /// installed. A successful take returns the immutable message plus the
     /// optional receive-trace label that must settle before host dispatch.
+    ///
+    /// # Errors
+    /// Returns an authority refusal for a foreign PID or rejected resident
+    /// lease, or the selected mailbox source-detach failure. No entry is
+    /// consumed on a rejected take.
     pub fn take_mailbox_message(
         &mut self,
         pid: &DreamPid,
@@ -6174,7 +6198,6 @@ pub(crate) enum ResidentTerminalPrepareError {
     MissingFiberAttachment,
     UnexpectedHostAttachment,
     UnexpectedFiberAttachment,
-    HostTerminalAlreadyDeferred,
     HostTerminalNotDeferred,
     HostTerminalNotRustHost,
     HostTerminalChanged,
@@ -6296,6 +6319,9 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
 }
 
 /// Owner-side result of consuming one selected arrival front.
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ResidentStagedDrainOutcome {
     /// The exact resident no longer exists.
     Missing,
@@ -6348,12 +6374,18 @@ struct PendingSelectedReceiveTraceBatch {
 }
 
 #[cfg(feature = "beam")]
+// Keep exact allocation-complete relationship and signal carriers inline;
+// boxing adds a refusal after preparation.
+#[allow(clippy::large_enum_variant)]
 enum PendingSelectedReceiveTraceRoute {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
 }
 
 #[cfg(feature = "beam")]
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 enum SelectedReceiveTraceService {
     None,
     Completed,
@@ -6489,6 +6521,9 @@ fn prepare_selected_receive_trace_batch(
 }
 
 #[cfg(feature = "beam")]
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 enum ResidentRootedStagedDrainStep {
     Published {
         retirement_incident: bool,
@@ -6549,6 +6584,9 @@ pub(crate) struct ResidentRootlessStagedFatalContainment {
 }
 
 #[cfg(feature = "beam")]
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 enum ActiveSelectedStagingDrain {
     Drained {
         preclose_panic: Option<Box<dyn std::any::Any + Send>>,
@@ -7706,6 +7744,9 @@ fn install_selected_device_apply_mailbox_message<'roots>(
 }
 
 /// Result of selecting one off-slot resident terminal before external cleanup.
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ResidentTerminalStart {
     Missing,
     Deferred,
@@ -8049,6 +8090,9 @@ pub(crate) struct DeferredSelectedOwnerExitClaim<'store> {
 
 /// One send scope, retaining the current close when the sender is terminating.
 #[cfg(feature = "beam")]
+// The exact store lease and deferred close claim transfer without allocating
+// while resident authority is withdrawn.
+#[allow(clippy::large_enum_variant)]
 enum RustHostSendLease<'store> {
     Live(RunLease<'store>),
     Callback(DeferredSelectedOwnerExitClaim<'store>),
@@ -8163,12 +8207,9 @@ impl<'store> DeferredSelectedOwnerExitClaim<'store> {
 
 impl Drop for DeferredSelectedOwnerExitClaim<'_> {
     fn drop(&mut self) {
-        if self.lease.is_some() {
+        if let Some(lease) = self.lease.as_ref() {
             assert!(
-                self.lease
-                    .as_ref()
-                    .expect("an armed deferred claim retains its lease")
-                    .body()
+                lease.body()
                     .deferred_owner_exit
                     .is_none(),
                 "one resident parks at most one deferred owner exit"
@@ -9529,6 +9570,9 @@ fn advance_deferred_owner_exit_override(
 
 /// Selected owner-exit carriers prepared before external cleanup.
 #[cfg(feature = "beam")]
+// Keep exact allocation-complete relationship and signal carriers inline;
+// boxing adds a refusal after preparation.
+#[allow(clippy::large_enum_variant)]
 enum SelectedScheduledExitTrace {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(crate::task::PendingSelectedPortTrace),
@@ -11205,7 +11249,6 @@ pub(crate) enum TasklessGcBlock {
     RustHost,
     NativeFiber,
     NotBeam,
-    NotTaskless,
 }
 
 #[cfg(feature = "beam")]
@@ -29657,6 +29700,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::process_bif::SelectedProcessExitTarget as Target;
+        // Keep the admitted destination or receipt inline; boxing adds a
+        // refusal after source detachment or publication.
+        #[allow(clippy::large_enum_variant)]
         enum Destination {
             Noop,
             Local {
@@ -29797,6 +29843,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.detach_direct_process_bif_argument(heap_scope, lease, &call, 1)
             })
             .map_err(|_| Failure::RootInventory)??;
+        // Keep the admitted destination or receipt inline; boxing adds a
+        // refusal after source detachment or publication.
+        #[allow(clippy::large_enum_variant)]
         enum Receipt {
             Local(dreamvm_process::PreparedResidentSignalDelivery, bool),
             Remote(
@@ -39208,6 +39257,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
 /// Scheduler disposition of one completed selected yielding slice.
 #[cfg(feature = "beam")]
+// Preserve the completed or refused move-only terminal inline without
+// allocating after effects or during exact-owner restoration.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningYieldingSlice {
     Yielded,
     TrapInstalled,
@@ -47003,6 +47055,9 @@ impl ProcessKernel {
             ResidentInboxPublicationReservationRejection as EpochFailure,
         };
 
+        // Keep the admitted destination or receipt inline; boxing adds a
+        // refusal after source detachment or publication.
+        #[allow(clippy::large_enum_variant)]
         enum Transaction {
             Retry {
                 failure: ResidentMailboxPublicationFailure,
@@ -50396,8 +50451,6 @@ impl ProcessKernel {
         preclose_panic: Option<crate::host_attachment::HostPanic>,
         pending_work_overflow: Option<PendingWorkOverflowReason>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        let reason = reason;
-
         let mut preclose_panic = preclose_panic;
         let Self {
             state: _,
@@ -53859,9 +53912,7 @@ impl ProcessKernel {
     /// and owner sources on every recoverable terminal.
     #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_off_vm_eval(&mut self) -> Option<PreparedSelectedOffVmEval> {
-        let Some(mut pending) = self.pending_selected_off_vm_eval.take() else {
-            return None;
-        };
+        let mut pending = self.pending_selected_off_vm_eval.take()?;
         if !self.has_pending_eval(&pending.alias) {
             drop(pending);
             return None;
