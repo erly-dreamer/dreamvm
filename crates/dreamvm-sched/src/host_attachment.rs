@@ -1973,6 +1973,7 @@ mod selected_tests {
     }
 
     struct Fixture {
+        kernel: crate::ProcessKernel,
         store: HostAttachmentStore,
         pid: Pid,
         key: HostAttachmentKey,
@@ -2017,6 +2018,7 @@ mod selected_tests {
             TraceTimestampSnapshot::None,
         );
         Fixture {
+            kernel,
             store,
             pid,
             key,
@@ -2040,11 +2042,11 @@ mod selected_tests {
     #[test]
     fn pending_send_retry_blocks_callback_and_retains_the_exact_head() {
         let Fixture {
+            kernel: _kernel,
             mut store,
             pid,
             key,
             directory,
-            reply_ref,
             callbacks,
             ..
         } = fixture();
@@ -2058,20 +2060,14 @@ mod selected_tests {
             panic!("the fixture starts with one live host");
         };
         entry.phase = HostAttachmentPhase::Pending { host, gate: gate.clone() };
-        let reply = dreamvm_messaging::ReplyTo::from_selected_parts(
-            pid.clone(),
-            reply_ref,
-            OwnedTerm::portable_atom(erly_symbols::Atom::known("reply_tag")),
-            false,
-        );
-        let (target, source) = reply
-            .into_unscoped_node_reply_source(17_i64)
-            .unwrap_or_else(|_| panic!("the unscoped reply retains one semantic source"));
+        let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed(17_u64);
         store
             .install_selected_send(
                 &pid,
                 directory,
-                PendingSelectedRustHostSend::unprepared_reply(target, source),
+                PendingSelectedRustHostSend::unprepared_host(
+                    crate::task::PendingResidentSendTarget::Pid(pid.clone()), source,
+                ),
             )
             .unwrap_or_else(|_| panic!("the exact startup attachment retains one send head"));
 
