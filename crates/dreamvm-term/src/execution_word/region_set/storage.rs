@@ -2415,6 +2415,11 @@ impl PreparedResidentBinaryMatchSource {
     /// including elements small enough to be inline in an ordinary binary.
     /// The caller keeps its encoded byte stream if allocation rejects this
     /// move and can reconstruct the copied buffer in bounded steps.
+    ///
+    /// # Errors
+    ///
+    /// Returns a capacity rejection if the byte length exceeds the binary limit,
+    /// or an allocation rejection if the retained owner cannot be prepared.
     pub fn try_from_iovec_copied_bytes(
         bytes: Vec<u8>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
@@ -2496,6 +2501,11 @@ impl PreparedResidentBinaryMatchSource {
 
     /// Copy the remaining whole-byte view, aligning an unaligned backing
     /// offset as OTP does for binary BIF inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation rejection if the aligned buffer cannot be sized
+    /// or reserved.
     pub fn copy_aligned_bytes(&self) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
         self.copy_aligned_window(0, None)
     }
@@ -2707,6 +2717,11 @@ impl PreparedResidentBinaryMatchSource {
     }
 
     /// Match a literal bit prefix and advance only when every bit agrees.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a validated literal bit offset cannot index its byte slice,
+    /// which violates the checked slice-length invariant.
     pub fn match_bytes(&mut self, bit_len: u64, bytes: &[u8]) -> bool {
         let Some(available) = u64::try_from(bytes.len())
             .ok()
@@ -3959,6 +3974,12 @@ pub struct PreparedMapUpdateFlatPromotion {
 
 impl PreparedMapUpdateFlatPromotion {
     /// Bind one exact-capacity hash vector to its current Flat pair count.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged vectors with `InvalidPoint` if their lengths or
+    /// exact-order permutation do not match the promotion, or `Allocation`
+    /// if validation scratch storage cannot be reserved.
     pub fn new(
         hashes: Vec<u64>,
         exact_order: Vec<usize>,
@@ -4651,6 +4672,12 @@ impl RegionSetPortableHashSession {
     /// Reserve exactly the host-only storage requested by the last progress
     /// result. This method never projects the resident source or changes hash
     /// state.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Capacity` if the requested storage cannot be reserved or would
+    /// shrink below live work, `Terminal` if its active task is absent, or a
+    /// projection/source rejection if a pending semantic task is invalid.
     pub fn try_reserve_capacity(
         &mut self,
         need: RegionSetPortableHashCapacityNeed,
@@ -4760,6 +4787,12 @@ impl RegionSetPortableHashSession {
 
     /// Prepare scalar root-inventory coordinates for the exact pending Hybrid
     /// child. The placeholder already belongs to this session's root visitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Terminal` if the frame is absent, `Projection` if the pending
+    /// child or root coordinates do not match, or `Capacity` on coordinate
+    /// overflow.
     pub fn prepare_semantic_root_admission(
         &self,
         frame: usize,
@@ -4800,6 +4833,11 @@ impl RegionSetPortableHashSession {
 
     /// Bind one semantic root after the complete process inventory filled its
     /// prepared placeholder. This tail performs no allocation or projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if the frame or pending child no longer matches the
+    /// admission, or the semantic workspace cannot bind its resident root.
     pub fn finish_semantic_root_admission(
         &mut self,
         admission: RegionSetPortableHashSemanticRootAdmission,
@@ -4878,6 +4916,11 @@ impl RegionSetOwner {
     ///
     /// The source remains inside the returned root inventory. Construction
     /// validates the current publication but allocates no traversal storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SourceChanged` if the lease does not identify the current
+    /// publication or the source is not a valid root of that publication.
     pub fn start_portable_hash_session(
         &self,
         lease: &SchedulerTermLease,
@@ -4907,6 +4950,11 @@ impl RegionSetOwner {
 
     /// Rebind every logical cursor after the caller rewrites the inventoried
     /// roots during collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Terminal` for a completed session, or a rejection if rewritten
+    /// roots cannot be validated or pending map semantics cannot be rebound.
     pub fn refresh_portable_hash_session_after_collection(
         &self,
         lease: &SchedulerTermLease,
@@ -4958,6 +5006,11 @@ impl RegionSetOwner {
     }
 
     /// Fill and bind one already-inventoried Hybrid semantic root.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if the pending frame, child, or root coordinates no
+    /// longer match, or resident-root projection and binding fail.
     pub fn fulfill_portable_hash_resident_semantic_root(
         &self,
         lease: &SchedulerTermLease,
@@ -5051,6 +5104,12 @@ impl RegionSetOwner {
     /// Every capacity outcome restores the exact current task before
     /// returning. The canonical hash stream reserves for the complete slice
     /// before any source or cursor state changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection for a zero budget, a completed session, a changed
+    /// publication, or invalid source projection or hash events. Capacity
+    /// requests that can be retried are returned as progress outcomes.
     pub fn advance_portable_hash_session(
         &self,
         lease: &SchedulerTermLease,
@@ -7165,6 +7224,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     /// Reserve only the exact owner family named by the unchanged need.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if the pending binding family or need is invalid,
+    /// or its exact owner storage cannot be reserved.
     pub fn try_reserve_pending_binding_capacity(
         &mut self,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
@@ -7198,16 +7262,21 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     /// Reserve the exact pair-task high water requested by the unchanged task.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Candidate` unless exactly one pair task is pending, or
+    /// `Allocation` if that task's storage cannot be reserved.
     pub fn try_reserve_pending_pair_capacity(
         &mut self,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         let main_pending = self.semantic.pending_pair_capacity().is_some();
         let mut ordered_pending = None;
         for (index, schedule) in self.hybrid_schedules.iter().enumerate() {
-            if schedule.order_semantic.pending_pair_capacity().is_some() {
-                if ordered_pending.replace(index).is_some() {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-                }
+            if schedule.order_semantic.pending_pair_capacity().is_some()
+                && ordered_pending.replace(index).is_some()
+            {
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
             }
         }
         match (main_pending, ordered_pending) {
@@ -7227,6 +7296,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     /// Reserve the exact hash-task high water requested by the unchanged task.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` if the pending hash task's storage cannot be
+    /// reserved.
     pub fn try_reserve_pending_hash_capacity(
         &mut self,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
@@ -7236,6 +7310,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     /// Reserve one canonical resident identity without retaining an owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Candidate` if no identity reservation is pending, or
+    /// `Allocation` if identity or role storage cannot be reserved.
     pub fn try_reserve_pending_resident_identity_capacity(
         &mut self,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
@@ -7253,6 +7332,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     /// Reserve the exact source-free entry schedule requested by one Hybrid.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Candidate` if the pending schedule is absent or already bound,
+    /// or `Allocation` if its entries or index storage cannot be reserved.
     pub fn try_reserve_pending_hybrid_schedule_capacity(
         &mut self,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
@@ -7920,13 +8004,12 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             progress => return Ok(progress),
         }
 
-        let mut semantic = core::mem::replace(
+        let mut semantic = core::mem::take(
             &mut self
                 .hybrid_schedules
                 .get_mut(schedule_index)
                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
                 .order_semantic,
-            PreparedLexicalSemanticWorkspace::new(),
         );
         let mut failure_work_charged = 0_usize;
         let progress = (|| {
@@ -8556,6 +8639,16 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     /// Bind one fulfilled descendant root to the exact unchanged semantic task.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if the pending need or child role cannot be joined
+    /// to the exact snapshot, Hybrid entry, or active semantic task.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prevalidated Hybrid binding loses its retained schedule
+    /// entry before the final binding update.
     pub fn bind_resident_semantic_root(
         &mut self,
         need: &PreparedMapUpdateResidentSemanticRootNeed,
@@ -8786,6 +8879,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
 
     /// Complete the prevalidated scalar-key retirement after result publication.
     /// The caller's move-only snapshot step carries the precommit proof.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied retirement proof does not match the retained
+    /// schedule, selected entry, direction, and semantic-root count.
     pub fn retire_published_snapshot_scalar_key(
         &mut self,
         parent_role: usize,
@@ -8814,6 +8912,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
 
     /// Select a bounded source-free overlay-key prefix. Physical qualification
     /// and scalar admission remain with the stopped RegionSet owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Candidate` for an invalid batch limit, or `Allocation` if
+    /// storage for the selected needs cannot be reserved.
     pub fn prepare_scalar_overlay_snapshot_batch(
         &self,
         snapshot_generation: u64,
@@ -8905,6 +9008,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     /// The upper holder retains the filled category role separately until its
     /// exact ordering comparison completes. No semantic task is rewritten by
     /// this admission because the comparison has not started yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Candidate` if this need is not the exact unfulfilled pending
+    /// Flat point candidate.
     pub fn accept_flat_point_candidate_root(
         &mut self,
         need: &PreparedMapUpdateResidentSemanticRootNeed,
@@ -9221,6 +9329,12 @@ impl PreparedGetMapElementsSelectionBatch {
     #[must_use]
     pub fn len(&self) -> usize {
         self.values.len()
+    }
+
+    /// Whether no values are retained in this batch.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
     }
 
     /// Whether this batch still belongs to the exact activated-code epoch.
