@@ -466,14 +466,6 @@ struct RunningGcSnapshot {
     gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
     tracer: Option<DreamPid>,
-    /// Pre-collection GC counters, captured here so the `gc_*_start` trace
-    /// event can carry the same proplist
-    /// `process_info(Pid, garbage_collection_info)` would report at that
-    /// instant, and so the `gc_*_end` event can subtract to get OTP's
-    /// `reclaimed_now`. Captured with the rest of the trace state before the
-    /// exact Task and Process root projection.
-    gc_info: dreamvm_process::GcInfoSnapshot,
-
     max_heap_size: Option<usize>,
 
     max_heap_size_kill: bool,
@@ -513,7 +505,6 @@ impl Default for RunningGcSnapshot {
             gc_request: None,
             trace_flags: 0,
             tracer: None,
-            gc_info: dreamvm_process::GcInfoSnapshot::default(),
 
             max_heap_size: None,
 
@@ -4292,7 +4283,6 @@ impl Scheduler {
                             active_kernel.with_resident_ops(&mut heap_scope, |residents| {
                                 residents.publish_pending_trap(&erl_pid);
                             });
-                            selected_native_fiber_wait = true;
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
                         PendingResidentMaterializationAttempt::FiberEval(request) => {
@@ -7259,11 +7249,6 @@ impl Scheduler {
                         // OTP's collapsed `all_trace_flags`.
                         trace_flags: p.flags.effective_trace_flags(),
                         tracer: p.flags.tracer.clone(),
-
-                        gc_info: dreamvm_process::ProcessHeapObservation::from_gc(
-                            selected_heap_observation,
-                        )
-                        .gc_info,
 
                         max_heap_size: p.flags.max_heap_size,
 
