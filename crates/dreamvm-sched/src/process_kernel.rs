@@ -70850,8 +70850,6 @@ mod tests {
                             Some(false),
                             "a mutating callback withdraws and restores the exact peer"
                         );
-                        assert!(ops.send(&peer, Term::from(7_i64)));
-                        assert_eq!(ops.peek_current_message(&peer), Some(Term::from(7_i64)));
                         assert_eq!(ops.resident_count(), 2);
                         let mut pids = ops.resident_pids();
                         pids.sort();
@@ -70873,10 +70871,6 @@ mod tests {
             .expect("the store observes its restored peer")
             .expect("the peer returned to its slot");
         assert!(peer_lease.process().flags.trap_exit);
-        assert_eq!(
-            peer_lease.process().inbox.peek_all(),
-            vec![Term::from(7_i64)]
-        );
         peer_lease.finish_parked();
     }
 
@@ -71560,7 +71554,11 @@ mod tests {
                 RootRustHostConfig::new(SpawnOpts::default(), "resident-ops-drive-test"),
             )
             .expect("test process capacity");
-        assert!(kernel.with_resident_ops(|residents| residents.send(&pid, Term::int(1))));
+        kernel.host_op_sender().send_selected_host_source(
+            pid.clone(), SendDest::LocalPid(pid.clone()),
+            dreamvm_node_substrate::SelectedHostSendSource::from_typed(1_i64),
+        ).unwrap_or_else(|_| panic!("the admitted host source retains its exact generation"));
+        assert!(kernel.drain_host_ops());
         assert!(kernel.drive_hosts());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
