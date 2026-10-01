@@ -20,22 +20,13 @@ use crate::trap::FileReply;
 use dreamvm_error::FilenameWarning;
 
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
-use erly_symbols::Atom;
 
 pub(crate) fn selected_ok_binary(bytes: Vec<u8>) -> FileReply {
     FileReply::ok_value(FileReply::binary(bytes))
 }
 
-pub(crate) fn selected_ok_u64(value: u64) -> FileReply {
-    FileReply::ok_value(FileReply::integer(value))
-}
-
 pub(crate) fn selected_ok_charlist(bytes: &[u8]) -> FileReply {
     FileReply::ok_value(FileReply::charlist(bytes))
-}
-
-pub(crate) fn selected_ok_atom() -> FileReply {
-    FileReply::ok()
 }
 
 /// How `list_dir` vs `list_dir_all` treat a directory entry whose bytes do not

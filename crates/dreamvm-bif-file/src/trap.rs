@@ -9,7 +9,6 @@ use dreamvm_error::{
     FilenameWarning, PrimFileListDirReturnPlan, ResumeContext, ResumeDisposition, ResumeFailure,
     ResumeRecipe,
 };
-use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::ResourceRef;
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 use erly_symbols::Atom;
@@ -169,10 +168,6 @@ impl PrimFileListDirReturnPlan for FileListDirReturnPlan {
             builder.select_result(result)
         })
     }
-}
-
-fn closed_reply() -> FileReply {
-    FileReply::error_named("closed")
 }
 
 impl ResumeRecipe for FileResumeRecipe {

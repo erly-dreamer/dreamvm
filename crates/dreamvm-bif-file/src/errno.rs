@@ -28,7 +28,6 @@
 //! and 58 are deliberately absent: Linux does not assign them, glibc answers
 //! `NULL`, and ERTS renders them `errno_41` / `errno_58`.
 
-use erly_file::PosixError;
 use erly_symbols::Atom;
 use rustix::io::Errno;
 
@@ -204,15 +203,6 @@ impl ReasonName {
     }
 }
 
-/// Map an errno to the [`PosixError`] carrying its ERTS reason atom.
-///
-/// A code outside `erly_file`'s `posix()` enumeration -- every socket errno
-/// `sendfile(2)` can raise, and the `errno_<N>` fallback -- round-trips
-/// through [`PosixError::Other`], which renders verbatim.
-pub(crate) fn errno_to_posix(e: Errno) -> PosixError {
-    PosixError::from_atom_str(reason_name(e).as_str())
-}
-
 /// Map an errno straight to its reason [`Atom`].
 pub(crate) fn errno_to_atom(e: Errno) -> Atom {
     Atom::from_utf8(reason_name(e).as_str().as_bytes()).expect("posix reason atom")
@@ -235,16 +225,16 @@ mod tests {
             (Errno::NETDOWN, "enetdown"),
             (Errno::PIPE, "epipe"),
         ] {
-            assert_eq!(errno_to_posix(errno).to_atom_str(), want);
+            assert_eq!(errno_to_atom(errno).as_str(), want);
         }
     }
 
     #[test]
-    fn file_errnos_map_to_typed_posix_variants() {
-        assert_eq!(errno_to_posix(Errno::NOENT), PosixError::Enoent);
-        assert_eq!(errno_to_posix(Errno::ACCESS), PosixError::Eacces);
-        assert_eq!(errno_to_posix(Errno::ISDIR), PosixError::Eisdir);
-        assert_eq!(errno_to_posix(Errno::NOSPC), PosixError::Enospc);
+    fn file_errnos_keep_their_own_atom() {
+        assert_eq!(errno_to_atom(Errno::NOENT).as_str(), "enoent");
+        assert_eq!(errno_to_atom(Errno::ACCESS).as_str(), "eacces");
+        assert_eq!(errno_to_atom(Errno::ISDIR).as_str(), "eisdir");
+        assert_eq!(errno_to_atom(Errno::NOSPC).as_str(), "enospc");
     }
 
     #[test]
@@ -252,8 +242,8 @@ mod tests {
         // ENOTSUP == EOPNOTSUPP == 95 on Linux. `errno_name`'s explicit switch
         // lists ENOTSUP first (erl_errno_str.c:1078-1085), so that is the atom
         // C BEAM reports even though strerrorname_np(95) answers EOPNOTSUPP.
-        assert_eq!(errno_to_posix(Errno::NOTSUP), PosixError::Enotsup);
-        assert_eq!(errno_to_posix(Errno::OPNOTSUPP), PosixError::Enotsup);
+        assert_eq!(errno_to_atom(Errno::NOTSUP).as_str(), "enotsup");
+        assert_eq!(errno_to_atom(Errno::OPNOTSUPP).as_str(), "enotsup");
     }
 
     #[test]
@@ -261,22 +251,12 @@ mod tests {
         // Linux assigns neither 41 nor 58; glibc's strerrorname_np answers
         // NULL and ERTS falls back to write_unknown_errno's "errno_%d".
         assert_eq!(
-            errno_to_posix(Errno::from_raw_os_error(41)).to_atom_str(),
+            errno_to_atom(Errno::from_raw_os_error(41)).as_str(),
             "errno_41"
         );
         assert_eq!(
-            errno_to_posix(Errno::from_raw_os_error(58)).to_atom_str(),
+            errno_to_atom(Errno::from_raw_os_error(58)).as_str(),
             "errno_58"
         );
-    }
-
-    #[test]
-    fn atom_and_posix_paths_agree() {
-        for errno in [Errno::CONNRESET, Errno::NOENT, Errno::NOTSUP] {
-            assert_eq!(
-                errno_to_atom(errno).as_str(),
-                errno_to_posix(errno).to_atom_str()
-            );
-        }
     }
 }
