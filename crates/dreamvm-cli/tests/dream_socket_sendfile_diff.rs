@@ -149,6 +149,9 @@ main(_) ->
     FileSize = byte_size(FileBytes),
     ok = file:write_file(Src, FileBytes),
     {ok, L} = socket:open(inet, stream, tcp),
+    %% Establish the receive window before the handshake instead of shrinking
+    %% the accepted socket's negotiated window while writes are possible.
+    ok = socket:setopt(L, socket, rcvbuf, 4096),
     ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
     ok = socket:listen(L),
     {ok, #{port := Port}} = socket:sockname(L),
@@ -156,6 +159,7 @@ main(_) ->
     Receiver = spawn(fun() ->
         {ok, A} = socket:accept(L),
         ok = socket:setopt(A, socket, rcvbuf, 4096),
+        Parent ! accepted_configured,
         receive {expect, Total, Prefix} ->
             receive go -> ok end,
             Got = recv_slow(A, Total, <<>>),
@@ -167,6 +171,7 @@ main(_) ->
     {ok, C} = socket:open(inet, stream, tcp),
     ok = socket:setopt(C, socket, sndbuf, 4096),
     ok = socket:connect(C, #{family => inet, addr => loopback, port => Port}),
+    receive accepted_configured -> ok after 5000 -> error(accept_config_timeout) end,
 
     %% Fill the socket without letting the peer read.  Cancelling the ordinary
     %% send's readiness registration leaves only the already-written prefix.
