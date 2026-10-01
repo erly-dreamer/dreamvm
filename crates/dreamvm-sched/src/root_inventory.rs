@@ -5396,15 +5396,9 @@ impl<'roots> RootInventory<'roots> {
     pub(crate) fn into_process_region_install_parts(
         self,
     ) -> (Rootset<'roots>, RetainedZeroRoots<'roots>) {
-        let Self {
-            adapter,
-            _zero_roots,
-
-            ranges: _,
-            #[cfg(any(test, feature = "test-observability"))]
-                report: _,
-        } = self;
-        (adapter.into_rootset(), _zero_roots)
+        let (mut roots, zero_roots, refresh) = self.into_process_region_collection_parts();
+        roots.retain_post_rewrite(refresh);
+        (roots, zero_roots)
     }
 
     /// Consume one admitted inventory for selected RegionSet collection.

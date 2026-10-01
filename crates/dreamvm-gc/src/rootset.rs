@@ -48,6 +48,7 @@ pub struct Rootset<'a> {
     // category seal place one mutable enumeration directly into its final
     // allocation before handing the view to the selected collector.
     slots: Vec<Option<&'a mut RootWord>>,
+    post_rewrite: Option<crate::heap::ProcessRegionPostCollection<'a>>,
 }
 
 impl<'a> Rootset<'a> {
@@ -55,6 +56,7 @@ impl<'a> Rootset<'a> {
     pub fn with_capacity(capacity: usize) -> Self {
         Rootset {
             slots: Vec::with_capacity(capacity),
+            post_rewrite: None,
         }
     }
 
@@ -66,7 +68,32 @@ impl<'a> Rootset<'a> {
     /// root set. The allocation is retained without copying the slot list.
     #[doc(hidden)]
     pub fn from_complete_slots(slots: Vec<Option<&'a mut RootWord>>) -> Option<Self> {
-        slots.iter().all(Option::is_some).then_some(Self { slots })
+        slots.iter().all(Option::is_some).then_some(Self {
+            slots,
+            post_rewrite: None,
+        })
+    }
+
+    /// Retain the semantic refresh derived from this exact complete inventory.
+    #[doc(hidden)]
+    pub fn retain_post_rewrite(&mut self, refresh: crate::heap::ProcessRegionPostCollection<'a>) {
+        assert!(self.post_rewrite.is_none());
+        self.post_rewrite = Some(refresh);
+    }
+
+    pub(crate) fn publish_rewritten(
+        &mut self,
+        owner: &dreamvm_term::RegionSetOwner,
+        lease: &dreamvm_term::SchedulerTermLease,
+        rewritten: &[RootWord],
+    ) {
+        assert!(rewritten.len() >= self.len());
+        for (slot, word) in self.slots_mut().zip(rewritten.iter().copied()) {
+            **slot = word;
+        }
+        if let Some(refresh) = self.post_rewrite.take() {
+            refresh.run(owner, lease, None, &rewritten[..self.len()]);
+        }
     }
 
     /// Append a single root slot.

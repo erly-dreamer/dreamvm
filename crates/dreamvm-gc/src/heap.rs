@@ -560,6 +560,134 @@ mod get_map_elements_selection_tests {
     use super::*;
 
     #[test]
+    fn retained_map_query_survives_unrelated_complete_inventory_install() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let literals = lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+                ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::new(1).unwrap(),
+                    NonZeroU64::new(1).unwrap(),
+                ),
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let capability = literals.lexical_semantic_capability();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let key_atom = erly_symbols::Atom::known("retained_map_query_key");
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(20)?;
+            let map = builder.ordered_atom_map(&[(key_atom.clone(), value)])?;
+            builder.select_result(map)
+        })
+        .unwrap();
+        let mut map = heap.with_term_scope(|scope| scope.nil());
+        heap.with_term_scope(|mut scope| {
+            scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut map);
+        });
+        let key = heap
+            .with_term_scope(|scope| scope.atom(&atom_registry::intern_atom(&key_atom)).unwrap());
+        let mut roots = [map, key, heap.with_term_scope(|scope| scope.nil())];
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let advance = |heap: &mut ProcessHeap,
+                       workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+                       roots: &[ExecutionWord]| {
+            heap.with_term_scope(|mut scope| {
+                scope.start_or_resume_map_update_semantic_pair(
+                    &lease,
+                    9,
+                    workspace,
+                    dreamvm_term::PreparedMapUpdateResidentRootSet::new(&roots[..2], &[]),
+                    &capability,
+                    PreparedLexicalSemanticPurpose::GetMapElements,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                    Some(0),
+                    None,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                    Some(1),
+                    None,
+                    1,
+                )
+            })
+        };
+        assert!(matches!(
+            advance(&mut heap, &mut workspace, &roots).unwrap(),
+            dreamvm_term::PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. }
+        ));
+
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(99)?;
+            let tuple = builder.tuple(&[value])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        heap.with_term_scope(|mut scope| {
+            scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(3, Box::new([])).unwrap(),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |admission| {
+                        let mut inventory = Rootset::with_capacity(3);
+                        for word in &mut roots {
+                            admission.admit(*word).unwrap();
+                            inventory.push(word);
+                        }
+                        inventory.retain_post_rewrite(
+                            ProcessRegionPostCollection::none().with_map_query(
+                                9,
+                                0,
+                                3,
+                                2,
+                                0,
+                                &mut workspace,
+                            ),
+                        );
+                        Ok::<_, Infallible>(inventory)
+                    },
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+        });
+
+        workspace
+            .try_reserve_pending_resident_identity_capacity()
+            .unwrap();
+        loop {
+            use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
+            match advance(&mut heap, &mut workspace, &roots).unwrap() {
+                Progress::NeedPairCapacity { .. } => {
+                    workspace.try_reserve_pending_pair_capacity().unwrap()
+                }
+                Progress::NeedResidentIdentityCapacity { .. } => workspace
+                    .try_reserve_pending_resident_identity_capacity()
+                    .unwrap(),
+                Progress::Pending { .. } => {}
+                Progress::ReadyMembership {
+                    selected: Some(0), ..
+                } => break,
+                other => panic!("retained query returned {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn imported_selection_commits_one_opaque_cohort_after_complete_inventory() {
         let vm = VmIdentityDomain::new();
         let runtime = VmIdentityRuntimeOwner::new(vm);
@@ -2624,12 +2752,7 @@ impl ProcessTermScope<'_> {
                 retirement_incident,
             ),
         };
-        for (slot, word) in roots
-            .slots_mut()
-            .zip(rewritten_existing_roots.iter().copied())
-        {
-            **slot = word;
-        }
+        roots.publish_rewritten(&self.heap.region_set, lease, &rewritten_existing_roots);
         if let Some((young, old)) = totals {
             self.heap.settle_region_set_binary_usage(young, old);
         }
@@ -2749,12 +2872,7 @@ impl ProcessTermScope<'_> {
                 retirement_incident,
             ),
         };
-        for (slot, word) in roots
-            .slots_mut()
-            .zip(rewritten_existing_roots.iter().copied())
-        {
-            **slot = word;
-        }
+        roots.publish_rewritten(&self.heap.region_set, lease, &rewritten_existing_roots);
         if let Some((young, old)) = totals {
             self.heap.settle_region_set_binary_usage(young, old);
         }
@@ -4102,12 +4220,7 @@ impl ProcessTermScope<'_> {
             .rewritten_existing_roots
             .as_ref()
             .expect("cons growth returns its complete rewritten root prefix");
-        for (slot, word) in roots
-            .slots_mut()
-            .zip(rewritten[..complete_count].iter().copied())
-        {
-            **slot = word;
-        }
+        roots.publish_rewritten(&self.heap.region_set, lease, &rewritten[..complete_count]);
         refresh.run(
             &self.heap.region_set,
             lease,
@@ -4635,9 +4748,7 @@ impl ProcessTermScope<'_> {
             return Ok(ProcessRegionPersistentMapSnapshotStep::End);
         };
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            roots.publish_rewritten(&self.heap.region_set, lease, rewritten);
         }
         self.heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
@@ -4707,9 +4818,7 @@ impl ProcessTermScope<'_> {
             )
             .map_err(ProcessRegionResidentMapSnapshotFailure::Build)?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            roots.publish_rewritten(&self.heap.region_set, lease, rewritten);
             post_rewrite.run(&self.heap.region_set, lease, Some(capability), rewritten);
         }
         self.heap.settle_region_set_binary_usage(
@@ -4782,9 +4891,7 @@ impl ProcessTermScope<'_> {
         };
         let commit = committed.commit;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            roots.publish_rewritten(&self.heap.region_set, lease, rewritten);
             post_rewrite.run(&self.heap.region_set, lease, Some(capability), rewritten);
         }
         self.heap.settle_region_set_binary_usage(
@@ -4864,12 +4971,7 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionPersistentMapPairFailure::Install)?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             debug_assert!(rewritten.len() >= complete_root_count);
-            for (slot, word) in roots
-                .slots_mut()
-                .zip(rewritten.iter().take(complete_root_count).copied())
-            {
-                **slot = word;
-            }
+            roots.publish_rewritten(&self.heap.region_set, lease, rewritten);
         }
         self.heap.settle_region_set_install_report(&commit.report);
         Ok(ProcessBuiltTermCohort {
@@ -5700,7 +5802,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         self
     }
 
-    fn run(
+    pub(crate) fn run(
         self,
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
@@ -5792,14 +5894,6 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
                 )
                 .expect("postcollection lexical semantic refresh is allocation-free");
         }
-        let yielding_map_capability = if self.yielding_map_snapshots.is_empty() {
-            None
-        } else {
-            Some(
-                yielding_map_capability
-                    .expect("a yielding map snapshot retains current lexical authority"),
-            )
-        };
         for snapshot in self.yielding_map_snapshots {
             let source = rewritten
                 .get(snapshot.source_category_ordinal)
@@ -5812,17 +5906,25 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             let semantic_roots = rewritten
                 .get(snapshot.semantic_category_start..semantic_end)
                 .expect("verified yielding snapshot semantics remain in rewritten roots");
-            owner
-                .refresh_lexical_map_update_candidate_semantics_after_collection(
+            let refreshed = match yielding_map_capability {
+                Some(capability) => owner
+                    .refresh_lexical_map_update_candidate_semantics_after_collection(
+                        lease,
+                        capability,
+                        snapshot.snapshot_generation,
+                        snapshot.workspace,
+                        core::slice::from_ref(&source),
+                        semantic_roots,
+                    ),
+                None => owner.refresh_map_update_candidate_semantics_after_collection(
                     lease,
-                    yielding_map_capability
-                        .expect("a yielding map snapshot retains current lexical authority"),
                     snapshot.snapshot_generation,
                     snapshot.workspace,
                     core::slice::from_ref(&source),
                     semantic_roots,
-                )
-                .expect("postcollection yielding snapshot refresh is allocation-free");
+                ),
+            };
+            refreshed.expect("post-rewrite yielding snapshot refresh is allocation-free");
         }
         if let Some(pair) = self.yielding_semantic_pair {
             let left = rewritten
@@ -6574,9 +6676,7 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
             })?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             debug_assert_eq!(rewritten.len(), roots.len());
-            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            roots.publish_rewritten(&heap.region_set, lease, rewritten);
         }
         heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
@@ -6702,12 +6802,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             let complete_root_count = roots.len();
             debug_assert!(rewritten.len() >= complete_root_count);
-            for (slot, word) in roots
-                .slots_mut()
-                .zip(rewritten.iter().take(complete_root_count).copied())
-            {
-                **slot = word;
-            }
+            roots.publish_rewritten(&heap.region_set, lease, rewritten);
             if let Some((post_rewrite, capability)) = post_rewrite {
                 post_rewrite.run(
                     &heap.region_set,
@@ -6769,12 +6864,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             let complete_root_count = roots.len();
             debug_assert!(rewritten.len() >= complete_root_count);
-            for (slot, word) in roots
-                .slots_mut()
-                .zip(rewritten.iter().take(complete_root_count).copied())
-            {
-                **slot = word;
-            }
+            roots.publish_rewritten(&heap.region_set, lease, rewritten);
         }
         heap.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
@@ -6828,12 +6918,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             .install_prepared_same_vm_module_literal_term_build(
                 lease, root_words, prepared, base,
             )?;
-        for (slot, word) in roots
-            .slots_mut()
-            .zip(rewritten_existing_roots.iter().copied())
-        {
-            **slot = word;
-        }
+        roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
         heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionModuleLiteralTermBuildCommit {
             built_result: ProcessBuiltTerm {
@@ -6879,12 +6964,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
         } = heap
             .region_set
             .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)?;
-        for (slot, word) in roots
-            .slots_mut()
-            .zip(rewritten_existing_roots.iter().copied())
-        {
-            **slot = word;
-        }
+        roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
         heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
@@ -6938,12 +7018,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
                 });
             }
         };
-        for (slot, word) in roots
-            .slots_mut()
-            .zip(rewritten_existing_roots.iter().copied())
-        {
-            **slot = word;
-        }
+        roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
         heap.settle_region_set_install_report(&report);
         let retry_retirement_incident =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -7013,12 +7088,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
                 });
             }
         };
-        for (slot, word) in roots
-            .slots_mut()
-            .zip(rewritten_existing_roots.iter().copied())
-        {
-            **slot = word;
-        }
+        roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
         heap.settle_region_set_install_report(&report);
         drop((retry_owned, retry_plan));
         let detached = heap
@@ -7094,9 +7164,9 @@ impl ProcessRegionOwnedTermInstaller<'_, '_> {
             base,
         )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            inner
+                .roots
+                .publish_rewritten(&inner.heap.region_set, inner.lease, rewritten);
         }
         inner.heap.settle_region_set_install_report(&commit.report);
         *exported_slot = commit.exported_root;
@@ -7136,9 +7206,9 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
                 base,
             )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            inner
+                .roots
+                .publish_rewritten(&inner.heap.region_set, inner.lease, rewritten);
         }
         inner.heap.settle_region_set_install_report(&commit.report);
         Ok(ProcessRegionModuleLiteralBatchInstallCommit {
@@ -7178,9 +7248,9 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
                 base,
             )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            inner
+                .roots
+                .publish_rewritten(&inner.heap.region_set, inner.lease, rewritten);
         }
         inner.heap.settle_region_set_install_report(&commit.report);
         debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
@@ -7219,9 +7289,9 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
                 base,
             )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in inner.roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            inner
+                .roots
+                .publish_rewritten(&inner.heap.region_set, inner.lease, rewritten);
         }
         inner.heap.settle_region_set_install_report(&commit.report);
         debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
@@ -7270,9 +7340,8 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             base,
         )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in self.roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            self.roots
+                .publish_rewritten(&self.heap.region_set, self.lease, rewritten);
         }
         self.heap.settle_region_set_install_report(&commit.report);
         *payload_slot = commit.payload_root;
@@ -7311,9 +7380,8 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             base,
         )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in self.roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            self.roots
+                .publish_rewritten(&self.heap.region_set, self.lease, rewritten);
         }
         self.heap.settle_region_set_install_report(&commit.report);
         *exported_slot = commit.exported_root;
@@ -7343,9 +7411,8 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             base,
         )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            for (slot, word) in self.roots.slots_mut().zip(rewritten.iter().copied()) {
-                **slot = word;
-            }
+            self.roots
+                .publish_rewritten(&self.heap.region_set, self.lease, rewritten);
         }
         self.heap.settle_region_set_install_report(&commit.report);
         Ok((
@@ -7395,13 +7462,11 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             exported_slots.len(),
             "the RegionSet planner validates the reserved export arity before publication"
         );
-        for (slot, word) in self
-            .roots
-            .slots_mut()
-            .zip(commit.rewritten_existing_roots.iter().copied())
-        {
-            **slot = word;
-        }
+        self.roots.publish_rewritten(
+            &self.heap.region_set,
+            self.lease,
+            &commit.rewritten_existing_roots,
+        );
         self.heap.settle_region_set_install_report(&commit.report);
         exported_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionFragmentInstallCommit {
@@ -8074,9 +8139,7 @@ impl ProcessHeap {
             excluded_roots,
         )?;
         self.has_collected = true;
-        for (slot, word) in roots.slots_mut().zip(words.iter().copied()) {
-            **slot = word;
-        }
+        roots.publish_rewritten(&self.region_set, lease, &words);
         post_collection.run(&self.region_set, lease, yielding_map_capability, &words);
         let report = commit.report;
         let semantic_young_before = young_before

@@ -68,6 +68,11 @@ The selected `Rootset` stores mutable `ExecutionWord` slots. The scheduler's
 typed `RootInventory` is the sole classification authority and supplies the
 complete category-major inventory to the stopped heap transaction. An
 `ExecutionWord` is inert storage, not graph ownership or projection authority.
+Owner-replacing installs retain the inventory's semantic refresh beside those
+slots. Their common rewrite terminal first publishes every rewritten root and
+then refreshes retained map, query, lexical, and yielding workspaces under the
+same scheduler lease. A failed install consumes neither step. Collection uses
+its separate refresh receipt, so each committed rewrite refreshes once.
 Upper scheduler publication and native-only integration remain part of the
 workspace cutover.
 
