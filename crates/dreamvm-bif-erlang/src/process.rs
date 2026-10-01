@@ -3065,7 +3065,8 @@ pub(crate) fn is_builtin_atoms(
     // Check process BIF registry.
 
     for entry in SELECTED_PROCESS_BIF_REGISTRY.iter() {
-        if entry.arity == arity
+        if entry.visibility == BifVisibility::Public
+            && entry.arity == arity
             && module_atom.as_str() == entry.module
             && function_atom.as_str() == entry.function
         {
@@ -5726,6 +5727,8 @@ pub struct ProcessBifEntryView {
     /// BEAM arity.
     pub arity: u32,
 
+    /// Whether public calls or only the declaring module's NIF stub may resolve it.
+    pub visibility: BifVisibility,
     /// Lexical model owned by a converted selected row.
     pub selected_cost_model: SelectedBifCostModel,
     /// Source declaration metadata retained for audit tooling.
@@ -5801,13 +5804,15 @@ impl ProcessBifTable {
             }
             origins.insert(key, reg.origin);
             let idx = table.slots.len();
-            table
-                .by_mfa
-                .entry(reg.module)
-                .or_default()
-                .entry(reg.function)
-                .or_default()
-                .insert(reg.arity, idx);
+            if reg.visibility == BifVisibility::Public {
+                table
+                    .by_mfa
+                    .entry(reg.module)
+                    .or_default()
+                    .entry(reg.function)
+                    .or_default()
+                    .insert(reg.arity, idx);
+            }
             let resolved = dreamvm_bif_traits::resolve_bif_cost_for_pole(
                 cost_overlay,
                 BifCostPole::Process,
@@ -5824,6 +5829,7 @@ impl ProcessBifTable {
                 module: reg.module,
                 function: reg.function,
                 arity: reg.arity,
+                visibility: reg.visibility,
                 selected_cost_model: resolved.model,
                 cost_metadata: reg.cost_metadata,
                 resolved_cost_provenance: resolved.provenance,
@@ -5872,13 +5878,14 @@ impl ProcessBifTable {
 
     /// Iterate the exact process-aware MFA surface admitted by this table.
     ///
-    /// Every inspection row is installed into `by_mfa` by the same
+    /// Public inspection rows are installed into `by_mfa` by the same
     /// construction pass. The iterator therefore has the same availability
     /// semantics as [`Self::lookup`] without exposing slot indices or bodies.
     #[doc(hidden)]
     pub fn iter_native_mfas(&self) -> impl Iterator<Item = (&str, &str, u32)> + '_ {
         self.inspection
             .iter()
+            .filter(|entry| entry.visibility == BifVisibility::Public)
             .map(|entry| (entry.module, entry.function, entry.arity))
     }
 

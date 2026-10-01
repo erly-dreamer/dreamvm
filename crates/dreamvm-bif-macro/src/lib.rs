@@ -67,7 +67,8 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 /// and accepts a literal, a `u32` constant path, or a quoted expression using
 /// `len(argN)` and saturating arithmetic.
 ///
-/// `capability` and `visibility = "private_nif"` apply to stateless callbacks.
+/// `capability` applies to stateless callbacks. Private NIF visibility applies
+/// to either lexical callback signature.
 /// `wants_process = true` selects the internal caller/lexical-call/process
 /// context signature. Dirty scheduling is accepted only for generated Rustler
 /// process callbacks whose runtime settles the owned worker handoff.
@@ -480,7 +481,7 @@ struct BifArgs {
     visibility: Visibility,
 }
 
-/// BEAM-side lookup visibility of a stateless `#[bif]` registration.
+/// BEAM-side lookup visibility of a lexical `#[bif]` registration.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Visibility {
     Public,
@@ -866,12 +867,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             "capability tags require a stateless callback",
         ));
     }
-    if args.wants_process && args.visibility == Visibility::PrivateNif {
-        return Err(syn::Error::new_spanned(
-            &user_fn.sig,
-            "private_nif visibility requires a stateless callback",
-        ));
-    }
     let arity = args.arity.ok_or_else(|| {
         syn::Error::new_spanned(
             &user_fn.sig,
@@ -1029,6 +1024,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         )
     };
 
+    let visibility_token = match args.visibility {
+        Visibility::Public => quote! { ::dreamvm_bif_traits::BifVisibility::Public },
+        Visibility::PrivateNif => quote! { ::dreamvm_bif_traits::BifVisibility::PrivateNif },
+    };
     let inventory_submit = if selected_process_signature {
         quote! {
             ::dreamvm_process::__dreamvm_selected_process_bif! {
@@ -1037,6 +1036,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                         module: #module_str,
                         function: #bif_name_str,
                         arity: #arity_val,
+                        visibility: #visibility_token,
                         cost_model: #selected_cost_model_token,
                         cost_metadata: #cost_metadata_token,
                         func: #shim_name,
@@ -1050,10 +1050,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         let capability_token = match &args.capability {
             Some(tag) => quote! { ::core::option::Option::Some(#tag) },
             None => quote! { ::core::option::Option::None },
-        };
-        let visibility_token = match args.visibility {
-            Visibility::Public => quote! { ::dreamvm_bif_traits::BifVisibility::Public },
-            Visibility::PrivateNif => quote! { ::dreamvm_bif_traits::BifVisibility::PrivateNif },
         };
         quote! {
             ::inventory::submit! {

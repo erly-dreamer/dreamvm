@@ -2615,3 +2615,9 @@ route reachable from ordinary BIF resolution. Map inputs retain bounded exact
 lookup and destination-owned `{ok, Value}` construction; missing keys return
 `error`. The lexical registration supplies only the non-map `badmap` terminal,
 using the same call metadata and error formatting as other selected map BIFs.
+
+Process callback slots follow the complete canonical inventory order. Public
+lookup and export discovery exclude private-NIF rows; local NIF lowering uses
+a visibility index over those same slots. The interpreter's existing
+process-sentinel branch at `nif_start` enters the ordinary resident process
+BIF holder. Private callbacks have no public export or second dispatch body.

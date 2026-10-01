@@ -369,7 +369,9 @@ pub struct BifTable {
     /// [`BifTable::resolve_bif`] (IR lowering). Indices are in the sentinel
     /// range starting at [`PROCESS_BIF_SENTINEL_BASE`].
     process_resolver: HashMap<(String, String, u32), BifRef>,
-    /// Canonical inverse of `process_resolver`, indexed by sentinel offset.
+    /// Local NIF-stub visibility index over the same complete process slots.
+    process_nif_resolver: HashMap<(String, String, u32), BifRef>,
+    /// Canonical inverse of the complete process slots, indexed by sentinel offset.
     ///
     /// Artifact symbolization must not search the hash map: iteration order is
     /// deliberately unspecified. This vector is populated by the same ordered
@@ -595,6 +597,7 @@ impl BifTable {
             cost_overlay,
             enabled_capabilities,
             process_resolver: HashMap::default(),
+            process_nif_resolver: HashMap::default(),
             process_symbols: Vec::new(),
             pdict_bifs,
 
@@ -1159,9 +1162,9 @@ impl BifTable {
     /// Populate the resolver-only index for process-context BIFs.
     ///
     /// After this call, [`BifTable::resolve_bif`] returns `Some(BifRef)` for
-    /// every process MFA admitted by the active provider. Default builds walk
-    /// `PROCESS_BIF_REGISTRY` followed by `ENV_BIF_REGISTRY`. Selected builds
-    /// walk only `SELECTED_PROCESS_BIF_REGISTRY`. The returned
+    /// every public process MFA admitted by the active provider. Local NIF
+    /// resolution includes private rows from that same complete inventory.
+    /// Both indexes use `SELECTED_PROCESS_BIF_REGISTRY` order. The returned
     /// [`BifRef`] values use indices at or above the private process-BIF
     /// sentinel base, outside the normal dispatch range.
     ///
@@ -1196,15 +1199,18 @@ impl BifTable {
 
         let registrations = crate::process::SELECTED_PROCESS_BIF_REGISTRY
             .iter()
-            .map(|e| (e.module, e.function, e.arity));
-        for (offset, (module, function, arity)) in registrations.enumerate() {
+            .map(|e| (e.module, e.function, e.arity, e.visibility));
+        for (offset, (module, function, arity, visibility)) in registrations.enumerate() {
             let key = (module.to_string(), function.to_string(), arity);
             let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
             assert!(
-                !self.process_resolver.contains_key(&key),
+                !self.process_nif_resolver.contains_key(&key),
                 "duplicate process BIF resolver entry for {module}:{function}/{arity}",
             );
-            self.process_resolver.insert(key, sentinel);
+            self.process_nif_resolver.insert(key.clone(), sentinel);
+            if visibility == BifVisibility::Public {
+                self.process_resolver.insert(key, sentinel);
+            }
             self.process_symbols
                 .push((module.to_string(), function.to_string(), arity));
         }
@@ -1297,7 +1303,15 @@ impl BifResolver for BifTable {
 
     fn resolve_nif_intercept(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup_nif_intercept(module.as_str(), function.as_str(), arity)
-            .or_else(|| self.lookup_process_resolver(module.as_str(), function.as_str(), arity))
+            .or_else(|| {
+                self.process_nif_resolver
+                    .get(&(
+                        module.as_str().to_owned(),
+                        function.as_str().to_owned(),
+                        arity,
+                    ))
+                    .copied()
+            })
     }
 
     /// Process-BIF-table-only resolution for direct `call_ext` hints.
@@ -1416,6 +1430,65 @@ mod selected_tests {
             self.exception = Some(exception);
             true
         }
+    }
+
+    #[dreamvm_bif_macro::bif(
+        module = "private_process_visibility_probe",
+        name = "run",
+        arity = 0,
+        wants_process = true,
+        visibility = "private_nif"
+    )]
+    fn private_process_probe<'call>(
+        _caller: &dreamvm_term::Pid,
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+        _process: &mut dreamvm_process::ProcessBifContext<'_>,
+    ) -> NativeOutcome<'call> {
+        call.return_atom(args, Atom::known("ok"))
+            .expect("probe result installs")
+    }
+
+    #[test]
+    fn private_process_nif_resolves_only_the_local_process_slot() {
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+        let process = crate::process::ProcessBifTable::new();
+        let module = Atom::known("private_process_visibility_probe");
+        let function = Atom::known("run");
+        assert!(table.resolve_bif(&module, &function, 0).is_none());
+        assert!(table.resolve_static_bif(&module, &function, 0).is_none());
+        assert!(
+            table
+                .resolve_process_bif_index(&module, &function, 0)
+                .is_none()
+        );
+        assert!(
+            process
+                .lookup(module.as_str(), function.as_str(), 0)
+                .is_none()
+        );
+        assert!(
+            !process
+                .iter_native_mfas()
+                .any(|mfa| mfa == (module.as_str(), function.as_str(), 0))
+        );
+        assert!(!crate::process::is_builtin_atoms(&module, &function, 0));
+        let nif = table
+            .resolve_nif_intercept(&module, &function, 0)
+            .expect("local NIF resolves");
+        let slot = table
+            .process_bif_index(nif)
+            .expect("NIF names process sentinel");
+        assert!(process.selected_index(slot).is_some());
+        let entry = process
+            .entry_view(slot)
+            .expect("same complete process inventory order");
+        assert_eq!(
+            (entry.module, entry.function, entry.arity),
+            (module.as_str(), function.as_str(), 0)
+        );
+        assert_eq!(entry.visibility, BifVisibility::PrivateNif);
     }
 
     fn raises_badarg<'call>(

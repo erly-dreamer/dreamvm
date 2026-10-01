@@ -2601,14 +2601,21 @@ impl<'resident> ProcessBifContext<'resident> {
     pub fn select_sendfile_duplication(
         &mut self,
         source: dreamvm_term::ResourceRef,
-    ) -> Result<dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationWait, dreamvm_term::ResourceRef> {
+    ) -> Result<
+        dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationWait,
+        dreamvm_term::ResourceRef,
+    > {
         if self.effect.is_some() {
             return Err(source);
         }
         let Some(caller) = self.residents.current_pid() else {
             return Err(source);
         };
-        let (request, wait) = dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationRequest::channel(source, caller.clone());
+        let (request, wait) =
+            dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationRequest::channel(
+                source,
+                caller.clone(),
+            );
         self.effect = Some(SelectedProcessBifEffect::SocketSendfileDuplication(request));
         Ok(wait)
     }
@@ -2691,6 +2698,8 @@ pub struct SelectedProcessBifRegistration {
     pub function: &'static str,
     /// The Erlang arity.
     pub arity: u32,
+    /// Whether public calls or only the declaring module's NIF stub may resolve it.
+    pub visibility: dreamvm_bif_traits::BifVisibility,
     /// Executable lexical reduction cost.
     pub cost_model: dreamvm_bif_traits::BifCostModel,
     /// Cold authoring metadata for cost audit and calibration tooling.

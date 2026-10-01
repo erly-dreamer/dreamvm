@@ -400,7 +400,9 @@ fn known_bifs() -> MfaSet {
     // The selected process inventory carries lexical process and environment
     // callbacks in the same resolver space.
     for e in dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY.iter() {
-        set.insert(e.module, e.function, e.arity);
+        if e.visibility == BifVisibility::Public {
+            set.insert(e.module, e.function, e.arity);
+        }
     }
     // `erlang:*` MFAs served by interp dispatch / opcodes / erts_internal-backed
     // wrappers rather than a flat BIF registry. See `INTERP_DISPATCH_BIFS`.

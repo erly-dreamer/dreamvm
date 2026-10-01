@@ -35,7 +35,7 @@ there is no discarded legacy registration or conversion adapter.
 constant path, or a quoted expression and defaults to one reduction.
 
 `capability` gates a stateless registration by a construction-time capability.
-`visibility = "private_nif"` limits a stateless body to the declaring loaded
+`visibility = "private_nif"` limits either lexical body to the declaring loaded
 module's local `nif_start` stub. Other registrations are public.
 `charge_owner` records `descriptor`, `body`, `continuation`, or `intercept`
 accounting ownership as cold metadata without changing dispatch behavior.
@@ -54,7 +54,9 @@ for<'call, 'resident> fn(
 ```
 
 These callbacks register in the existing selected process inventory.
-Capability tags and private-NIF visibility require the stateless form.
+Capability tags require the stateless form. Private NIF process callbacks use
+the same process inventory and resident execution holder as public process
+callbacks, while public MFA resolution and export discovery exclude them.
 
 Generated Rustler process callbacks also carry the compatibility-only
 `__dreamvm_authoring = "rustler"` marker. Only this form accepts

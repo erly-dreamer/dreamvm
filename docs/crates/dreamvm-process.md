@@ -2148,3 +2148,7 @@ watermark-crossing and an already-busy group-control caller, and publishes those
 notices before waking its trap. A nondistributed VM or unavailable peer returns
 `true`, matching OTP's remote control contract. An external target naming this
 VM raises `badarg` instead of naming a resident.
+
+Selected process registrations retain canonical public or private-NIF
+visibility beside their lexical callback and cost metadata. Visibility changes
+lookup admission, not the process-context ownership or effect contract.
