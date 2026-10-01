@@ -4006,7 +4006,8 @@ enum ResidentEtsStage {
         candidate: usize,
     },
     Missing {
-        table: Arc<ResidentEtsTable>,
+        /// Retain the table until the missing-result terminal publishes.
+        _retained_table: Arc<ResidentEtsTable>,
     },
     MissingHashInsert {
         table: Arc<ResidentEtsTable>,
@@ -7201,7 +7202,8 @@ pub struct ResidentPortSettlementRequest {
     destination: Register,
     prepared_destination: ResidentOperandDestination,
     tail: bool,
-    owner: ExecutionModuleDispatchBorrow,
+    /// Keep the decoded call's exact module generation alive through handoff.
+    _retained_owner: ExecutionModuleDispatchBorrow,
     argument_count: usize,
     recipe: Option<ResidentPortCallRecipe>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
@@ -25748,7 +25750,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             destination,
             prepared_destination,
             tail,
-            owner,
+            _retained_owner: owner,
             argument_count,
             recipe: Some(recipe),
             _thread_bound: core::marker::PhantomData,
@@ -35563,7 +35565,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// pins, and the validated post-call effect.
 
     #[doc(hidden)]
-    pub fn invoke_direct_process_bif(
+    fn invoke_direct_process_bif(
         &mut self,
         call: &ResidentProcessBifCall,
         current_owner: &ExecutionModuleDispatchBorrow,
@@ -38689,7 +38691,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Reserve one caught exception unwind without mutating live execution.
 
     #[doc(hidden)]
-    pub fn request_resident_exception_unwind(
+    fn request_resident_exception_unwind(
         &mut self,
         current: &ExecutionModuleDispatchBorrow,
         current_owner: &ExecutionModuleOwner,
@@ -57571,7 +57573,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 collision_insertion,
                             }
                         } else {
-                            ResidentEtsStage::Missing { table }
+                            ResidentEtsStage::Missing { _retained_table: table }
                         };
                         continue;
                     }
@@ -57607,7 +57609,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ) {
                                 ResidentEtsStage::MissingOrderedInsert { table, step }
                             } else {
-                                ResidentEtsStage::Missing { table }
+                                ResidentEtsStage::Missing { _retained_table: table }
                             }
                         }
                         ResidentEtsOrderedTableQueryStep::Next { .. } => {
