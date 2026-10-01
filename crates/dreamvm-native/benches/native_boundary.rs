@@ -380,19 +380,29 @@ impl SendPath {
     }
 }
 
-fn send_shapes() -> [(&'static str, OwnedTerm); 3] {
+fn retained_template<T: Encode + Send + 'static>(node: &Node, value: T) -> OwnedTerm {
+    node.eval_selected_sources_blocking(
+        "erlang",
+        "hd",
+        vec![dreamvm_nif::SelectedEncodeSource::from_owned(vec![value])],
+        CALL_TIMEOUT,
+    )
+    .expect("the target VM publishes the retained template owner")
+}
+
+fn send_shapes(node: &Node) -> [(&'static str, OwnedTerm); 3] {
     [
         (
             "small",
-            encode_owned(("retained".to_owned(), 42_u64)),
+            retained_template(node, ("retained".to_owned(), 42_u64)),
         ),
         (
             "deep_list_1024",
-            encode_owned((0_i64..1_024).collect::<Vec<_>>()),
+            retained_template(node, (0_i64..1_024).collect::<Vec<_>>()),
         ),
         (
             "shared_binary_64k",
-            encode_owned(Bytes::from(vec![0xA5; BINARY_BYTES])),
+            retained_template(node, Bytes::from(vec![0xA5; BINARY_BYTES])),
         ),
     ]
 }
@@ -513,7 +523,7 @@ fn bench_retained_sends(c: &mut Criterion, runtime: &Runtime) {
     let mut group = c.benchmark_group("native_boundary_retained_send");
     group.throughput(Throughput::Elements(1));
 
-    for (shape, template) in send_shapes() {
+    for (shape, template) in send_shapes(vm.node()) {
         for path in SendPath::ALL {
             let id = BenchmarkId::new(path.id(), shape);
             group.bench_function(id, |bench| {

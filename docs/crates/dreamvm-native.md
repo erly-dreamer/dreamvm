@@ -433,9 +433,10 @@ The relevant checks include:
 
 Run the maintained boundary benchmark when a change may affect codec or
 native-process costs. Its typed binary row uses `Bytes` and reports copying;
-the separate retained-send row keeps a shared `OwnedTerm` template. The bench
-publishes owned fixtures through a direct development dependency on the
-canonical GC recipe builder, without adding an SDK forwarding API.
+the separate retained-send row keeps a shared `OwnedTerm` template published
+by the target VM through its existing selected evaluation API. Isolated codec
+fixtures use a direct development dependency on the canonical GC recipe
+builder, without adding an SDK forwarding API.
 
 Run it with:
 
