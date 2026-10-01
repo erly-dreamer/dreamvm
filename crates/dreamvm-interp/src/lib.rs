@@ -50566,9 +50566,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // A loaded native entry issues its retained call at the actual NIF
         // instruction. Issuing at the preceding entry label would let replay
         // advance to that instruction with a different retained request IP.
-        let first = module.instructions.get(target_ip..)?.iter().find(|instruction| {
-            !matches!(instruction, Instruction::Label { .. } | Instruction::Line { .. })
-        })?;
+        let first = module
+            .instructions
+            .get(target_ip..)?
+            .iter()
+            .find(|instruction| {
+                !matches!(
+                    instruction,
+                    Instruction::Label { .. } | Instruction::Line { .. }
+                )
+            })?;
         if matches!(first, Instruction::NifStartBifIntercept { .. }) {
             return None;
         }

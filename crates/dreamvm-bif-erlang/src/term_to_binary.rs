@@ -3256,8 +3256,7 @@ mod selected_tests {
         // OTP accepts the complete 32-bit id of a foreign NEW_PID_EXT.
         // Its internal-pid width limit applies only to this VM's own node.
         let wide_creator = ErlPid::new(Atom::known("creator@callback.test"), 1 << 28, 0, 3);
-        let creator_wire =
-            erly_etf::encode_with_prefix(&erly_etf::Term::Pid(wide_creator.clone()));
+        let creator_wire = erly_etf::encode_with_prefix(&erly_etf::Term::Pid(wide_creator.clone()));
         let wide = erly_etf::encode_with_prefix(&erly_etf::Term::new_fun(erly_etf::NewFun {
             size: 0,
             arity: 0,
