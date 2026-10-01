@@ -308,25 +308,6 @@ pub(crate) fn io_reason(e: &io::Error) -> &'static str {
     }
 }
 
-enum SocketTrapReply {
-    Ok,
-    Ref(dreamvm_term::Ref),
-}
-
-fn build_socket_trap_reply(
-    reply: SocketTrapReply,
-    builder: &mut dreamvm_term::TermBuilder<'_>,
-) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
-    let result = match reply {
-        SocketTrapReply::Ok => crate::selected_build::ok(builder)?,
-        SocketTrapReply::Ref(reference) => {
-            let reference = builder.reference(reference)?;
-            crate::selected_build::ok_value(builder, reference)?
-        }
-    };
-    builder.select_result(result)
-}
-
 #[cfg(target_os = "linux")]
 const MSG_FLAG_TABLE: &[(&str, i32)] = &[
     ("cmsg_cloexec", libc::MSG_CMSG_CLOEXEC),
@@ -1821,7 +1802,6 @@ fn arm_selected_connect_ready(
 /// A selected reader waits on a duplicate descriptor rather than holding the
 /// stream read-half mutex. A FIFO successor can therefore observe readiness
 /// early without preventing the active reader's retry from calling `recv(2)`.
-
 fn arm_selected_recv_ready(slot: &Arc<Slot>, registration: Arc<SelectRegistration>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -1931,34 +1911,6 @@ pub(crate) enum SocketEndpoint {
     /// Public path bytes. A leading NUL is Linux's abstract namespace; an
     /// empty binary is the unnamed endpoint.
     Local(Vec<u8>),
-}
-
-#[derive(Clone, Copy)]
-enum LocalPathEncodingError {
-    Unicode,
-    Badarg,
-}
-
-fn native_name_encoding() -> dreamvm_resources::vm_settings::NativeNameEncoding {
-    use dreamvm_resources::vm_settings::NativeNameEncoding;
-
-    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
-        settings.native_name_encoding()
-    })
-    .unwrap_or_else(|| {
-        for variable in ["LC_ALL", "LC_CTYPE", "LANG"] {
-            if let Ok(value) = std::env::var(variable)
-                && !value.is_empty()
-            {
-                return if value.contains("UTF-8") {
-                    NativeNameEncoding::Utf8
-                } else {
-                    NativeNameEncoding::Latin1
-                };
-            }
-        }
-        NativeNameEncoding::Utf8
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2192,41 +2144,6 @@ fn host_supports_sctp() -> bool {
             Some(socket2::Protocol::from(IPPROTO_SCTP)),
         )
         .is_ok()
-    })
-}
-
-/// Protocol names exposed by OTP's `prim_socket` support table.
-///
-/// OTP builds this table from `getprotoent(3)` and supplies the common IP
-/// names as fallbacks. Reading `/etc/protocols` gives the same names and aliases
-/// without adding another FFI seam. The explicit entries preserve the ordinary
-/// socket protocols on hosts without that file.
-fn protocol_table() -> &'static HashMap<String, i32> {
-    static TABLE: OnceLock<HashMap<String, i32>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = HashMap::from([
-            ("ip".to_owned(), libc::IPPROTO_IP),
-            ("ipv6".to_owned(), libc::IPPROTO_IPV6),
-            ("tcp".to_owned(), libc::IPPROTO_TCP),
-            ("udp".to_owned(), libc::IPPROTO_UDP),
-        ]);
-        if let Ok(contents) = std::fs::read_to_string("/etc/protocols") {
-            for line in contents.lines() {
-                let fields: Vec<_> = line
-                    .split('#')
-                    .next()
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .collect();
-                let Some(number) = fields.get(1).and_then(|s| s.parse::<i32>().ok()) else {
-                    continue;
-                };
-                for name in fields.iter().take(1).chain(fields.iter().skip(2)) {
-                    table.insert((*name).to_owned(), number);
-                }
-            }
-        }
-        table
     })
 }
 
@@ -2599,7 +2516,6 @@ fn retire_socket_slot(registry: &PrimSocketRegistry, key: Option<RefKey>) -> boo
 /// OTP's private shutdown leaf applies a directional half-close to the live
 /// descriptor. The public `socket:shutdown/2` and TLS transport wrapper both
 /// reach this NIF through the loaded `prim_socket.erl` module.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_shutdown",
@@ -2704,7 +2620,6 @@ fn supported_protocols() -> &'static [&'static str] {
 
 /// The result category is detached scalar metadata; the builder creates every
 /// capability tuple under the exact selected destination owner.
-
 enum SelectedCapabilityQuery {
     Features { sctp: bool },
     Protocols(&'static [&'static str]),
@@ -2844,7 +2759,6 @@ fn selected_capability_terminal<'call>(
 /// The raw `nif_supports/1` answers are consumed by `prim_socket:init/0`
 /// before the boot script. Unlike public `supports/1`, these values contain
 /// the host numbers that `prim_socket.erl` stores in `persistent_term`.
-
 fn selected_nif_support_pair<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     name: &'static str,
@@ -2900,7 +2814,6 @@ fn selected_nif_option_number(level: &str, name: &str) -> Option<i32> {
 /// This is a live boot producer: the returned lists are folded by OTP's
 /// `protocols_table`, `options_table`, and `merge_values` without a second
 /// DREAM-owned copy of the tables.
-
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_supports", arity = 1, cost = 3)]
 pub fn bif_ps_nif_supports_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3060,7 +2973,6 @@ fn selected_open_use_registry(args: BifArgs<'_>, default: bool) -> Result<bool, 
 /// OTP's private open leaf prepares a descriptor, then publishes its ref
 /// registry entry only after the destination result has installed. A rejected
 /// build drops the unregistered descriptor and cannot leak a live socket.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_open",
@@ -3211,7 +3123,6 @@ fn selected_socket_key(
 
 /// Close the selected descriptor only after installing its return terminal.
 /// Cancellation before that point leaves the live registry and fd intact.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_close",
@@ -3243,7 +3154,6 @@ pub fn bif_ps_nif_close_1_selected<'call>(
 }
 
 /// The synchronous selected close path has already retired the descriptor.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_finalize_close",
@@ -3328,7 +3238,6 @@ fn selected_listen_host(slot: &Slot, backlog: i32) -> Result<(), &'static str> {
 
 /// OTP's private listen leaf accepts the signed C `int` backlog and reports
 /// integer-range failures using the original argument value.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_listen",
@@ -3407,7 +3316,6 @@ fn selected_select_handle_arg(
 /// A hard accept error ends the current request and aborts every queued
 /// follower with the same host reason. OTP drains the acceptor queue here;
 /// promoting another waiter would leave it parked on a failed listener state.
-
 fn selected_abort_accept_queue(slot: &Slot, reason: &'static str) {
     let (current, waiting, stale) = {
         let mut queue = slot.accept_queue.lock().expect("accept queue poisoned");
@@ -3443,7 +3351,6 @@ fn selected_abort_accept_queue(slot: &Slot, reason: &'static str) {
 
 /// OTP permits one queued accept request per process. The active process may
 /// retry with a new handle, but a second queued request raises invalid state.
-
 fn selected_accept_owner_already_waiting(slot: &Slot, owner: &Pid) -> bool {
     let queue = slot.accept_queue.lock().expect("accept queue poisoned");
     let pending = slot.pending_accept.lock().expect("pending accept poisoned");
@@ -3462,7 +3369,6 @@ fn selected_accept_owner_already_waiting(slot: &Slot, owner: &Pid) -> bool {
 /// OTP's private accept leaf attempts one nonblocking accept. A pending
 /// listener retains the request in its FIFO and sends a typed select message
 /// when readable; the retry is the only operation that consumes the connection.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_accept",
@@ -3740,7 +3646,6 @@ fn selected_endpoint_map<'build>(
 /// Project the map already encoded by `prim_socket:enc_sockaddr/1` before the
 /// host call. The private NIF reports `invalid,sockaddr` for a failed decode;
 /// the loaded wrapper attaches the caller's original address to that reason.
-
 fn selected_endpoint_ref(value: TermRef<'_>) -> Result<Option<SocketEndpoint>, ExceptionSpec> {
     let map = match value.bounded_map_pairs(32, 8) {
         Ok(map) => map,
@@ -3850,7 +3755,6 @@ fn selected_endpoint_arg(
 /// proper list of sockaddrs before it calls the private NIF. OTP routes the
 /// latter through `sctp_connectx`; this host has no linked libsctp helper, as
 /// reported by its `nif_info/0` result.
-
 enum SelectedConnectAddress {
     Single(SocketEndpoint),
     List,
@@ -3970,7 +3874,6 @@ fn selected_connect_finalize<'call>(
 /// Private OTP connect leaf. The descriptor and select handle stay owned by
 /// the socket registry; only a detached endpoint and canonical reference
 /// identity cross the lexical boundary.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_connect",
@@ -4191,7 +4094,6 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
 
 /// The loaded `socket:connect/3` wrapper calls this leaf after consuming a
 /// select notification. An early same-owner retry of `/3` takes the same path.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_connect",
@@ -4540,7 +4442,6 @@ fn selected_not_socket_controller<'call>(
 /// Publish option 1003 under the same registry lock used by owner-exit
 /// reclamation. Existing reader and writer requestors retain their original
 /// PID, as in OTP; transferring descriptor control does not transfer a select.
-
 fn selected_set_controller<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -4615,7 +4516,6 @@ fn selected_set_controller<'call>(
 /// The OTP wrapper passes the descriptor-local `rcvbuf` option as level
 /// `otp`, number 1004, native flag zero. Installing `ok` before mutation
 /// keeps a failed result terminal from changing the listener's option state.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_setopt",
@@ -4720,7 +4620,6 @@ pub fn bif_ps_nif_setopt_5_selected<'call>(
 
 /// Read the same descriptor-local pair under the owner, then construct
 /// `{ok, Size | {Reads, Size}}` in the caller's selected destination.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_getopt",
@@ -4864,7 +4763,6 @@ enum SelectedSendVectorRejection {
 /// OTP's `enif_inspect_iovec` examines at most `iov_max` list elements per
 /// NIF invocation. `prim_socket:sendv_result/5` retries the remaining list
 /// immediately when the inspected prefix was written in full.
-
 fn selected_send_vector_arg(
     args: BifArgs<'_>,
 ) -> Result<SelectedSendVector, SelectedSendVectorRejection> {
@@ -5007,7 +4905,6 @@ fn selected_sendv_count<'call>(
 /// The private vector leaf reports only the inspected-prefix byte count.
 /// `prim_socket:sendv_result/5` owns the remaining IOV and its immediate
 /// `iov` retry, while this leaf owns descriptor FIFO and select registration.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_sendv",
@@ -5182,7 +5079,6 @@ pub fn bif_ps_nif_sendv_3_selected<'call>(
 /// OTP's private send leaf takes an already encoded flags integer and a
 /// whole-byte binary. A blocked writer keeps its reference in the socket's
 /// FIFO; the wrapper owns the unsent binary and retries after select.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_send",
@@ -5411,7 +5307,6 @@ fn selected_recv_handle_arg(
 /// Private OTP receive leaf. A select request retains only its canonical
 /// handle and source-free stream owner while the caller waits; bytes returned
 /// by the host syscall enter the destination builder as owned binary data.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_recv",
@@ -5607,7 +5502,6 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
 /// select leaves. Removing the exact owner/ref registration also stops its
 /// Tokio watcher and advances a queued successor where that operation has a
 /// FIFO. `socket.erl` flushes an already sent select after `select_sent`.
-
 #[dreamvm_bif_macro::bif(
     module = "prim_socket",
     name = "nif_cancel",
@@ -5688,7 +5582,6 @@ pub fn bif_ps_nif_cancel_3_selected<'call>(
 }
 
 /// `prim_socket:supports() -> [{Feature, boolean()}]`.
-
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
 pub fn bif_ps_supports_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5704,7 +5597,6 @@ pub fn bif_ps_supports_0_selected<'call>(
 }
 
 /// `prim_socket:supports(Key) -> [{Capability, boolean()}]`.
-
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 1, cost = 3)]
 pub fn bif_ps_supports_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5726,7 +5618,6 @@ pub fn bif_ps_supports_1_selected<'call>(
 }
 
 /// `prim_socket:supports(options, Level) -> [{Option, boolean()}]`.
-
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 2, cost = 3)]
 pub fn bif_ps_supports_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5768,7 +5659,6 @@ fn selected_socket_bool_terminal<'call>(
 }
 
 /// `prim_socket:is_supported(Key) -> boolean()`.
-
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 1, cost = 2)]
 pub fn bif_ps_is_supported_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5791,7 +5681,6 @@ fn is_supported_option_name(level: &str, name: &str) -> bool {
 }
 
 /// `prim_socket:is_supported(Key, Capability) -> boolean()`.
-
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 2, cost = 2)]
 pub fn bif_ps_is_supported_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6224,7 +6113,6 @@ pub fn bif_ps_nif_ioctl_3_selected<'call>(
 
 /// OTP's public `prim_socket:ioctl/4` supplies a numeric request and, for
 /// `sifflags`, an already encoded numeric-key flag map to this private NIF.
-
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 4, cost = 10)]
 pub fn bif_ps_nif_ioctl_4_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6547,7 +6435,6 @@ fn host_iov_max() -> i64 {
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `info/0` and
 /// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_global_info`.
-
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 0, cost = 5)]
 pub fn bif_ps_info_0_selected<'call>(
     call: &mut NativeCall<'call>,
