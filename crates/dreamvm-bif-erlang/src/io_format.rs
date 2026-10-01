@@ -10,10 +10,10 @@ use std::io::Write as _;
 use dreamvm_bif_traits::{BifArgs, NativeCall};
 use erly_io_lib::PrintableRange;
 
-// The selected no-TTY server calls this private BIF only after its BEAM
-// encoding path has produced one whole-byte binary. Ordinary io:* requests
-// keep their complete OTP BEAM bodies and io_request/io_reply protocol.
-
+/// Write the no-TTY server's encoded binary to its selected host sink.
+/// Ordinary I/O requests retain OTP's BEAM formatting and reply protocol.
+///
+/// stability: internal
 #[dreamvm_bif_macro::bif(module = "dreamvm_user_io", name = "host_write", arity = 2, cost = 1)]
 pub fn bif_dreamvm_user_io_host_write_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -252,7 +252,6 @@ fn host_printable_range() -> PrintableRange {
 }
 
 /// Report the current VM's selected printable range as a caller-owned atom.
-
 #[dreamvm_bif_macro::bif(module = "io", name = "printable_range", arity = 0, cost = 1)]
 pub fn bif_io_printable_range_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -272,7 +271,6 @@ pub fn bif_io_printable_range_0_selected<'call>(
 }
 
 /// Query OTP's three standard descriptor names without detaching the argument.
-
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isatty", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isatty_selected<'call>(
     call: &mut NativeCall<'call>,
