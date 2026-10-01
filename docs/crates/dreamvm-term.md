@@ -168,6 +168,12 @@ The hidden resident bit-extent check lets yielding binary producers reject an
 oversized result before reserving a host output buffer; final publication
 applies the same limit in the owner build.
 
+The lexical atom-keyed map iodata projection reads Flat maps, immutable Store
+entries, and owner-qualified overlays under one borrow. It returns only
+initialized bytes, rejects invalid grammar and active list cycles, and keeps
+shared list tails valid. Scratch and output reservations are fallible; no
+map-size selector or nested owning carrier is introduced.
+
 The lexical referenced-size projection reports complete bytes for inline
 bitstrings and the retained allocation charge for leased windows, including
 subbinaries and active writable binaries. It does not lend the backing.

@@ -21,6 +21,67 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::io::AsRawFd;
 
+/// Decode OTP's native sockaddr suffix without retaining an Erlang value.
+/// The capacity and transmitted length match `esock_decode_sockaddr_native`.
+pub(crate) fn sendto_native_address(family: i32, bytes: &[u8]) -> Option<socket2::SockAddr> {
+    let offset = std::mem::offset_of!(libc::sockaddr, sa_data);
+    if bytes.len() > std::mem::size_of::<libc::sockaddr_storage>() - offset {
+        return None;
+    }
+    // SAFETY: socket2 supplies initialized and aligned sockaddr storage. The
+    // checked suffix fits wholly inside it, and the initialized family plus
+    // suffix are exactly the bytes exposed by the returned address length.
+    unsafe {
+        socket2::SockAddr::try_init(|storage, length| {
+            let address = storage.cast::<libc::sockaddr>();
+            (*address).sa_family = family as libc::sa_family_t;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), storage.cast::<u8>().add(offset), bytes.len());
+            *length = (offset + bytes.len()) as libc::socklen_t;
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
+                target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+            { (*address).sa_len = *length as u8; }
+            Ok(())
+        }).ok().map(|(_, address)| address)
+    }
+}
+
+/// Preserve OTP's Unix path length, which excludes the terminating zero.
+pub(crate) fn sendto_local_address(path: &[u8]) -> Option<socket2::SockAddr> {
+    let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let capacity = std::mem::size_of::<libc::sockaddr_un>() - offset;
+    let termination = if cfg!(target_os = "linux") && path.first() == Some(&0) { 0 } else { 1 };
+    if path.len().checked_add(termination)? > capacity {
+        return None;
+    }
+    // SAFETY: socket2 supplies zeroed aligned storage large enough for
+    // sockaddr_un. The checked path fits, and its initialized prefix defines
+    // the exact OTP sockaddr length, including an abstract leading zero.
+    unsafe {
+        socket2::SockAddr::try_init(|storage, length| {
+            let address = storage.cast::<libc::sockaddr_un>();
+            (*address).sun_family = libc::AF_UNIX as libc::sa_family_t;
+            std::ptr::copy_nonoverlapping(path.as_ptr(), (*address).sun_path.as_mut_ptr().cast(), path.len());
+            *length = (offset + path.len()) as libc::socklen_t;
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
+                target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+            { (*address).sun_len = *length as u8; }
+            Ok(())
+        }).ok().map(|(_, address)| address)
+    }
+}
+
+/// Send once on a kernel-validated ordinal, without claiming descriptor
+/// ownership or a Rust borrow for an Erlang-supplied integer.
+pub(crate) fn sendto_ordinal(
+    fd: i32, data: &[u8], flags: i32, address: &socket2::SockAddr,
+) -> io::Result<usize> {
+    // SAFETY: data and the initialized sockaddr remain readable for this
+    // synchronous syscall. The kernel validates fd; no pointer escapes.
+    let written = unsafe { libc::sendto(fd, data.as_ptr().cast(), data.len(), flags,
+        address.as_ptr().cast(), address.len()) };
+    if written < 0 { Err(io::Error::last_os_error()) } else { Ok(written as usize) }
+}
+
 /// Apply the pinned modern IPv4 membership ABI to the current descriptor
 /// ordinal. Only the kernel owns descriptor validation; no Rust borrow is
 /// fabricated for a nonowning adopted descriptor.

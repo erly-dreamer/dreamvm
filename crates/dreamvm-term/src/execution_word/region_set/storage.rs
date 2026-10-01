@@ -122,6 +122,7 @@ use super::super::persistent_map_store::{
     SemanticWorkspaceScratchBudget, compare_scalars, hash_scalar, lexical_atom_map_scalar,
     lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
     lexical_visit_projected_list, lexical_visit_persistent_list,
+    lexical_project_iodata, lexical_project_persistent_iodata,
     lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
     lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, scalar_equal_with, scalar_rank,
     semantic_compare_prepared_operation, semantic_equal_prepared_operation,
@@ -11049,6 +11050,78 @@ impl RegionSetTermRef<'_> {
                 return lexical_visit_projected_list(&source,
                     source.object_field_value(map, pair_count + index).map_err(map_live_semantic_rejection)?,
                     tuple_limit, &mut visit).map(Some).map_err(map_live_semantic_rejection);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Copy one named map value's iodata into initialized bytes.
+    ///
+    /// Missing keys, non-map roots, invalid iodata and cyclic list paths return
+    /// `None`. Shared list tails remain valid. Immutable Store values and
+    /// resident overlays are read under this exact owner without exporting a
+    /// child word or nested owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner storage or failure
+    /// to allocate traversal scratch or output bytes.
+    pub fn atom_map_iodata(
+        &self, key: &Atom,
+    ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Object(map) = source.root_value().map_err(map_live_semantic_rejection)?
+            else { return Ok(None); };
+        let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)
+            .map_err(map_live_semantic_rejection)? else { return Ok(None); };
+        if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)) = map
+            && reference.kind == DescriptorRecordKind::HamtMap {
+            let descriptor = self.owner.project_hamt_descriptor(reference)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+            loop {
+                match descriptor.store.representation_snapshot_borrowed_entry(checkpoint,
+                    PersistentMapSnapshotDirection::Forward).map_err(map_live_semantic_rejection)? {
+                    PersistentMapSnapshotBorrowedSelection::End { .. } => break,
+                    PersistentMapSnapshotBorrowedSelection::Selected { key: candidate, value, next_checkpoint, .. } => {
+                        if matches!(lexical_bounded_persistent_root(candidate, 0).map_err(map_live_semantic_rejection)?,
+                            LexicalBoundedMapField::Atom(candidate) if candidate == *key) {
+                            return lexical_project_persistent_iodata(value)
+                                .map_err(map_live_semantic_rejection);
+                        }
+                        checkpoint = next_checkpoint;
+                    }
+                }
+            }
+            let live = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            for entry in descriptor.origins.entries() {
+                let role_word = |token, role| {
+                    let qualified = live.qualify_resident_map_origin(descriptor, token, role,
+                        RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    qualified.descriptor.child(qualified.offset)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                };
+                let candidate = RegionSetTermRef { owner: self.owner,
+                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?, _thread_bound: PhantomData };
+                if candidate.as_atom()?.as_ref() != Some(key) { continue; }
+                let value_source = LiveRegionSemanticSource::new(self.owner,
+                    role_word(*entry.value(), ResidentMapOriginRole::Value)?)
+                    .map_err(map_live_semantic_rejection)?;
+                return lexical_project_iodata(&value_source,
+                    value_source.root_value().map_err(map_live_semantic_rejection)?)
+                    .map_err(map_live_semantic_rejection);
+            }
+            return Ok(None);
+        }
+        for index in 0..pair_count {
+            if matches!(source.object_field_value(map, index).map_err(map_live_semantic_rejection)?,
+                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str()) {
+                return lexical_project_iodata(&source,
+                    source.object_field_value(map, pair_count + index).map_err(map_live_semantic_rejection)?)
+                    .map_err(map_live_semantic_rejection);
             }
         }
         Ok(None)
@@ -69188,11 +69261,9 @@ mod tests {
         let domain = Domain::new();
         let base_key = atom("base_sources").atom().clone();
         let overlay_key = atom("slist").atom().clone();
-        let loopback = atom("loopback").atom().clone();
-        let broadcast = atom("broadcast").atom().clone();
         let mut input = direct_input(2, DirectStartShape::Cons);
         input.words[0] = ObjectStorageWord::execution(
-            ExecutionWord::atom(atom_registry::intern_atom(&loopback).index()).unwrap(),
+            ExecutionWord::small(65).unwrap(),
         );
         let mut base_owner = RegionSetOwner::build(
             &domain.lease,
@@ -69222,7 +69293,7 @@ mod tests {
         ).unwrap();
         let mut input = direct_input(2, DirectStartShape::Cons);
         input.words[0] = ObjectStorageWord::execution(
-            ExecutionWord::atom(atom_registry::intern_atom(&broadcast).index()).unwrap(),
+            ExecutionWord::small(66).unwrap(),
         );
         let mut owner = RegionSetOwner::build(
             &domain.lease,
@@ -69254,14 +69325,15 @@ mod tests {
                     &domain.lease, RegionSetCollectionKind::Full, &mut roots,
                 ).unwrap();
             }
-            for (key, expected) in [(&base_key, &loopback), (&overlay_key, &broadcast)] {
+            for (key, expected) in [(&base_key, 65), (&overlay_key, 66)] {
                 owner.with_owner_term_ref(roots[0], |map| {
                     let mut observed = Vec::new();
                     assert_eq!(map.visit_atom_map_list(key, 4, |field| {
                         observed.push(field);
                         true
                     }).unwrap(), Some(RegionSetListVisit::Proper { elements: 1 }));
-                    assert_eq!(observed, vec![LexicalBoundedMapField::Atom(expected.clone())]);
+                    assert_eq!(observed, vec![LexicalBoundedMapField::Small(expected)]);
+                    assert_eq!(map.atom_map_iodata(key).unwrap(), Some(vec![expected as u8]));
                 }).unwrap();
             }
         }

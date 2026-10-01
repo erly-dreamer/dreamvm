@@ -88,6 +88,9 @@ report typed storage or projection failures.
 `TermRef::visit_atom_map_list` visits one named map list under that same call
 borrow, projecting source-free fields without detaching its value. Its socket
 consumer captures only validated source-address bytes for the host syscall.
+`TermRef::atom_map_iodata` copies one named map value into initialized bytes
+without lending a nested owner. Its iterative grammar accepts nested lists
+and whole-byte binary tails, rejects active cycles, and permits shared tails.
 `BifArgs::with_term_ref_pair` joins two arguments to the same resident owner.
 Their call-branded `TermRef` views can answer physical tagged-word identity
 as a boolean for `erts_debug:same/2`, without exposing either word.

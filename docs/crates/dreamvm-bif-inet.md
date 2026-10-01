@@ -770,6 +770,17 @@ detached binary, issues one nonblocking stream send, and retains a blocked
 writer in the existing per-socket FIFO. A partial result reports only the
 written byte count; the loaded `prim_socket.erl` wrapper retains the unsent
 binary and retries after the readiness notification.
+The selected private `nif_sendto/5` validates the reference, binary, encoded
+flags, and destination in OTP's order, then issues one nonblocking host send.
+Inet, inet6, local, unspec, and native integer sockaddr families follow the
+pinned decoder's capacity and transmitted-length rules. Raw, datagram, stream,
+and nonowning descriptors share the existing write FIFO and select lifecycle.
+Only the registration survives a blocked call; the loaded wrapper retains the
+unsent binary and original destination. Cancellation, close, and owner exit
+retire that same registration. A hard send error aborts queued writers with
+the host reason, while a duplicate queued request from one PID raises invalid
+state. The host may implicitly bind a fresh datagram without publishing the
+explicit-bound flag.
 The selected private `{otp, controlling_process}` setter accepts option 1003
 after checking the current controller and a local target PID. It installs
 `ok` before moving descriptor ownership under the registry lock used by

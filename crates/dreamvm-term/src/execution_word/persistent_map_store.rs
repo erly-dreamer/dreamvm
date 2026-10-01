@@ -2792,6 +2792,64 @@ pub(super) fn lexical_visit_persistent_list(
     lexical_visit_projected_list(&source, source.root_value()?, tuple_limit, visit)
 }
 
+/// Flatten only the iodata grammar, keeping cycle detection on the active
+/// path so shared immutable list tails remain valid.
+pub(super) fn lexical_project_iodata<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    value: SemanticValue<'source, Source::Object>,
+) -> Result<Option<Vec<u8>>, PersistentMapRejection> {
+    enum Frame<'source, Object> {
+        Value(SemanticValue<'source, Object>, bool),
+        Leave(Object),
+    }
+    let mut stack = Vec::new();
+    let mut active = std::collections::HashSet::new();
+    let mut bytes = Vec::new();
+    let allocation = || PersistentMapRejection::Storage { stage: "lexical map iodata" };
+    stack.try_reserve(1).map_err(|_| allocation())?;
+    stack.push(Frame::Value(value, false));
+    while let Some(frame) = stack.pop() {
+        let (value, allow_byte) = match frame {
+            Frame::Leave(object) => { active.remove(&object); continue; }
+            Frame::Value(value, allow_byte) => (value, allow_byte),
+        };
+        match value {
+            SemanticValue::Scalar(SemanticScalar::Nil) => {}
+            SemanticValue::Scalar(SemanticScalar::Small(value)) if allow_byte => {
+                let Ok(byte) = u8::try_from(value.value()) else { return Ok(None); };
+                bytes.try_reserve(1).map_err(|_| allocation())?;
+                bytes.push(byte);
+            }
+            SemanticValue::Scalar(SemanticScalar::Binary(binary)) => {
+                if binary.bit_len() % 8 != 0 { return Ok(None); }
+                let (part, _) = copy_semantic_binary(binary)?;
+                bytes.try_reserve(part.len()).map_err(|_| allocation())?;
+                bytes.extend_from_slice(&part);
+            }
+            SemanticValue::Object(object) if matches!(source.object_header(object)?, SemanticObjectHeader::Cons) => {
+                active.try_reserve(1).map_err(|_| allocation())?;
+                if !active.insert(object) { return Ok(None); }
+                let head = source.object_field_value(object, 0)?;
+                let tail = source.object_field_value(object, 1)?;
+                stack.try_reserve(3).map_err(|_| allocation())?;
+                stack.push(Frame::Leave(object));
+                stack.push(Frame::Value(tail, false));
+                stack.push(Frame::Value(head, true));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(bytes))
+}
+
+pub(super) fn lexical_project_persistent_iodata(
+    root: &PersistentRoot,
+) -> Result<Option<Vec<u8>>, PersistentMapRejection> {
+    if matches!(root.project(), Ok(PersistentRootProjection::NestedMap)) { return Ok(None); }
+    let source = PersistentRootSemanticSource::new(root)?;
+    lexical_project_iodata(&source, source.root_value()?)
+}
+
 pub(super) fn lexical_is_tagged_tuple<Source>(
     source: &Source,
     expected_arity: usize,

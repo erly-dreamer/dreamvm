@@ -464,6 +464,21 @@ impl<'view> TermRef<'view> {
         self.joined.visit_atom_map_list(key, tuple_limit, visit)
     }
 
+    /// Copy a named map value's iodata into initialized bytes.
+    ///
+    /// Missing keys, non-map inputs, invalid iodata, and cyclic list paths
+    /// return `None`. Only bytes leave the lexical owner borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner storage or failure
+    /// to allocate traversal scratch or output bytes.
+    pub fn atom_map_iodata(
+        self, key: &Atom,
+    ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        self.joined.atom_map_iodata(key)
+    }
+
     /// Project a signed small integer.
     #[must_use]
     pub fn as_small(self) -> Option<i64> {
