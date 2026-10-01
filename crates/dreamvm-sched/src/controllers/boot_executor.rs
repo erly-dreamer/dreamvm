@@ -2048,10 +2048,15 @@ mod tests {
 
         // Deliver directly into the mailbox and deliberately omit the wakeup
         // normally paired with this primitive.
-        let woke = Term::atom(erly_symbols::Atom::from_utf8(b"woke").expect("atom"));
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let woke = builder.atom(erly_symbols::Atom::known("woke"))?;
+            builder.select_result(woke)
+        }).expect("the selected wake payload plan is valid");
+        assert!(sched.kernel.publish_selected_message_build_plan(&target, plan, false)
+            .expect("the actual mailbox owner publishes without nominating a wake")
+            .is_some());
         sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
-                process.push_with_token(woke, None);
+            .test_with_resident(&target, |process| {
                 assert_eq!(
                     process.status,
                     ProcessStatus::Waiting,
@@ -2060,7 +2065,7 @@ mod tests {
             })
             .expect("target alive");
         assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
+            !sched.has_runnable_work(),
             "precondition: no pending wakeup queued for the target (the lost wakeup)"
         );
 
