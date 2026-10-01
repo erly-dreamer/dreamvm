@@ -70316,8 +70316,8 @@ mod tests {
         let pid = lease.process().pid.clone();
         let module = crate::portable_return_test_module("lease_projection_test");
         let activated = crate::activate_test_module_for_state(state, module);
-        let interp = lease.with_exact_resident(|_resident, mut heap| {
-            InterpreterProcess::new_in_term_scope(pid.clone(), &mut heap)
+        let interp = lease.with_exact_resident(|_resident, heap| {
+            InterpreterProcess::new_in_term_scope(pid.clone(), heap)
         });
         lease.replace_execution_for_test(crate::resident_store::ResidentExecution::Active(
             crate::resident_store::ActiveExecution::Beam(Box::new(crate::Task::new(

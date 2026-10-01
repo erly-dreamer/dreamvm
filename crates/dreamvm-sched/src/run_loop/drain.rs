@@ -12750,7 +12750,7 @@ mod selected_apply_route_fail_close_tests {
         assert!(matches!(&fields[0], erly_etf::Term::Atom(atom) if atom.as_str() == "DOWN"));
         assert_eq!(fields[1], erly_etf::Term::Reference(mref.to_erly()));
         assert!(matches!(&fields[2], erly_etf::Term::Atom(atom) if atom.as_str() == "port"));
-        assert_eq!(fields[3], erly_etf::Term::Port(port));
+        assert_eq!(fields[3], erly_etf::Term::Port(port.to_erly()));
         assert!(matches!(&fields[4], erly_etf::Term::Atom(atom) if atom == &reason_atom));
     }
 
