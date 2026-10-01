@@ -38008,7 +38008,15 @@ impl RegionSetOwner {
         &self,
         one_based_slot: NonZeroU32,
     ) -> Result<DescriptorReference, B5ProjectionRejection> {
-        let (slot, kind, _) = self.validated_descriptor_locus(one_based_slot)?;
+        self.descriptor_reference_in_source(one_based_slot, None)
+    }
+
+    fn descriptor_reference_in_source(
+        &self,
+        one_based_slot: NonZeroU32,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<DescriptorReference, B5ProjectionRejection> {
+        let (slot, kind, _) = self.descriptor_locus_for_projection(one_based_slot, source)?;
         let (owner_generation, scope_epoch) = self.owner_identity()?;
         Ok(DescriptorReference {
             one_based_slot,
@@ -38022,6 +38030,14 @@ impl RegionSetOwner {
     fn project_descriptor(
         &self,
         reference: DescriptorReference,
+    ) -> Result<ResidentDescriptorView<'_>, B5ProjectionRejection> {
+        self.project_descriptor_in_source(reference, None)
+    }
+
+    fn project_descriptor_in_source(
+        &self,
+        reference: DescriptorReference,
+        source: Option<&LiveB5Source<'_>>,
     ) -> Result<ResidentDescriptorView<'_>, B5ProjectionRejection> {
         let (owner_generation, scope_epoch) = self.owner_identity()?;
         if owner_generation != reference.owner_generation {
@@ -38037,7 +38053,7 @@ impl RegionSetOwner {
             });
         }
         let (slot, observed_kind, record) =
-            self.validated_descriptor_locus(reference.one_based_slot)?;
+            self.descriptor_locus_for_projection(reference.one_based_slot, source)?;
         if slot.generation != reference.generation {
             return Err(B5ProjectionRejection::SlotGenerationMismatch {
                 expected: reference.generation,
@@ -38156,6 +38172,14 @@ impl RegionSetOwner {
         &self,
         reference: DescriptorReference,
     ) -> Result<ResidentFunProjection<'_>, B5ProjectionRejection> {
+        self.project_fun_descriptor_in_source(reference, None)
+    }
+
+    fn project_fun_descriptor_in_source(
+        &self,
+        reference: DescriptorReference,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<ResidentFunProjection<'_>, B5ProjectionRejection> {
         let (owner_generation, scope_epoch) = self.owner_identity()?;
         if owner_generation != reference.owner_generation {
             return Err(B5ProjectionRejection::OwnerGenerationMismatch {
@@ -38170,7 +38194,7 @@ impl RegionSetOwner {
             });
         }
         let (slot, observed_kind, record) =
-            self.validated_descriptor_locus(reference.one_based_slot)?;
+            self.descriptor_locus_for_projection(reference.one_based_slot, source)?;
         if slot.generation != reference.generation {
             return Err(B5ProjectionRejection::SlotGenerationMismatch {
                 expected: reference.generation,
@@ -38220,6 +38244,14 @@ impl RegionSetOwner {
         &self,
         reference: DescriptorReference,
     ) -> Result<&HamtDescriptor, B5ProjectionRejection> {
+        self.project_hamt_descriptor_in_source(reference, None)
+    }
+
+    fn project_hamt_descriptor_in_source(
+        &self,
+        reference: DescriptorReference,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<&HamtDescriptor, B5ProjectionRejection> {
         let (owner_generation, scope_epoch) = self.owner_identity()?;
         if owner_generation != reference.owner_generation {
             return Err(B5ProjectionRejection::OwnerGenerationMismatch {
@@ -38234,7 +38266,7 @@ impl RegionSetOwner {
             });
         }
         let (slot, observed_kind, record) =
-            self.validated_descriptor_locus(reference.one_based_slot)?;
+            self.descriptor_locus_for_projection(reference.one_based_slot, source)?;
         if slot.generation != reference.generation {
             return Err(B5ProjectionRejection::SlotGenerationMismatch {
                 expected: reference.generation,
@@ -38260,6 +38292,33 @@ impl RegionSetOwner {
             .validate_vm(self.publication_marker()?)
             .map_err(DescriptorPayloadRejection::HamtMap)?;
         Ok(descriptor)
+    }
+
+    // Semantic readers may reuse only a checked source of this exact immutable
+    // owner. Raw pointers cannot enter the typed projection through this seam.
+    fn descriptor_locus_for_projection(
+        &self,
+        one_based_slot: NonZeroU32,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<(ColdDescriptorSlot, DescriptorRecordKind, NonNull<u8>), B5ProjectionRejection>
+    {
+        let Some(source) = source else {
+            return self.validated_descriptor_locus(one_based_slot);
+        };
+        let (base, _) = self.live_base_and_layout()?;
+        if source.base != base {
+            return Err(B5ProjectionRejection::AllocationExtentMismatch);
+        }
+        let index = usize::try_from(one_based_slot.get() - 1)
+            .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+        let (slot, plan, record) =
+            source
+                .record_pointer(index)
+                .map_err(|failure| match failure {
+                    B5RelocationRejection::Source(rejection) => rejection,
+                    _ => B5ProjectionRejection::AllocationExtentMismatch,
+                })?;
+        Ok((slot, plan.kind, record))
     }
 
     fn validated_descriptor_locus(
@@ -38939,9 +38998,10 @@ impl LiveRegionSemanticSource<'_> {
             .validate_external(reference, RelocationWordLocation::Root(0))
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
         owner
-            .descriptor_reference(
+            .descriptor_reference_in_source(
                 NonZeroU32::new(reference.owner_slot())
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                Some(source),
             )
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
     }
@@ -39026,7 +39086,10 @@ impl LiveRegionSemanticSource<'_> {
             }
             DecodedExecutionWord::External(reference) => {
                 let qualified = Self::qualified_descriptor(self.owner, &self.source, reference)?;
-                match self.owner.project_descriptor(qualified) {
+                match self
+                    .owner
+                    .project_descriptor_in_source(qualified, Some(&self.source))
+                {
                     Ok(ResidentDescriptorView::BigInt(value)) => Ok(SemanticValue::Scalar(
                         SemanticScalar::BigInt(CanonicalBigInt::from_borrowed(
                             value.sign == ResidentBigIntSign::Negative,
@@ -39098,7 +39161,7 @@ impl LiveRegionSemanticSource<'_> {
                     }) => {
                         let descriptor = self
                             .owner
-                            .project_hamt_descriptor(qualified)
+                            .project_hamt_descriptor_in_source(qualified, Some(&self.source))
                             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                         match &descriptor.semantic {
                             HamtSemanticAuthority::Detached { .. } => {
@@ -39152,7 +39215,7 @@ impl LiveRegionSemanticSource<'_> {
                 DescriptorRecordKind::ResidentFun => {
                     let fun = self
                         .owner
-                        .project_fun_descriptor(reference)
+                        .project_fun_descriptor_in_source(reference, Some(&self.source))
                         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                     match fun.kind {
                         FunKind::Local => Ok(SemanticObjectHeader::FunLocal {
@@ -39172,7 +39235,7 @@ impl LiveRegionSemanticSource<'_> {
                 DescriptorRecordKind::ResidentFlatMap => {
                     let ResidentDescriptorView::FlatMap(map) = self
                         .owner
-                        .project_descriptor(reference)
+                        .project_descriptor_in_source(reference, Some(&self.source))
                         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                     else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -39190,7 +39253,7 @@ impl LiveRegionSemanticSource<'_> {
                 DescriptorRecordKind::HamtMap => {
                     let descriptor = self
                         .owner
-                        .project_hamt_descriptor(reference)
+                        .project_hamt_descriptor_in_source(reference, Some(&self.source))
                         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                     let pair_count = descriptor.logical_len()?;
                     let field_count = pair_count
@@ -39204,7 +39267,7 @@ impl LiveRegionSemanticSource<'_> {
                 DescriptorRecordKind::ResidentNativeRecord => {
                     let ResidentDescriptorView::NativeRecord(record) = self
                         .owner
-                        .project_descriptor(reference)
+                        .project_descriptor_in_source(reference, Some(&self.source))
                         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                     else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -39261,7 +39324,7 @@ impl LiveRegionSemanticSource<'_> {
             LiveResidentSemanticObject::Descriptor(reference) => match reference.kind {
                 DescriptorRecordKind::ResidentFun => self
                     .owner
-                    .project_fun_descriptor(reference)
+                    .project_fun_descriptor_in_source(reference, Some(&self.source))
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                     .environment
                     .get(index)
@@ -39270,7 +39333,7 @@ impl LiveRegionSemanticSource<'_> {
                 DescriptorRecordKind::ResidentFlatMap => {
                     let ResidentDescriptorView::FlatMap(map) = self
                         .owner
-                        .project_descriptor(reference)
+                        .project_descriptor_in_source(reference, Some(&self.source))
                         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                     else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -39300,7 +39363,7 @@ impl LiveRegionSemanticSource<'_> {
                 DescriptorRecordKind::ResidentNativeRecord => {
                     let ResidentDescriptorView::NativeRecord(record) = self
                         .owner
-                        .project_descriptor(reference)
+                        .project_descriptor_in_source(reference, Some(&self.source))
                         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                     else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -39334,7 +39397,7 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
             LiveSemanticObject::Store { descriptor, object } => {
                 let descriptor = self
                     .owner
-                    .project_hamt_descriptor(descriptor)
+                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                 let (semantic, semantic_root) = descriptor.detached_semantic()?;
                 semantic.object_header_at(semantic_root, object)
@@ -39353,7 +39416,7 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
             {
                 let ResidentDescriptorView::NativeRecord(record) = self
                     .owner
-                    .project_descriptor(reference)
+                    .project_descriptor_in_source(reference, Some(&self.source))
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                 else {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -39367,7 +39430,7 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
             LiveSemanticObject::Store { descriptor, object } => {
                 let descriptor = self
                     .owner
-                    .project_hamt_descriptor(descriptor)
+                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                 let (semantic, semantic_root) = descriptor.detached_semantic()?;
                 semantic.native_record_field_name_at(semantic_root, object, index)
@@ -39389,7 +39452,7 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                 let descriptor_ref = descriptor;
                 let descriptor = self
                     .owner
-                    .project_hamt_descriptor(descriptor)
+                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                 let (semantic, semantic_root) = descriptor.detached_semantic()?;
                 Ok(Self::wrap_store_value(
@@ -39424,12 +39487,17 @@ impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
                 let lease = window.lease?;
                 let one_based =
                     NonZeroU32::new(u32::try_from(lease.slot_index).ok()?.checked_add(1)?)?;
-                let reference = self.owner.descriptor_reference(one_based).ok()?;
+                let reference = self
+                    .owner
+                    .descriptor_reference_in_source(one_based, Some(&self.source))
+                    .ok()?;
                 if reference.generation != lease.slot_generation {
                     return None;
                 }
-                let ResidentDescriptorView::BinaryLease(descriptor) =
-                    self.owner.project_descriptor(reference).ok()?
+                let ResidentDescriptorView::BinaryLease(descriptor) = self
+                    .owner
+                    .project_descriptor_in_source(reference, Some(&self.source))
+                    .ok()?
                 else {
                     return None;
                 };
@@ -65484,6 +65552,30 @@ mod tests {
                 );
             })
             .unwrap();
+        {
+            let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+            let reference = owner
+                .descriptor_reference_in_source(NonZeroU32::new(1).unwrap(), Some(&source))
+                .unwrap();
+            assert!(matches!(
+                owner.project_descriptor_in_source(reference, Some(&source)),
+                Ok(ResidentDescriptorView::FlatMap(_))
+            ));
+            let wrong_kind = DescriptorReference {
+                kind: DescriptorRecordKind::ResidentFloat,
+                ..reference
+            };
+            assert!(matches!(
+                owner.project_descriptor_in_source(wrong_kind, Some(&source)),
+                Err(B5ProjectionRejection::RecordKindMismatch { .. })
+            ));
+            let other = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+            let other_source = LiveB5Source::open_region_set_detach(&other).unwrap();
+            assert!(matches!(
+                owner.project_descriptor_in_source(reference, Some(&other_source)),
+                Err(B5ProjectionRejection::AllocationExtentMismatch)
+            ));
+        }
         owner.close();
     }
 

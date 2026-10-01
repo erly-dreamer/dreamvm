@@ -26,6 +26,13 @@ use the existing small-binary copy rule. Destination builds reuse the
 selected binary writer.
 Comparison and hashing observe visible bits rather than backing identity.
 
+Resident semantic comparison and map queries project cold payloads through
+their existing immutable source view. The selected slot still checks its
+extent, owner identity, generation, kind and payload; unrelated cold prefixes
+need no second traversal. Ordinary descriptor projection retains its complete
+canonical-prefix validation. A source from another owner cannot qualify a
+payload, and no borrowed projection survives owner mutation.
+
 A stopped root admission borrows one lazy direct-layout view of its exact
 resident owner. Each word still checks the scan stamp and its own direct or
 cold locus. Immediate-only scans need no layout projection. The view retains
