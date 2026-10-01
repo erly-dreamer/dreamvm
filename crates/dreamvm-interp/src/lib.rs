@@ -61888,9 +61888,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 *index as usize,
                 *dst,
             )?;
-            return Ok(DispatchStep::Continue);
-        };
-        Ok(DispatchStep::Continue)
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// is_tagged_tuple {fail, src, arity, tag}
@@ -63240,9 +63239,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let owner = self.cur_module.owner().dispatch_borrow();
             self.process
                 .selected_list_deconstruction(terms, owner, src, Some(*dst), None)?;
-            return Ok(DispatchStep::Continue);
-        };
-        Ok(DispatchStep::Continue)
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// get_tl {src, dst} -- extract the tail of a cons cell.
@@ -63267,9 +63265,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let owner = self.cur_module.owner().dispatch_borrow();
             self.process
                 .selected_list_deconstruction(terms, owner, src, None, Some(*dst))?;
-            return Ok(DispatchStep::Continue);
-        };
-        Ok(DispatchStep::Continue)
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// get_list {src, hd, tl} -- split cons into head and tail.
@@ -63295,9 +63292,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let owner = self.cur_module.owner().dispatch_borrow();
             self.process
                 .selected_list_deconstruction(terms, owner, src, Some(*hd), Some(*tl))?;
-            return Ok(DispatchStep::Continue);
-        };
-        Ok(DispatchStep::Continue)
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// get_map_elements {fail, src, pairs} -- destructure a map by keys.
@@ -66936,7 +66932,7 @@ impl ActivatedOperandAuthority for ActivatedExecutionModule {
 
 impl ActivatedOperandAuthority for ActiveExecutionModule {
     fn activated_operand_owner(&self) -> &ActivatedExecutionModule {
-        self.as_ref()
+        self.activated_module()
     }
 }
 
