@@ -7002,6 +7002,10 @@ pub enum ResidentPortTarget {
 
 impl ResidentPortCallRecipe {
     /// Retire one unpublished recipe under destructor containment.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if retiring a recipe source panics.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
@@ -7080,6 +7084,11 @@ pub struct PreparedResidentPortArgumentPin {
 
 impl PreparedResidentPortArgumentDetach {
     /// Detach the exact prepared argument while its source inventory is held.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TerminalInstall` if source validation or detached-owner
+    /// preparation fails in the supplied process owner.
     pub fn detach(
         self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -7091,6 +7100,11 @@ impl PreparedResidentPortArgumentDetach {
     }
 
     /// Project and detach one nested tuple role from the prepared argument.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Dispatch` if a tuple child is absent, or `TerminalInstall`
+    /// if source projection or detached-owner preparation fails.
     pub fn detach_tuple_path(
         self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -7116,6 +7130,11 @@ impl PreparedResidentPortArgumentDetach {
 
 impl PreparedResidentPortArgumentPin {
     /// Pin the exact prepared argument while its source inventory is held.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TerminalInstall` if the source cannot be validated or pinned
+    /// in the supplied process owner.
     pub fn pin(
         self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -7155,6 +7174,10 @@ pub struct ArmedResidentPortSettlementRequest {
 
 impl ResidentPortSettlementRequest {
     /// Split the purpose recipe from its private call coordinates.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the request's recipe was already taken without restoration.
     #[doc(hidden)]
     pub fn into_recipe(self) -> (Self, ResidentPortCallRecipe) {
         let mut request = self;
@@ -7166,6 +7189,10 @@ impl ResidentPortSettlementRequest {
     }
 
     /// Restore the original purpose recipe for a bounded source retry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the request still owns a recipe.
     #[doc(hidden)]
     pub fn restore_recipe(mut self, recipe: ResidentPortCallRecipe) -> Self {
         assert!(self.recipe.is_none());
@@ -7174,6 +7201,10 @@ impl ResidentPortSettlementRequest {
     }
 
     /// Retire an unpublished request under destructor containment.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if retiring the request panics.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
@@ -44081,6 +44112,9 @@ pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
     _trace_pid_guard: TracePidGuard,
 }
 
+// Dispatch returns move-only scheduler handoffs through InterpError; preserve
+// those inline after effects and when allocation admission is refused.
+#[allow(clippy::result_large_err)]
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Create a new dispatcher for one scheduler slot.
     ///
