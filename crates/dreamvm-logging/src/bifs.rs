@@ -43,12 +43,11 @@ pub fn bif_dreamvm_internal_emit_log_event_1<'call>(
         .ok()
         .and_then(Result::ok)
         .flatten();
-    if let Some(payload) = payload {
-        if let Ok(term) = erly_etf::decode_with_prefix(&payload) {
-            if let Some(event) = event::from_etf_event(&term) {
-                backend::emit(event);
-            }
-        }
+    if let Some(payload) = payload
+        && let Ok(term) = erly_etf::decode_with_prefix(&payload)
+        && let Some(event) = event::from_etf_event(&term)
+    {
+        backend::emit(event);
     }
     call.return_atom(args, Atom::known("ok"))
         .unwrap_or_else(|_| {
