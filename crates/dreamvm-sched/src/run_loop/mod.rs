@@ -9723,12 +9723,19 @@ mod suspended_signal_service_tests {
             1
         );
 
-        assert!(
-            sched.test_with_resident_ops(|residents| residents.send(&target, Term::from(1_i64)))
-        );
+        let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+            dreamvm_term::OwnedTerm::portable_small(1).unwrap(),
+        ).into_local_message(false, dreamvm_resources::SelectedMessageFrom::Process(suspender.clone()));
+        let delivery = sched.kernel.state().prepare_resident_delivery_route(&target)
+            .unwrap().unwrap().prepare_user_message(message)
+            .unwrap_or_else(|_| panic!("the held target retains its message route"));
+        assert!(sched.kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).unwrap());
+        sched.drain_resident_signal_wakeups();
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
         assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
+            !sched.has_runnable_work(),
             "delivery under the hold must not queue a wake"
         );
 
@@ -9744,18 +9751,17 @@ mod suspended_signal_service_tests {
                 .expect("the resumed target remains seated"),
             Some(0)
         );
-        assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "the rescheduled resident already owns its runnable queue seat"
-        );
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 1,
+            "the rescheduled resident owns exactly one runnable queue seat");
 
         sched.drain_resident_signal_wakeups();
-        assert!(sched.test_pending_wakeup_nominations().is_empty());
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 1);
 
         let slot = sched.run_one();
         assert!(
             matches!(slot, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &target),
             "the resumed receive consumes the retained message: {slot:?}"
         );
+        assert!(!sched.has_runnable_work(), "the single resume leaves no duplicate runnable task");
     }
 }
