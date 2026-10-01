@@ -57,6 +57,10 @@ bounded decoded documents. Bounded document wrappers normalize to the same
 node visitor before scalar or container dispatch, including original callback
 arguments retained in exception recipes. A constructed magic reference transfers its
 retained payload through the destination's magic-reference builder.
+Retained binary document windows use the existing binary-range builder, so
+large subbinaries preserve the original allocation while small checked ranges
+copy. An unchanged native-resource binary preserves its resource lease even
+when its visible payload is small or empty.
 
 `OwnedDecodeSession<T>` owns its source, visit cursor, and generated decoder
 state. Its bounded steps never invent a replacement owner on retry. A

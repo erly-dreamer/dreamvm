@@ -59,6 +59,11 @@ feature or alternate owning-value callback vocabulary.
   duplicate-key replacement before destination encoding. A
   constructed magic reference retains its resource payload shell while
   comparing by canonical reference identity.
+  Binary arguments can retain an immutable backing window through the bounded
+  visitor without retaining their Fragment or resident word. Native records
+  preserve the observed VM atom indices and arrange document children in field
+  definition order, including nested records; portable hashing uses the same
+  indices to recover OTP's value order.
 - `NifLoadProcessEnv` lends native callbacks process identity, atom
   admission, source-free ETF decoding, and document sends without exposing a
   resident word or process table. Module initialization stages its sends until

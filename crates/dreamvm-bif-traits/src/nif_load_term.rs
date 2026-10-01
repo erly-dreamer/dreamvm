@@ -1,6 +1,6 @@
 //! Canonical source-free semantic terms for Rustler module-load callbacks.
 
-use dreamvm_term::{MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref};
+use dreamvm_term::{MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref, RetainedBinaryRange};
 use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -46,6 +46,14 @@ struct NifLoadTermDocumentBuilder {
     limbs: Vec<u64>,
     bytes: Vec<u8>,
     native_field_names: Vec<Atom>,
+    native_record_atom_indices: Vec<NativeRecordAtomIndices>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct NativeRecordAtomIndices {
+    node: NifLoadTermNodeId,
+    fields: Vec<u32>,
+    values: Vec<u32>,
 }
 
 /// Structural failure while consuming one bounded semantic event stream.
@@ -85,6 +93,9 @@ impl NifLoadTermDocumentBuilder {
             .try_reserve(byte_budget)
             .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
         self.native_field_names
+            .try_reserve(work_budget)
+            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+        self.native_record_atom_indices
             .try_reserve(work_budget)
             .map_err(|_| NifLoadTermDocumentRejection::Storage)
     }
@@ -156,20 +167,29 @@ impl NifLoadTermDocumentBuilder {
         self.limbs.shrink_to_fit();
         self.bytes.shrink_to_fit();
         self.native_field_names.shrink_to_fit();
-        Ok(NifLoadTermDocument::from_bounded_visit(
-            NifLoadTermDocumentParts {
-                nodes: self.nodes,
-                root,
-                limbs: self.limbs,
-                bytes: self.bytes,
-                native_field_names: self.native_field_names,
-            },
-        ))
+        let mut document = NifLoadTermDocument::from_bounded_visit(NifLoadTermDocumentParts {
+            nodes: self.nodes,
+            root,
+            limbs: self.limbs,
+            bytes: self.bytes,
+            native_field_names: self.native_field_names,
+        });
+        document.native_record_atom_indices = self.native_record_atom_indices;
+        Ok(document)
     }
 }
 
 impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
     type Error = NifLoadTermDocumentRejection;
+
+    fn wants_retained_binary(&self) -> bool {
+        true
+    }
+
+    fn retain_binary(&mut self, range: RetainedBinaryRange) -> Result<bool, Self::Error> {
+        self.push_node(NifLoadTermNodeKind::RetainedBinary(range))?;
+        Ok(true)
+    }
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
@@ -330,6 +350,14 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                 field_count,
             } => {
                 let start = self.native_field_names.len();
+                let mut fields = Vec::new();
+                let mut values = Vec::new();
+                fields
+                    .try_reserve_exact(field_count)
+                    .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+                values
+                    .try_reserve_exact(field_count)
+                    .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
                 self.begin(
                     NifLoadTermNodeKind::NativeRecord {
                         module,
@@ -342,8 +370,21 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                         expected_children: field_count,
                     },
                 )?;
+                self.native_record_atom_indices
+                    .push(NativeRecordAtomIndices {
+                        node: self
+                            .frames
+                            .last()
+                            .ok_or(NifLoadTermDocumentRejection::Unbalanced)?
+                            .node,
+                        fields,
+                        values,
+                    });
             }
-            OwnedTermBoundedVisitEvent::NativeRecordField { atom, .. } => {
+            OwnedTermBoundedVisitEvent::NativeRecordField {
+                atom,
+                atom_table_index,
+            } => {
                 let Some(frame) = self.frames.last() else {
                     return Err(NifLoadTermDocumentRejection::Unbalanced);
                 };
@@ -351,8 +392,33 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                     return Err(NifLoadTermDocumentRejection::Unbalanced);
                 }
                 self.native_field_names.push(atom);
+                let indices = self
+                    .native_record_atom_indices
+                    .iter_mut()
+                    .rev()
+                    .find(|indices| indices.node == frame.node)
+                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                if indices.fields.len() == indices.fields.capacity() {
+                    return Err(NifLoadTermDocumentRejection::ChildArity);
+                }
+                indices.fields.push(atom_table_index);
             }
-            OwnedTermBoundedVisitEvent::NativeRecordValue { .. } => {}
+            OwnedTermBoundedVisitEvent::NativeRecordValue { atom_table_index } => {
+                let frame = self
+                    .frames
+                    .last()
+                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                let indices = self
+                    .native_record_atom_indices
+                    .iter_mut()
+                    .rev()
+                    .find(|indices| indices.node == frame.node)
+                    .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                if indices.values.len() == indices.values.capacity() {
+                    return Err(NifLoadTermDocumentRejection::ChildArity);
+                }
+                indices.values.push(atom_table_index);
+            }
             OwnedTermBoundedVisitEvent::End => {
                 let frame = self
                     .frames
@@ -364,10 +430,59 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                         expected_field_names,
                         expected_children,
                     } => {
-                        let end = self.native_field_names.len();
-                        if end.saturating_sub(frame.scalar_start) != expected_field_names {
+                        let end = frame
+                            .scalar_start
+                            .checked_add(expected_field_names)
+                            .ok_or(NifLoadTermDocumentRejection::Storage)?;
+                        let indices = self
+                            .native_record_atom_indices
+                            .iter()
+                            .find(|indices| indices.node == frame.node)
+                            .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                        if end > self.native_field_names.len()
+                            || indices.fields.len() != expected_field_names
+                            || indices.values.len() != expected_children
+                        {
                             return Err(NifLoadTermDocumentRejection::ChildArity);
                         }
+                        // The source visitor emits values by VM atom index.
+                        // Canonical document children follow field definition
+                        // order, as comparison and destination encoding do.
+                        let mut emitted = Vec::new();
+                        let mut ordered = Vec::new();
+                        emitted
+                            .try_reserve_exact(expected_children)
+                            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+                        ordered
+                            .try_reserve_exact(expected_children)
+                            .map_err(|_| NifLoadTermDocumentRejection::Storage)?;
+                        let mut child = self.nodes[frame.node.0].first_child;
+                        while let Some(node) = child {
+                            emitted.push(node);
+                            child = self.nodes[node.0].next_sibling;
+                        }
+                        if emitted.len() != expected_children {
+                            return Err(NifLoadTermDocumentRejection::ChildArity);
+                        }
+                        for field in &indices.fields {
+                            let ordinal = indices
+                                .values
+                                .iter()
+                                .position(|value| value == field)
+                                .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                            ordered.push(emitted[ordinal]);
+                        }
+                        for (ordinal, node) in ordered.iter().enumerate() {
+                            self.nodes[node.0].next_sibling = ordered.get(ordinal + 1).copied();
+                        }
+                        self.nodes[frame.node.0].first_child = ordered.first().copied();
+                        self.nodes[frame.node.0].last_child = ordered.last().copied();
+                        let indices = self
+                            .native_record_atom_indices
+                            .iter_mut()
+                            .find(|indices| indices.node == frame.node)
+                            .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
+                        indices.values.copy_from_slice(&indices.fields);
                         let NifLoadTermNodeKind::NativeRecord { field_names, .. } =
                             &mut self.nodes[frame.node.0].kind
                         else {
@@ -490,6 +605,8 @@ pub enum NifLoadTermNodeKind {
         /// Exact significant-bit count.
         bit_len: u64,
     },
+    /// Exact immutable binary window retaining its original allocation.
+    RetainedBinary(RetainedBinaryRange),
     /// Tuple with `arity` direct children.
     Tuple {
         /// Exact direct-child count.
@@ -563,6 +680,7 @@ pub struct NifLoadTermDocument {
     limbs: Vec<u64>,
     bytes: Vec<u8>,
     native_field_names: Vec<Atom>,
+    native_record_atom_indices: Vec<NativeRecordAtomIndices>,
 }
 
 /// One source-free semantic term rooted in a Rustler call arena.
@@ -590,6 +708,8 @@ pub enum NifCallTermDocument {
     Binary(Arc<[u8]>),
     /// Whole-byte binary retaining one exact native-resource allocation.
     NativeResourceBinary(NativeResourceBinaryLease),
+    /// Exact immutable binary window retaining its original allocation.
+    RetainedBinary(RetainedBinaryRange),
     /// Canonical process identity.
     Pid(Pid),
     /// Canonical ordinary reference identity.
@@ -685,7 +805,7 @@ impl NifCallTermDocument {
             Self::Integer(_) => "integer",
             Self::Atom(_) => "atom",
             Self::Float(_) => "float",
-            Self::Binary(_) | Self::NativeResourceBinary(_) => "binary",
+            Self::Binary(_) | Self::NativeResourceBinary(_) | Self::RetainedBinary(_) => "binary",
             Self::Pid(_) => "pid",
             Self::Reference(_) | Self::MagicReference { .. } => "reference",
             Self::Tuple(_) => "tuple",
@@ -745,10 +865,31 @@ impl NifCallTermDocument {
         match self {
             Self::Binary(bytes) => Some(bytes),
             Self::NativeResourceBinary(lease) => Some(lease.as_slice()),
+            Self::RetainedBinary(range) if range.bit_len().is_multiple_of(8) => Some(range.bytes()),
             Self::Bounded { document, node } => match document.kind(*node)? {
                 NifLoadTermNodeKind::Binary { bytes, bit_len } if bit_len.is_multiple_of(8) => {
                     document.bytes(*bytes)
                 }
+                NifLoadTermNodeKind::RetainedBinary(range) if range.bit_len().is_multiple_of(8) => {
+                    Some(range.bytes())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Borrow the resource association retained by this binary value.
+    ///
+    /// Checked small subranges have ordinary copied-binary semantics and do
+    /// not expose their parent's resource association.
+    #[must_use]
+    pub fn native_resource_binary_lease(&self) -> Option<&NativeResourceBinaryLease> {
+        match self {
+            Self::NativeResourceBinary(lease) => Some(lease),
+            Self::RetainedBinary(range) => range.native_resource_lease(),
+            Self::Bounded { document, node } => match document.kind(*node)? {
+                NifLoadTermNodeKind::RetainedBinary(range) => range.native_resource_lease(),
                 _ => None,
             },
             _ => None,
@@ -950,6 +1091,10 @@ impl<'a> NifCallSemanticRef<'a> {
                         .unwrap_or(u64::MAX)
                         .saturating_mul(8),
                 },
+                NifCallTermDocument::RetainedBinary(range) => NifCallSemanticKind::Binary {
+                    bytes: range.bytes(),
+                    bit_len: range.bit_len(),
+                },
                 NifCallTermDocument::Pid(pid) => NifCallSemanticKind::Pid(pid),
                 NifCallTermDocument::Reference(reference) => {
                     NifCallSemanticKind::Reference(reference)
@@ -1010,6 +1155,10 @@ impl<'a> NifCallSemanticRef<'a> {
                         .bytes(*bytes)
                         .expect("a validated binary range belongs to its document"),
                     bit_len: *bit_len,
+                },
+                NifLoadTermNodeKind::RetainedBinary(range) => NifCallSemanticKind::Binary {
+                    bytes: range.bytes(),
+                    bit_len: range.bit_len(),
                 },
                 NifLoadTermNodeKind::Tuple { arity } => NifCallSemanticKind::Tuple(*arity),
                 NifLoadTermNodeKind::Cons => NifCallSemanticKind::Cons,
@@ -1581,6 +1730,7 @@ impl NifLoadTermDocument {
             limbs: parts.limbs,
             bytes: parts.bytes,
             native_field_names: parts.native_field_names,
+            native_record_atom_indices: Vec::new(),
         }
     }
 
@@ -1594,6 +1744,29 @@ impl NifLoadTermDocument {
     #[must_use]
     pub fn kind(&self, node: NifLoadTermNodeId) -> Option<&NifLoadTermNodeKind> {
         self.nodes.get(node.0).map(|node| &node.kind)
+    }
+
+    /// Borrow the exact MSB-first bytes and significant bit count of a binary.
+    #[must_use]
+    pub fn binary_parts(&self, node: NifLoadTermNodeId) -> Option<(&[u8], u64)> {
+        match self.kind(node)? {
+            NifLoadTermNodeKind::Binary { bytes, bit_len } => Some((self.bytes(*bytes)?, *bit_len)),
+            NifLoadTermNodeKind::RetainedBinary(range) => Some((range.bytes(), range.bit_len())),
+            _ => None,
+        }
+    }
+
+    /// Original VM atom indices for definition-order fields and emitted values.
+    ///
+    /// Documents constructed without a VM record observation have no indices.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn native_record_atom_indices(&self, node: NifLoadTermNodeId) -> Option<(&[u32], &[u32])> {
+        let indices = self
+            .native_record_atom_indices
+            .iter()
+            .find(|indices| indices.node == node)?;
+        Some((&indices.fields, &indices.values))
     }
 
     /// Visit direct children in wire order without allocating.
@@ -1685,7 +1858,9 @@ impl NifLoadTermDocument {
             Some(NifLoadTermNodeKind::Reference(_)) => "reference",
             Some(NifLoadTermNodeKind::Port(_)) => "port",
             Some(NifLoadTermNodeKind::Pid(_)) => "pid",
-            Some(NifLoadTermNodeKind::Binary { .. }) => "binary",
+            Some(NifLoadTermNodeKind::Binary { .. } | NifLoadTermNodeKind::RetainedBinary(_)) => {
+                "binary"
+            }
             Some(NifLoadTermNodeKind::Tuple { .. }) => "tuple",
             Some(NifLoadTermNodeKind::Cons) => "cons",
             Some(NifLoadTermNodeKind::Map { .. }) => "map",
@@ -2259,5 +2434,76 @@ mod call_document_tests {
         assert!(first < later);
         assert!(tuple < first);
         assert!(first < map);
+
+        let mut builder = NifLoadTermDocumentBuilder::default();
+        builder.reserve_for_budget(32).unwrap();
+        for event in [
+            OwnedTermBoundedVisitEvent::BeginNativeRecord {
+                module: Atom::known("callback_record_module"),
+                name: Atom::known("outer_record"),
+                is_exported: true,
+                field_count: 2,
+            },
+            OwnedTermBoundedVisitEvent::NativeRecordField {
+                atom: Atom::known("a"),
+                atom_table_index: 9,
+            },
+            OwnedTermBoundedVisitEvent::NativeRecordField {
+                atom: Atom::known("b"),
+                atom_table_index: 3,
+            },
+            OwnedTermBoundedVisitEvent::NativeRecordValue {
+                atom_table_index: 3,
+            },
+            OwnedTermBoundedVisitEvent::Small(30),
+            OwnedTermBoundedVisitEvent::NativeRecordValue {
+                atom_table_index: 9,
+            },
+            OwnedTermBoundedVisitEvent::BeginNativeRecord {
+                module: Atom::known("callback_record_module"),
+                name: Atom::known("inner_record"),
+                is_exported: false,
+                field_count: 1,
+            },
+            OwnedTermBoundedVisitEvent::NativeRecordField {
+                atom: Atom::known("c"),
+                atom_table_index: 4,
+            },
+            OwnedTermBoundedVisitEvent::NativeRecordValue {
+                atom_table_index: 4,
+            },
+            OwnedTermBoundedVisitEvent::Small(40),
+            OwnedTermBoundedVisitEvent::End,
+            OwnedTermBoundedVisitEvent::End,
+        ] {
+            builder.visit(event).unwrap();
+        }
+        let document = builder.finish().unwrap();
+        let root = document.root();
+        let NifLoadTermNodeKind::NativeRecord { field_names, .. } = document.kind(root).unwrap()
+        else {
+            panic!("outer native record");
+        };
+        assert_eq!(
+            document.native_field_names(*field_names).unwrap(),
+            &[Atom::known("a"), Atom::known("b")]
+        );
+        assert_eq!(
+            document.native_record_atom_indices(root),
+            Some(([9, 3].as_slice(), [9, 3].as_slice()))
+        );
+        let inner = document.child_at(root, 0).unwrap();
+        assert!(matches!(
+            document.kind(inner),
+            Some(NifLoadTermNodeKind::NativeRecord { .. })
+        ));
+        assert_eq!(
+            document.kind(document.child_at(root, 1).unwrap()),
+            Some(&NifLoadTermNodeKind::Small(30))
+        );
+        assert_eq!(
+            document.kind(document.child_at(inner, 0).unwrap()),
+            Some(&NifLoadTermNodeKind::Small(40))
+        );
     }
 }

@@ -395,9 +395,7 @@ where
 
     {
         let document = term.selected();
-        let crate::SelectedCallTerm::NativeResourceBinary(binary) = document.as_ref() else {
-            return None;
-        };
+        let binary = document.native_resource_binary_lease()?;
         let (lease, value) = ErasedNativeResource::borrow_selected_binary::<T>(binary)?;
         expected.same_type(lease).then_some(value)
     }
@@ -408,14 +406,11 @@ where
     T: Resource,
 {
     let expected = expected_resource_lease::<T>()?;
-    let allocation = magic_resource(term)
-        .cloned()
-        .or_else(|| match term.selected().as_ref() {
-            crate::SelectedCallTerm::NativeResourceBinary(binary) => {
-                ErasedNativeResource::from_selected_binary_lease(binary)
-            }
-            _ => None,
-        })?;
+    let allocation = magic_resource(term).cloned().or_else(|| {
+        ErasedNativeResource::from_selected_binary_lease(
+            term.selected().native_resource_binary_lease()?,
+        )
+    })?;
     expected.same_type(allocation.lease()).then_some(allocation)
 }
 

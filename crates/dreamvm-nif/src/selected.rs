@@ -565,6 +565,9 @@ fn encode_nif_call_term<'build>(
                         CallDocument::NativeResourceBinary(lease) => {
                             context.builder.native_resource_binary(lease.clone())?
                         }
+                        CallDocument::RetainedBinary(range) => {
+                            context.builder.retained_binary_range(range)?
+                        }
                         CallDocument::Pid(pid) => context.pid(pid.clone())?,
                         CallDocument::Reference(reference) => {
                             context.reference(reference.clone())?
@@ -618,6 +621,9 @@ fn encode_nif_call_term<'build>(
                                     .to_vec(),
                                 *bit_len,
                             )?,
+                            Kind::RetainedBinary(range) => {
+                                context.builder.retained_binary_range(range)?
+                            }
                             Kind::Tuple { .. }
                             | Kind::Cons
                             | Kind::Map { .. }
@@ -748,7 +754,23 @@ fn encode_nif_call_term<'build>(
                             fields
                                 .try_reserve_exact(names.len())
                                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                            for (field_name, value) in names.iter().zip(children) {
+                            for (ordinal, field_name) in names.iter().enumerate() {
+                                let value_ordinal = match document.native_record_atom_indices(node)
+                                {
+                                    Some((field_indices, value_indices)) => {
+                                        let field_index = field_indices
+                                            .get(ordinal)
+                                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                                        value_indices
+                                            .iter()
+                                            .position(|index| index == field_index)
+                                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                                    }
+                                    None => ordinal,
+                                };
+                                let value = *children
+                                    .get(value_ordinal)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                                 fields.push((context.atom(field_name.clone())?, value));
                             }
                             let module = context.atom(module.clone())?;
@@ -2122,7 +2144,7 @@ impl_signed_decode!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 /// Bounded binary decoder state used by `Bytes` and `String`.
 #[doc(hidden)]
 pub struct SelectedBytesDecodeState {
-    range: dreamvm_bif_traits::NifLoadTermRange,
+    node: SelectedNodeId,
     offset: usize,
     bytes: Vec<u8>,
 }
@@ -2134,14 +2156,14 @@ impl Decode for Bytes {
         document: &SelectedTermDocument,
         node: SelectedNodeId,
     ) -> Result<Self::State, ConvError> {
-        let Some(SelectedNodeKind::Binary { bytes, bit_len }) = document.kind(node) else {
+        let Some((_, bit_len)) = document.binary_parts(node) else {
             return Err(ConvError::wrong_type("binary", document.kind_name(node)));
         };
         if !bit_len.is_multiple_of(8) {
             return Err(ConvError::wrong_type("whole-byte binary", "bitstring"));
         }
         Ok(Self::State {
-            range: *bytes,
+            node,
             offset: 0,
             bytes: Vec::new(),
         })
@@ -2155,7 +2177,7 @@ impl Decode for Bytes {
         if work_budget == 0 {
             return SelectedDecodeProgress::Pending { work_charged: 0 };
         }
-        let Some(source) = document.bytes(state.range) else {
+        let Some((source, _)) = document.binary_parts(state.node) else {
             return SelectedDecodeProgress::Failed {
                 error: ConvError::wrong_type("binary", "invalid binary range"),
                 work_charged: 0,

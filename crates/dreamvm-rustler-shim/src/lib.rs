@@ -92,7 +92,7 @@
 //! predicates and typed projection over those values are supported.
 //! Lists, maps, tuple helpers and scalar codecs share that document arena.
 //! Serialization, portable term hashing, and checked subbinary construction
-//! remain unavailable and fail explicitly when called.
+//! use the same immutable documents and retained binary backing.
 //! Linking these functions is not activation authority. Before a local call,
 //! ordinary MFA dispatch, or synchronous external-fun re-entry can decode
 //! arguments or enter a shimmed body, the declaring native crate's BEAM module
@@ -133,6 +133,7 @@ use std::sync::Arc;
 
 mod call_arena;
 mod codec;
+mod document_codec;
 #[doc(hidden)]
 pub mod dynamic;
 mod init_resource_allocation {
@@ -279,8 +280,7 @@ pub use types::{ErlOption, ListIterator, MapIterator};
 /// unsupported.
 ///
 /// [`to_binary`](Self::to_binary), [`hash_phash2`](Self::hash_phash2), and checked
-/// subbinary construction retain their source signatures but currently panic
-/// because the lexical call profile does not provide those capabilities.
+/// subbinary construction operate on that same immutable document.
 ///
 /// Equality is exact BEAM equality. Ordering adds an exact tie-breaker where
 /// Rustler's coercing comparison treats integer `1` and float `1.0` as equal,
@@ -439,16 +439,18 @@ impl<'call> Term<'call> {
         }
     }
 
-    /// Request an independently owned Erlang external-format binary.
+    /// Serialize this term into an independently owned Erlang external-format binary.
     ///
     /// # Panics
     ///
-    /// This source-compatible method currently panics: the lexical call
-    /// profile has no serialization capability. [`Env::binary_to_term`] can
-    /// decode admitted input, and [`Env::send`] can publish that document.
+    /// Panics if serialization storage cannot be allocated, matching the
+    /// infallible Rustler method signature.
     #[inline]
     pub fn to_binary(self) -> OwnedBinary {
-        panic!("Rustler term serialization is unavailable in the lexical call profile")
+        OwnedBinary(
+            document_codec::encode_document(self.selected())
+                .expect("Rustler term serialization failed"),
+        )
     }
 
     /// Hash this term using the VM-local Rustler hash contract.
@@ -465,16 +467,15 @@ impl<'call> Term<'call> {
         hasher.finish() as u32
     }
 
-    /// Request the portable 27-bit `erlang:phash2/1` value.
+    /// Compute the portable 27-bit `erlang:phash2/1` value.
     ///
     /// # Panics
     ///
-    /// This source-compatible method currently panics: the lexical call
-    /// profile has no portable term-hash capability. Send the document to a
-    /// BEAM process when the BEAM hash is required.
+    /// Panics if portable-hash traversal storage cannot be allocated.
     #[inline]
     pub fn hash_phash2(&self) -> u32 {
-        panic!("Rustler portable term hashing is unavailable in the lexical call profile")
+        document_codec::phash2_document(self.selected())
+            .expect("Rustler portable term hashing failed")
     }
 
     #[inline]
@@ -1558,23 +1559,50 @@ impl<'a> Binary<'a> {
         self.bytes
     }
 
-    /// Request a checked subbinary of `length` bytes at `offset`.
+    /// Select `length` bytes beginning at `offset`.
+    ///
+    /// Results through 64 bytes copy when installed in BEAM; larger results
+    /// retain the original binary backing, including nested and unaligned
+    /// source windows.
     ///
     /// # Errors
     ///
-    /// This unsupported operation does not return an error; it panics as
-    /// described below.
-    ///
-    /// # Panics
-    ///
-    /// This source-compatible method currently panics: the lexical call
-    /// profile supports inspecting and sending a complete binary but has no
-    /// checked subbinary construction capability. The unchecked helper is
-    /// absent under DREAM's safe-Rust policy.
+    /// Returns `BadArg` if the byte range overflows or exceeds this binary,
+    /// or raises `system_limit` if backing ownership cannot be admitted.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
-        let _ = (offset, length);
-        panic!("Rustler checked subbinary construction is unavailable in the lexical call profile")
+        offset
+            .checked_add(length)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or(Error::BadArg)?;
+        let source = match self.term.selected().as_ref() {
+            SelectedCallTerm::RetainedBinary(range) => range.clone(),
+            SelectedCallTerm::Binary(bytes) => {
+                dreamvm_term::RetainedBinaryRange::try_from_shared_bytes(Arc::clone(bytes))
+                    .map_err(|_| Error::RaiseAtom("system_limit"))?
+            }
+            SelectedCallTerm::NativeResourceBinary(lease) => {
+                dreamvm_term::RetainedBinaryRange::try_from_native_resource(lease.clone())
+                    .map_err(|_| Error::RaiseAtom("system_limit"))?
+            }
+            SelectedCallTerm::Bounded { document, node } => match document.kind(*node) {
+                Some(dreamvm_bif_traits::NifLoadTermNodeKind::RetainedBinary(range)) => {
+                    range.clone()
+                }
+                _ => {
+                    dreamvm_term::RetainedBinaryRange::try_from_shared_bytes(Arc::from(self.bytes))
+                        .map_err(|_| Error::RaiseAtom("system_limit"))?
+                }
+            },
+            _ => return Err(Error::BadArg),
+        };
+        let range = source
+            .checked_byte_subrange(offset, length)
+            .ok_or(Error::BadArg)?;
+        Self::from_term(Term::from_selected(
+            self.term.get_env(),
+            Arc::new(SelectedCallTerm::RetainedBinary(range)),
+        ))
     }
 }
 

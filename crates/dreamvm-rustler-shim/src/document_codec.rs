@@ -12,7 +12,7 @@ use crate::{Error, NifResult};
 #[derive(Clone, Copy)]
 enum Node<'a> {
     Call(&'a Call),
-    Bounded(&'a NifLoadTermDocument, NifLoadTermNodeId),
+    Bounded(&'a std::sync::Arc<NifLoadTermDocument>, NifLoadTermNodeId),
     Flat(&'a [std::sync::Arc<Call>], usize, &'a Call),
 }
 
@@ -306,7 +306,11 @@ fn map(children: Vec<Wire>) -> NifResult<Wire> {
 }
 
 /// Project the immutable call document without recursively walking call depth.
-fn wire_document(document: &Call) -> NifResult<Wire> {
+fn wire_document(
+    document: &Call,
+) -> NifResult<(Wire, Vec<(&dreamvm_term::Ref, &dreamvm_term::MagicPayload)>)> {
+    let source = HashSource::new(document)?;
+    let mut saves = Vec::new();
     enum Work<'a> {
         Visit(Node<'a>),
         Finish(Node<'a>, usize),
@@ -316,12 +320,18 @@ fn wire_document(document: &Call) -> NifResult<Wire> {
     while let Some(step) = work.pop() {
         match step {
             Work::Visit(node) => {
-                let count = node.children()?;
+                if let Node::Call(Call::MagicReference { identity, payload }) = node.normalize() {
+                    saves
+                        .try_reserve(1)
+                        .map_err(|_| Error::RaiseAtom("system_limit"))?;
+                    saves.push((identity, payload));
+                }
+                let count = source.children(node)?;
                 work.try_reserve(count.checked_add(1).ok_or(Error::BadArg)?)
                     .map_err(|_| Error::RaiseAtom("system_limit"))?;
                 work.push(Work::Finish(node, count));
                 for index in (0..count).rev() {
-                    work.push(Work::Visit(node.child(index).ok_or(Error::BadArg)?));
+                    work.push(Work::Visit(source.child(node, index).ok_or(Error::BadArg)?));
                 }
             }
             Work::Finish(node, count) => {
@@ -358,19 +368,136 @@ fn wire_document(document: &Call) -> NifResult<Wire> {
     if values.len() != 1 {
         return Err(Error::BadArg);
     }
-    values.pop().map(Value::into_wire).ok_or(Error::BadArg)
+    values
+        .pop()
+        .map(|value| (value.into_wire(), saves))
+        .ok_or(Error::BadArg)
 }
 
 pub(crate) fn encode_document(document: &Call) -> NifResult<Vec<u8>> {
-    Ok(erly_etf::encode_with_prefix(&wire_document(document)?))
+    let (wire, saves) = wire_document(document)?;
+    let encoded = erly_etf::encode_with_prefix(&wire);
+    // Publish only weak same-VM recovery edges after complete wire validation,
+    // before the independently owned ETF bytes become observable to the caller.
+    for (identity, payload) in saves {
+        payload
+            .save_reference(identity)
+            .map_err(|_| Error::BadArg)?;
+    }
+    Ok(encoded)
 }
 
 pub(crate) fn phash2_document(document: &Call) -> NifResult<u32> {
     // enif_hash(ERL_NIF_PHASH2) is the low 27 bits of make_hash2 and ignores salt.
-    erly_term_hash::phash2(&HashSource(document)).map_err(|_| Error::BadArg)
+    erly_term_hash::phash2(&HashSource::new(document)?).map_err(|_| Error::BadArg)
 }
 
-struct HashSource<'a>(&'a Call);
+struct HashSource<'a> {
+    root: &'a Call,
+    maps: Vec<(Node<'a>, Vec<(Node<'a>, Node<'a>)>)>,
+}
+
+impl<'a> HashSource<'a> {
+    fn new(root: &'a Call) -> NifResult<Self> {
+        let mut source = Self {
+            root,
+            maps: Vec::new(),
+        };
+        let mut work = vec![Node::Call(root)];
+        while let Some(node) = work.pop() {
+            let node = node.normalize();
+            let is_map = match node {
+                Node::Call(Call::Map(_)) => true,
+                Node::Bounded(document, id) => matches!(document.kind(id), Some(Kind::Map { .. })),
+                _ => false,
+            };
+            if is_map {
+                if source.pairs(node).is_some() {
+                    continue;
+                }
+                let count = node.children()? / 2;
+                let mut pairs = Vec::new();
+                pairs
+                    .try_reserve_exact(count)
+                    .map_err(|_| Error::RaiseAtom("system_limit"))?;
+                for index in 0..count {
+                    pairs.push((
+                        node.child(index * 2).ok_or(Error::BadArg)?,
+                        node.child(index * 2 + 1).ok_or(Error::BadArg)?,
+                    ));
+                }
+                // Match the semantic document's stable last-value map rule.
+                pairs.sort_by(|left, right| semantic_call(left.0).cmp(&semantic_call(right.0)));
+                pairs.dedup_by(|right, left| {
+                    if semantic_call(left.0) == semantic_call(right.0) {
+                        *left = *right;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                source
+                    .maps
+                    .try_reserve(1)
+                    .map_err(|_| Error::RaiseAtom("system_limit"))?;
+                source.maps.push((node, pairs));
+            }
+            let count = source.children(node)?;
+            work.try_reserve(count)
+                .map_err(|_| Error::RaiseAtom("system_limit"))?;
+            for index in (0..count).rev() {
+                work.push(source.child(node, index).ok_or(Error::BadArg)?);
+            }
+        }
+        Ok(source)
+    }
+
+    fn pairs(&self, node: Node<'a>) -> Option<&[(Node<'a>, Node<'a>)]> {
+        self.maps
+            .iter()
+            .find(
+                |(candidate, _)| match (candidate.normalize(), node.normalize()) {
+                    (Node::Call(left), Node::Call(right)) => std::ptr::eq(left, right),
+                    (Node::Bounded(left, left_id), Node::Bounded(right, right_id)) => {
+                        std::ptr::eq(left.as_ref(), right.as_ref()) && left_id == right_id
+                    }
+                    _ => false,
+                },
+            )
+            .map(|(_, pairs)| pairs.as_slice())
+    }
+
+    fn children(&self, node: Node<'a>) -> NifResult<usize> {
+        match self.pairs(node) {
+            Some(pairs) => pairs.len().checked_mul(2).ok_or(Error::BadArg),
+            None => node.children(),
+        }
+    }
+
+    fn child(&self, node: Node<'a>, index: usize) -> Option<Node<'a>> {
+        if let Some(pairs) = self.pairs(node) {
+            let (key, value) = pairs.get(index / 2)?;
+            Some(if index.is_multiple_of(2) {
+                *key
+            } else {
+                *value
+            })
+        } else {
+            node.child(index)
+        }
+    }
+}
+
+fn semantic_call(node: Node<'_>) -> std::borrow::Cow<'_, Call> {
+    match node.normalize() {
+        Node::Call(call) => std::borrow::Cow::Borrowed(call),
+        Node::Bounded(document, node) => std::borrow::Cow::Owned(Call::Bounded {
+            document: std::sync::Arc::clone(document),
+            node,
+        }),
+        Node::Flat(_, _, _) => unreachable!("map keys are complete document nodes"),
+    }
+}
 
 fn hash_invalid() -> erly_term_hash::HashError {
     erly_term_hash::HashError::InvalidSource {
@@ -382,7 +509,7 @@ impl<'a> erly_term_hash::TermSource<'a> for HashSource<'a> {
     type Node = Node<'a>;
 
     fn root(&'a self) -> Self::Node {
-        Node::Call(self.0)
+        Node::Call(self.root)
     }
 
     fn view(
@@ -435,7 +562,9 @@ impl<'a> erly_term_hash::TermSource<'a> for HashSource<'a> {
                 Call::FlatList(list) => {
                     return self.view(Node::Flat(list.remaining_heads(), 0, list.final_tail()));
                 }
-                Call::Map(pairs) => View::Map { size: pairs.len() },
+                Call::Map(_) => View::Map {
+                    size: self.pairs(node).ok_or_else(hash_invalid)?.len(),
+                },
                 Call::Bounded { .. } => unreachable!("bounded nodes normalize before hashing"),
             },
             Node::Bounded(document, id) => match document.kind(id).ok_or_else(hash_invalid)? {
@@ -467,7 +596,9 @@ impl<'a> erly_term_hash::TermSource<'a> for HashSource<'a> {
                     head: node.child(0).ok_or_else(hash_invalid)?,
                     tail: node.child(1).ok_or_else(hash_invalid)?,
                 },
-                Kind::Map { pair_count } => View::Map { size: *pair_count },
+                Kind::Map { .. } => View::Map {
+                    size: self.pairs(node).ok_or_else(hash_invalid)?.len(),
+                },
                 Kind::Fun(header) => match header.kind {
                     NifLoadFunKind::External => View::ExternalFun {
                         module: header.module.as_str().as_bytes(),
@@ -519,7 +650,10 @@ impl<'a> erly_term_hash::TermSource<'a> for HashSource<'a> {
 
     fn map_pair(&'a self, node: Self::Node, index: usize) -> Option<(Self::Node, Self::Node)> {
         let index = index.checked_mul(2)?;
-        Some((node.child(index)?, node.child(index.checked_add(1)?)?))
+        Some((
+            self.child(node, index)?,
+            self.child(node, index.checked_add(1)?)?,
+        ))
     }
 
     fn fun_environment(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {

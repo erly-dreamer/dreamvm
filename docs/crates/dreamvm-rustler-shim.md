@@ -49,10 +49,11 @@ Two crates, one substrate:
   maps, tuples, scalar codecs, and resource edges. Detached dirty arguments keep
   their existing canonical carrier; no call handle escapes its arena.
 
-Serialization, portable term hashing, and checked subbinary construction retain
-source-compatible method signatures but are unavailable in the lexical call
-profile. Their explicit refusal replaces the deleted raw executable body;
-internal hashing uses the document's existing semantic hash.
+Serialization and portable term hashing traverse the immutable document using
+the canonical ETF encoder and portable hash stream. Checked subbinary
+construction retains the actual input binary backing through document capture
+and destination encoding. Results through 64 bytes copy at installation;
+larger and unaligned windows preserve the original retained allocation.
 
 `init!` accepts Rustler 0.37.4's module string and its optional function-list
 argument, reproducing Rustler's deprecation warning before ignoring that list.
@@ -80,7 +81,7 @@ binaries. It also supports vector/list codecs, list iteration and cell
 inspection, selected map documents, and same-VM local-pid lookup, liveness,
 and delivery. Tuple helpers and internal hashing use that same document.
 `Term::to_binary`, portable term hashing, and checked subbinary construction
-are unavailable and reject without creating a second term owner.
+use that same document without creating a second term authority.
 The callback has no caller identity or timeslice authority.
 Typed resource decoding checks the exact registered lease for both a selected
 magic reference and a selected resource-backed binary. References projected from resident arguments recover their payload through
@@ -150,8 +151,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   encoding, matching Rustler 0.37.4. It dereferences to `[u8]` and supports the safe
   conversion, ownership, equality, hash, and borrow helpers. Complete binary
   inspection and resource-backed binaries use the same immutable document
-  authority. Checked subbinary construction retains its source signature but
-  currently refuses the capability; the unsafe unchecked helper is absent.
+  authority. Checked subbinary construction validates its byte range and
+  follows OTP's small-copy and retained-backing rules; the unsafe unchecked
+  helper is absent.
 - `OwnedBinary`: an owned mutable BEAM binary with the safe Rustler
   allocation, resize, conversion, release, collection, borrow, equality, and
   hash surface. Raw construction is declined; unchecked subbinary construction
@@ -451,8 +453,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   compressed tags at any nesting depth, retain DREAM's 32 MiB default size
   bound, and apply no default depth ceiling. A selected resource callback gets
   an immutable semantic document that its supported projections can inspect
-  and `Env::send` can publish the same BEAM value. `Term::to_binary` currently
-  refuses serialization. Safe-mode active-export validation is
+  and `Env::send` can publish the same BEAM value. `Term::to_binary` serializes
+  that document. Safe-mode active-export validation is
   iterative. BEAM-side callers that need a protocol-specific nesting bound
   can use `erlang:binary_to_term/2` with `{max_term_depth, N}`; Rustler's exact
   `Env` API has no limit option.
