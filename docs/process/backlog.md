@@ -517,16 +517,15 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Complete the C1 authority deletion.** The ordinary `dreamvm` and
-  `dreamvm-sched` profiles now select the C1 term path. Selected
-  `prim_file:list_dir/1`, `dreamvm_native:get_state/1,2`, and BEAM send use
-  destination-owned warning, mailbox-await, and send transactions. Their old
-  warning carrier and mailbox callback are gone; the old owning send, mailbox,
-  collector, and detached-term paths remain available through inverse-gated
-  crate compositions. Remove those selectable authorities with the complete
-  C1 holder and default-collector switch, preserving the existing real-BEAM
-  and pinned-OTP behavioral evidence. Do not turn each proven selected
-  vertical into another standalone migration arc.
+- **Complete the C1 authority closeout.** Ordinary runtime and facade
+  defaults use the selected process heap, execution word, and root inventory
+  on the production resident base. The incompatible owning term, detached
+  carrier, collector, and migration selector are deleted. Close remaining
+  producer, holder, retry, and terminal joins and validate the integrated
+  result with existing real-BEAM and pinned-OTP evidence. The default switch
+  alone does not accept file 02. Do not turn proven selected verticals into
+  separate migration arcs or reopen later process-home and generated execution
+  work.
 - **Retain outer selected dynamic-apply inputs across source-detaching
   settlements.** Module, stateless, callable-purge, call-trace, trace-semantic,
   and runtime-debugger services can replay `apply/2,3` from source-free state or
