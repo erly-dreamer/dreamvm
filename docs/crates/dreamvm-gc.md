@@ -176,6 +176,9 @@ preparation rejection beside unchanged source roles and plan. Its caller can
 finish a permanent atom-cap refusal without replaying source encoding; storage
 refusal remains retryable. The existing unqualified builder preserves its
 source-conserving retry contract for other destinations.
+A compound owned role from another VM is a permanent installation refusal,
+so the consuming off-VM terminal retires each original role and plan under
+panic containment. It never retries unchanged foreign provenance.
 
 An off-VM channel alias has no process heap or resident root inventory. Its
 purpose-bound `ProcessHeap::build_off_vm_owned_plan` terminal therefore creates
