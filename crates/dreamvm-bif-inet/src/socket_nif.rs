@@ -7286,13 +7286,15 @@ fn selected_sendmsg_vector(args: BifArgs<'_>) -> Result<SelectedSendVector, Sele
     let result = args.with_term_ref(4, |value| {
         let mut vector = SelectedSendVector { chunks: Vec::new(), byte_len: 0, has_tail: false };
         let mut count = 0usize;
+        let mut inspected_tail_cell = false;
         let mut failure = None;
         let visited = value.visit_list(usize::MAX, |item| {
             let TermRefListItem::Element(item) = item else {
-                if count >= limit { vector.has_tail = true; }
+                if inspected_tail_cell { vector.has_tail = true; }
                 else { failure = Some(SelectedSendVectorRejection::Invalid); }
                 return false;
             };
+            if count >= limit { inspected_tail_cell = true; }
             let bytes = match item.as_binary_bytes() {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
@@ -7324,7 +7326,7 @@ fn selected_sendmsg_vector(args: BifArgs<'_>) -> Result<SelectedSendVector, Sele
         match visited {
             Ok(TermRefListVisit::Proper { .. }) => Ok(vector),
             Ok(TermRefListVisit::Stopped { .. }) if vector.has_tail => Ok(vector),
-            Ok(TermRefListVisit::Improper { .. } | TermRefListVisit::Cycle { .. }) if count >= limit => {
+            Ok(TermRefListVisit::Improper { .. }) if inspected_tail_cell => {
                 vector.has_tail = true; Ok(vector)
             }
             Err(error) => Err(SelectedSendVectorRejection::Exception(selected_option_projection_failure(error))),
@@ -7439,7 +7441,7 @@ fn selected_sendmsg_tos(value: &dreamvm_term::LexicalSocketControlValue) -> Opti
             .or_else(|| ip_tos_code(IP_TOS_DSCP_CODES, atom.as_str()).map(|value| value << 2)),
         Value::Fields(fields) => {
             let field = |name| fields.iter().find_map(|(key,value)| (key.as_str() == name).then_some(value));
-            let decode = |value, codes, scale| match value {
+            let decode = |value: Option<&Scalar>, codes: &[(&str, i32)], scale: i32| match value {
                 Some(Scalar::Atom(atom)) => ip_tos_code(codes, atom.as_str()),
                 Some(Scalar::Integer(value)) => u32::try_from(*value).ok().map(|value| i32::from(value as u8) * scale),
                 _ => None,

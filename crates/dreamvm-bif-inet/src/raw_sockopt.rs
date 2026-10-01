@@ -126,10 +126,10 @@ pub(crate) fn sendmsg_control(
 /// Encode OTP's signed timestamp fields without copying Rust padding.
 pub(crate) fn sendmsg_time_payload(seconds: i64, fraction: i64, nanoseconds: bool)
     -> io::Result<Option<Vec<u8>>> {
-    let Ok(seconds) = libc::time_t::try_from(seconds) else { return Ok(None); };
+    let seconds = match libc::time_t::try_from(seconds) { Ok(value) => value, Err(_) => return Ok(None) };
     let mut bytes = Vec::new();
     if nanoseconds {
-        let Ok(fraction) = libc::c_long::try_from(fraction) else { return Ok(None); };
+        let fraction = match libc::c_long::try_from(fraction) { Ok(value) => value, Err(_) => return Ok(None) };
         bytes.try_reserve_exact(std::mem::size_of::<libc::timespec>())
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         bytes.resize(std::mem::size_of::<libc::timespec>(), 0);
@@ -138,7 +138,7 @@ pub(crate) fn sendmsg_time_payload(seconds: i64, fraction: i64, nanoseconds: boo
         let offset = std::mem::offset_of!(libc::timespec, tv_nsec);
         bytes[offset..offset + std::mem::size_of_val(&fraction)].copy_from_slice(&fraction.to_ne_bytes());
     } else {
-        let Ok(fraction) = libc::suseconds_t::try_from(fraction) else { return Ok(None); };
+        let fraction = match libc::suseconds_t::try_from(fraction) { Ok(value) => value, Err(_) => return Ok(None) };
         bytes.try_reserve_exact(std::mem::size_of::<libc::timeval>())
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         bytes.resize(std::mem::size_of::<libc::timeval>(), 0);
