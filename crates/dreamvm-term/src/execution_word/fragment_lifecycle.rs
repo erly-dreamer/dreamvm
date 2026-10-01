@@ -4766,7 +4766,15 @@ impl PreparedSharedModuleLiteralImport {
     }
 
     pub(super) fn retire_contained(self) -> bool {
-        retire_fragment_heap_copy_owner(FragmentHeapCopyBacking::Shared(self.fragment))
+        FragmentHeapCopySource {
+            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
+            roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+                roots: self.roots,
+                hamt_states: self.hamt_states,
+                hamts: self.hamts,
+            },
+        }
+        .retire_contained()
     }
 
     pub(super) fn root_count(&self) -> usize {
@@ -4778,8 +4786,14 @@ impl PreparedSharedModuleLiteralImport {
         self,
         rejection: TermDomainClockRejection,
     ) -> FragmentHeapCopyClockFailure {
-        FragmentHeapCopyTerminal::from_owner(FragmentHeapCopyBacking::Shared(self.fragment))
-            .reject_clock(rejection)
+        let mut terminal =
+            FragmentHeapCopyTerminal::from_owner(FragmentHeapCopyBacking::Shared(self.fragment));
+        terminal.roots = FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+            roots: self.roots,
+            hamt_states: self.hamt_states,
+            hamts: self.hamts,
+        };
+        terminal.reject_clock(rejection)
     }
 
     pub(super) fn into_import_heap_copy_transit(
@@ -5554,9 +5568,13 @@ impl SharedFragmentRoot {
     }
 
     pub(super) fn borrow_persistent_map_for_lexical(
-        &self, resolved: ResolvedFragmentRoot,
+        &self,
+        resolved: ResolvedFragmentRoot,
     ) -> Result<Option<&PersistentMapStore>, FragmentBuildRejection> {
-        self.fragment.backing.persistent_map_owner(resolved).map(|owner| owner.map(Arc::as_ref))
+        self.fragment
+            .backing
+            .persistent_map_owner(resolved)
+            .map(|owner| owner.map(Arc::as_ref))
     }
 
     pub(super) fn clone_persistent_map_for_portable(
@@ -5733,18 +5751,21 @@ impl FragmentHeapCopyBacking {
 
 struct FragmentHeapCopyTerminal {
     backing: Option<FragmentHeapCopyBacking>,
+    roots: FragmentHeapCopyRootSelection,
 }
 
 impl FragmentHeapCopyTerminal {
     fn new(backing: SealedFragmentBacking) -> Self {
         Self {
             backing: Some(FragmentHeapCopyBacking::Unique(backing)),
+            roots: FragmentHeapCopyRootSelection::All,
         }
     }
 
     fn from_owner(backing: FragmentHeapCopyBacking) -> Self {
         Self {
             backing: Some(backing),
+            roots: FragmentHeapCopyRootSelection::All,
         }
     }
 
@@ -5785,11 +5806,12 @@ impl FragmentHeapCopyTerminal {
             }
         };
         FragmentHeapCopyClockFailure {
-            retirement_panicked: retire_fragment_heap_copy_owner(
-                self.backing
-                    .take()
-                    .expect("a rejected heap-copy terminal retires one backing"),
-            ),
+            retirement_panicked: retire_fragment_heap_copy_roots(&mut self.roots)
+                | retire_fragment_heap_copy_owner(
+                    self.backing
+                        .take()
+                        .expect("a rejected heap-copy terminal retires one backing"),
+                ),
             accounting_panicked,
         }
     }
@@ -5797,6 +5819,7 @@ impl FragmentHeapCopyTerminal {
 
 impl Drop for FragmentHeapCopyTerminal {
     fn drop(&mut self) {
+        let _ = retire_fragment_heap_copy_roots(&mut self.roots);
         if let Some(backing) = self.backing.take() {
             let _ = retire_fragment_heap_copy_owner(backing);
         }
@@ -5971,11 +5994,12 @@ impl FragmentHeapCopySource {
     }
 
     pub(super) fn retire_contained(mut self) -> bool {
-        retire_fragment_heap_copy_owner(
-            self.backing
-                .take()
-                .expect("a consumed heap-copy source retires one backing"),
-        )
+        retire_fragment_heap_copy_roots(&mut self.roots)
+            | retire_fragment_heap_copy_owner(
+                self.backing
+                    .take()
+                    .expect("a consumed heap-copy source retires one backing"),
+            )
     }
 
     pub(super) fn resolve_root(
@@ -6107,6 +6131,7 @@ impl FragmentHeapCopySource {
 
 impl Drop for FragmentHeapCopySource {
     fn drop(&mut self) {
+        let _ = retire_fragment_heap_copy_roots(&mut self.roots);
         if let Some(backing) = self.backing.take() {
             let _ = retire_fragment_heap_copy_owner(backing);
         }
@@ -6205,32 +6230,35 @@ impl FragmentHeapCopyTransit {
         };
         FragmentHeapCopyAdmissionFailure {
             rejection,
-            retirement_panicked: retire_fragment_heap_copy_owner(
-                self.backing
-                    .take()
-                    .expect("a rejected heap-copy transit retires one backing"),
-            ),
+            retirement_panicked: retire_fragment_heap_copy_roots(&mut self.roots)
+                | retire_fragment_heap_copy_owner(
+                    self.backing
+                        .take()
+                        .expect("a rejected heap-copy transit retires one backing"),
+                ),
         }
     }
 
     pub(super) fn retire_contained(mut self) -> bool {
-        retire_fragment_heap_copy_owner(
-            self.backing
-                .take()
-                .expect("a consumed heap-copy transit retires one backing"),
-        )
+        retire_fragment_heap_copy_roots(&mut self.roots)
+            | retire_fragment_heap_copy_owner(
+                self.backing
+                    .take()
+                    .expect("a consumed heap-copy transit retires one backing"),
+            )
     }
 
     pub(super) fn reject_destination_clock(
         mut self,
         rejection: TermDomainClockRejection,
     ) -> FragmentHeapCopyClockFailure {
-        FragmentHeapCopyTerminal::from_owner(
+        let mut terminal = FragmentHeapCopyTerminal::from_owner(
             self.backing
                 .take()
                 .expect("a rejected heap-copy transit owns one backing"),
-        )
-        .reject_clock(rejection)
+        );
+        terminal.roots = core::mem::replace(&mut self.roots, FragmentHeapCopyRootSelection::All);
+        terminal.reject_clock(rejection)
     }
 }
 
@@ -6318,8 +6346,24 @@ fn record_heap_copy_clock_rejection(
 
 impl Drop for FragmentHeapCopyTransit {
     fn drop(&mut self) {
+        let _ = retire_fragment_heap_copy_roots(&mut self.roots);
         if let Some(backing) = self.backing.take() {
             let _ = retire_fragment_heap_copy_owner(backing);
+        }
+    }
+}
+
+fn retire_fragment_heap_copy_roots(roots: &mut FragmentHeapCopyRootSelection) -> bool {
+    // A module-literal HAMT cohort can retain aliases to the same backing.
+    // Release it while the explicit backing remains live, then contain the
+    // final backing release separately so two destructor panics cannot unwind
+    // through one another.
+    let roots = core::mem::replace(roots, FragmentHeapCopyRootSelection::All);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(roots))) {
+        Ok(()) => false,
+        Err(payload) => {
+            core::mem::forget(payload);
+            true
         }
     }
 }

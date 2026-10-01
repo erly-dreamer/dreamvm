@@ -36418,12 +36418,28 @@ impl RegionSetOwner {
             if record.kind != DescriptorRecordKind::ResidentFlatMap {
                 return Err(FragmentHeapCopyRejection::Destination);
             }
-            if validate_record_extent(
-                record.offset,
-                record.kind.layout(),
-                source.allocation.size(),
-            )
-            .is_ok()
+            // The canonical prefix was validated by LiveB5Source::open.
+            // Check its actual occupied extent as well as the destination
+            // allocation before assigning a previously vacant record tail.
+            let occupied_end = if source.descriptor.cold_len == 0 {
+                source.direct.through_cold_slots.size()
+            } else {
+                let last = source
+                    .record_pointer(source.descriptor.cold_len - 1)
+                    .map_err(map_fragment_relocation_rejection)?
+                    .1;
+                last.offset
+                    .checked_add(last.kind.layout().size())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?
+                    .max(source.direct.through_cold_slots.size())
+            };
+            if record.offset >= occupied_end
+                && validate_record_extent(
+                    record.offset,
+                    record.kind.layout(),
+                    source.allocation.size(),
+                )
+                .is_ok()
                 && source.allocation.align() >= record.kind.layout().align()
             {
                 let slot = ColdDescriptorSlot {
@@ -59363,12 +59379,14 @@ mod tests {
         let after = domain.lease.fragment_lifecycle_snapshot_for_test();
         assert_eq!(after.live_registrations, before.live_registrations + 1);
         drop(cohort);
+        // The installed HAMT retains its semantic forest and the forest's
+        // fragment roots until the resident owner releases that descriptor.
         assert_eq!(
             domain
                 .lease
                 .fragment_lifecycle_snapshot_for_test()
                 .live_registrations,
-            before.live_registrations
+            before.live_registrations + 1
         );
         owner
             .with_term_ref(&domain.lease, installed_hamt.exported_roots[0], |_| ())
@@ -59476,10 +59494,20 @@ mod tests {
     fn activated_empty_map_import_appends_one_fresh_aliased_descriptor() {
         let domain = Domain::new();
         let literal = EtfTerm::Map(Vec::new());
+        // The unselected sibling gives the literal source a retained HAMT
+        // cohort edge, which must retire inside the same selected terminal.
+        let sibling = EtfTerm::Map(
+            (0_u8..33)
+                .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key + 1)))
+                .collect(),
+        );
         let cohort = domain
             .lease
             .activate_module_literal_image(
-                &[ModuleLiteralInput::etf(&literal)],
+                &[
+                    ModuleLiteralInput::etf(&literal),
+                    ModuleLiteralInput::etf(&sibling),
+                ],
                 module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
@@ -59564,23 +59592,34 @@ mod tests {
             pair_count: 0, order: FlatMapPhysicalOrder::CanonicalAtBuild, children, ..
         }) if children.is_empty())
         );
+        let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
+        // Leave the admitted source as the final literal owner so the fault
+        // observes retirement inside the selected installation terminal.
+        drop(cohort);
+        // Native execution checks the contained panic incident. Strict Miri
+        // checks actual final-source release without its intentionally
+        // forgotten panic payload triggering the interpreter's leak check.
+        let faults = if cfg!(miri) {
+            OwnedTermImportBatchFaultSelector::default()
+        } else {
+            OwnedTermImportBatchFaultSelector::selected(OwnedTermImportBatchFaultPoint::Copy(
+                FragmentHeapCopyFaultPoint::PanicOnSourceRetirement,
+            ))
+        };
         let next = owner
-            .install_prepared_same_vm_module_literal_batch_with_fault(
+            .install_prepared_same_vm_module_literal_batch_inner(
                 &domain.lease,
                 roots,
-                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                prepared,
                 RegionSetFragmentInstallVHeapBase {
                     young_binary_words: base.young_words,
                     old_binary_words: base.old_words,
                 },
-                OwnedTermImportBatchFaultPoint::Copy(
-                    FragmentHeapCopyFaultPoint::PanicOnSourceRetirement,
-                ),
+                faults,
             )
             .unwrap();
         assert_ne!(next.exported_roots[0], commit.exported_roots[0]);
-        assert!(next.retirement_incident);
-        drop(cohort);
+        assert_eq!(next.retirement_incident, !cfg!(miri));
         for root in [commit.exported_roots[0], next.exported_roots[0]] {
             owner.with_owner_term_ref(root, |_| ()).unwrap();
         }

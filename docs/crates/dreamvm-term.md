@@ -66,6 +66,10 @@ proof and validates the complete resident roots before final destination
 binding. The prepared map moves only after all refusal and fault checks; the
 existing tail writer publishes the initialized length last. Source retirement
 remains contained after publication, and capacity misses use replacement.
+Literal-source rejection and retirement release the retained HAMT cohort under
+containment while the explicit backing remains live, then contain the backing
+release separately. Installed HAMT semantic forests retain their source roots
+until the resident descriptors release them.
 
 Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
