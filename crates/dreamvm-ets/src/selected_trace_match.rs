@@ -4734,6 +4734,425 @@ impl SelectedEtsPatternMatchWorkspace {
     }
 }
 
+enum TaskRun {
+    Advanced,
+    NeedCapacity(SelectedTraceMatchEvaluationCapacity),
+    NeedSemantic,
+    Ready(SelectedTraceBodyOutcome),
+}
+
+impl SelectedTraceMatchEvaluationWorkspace {
+    fn run_task(
+        &mut self,
+        task: EvaluationTask,
+        _work_charged: usize,
+    ) -> Result<TaskRun, SelectedTraceMatchEvaluationRejection> {
+        match task {
+            EvaluationTask::ClauseList(node) => match self.source_node(node)?.kind {
+                SourceNodeKind::Nil => Ok(TaskRun::Ready(no_selected_trace_match())),
+                SourceNodeKind::Cons => {
+                    let required = self.task_requirement(2);
+                    if !self.has_capacity(required) {
+                        return Ok(TaskRun::NeedCapacity(required));
+                    }
+                    let (clause, tail) = self.two_source_children(node)?;
+                    let (pattern, guards, body) = self.three_source_children(clause)?;
+                    self.bindings.fill(None);
+                    self.recipes.clear();
+                    self.recipe_operands.clear();
+                    self.value_stack.clear();
+                    self.next_clause = Some(tail);
+                    self.tasks
+                        .push(EvaluationTask::AfterPattern { guards, body });
+                    self.tasks.push(EvaluationTask::Pattern {
+                        pattern,
+                        input: self
+                            .root_input
+                            .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
+                    });
+                    Ok(TaskRun::Advanced)
+                }
+                _ => Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed),
+            },
+            EvaluationTask::AfterPattern { guards, body } => {
+                let required = self.task_requirement(1);
+                if !self.has_capacity(required) {
+                    return Ok(TaskRun::NeedCapacity(required));
+                }
+                self.tasks
+                    .push(EvaluationTask::GuardList { node: guards, body });
+                Ok(TaskRun::Advanced)
+            }
+            EvaluationTask::Pattern { pattern, input } => {
+                let source = self.source_node(pattern)?;
+                let opcode = source
+                    .pattern_opcode
+                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?;
+                match opcode {
+                    SelectedTracePatternOpcode::Wildcard => Ok(TaskRun::Advanced),
+                    SelectedTracePatternOpcode::Bind(variable) => {
+                        let slot = self
+                            .bindings
+                            .get_mut(variable as usize)
+                            .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?;
+                        if let Some(previous) = *slot {
+                            self.issue_semantic(
+                                SelectedTraceSemanticOperation::ExactInputs {
+                                    left: previous,
+                                    right: input,
+                                },
+                                SemanticContinuation::PatternBoolean,
+                            )?;
+                            Ok(TaskRun::NeedSemantic)
+                        } else {
+                            *slot = Some(input);
+                            Ok(TaskRun::Advanced)
+                        }
+                    }
+                    SelectedTracePatternOpcode::Literal => {
+                        self.issue_semantic(
+                            SelectedTraceSemanticOperation::ExactInputLiteral {
+                                input,
+                                literal: self.program_node(pattern),
+                            },
+                            SemanticContinuation::PatternBoolean,
+                        )?;
+                        Ok(TaskRun::NeedSemantic)
+                    }
+                    SelectedTracePatternOpcode::Tuple
+                    | SelectedTracePatternOpcode::Cons
+                    | SelectedTracePatternOpcode::MapSubset => {
+                        let required = self.task_requirement(1);
+                        if !self.has_capacity(required) {
+                            return Ok(TaskRun::NeedCapacity(required));
+                        }
+                        self.issue_semantic(
+                            SelectedTraceSemanticOperation::Describe { input },
+                            SemanticContinuation::PatternShape { pattern, input },
+                        )?;
+                        Ok(TaskRun::NeedSemantic)
+                    }
+                }
+            }
+            EvaluationTask::PatternChildren {
+                next_pattern,
+                remaining,
+                parent,
+                next_index,
+            } => {
+                if remaining == 0 {
+                    return if next_pattern.is_none() {
+                        Ok(TaskRun::Advanced)
+                    } else {
+                        Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed)
+                    };
+                }
+                let required = self.task_requirement(2);
+                if !self.has_capacity(required) {
+                    return Ok(TaskRun::NeedCapacity(required));
+                }
+                let edge = self.source_edge(
+                    next_pattern.ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
+                )?;
+                let candidate = self
+                    .paths
+                    .get(self.path_index(parent)?)
+                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?
+                    .first_child;
+                self.tasks.push(EvaluationTask::InternPath {
+                    parent,
+                    step: SelectedTraceInputPathStep::Child(next_index),
+                    candidate,
+                    continuation: PathContinuation::Pattern {
+                        pattern: edge.child,
+                        next_pattern: edge.next,
+                        remaining: remaining - 1,
+                        parent,
+                        next_index: next_index
+                            .checked_add(1)
+                            .ok_or(SelectedTraceMatchEvaluationRejection::SystemLimit)?,
+                    },
+                });
+                Ok(TaskRun::Advanced)
+            }
+            EvaluationTask::MapPattern {
+                next_pair,
+                remaining_pairs,
+                map,
+            } => {
+                if remaining_pairs == 0 {
+                    return if next_pair.is_none() {
+                        Ok(TaskRun::Advanced)
+                    } else {
+                        Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed)
+                    };
+                }
+                let required = self.task_requirement(1);
+                if !self.has_capacity(required) {
+                    return Ok(TaskRun::NeedCapacity(required));
+                }
+                let key_edge = self.source_edge(
+                    next_pair.ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
+                )?;
+                let value_edge = self.source_edge(
+                    key_edge
+                        .next
+                        .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
+                )?;
+                self.issue_semantic(
+                    SelectedTraceSemanticOperation::MapLookup {
+                        map,
+                        key: self.program_node(key_edge.child),
+                    },
+                    SemanticContinuation::MapLookup {
+                        map,
+                        key: key_edge.child,
+                        value_pattern: value_edge.child,
+                        next_pair: value_edge.next,
+                        remaining_pairs: remaining_pairs - 1,
+                    },
+                )?;
+                Ok(TaskRun::NeedSemantic)
+            }
+            EvaluationTask::InternPath {
+                parent,
+                step,
+                candidate,
+                continuation,
+            } => {
+                if let Some(candidate_id) = candidate {
+                    let candidate_node = self
+                        .paths
+                        .get(self.path_index(candidate_id)?)
+                        .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?;
+                    if candidate_node.parent == Some(parent)
+                        && candidate_node.step == InputPathStep::Child(step)
+                    {
+                        let required = self.task_requirement(2);
+                        if !self.has_capacity(required) {
+                            return Ok(TaskRun::NeedCapacity(required));
+                        }
+                        self.push_continuation(continuation, candidate_id);
+                    } else {
+                        let required = self.task_requirement(1);
+                        if !self.has_capacity(required) {
+                            return Ok(TaskRun::NeedCapacity(required));
+                        }
+                        self.tasks.push(EvaluationTask::InternPath {
+                            parent,
+                            step,
+                            candidate: candidate_node.next_sibling,
+                            continuation,
+                        });
+                    }
+                    return Ok(TaskRun::Advanced);
+                }
+                let required = self.capacity().merge(SelectedTraceMatchEvaluationCapacity {
+                    tasks: self.tasks.len().saturating_add(2),
+                    paths: self.paths.len().saturating_add(1),
+                    ..Default::default()
+                });
+                if !self.has_capacity(required) {
+                    return Ok(TaskRun::NeedCapacity(required));
+                }
+                let path = SelectedTraceInputPathId {
+                    evaluation: self.identity,
+                    ordinal: u32::try_from(self.paths.len())
+                        .map_err(|_| SelectedTraceMatchEvaluationRejection::SystemLimit)?,
+                };
+                let first_child = self
+                    .paths
+                    .get(self.path_index(parent)?)
+                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?
+                    .first_child;
+                self.paths.push(InputPathNode {
+                    parent: Some(parent),
+                    step: InputPathStep::Child(step),
+                    first_child: None,
+                    next_sibling: first_child,
+                });
+                let parent_index = self.path_index(parent)?;
+                self.paths
+                    .get_mut(parent_index)
+                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?
+                    .first_child = Some(path);
+                self.push_continuation(continuation, path);
+                Ok(TaskRun::Advanced)
+            }
+            EvaluationTask::GuardList { node, body } => match self.source_node(node)?.kind {
+                SourceNodeKind::Nil => {
+                    let required = self.task_requirement(1);
+                    if !self.has_capacity(required) {
+                        return Ok(TaskRun::NeedCapacity(required));
+                    }
+                    self.recipes.clear();
+                    self.recipe_operands.clear();
+                    self.value_stack.clear();
+                    self.tasks.push(EvaluationTask::BodyList {
+                        node: body,
+                        operand_start: 0,
+                        saw_expression: false,
+                    });
+                    Ok(TaskRun::Advanced)
+                }
+                SourceNodeKind::Cons => {
+                    let required = self.task_requirement(2);
+                    if !self.has_capacity(required) {
+                        return Ok(TaskRun::NeedCapacity(required));
+                    }
+                    let (guard, tail) = self.two_source_children(node)?;
+                    self.recipes.clear();
+                    self.recipe_operands.clear();
+                    self.value_stack.clear();
+                    self.tasks.push(EvaluationTask::GuardReady { tail, body });
+                    self.tasks.push(EvaluationTask::Expression(guard));
+                    Ok(TaskRun::Advanced)
+                }
+                _ => Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed),
+            },
+            EvaluationTask::GuardReady { tail, body } => {
+                if self.value_stack.len() != 1 {
+                    return Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed);
+                }
+                let required = self.task_requirement(1);
+                if !self.has_capacity(required) {
+                    return Ok(TaskRun::NeedCapacity(required));
+                }
+                self.issue_semantic(
+                    SelectedTraceSemanticOperation::EvaluateGuard {
+                        recipe: self.value_stack[0],
+                    },
+                    SemanticContinuation::Guard { tail, body },
+                )?;
+                Ok(TaskRun::NeedSemantic)
+            }
+            EvaluationTask::BodyList {
+                node,
+                operand_start,
+                saw_expression,
+            } => match self.source_node(node)?.kind {
+                SourceNodeKind::Nil => {
+                    let additional_recipe = 1;
+                    let additional_operands = usize::from(saw_expression)
+                        .checked_mul(self.value_stack.len().saturating_sub(operand_start))
+                        .ok_or(SelectedTraceMatchEvaluationRejection::SystemLimit)?;
+                    let required = self.capacity().merge(SelectedTraceMatchEvaluationCapacity {
+                        tasks: self.tasks.len().saturating_add(1),
+                        recipes: self.recipes.len().saturating_add(additional_recipe),
+                        recipe_operands: self
+                            .recipe_operands
+                            .len()
+                            .saturating_add(additional_operands),
+                        values: self.value_stack.len().saturating_add(1),
+                        ..Default::default()
+                    });
+                    if !self.has_capacity(required) {
+                        return Ok(TaskRun::NeedCapacity(required));
+                    }
+                    if saw_expression {
+                        self.add_recipe(SelectedTraceValueRecipeOpcode::Sequence, operand_start)?;
+                    } else {
+                        self.add_recipe(
+                            SelectedTraceValueRecipeOpcode::PortableTrue,
+                            operand_start,
+                        )?;
+                    }
+                    self.tasks.push(EvaluationTask::BodyReady);
+                    Ok(TaskRun::Advanced)
+                }
+                SourceNodeKind::Cons => {
+                    let required = self.task_requirement(2);
+                    if !self.has_capacity(required) {
+                        return Ok(TaskRun::NeedCapacity(required));
+                    }
+                    let (expression, tail) = self.two_source_children(node)?;
+                    self.tasks.push(EvaluationTask::BodyList {
+                        node: tail,
+                        operand_start,
+                        saw_expression: true,
+                    });
+                    self.tasks.push(EvaluationTask::Expression(expression));
+                    Ok(TaskRun::Advanced)
+                }
+                _ => Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed),
+            },
+            EvaluationTask::BodyReady => {
+                if self.value_stack.len() != 1 {
+                    return Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed);
+                }
+                self.issue_semantic(
+                    SelectedTraceSemanticOperation::EvaluateBody {
+                        recipe: self.value_stack[0],
+                    },
+                    SemanticContinuation::Body,
+                )?;
+                Ok(TaskRun::NeedSemantic)
+            }
+            EvaluationTask::Expression(expression) => {
+                let (opcode, next, remaining) = self.expression_plan(expression)?;
+                let push_count = if remaining == 0 { 1 } else { 2 };
+                let required = self.task_requirement(push_count);
+                if !self.has_capacity(required) {
+                    return Ok(TaskRun::NeedCapacity(required));
+                }
+                let operand_start = self.value_stack.len();
+                self.tasks.push(EvaluationTask::FinishExpression {
+                    opcode,
+                    operand_start,
+                });
+                if remaining != 0 {
+                    self.tasks
+                        .push(EvaluationTask::ExpressionChildren { next, remaining });
+                }
+                Ok(TaskRun::Advanced)
+            }
+            EvaluationTask::ExpressionChildren { next, remaining } => {
+                if remaining == 0 {
+                    return if next.is_none() {
+                        Ok(TaskRun::Advanced)
+                    } else {
+                        Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed)
+                    };
+                }
+                let required = self.task_requirement(2);
+                if !self.has_capacity(required) {
+                    return Ok(TaskRun::NeedCapacity(required));
+                }
+                let edge = self.source_edge(
+                    next.ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
+                )?;
+                self.tasks.push(EvaluationTask::ExpressionChildren {
+                    next: edge.next,
+                    remaining: remaining - 1,
+                });
+                self.tasks.push(EvaluationTask::Expression(edge.child));
+                Ok(TaskRun::Advanced)
+            }
+            EvaluationTask::FinishExpression {
+                opcode,
+                operand_start,
+            } => {
+                let operand_count = self
+                    .value_stack
+                    .len()
+                    .checked_sub(operand_start)
+                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?;
+                let required = self.capacity().merge(SelectedTraceMatchEvaluationCapacity {
+                    recipes: self.recipes.len().saturating_add(1),
+                    recipe_operands: self.recipe_operands.len().saturating_add(operand_count),
+                    values: operand_start.saturating_add(1),
+                    ..Default::default()
+                });
+                if !self.has_capacity(required) {
+                    return Ok(TaskRun::NeedCapacity(required));
+                }
+                self.add_recipe(opcode, operand_start)?;
+                Ok(TaskRun::Advanced)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5705,424 +6124,5 @@ mod tests {
             }
         }
         assert!(visitor.0);
-    }
-}
-
-enum TaskRun {
-    Advanced,
-    NeedCapacity(SelectedTraceMatchEvaluationCapacity),
-    NeedSemantic,
-    Ready(SelectedTraceBodyOutcome),
-}
-
-impl SelectedTraceMatchEvaluationWorkspace {
-    fn run_task(
-        &mut self,
-        task: EvaluationTask,
-        _work_charged: usize,
-    ) -> Result<TaskRun, SelectedTraceMatchEvaluationRejection> {
-        match task {
-            EvaluationTask::ClauseList(node) => match self.source_node(node)?.kind {
-                SourceNodeKind::Nil => Ok(TaskRun::Ready(no_selected_trace_match())),
-                SourceNodeKind::Cons => {
-                    let required = self.task_requirement(2);
-                    if !self.has_capacity(required) {
-                        return Ok(TaskRun::NeedCapacity(required));
-                    }
-                    let (clause, tail) = self.two_source_children(node)?;
-                    let (pattern, guards, body) = self.three_source_children(clause)?;
-                    self.bindings.fill(None);
-                    self.recipes.clear();
-                    self.recipe_operands.clear();
-                    self.value_stack.clear();
-                    self.next_clause = Some(tail);
-                    self.tasks
-                        .push(EvaluationTask::AfterPattern { guards, body });
-                    self.tasks.push(EvaluationTask::Pattern {
-                        pattern,
-                        input: self
-                            .root_input
-                            .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
-                    });
-                    Ok(TaskRun::Advanced)
-                }
-                _ => Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed),
-            },
-            EvaluationTask::AfterPattern { guards, body } => {
-                let required = self.task_requirement(1);
-                if !self.has_capacity(required) {
-                    return Ok(TaskRun::NeedCapacity(required));
-                }
-                self.tasks
-                    .push(EvaluationTask::GuardList { node: guards, body });
-                Ok(TaskRun::Advanced)
-            }
-            EvaluationTask::Pattern { pattern, input } => {
-                let source = self.source_node(pattern)?;
-                let opcode = source
-                    .pattern_opcode
-                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?;
-                match opcode {
-                    SelectedTracePatternOpcode::Wildcard => Ok(TaskRun::Advanced),
-                    SelectedTracePatternOpcode::Bind(variable) => {
-                        let slot = self
-                            .bindings
-                            .get_mut(variable as usize)
-                            .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?;
-                        if let Some(previous) = *slot {
-                            self.issue_semantic(
-                                SelectedTraceSemanticOperation::ExactInputs {
-                                    left: previous,
-                                    right: input,
-                                },
-                                SemanticContinuation::PatternBoolean,
-                            )?;
-                            Ok(TaskRun::NeedSemantic)
-                        } else {
-                            *slot = Some(input);
-                            Ok(TaskRun::Advanced)
-                        }
-                    }
-                    SelectedTracePatternOpcode::Literal => {
-                        self.issue_semantic(
-                            SelectedTraceSemanticOperation::ExactInputLiteral {
-                                input,
-                                literal: self.program_node(pattern),
-                            },
-                            SemanticContinuation::PatternBoolean,
-                        )?;
-                        Ok(TaskRun::NeedSemantic)
-                    }
-                    SelectedTracePatternOpcode::Tuple
-                    | SelectedTracePatternOpcode::Cons
-                    | SelectedTracePatternOpcode::MapSubset => {
-                        let required = self.task_requirement(1);
-                        if !self.has_capacity(required) {
-                            return Ok(TaskRun::NeedCapacity(required));
-                        }
-                        self.issue_semantic(
-                            SelectedTraceSemanticOperation::Describe { input },
-                            SemanticContinuation::PatternShape { pattern, input },
-                        )?;
-                        Ok(TaskRun::NeedSemantic)
-                    }
-                }
-            }
-            EvaluationTask::PatternChildren {
-                next_pattern,
-                remaining,
-                parent,
-                next_index,
-            } => {
-                if remaining == 0 {
-                    return if next_pattern.is_none() {
-                        Ok(TaskRun::Advanced)
-                    } else {
-                        Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed)
-                    };
-                }
-                let required = self.task_requirement(2);
-                if !self.has_capacity(required) {
-                    return Ok(TaskRun::NeedCapacity(required));
-                }
-                let edge = self.source_edge(
-                    next_pattern.ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
-                )?;
-                let candidate = self
-                    .paths
-                    .get(self.path_index(parent)?)
-                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?
-                    .first_child;
-                self.tasks.push(EvaluationTask::InternPath {
-                    parent,
-                    step: SelectedTraceInputPathStep::Child(next_index),
-                    candidate,
-                    continuation: PathContinuation::Pattern {
-                        pattern: edge.child,
-                        next_pattern: edge.next,
-                        remaining: remaining - 1,
-                        parent,
-                        next_index: next_index
-                            .checked_add(1)
-                            .ok_or(SelectedTraceMatchEvaluationRejection::SystemLimit)?,
-                    },
-                });
-                Ok(TaskRun::Advanced)
-            }
-            EvaluationTask::MapPattern {
-                next_pair,
-                remaining_pairs,
-                map,
-            } => {
-                if remaining_pairs == 0 {
-                    return if next_pair.is_none() {
-                        Ok(TaskRun::Advanced)
-                    } else {
-                        Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed)
-                    };
-                }
-                let required = self.task_requirement(1);
-                if !self.has_capacity(required) {
-                    return Ok(TaskRun::NeedCapacity(required));
-                }
-                let key_edge = self.source_edge(
-                    next_pair.ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
-                )?;
-                let value_edge = self.source_edge(
-                    key_edge
-                        .next
-                        .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
-                )?;
-                self.issue_semantic(
-                    SelectedTraceSemanticOperation::MapLookup {
-                        map,
-                        key: self.program_node(key_edge.child),
-                    },
-                    SemanticContinuation::MapLookup {
-                        map,
-                        key: key_edge.child,
-                        value_pattern: value_edge.child,
-                        next_pair: value_edge.next,
-                        remaining_pairs: remaining_pairs - 1,
-                    },
-                )?;
-                Ok(TaskRun::NeedSemantic)
-            }
-            EvaluationTask::InternPath {
-                parent,
-                step,
-                candidate,
-                continuation,
-            } => {
-                if let Some(candidate_id) = candidate {
-                    let candidate_node = self
-                        .paths
-                        .get(self.path_index(candidate_id)?)
-                        .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?;
-                    if candidate_node.parent == Some(parent)
-                        && candidate_node.step == InputPathStep::Child(step)
-                    {
-                        let required = self.task_requirement(2);
-                        if !self.has_capacity(required) {
-                            return Ok(TaskRun::NeedCapacity(required));
-                        }
-                        self.push_continuation(continuation, candidate_id);
-                    } else {
-                        let required = self.task_requirement(1);
-                        if !self.has_capacity(required) {
-                            return Ok(TaskRun::NeedCapacity(required));
-                        }
-                        self.tasks.push(EvaluationTask::InternPath {
-                            parent,
-                            step,
-                            candidate: candidate_node.next_sibling,
-                            continuation,
-                        });
-                    }
-                    return Ok(TaskRun::Advanced);
-                }
-                let required = self.capacity().merge(SelectedTraceMatchEvaluationCapacity {
-                    tasks: self.tasks.len().saturating_add(2),
-                    paths: self.paths.len().saturating_add(1),
-                    ..Default::default()
-                });
-                if !self.has_capacity(required) {
-                    return Ok(TaskRun::NeedCapacity(required));
-                }
-                let path = SelectedTraceInputPathId {
-                    evaluation: self.identity,
-                    ordinal: u32::try_from(self.paths.len())
-                        .map_err(|_| SelectedTraceMatchEvaluationRejection::SystemLimit)?,
-                };
-                let first_child = self
-                    .paths
-                    .get(self.path_index(parent)?)
-                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?
-                    .first_child;
-                self.paths.push(InputPathNode {
-                    parent: Some(parent),
-                    step: InputPathStep::Child(step),
-                    first_child: None,
-                    next_sibling: first_child,
-                });
-                let parent_index = self.path_index(parent)?;
-                self.paths
-                    .get_mut(parent_index)
-                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?
-                    .first_child = Some(path);
-                self.push_continuation(continuation, path);
-                Ok(TaskRun::Advanced)
-            }
-            EvaluationTask::GuardList { node, body } => match self.source_node(node)?.kind {
-                SourceNodeKind::Nil => {
-                    let required = self.task_requirement(1);
-                    if !self.has_capacity(required) {
-                        return Ok(TaskRun::NeedCapacity(required));
-                    }
-                    self.recipes.clear();
-                    self.recipe_operands.clear();
-                    self.value_stack.clear();
-                    self.tasks.push(EvaluationTask::BodyList {
-                        node: body,
-                        operand_start: 0,
-                        saw_expression: false,
-                    });
-                    Ok(TaskRun::Advanced)
-                }
-                SourceNodeKind::Cons => {
-                    let required = self.task_requirement(2);
-                    if !self.has_capacity(required) {
-                        return Ok(TaskRun::NeedCapacity(required));
-                    }
-                    let (guard, tail) = self.two_source_children(node)?;
-                    self.recipes.clear();
-                    self.recipe_operands.clear();
-                    self.value_stack.clear();
-                    self.tasks.push(EvaluationTask::GuardReady { tail, body });
-                    self.tasks.push(EvaluationTask::Expression(guard));
-                    Ok(TaskRun::Advanced)
-                }
-                _ => Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed),
-            },
-            EvaluationTask::GuardReady { tail, body } => {
-                if self.value_stack.len() != 1 {
-                    return Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed);
-                }
-                let required = self.task_requirement(1);
-                if !self.has_capacity(required) {
-                    return Ok(TaskRun::NeedCapacity(required));
-                }
-                self.issue_semantic(
-                    SelectedTraceSemanticOperation::EvaluateGuard {
-                        recipe: self.value_stack[0],
-                    },
-                    SemanticContinuation::Guard { tail, body },
-                )?;
-                Ok(TaskRun::NeedSemantic)
-            }
-            EvaluationTask::BodyList {
-                node,
-                operand_start,
-                saw_expression,
-            } => match self.source_node(node)?.kind {
-                SourceNodeKind::Nil => {
-                    let additional_recipe = 1;
-                    let additional_operands = usize::from(saw_expression)
-                        .checked_mul(self.value_stack.len().saturating_sub(operand_start))
-                        .ok_or(SelectedTraceMatchEvaluationRejection::SystemLimit)?;
-                    let required = self.capacity().merge(SelectedTraceMatchEvaluationCapacity {
-                        tasks: self.tasks.len().saturating_add(1),
-                        recipes: self.recipes.len().saturating_add(additional_recipe),
-                        recipe_operands: self
-                            .recipe_operands
-                            .len()
-                            .saturating_add(additional_operands),
-                        values: self.value_stack.len().saturating_add(1),
-                        ..Default::default()
-                    });
-                    if !self.has_capacity(required) {
-                        return Ok(TaskRun::NeedCapacity(required));
-                    }
-                    if saw_expression {
-                        self.add_recipe(SelectedTraceValueRecipeOpcode::Sequence, operand_start)?;
-                    } else {
-                        self.add_recipe(
-                            SelectedTraceValueRecipeOpcode::PortableTrue,
-                            operand_start,
-                        )?;
-                    }
-                    self.tasks.push(EvaluationTask::BodyReady);
-                    Ok(TaskRun::Advanced)
-                }
-                SourceNodeKind::Cons => {
-                    let required = self.task_requirement(2);
-                    if !self.has_capacity(required) {
-                        return Ok(TaskRun::NeedCapacity(required));
-                    }
-                    let (expression, tail) = self.two_source_children(node)?;
-                    self.tasks.push(EvaluationTask::BodyList {
-                        node: tail,
-                        operand_start,
-                        saw_expression: true,
-                    });
-                    self.tasks.push(EvaluationTask::Expression(expression));
-                    Ok(TaskRun::Advanced)
-                }
-                _ => Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed),
-            },
-            EvaluationTask::BodyReady => {
-                if self.value_stack.len() != 1 {
-                    return Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed);
-                }
-                self.issue_semantic(
-                    SelectedTraceSemanticOperation::EvaluateBody {
-                        recipe: self.value_stack[0],
-                    },
-                    SemanticContinuation::Body,
-                )?;
-                Ok(TaskRun::NeedSemantic)
-            }
-            EvaluationTask::Expression(expression) => {
-                let (opcode, next, remaining) = self.expression_plan(expression)?;
-                let push_count = if remaining == 0 { 1 } else { 2 };
-                let required = self.task_requirement(push_count);
-                if !self.has_capacity(required) {
-                    return Ok(TaskRun::NeedCapacity(required));
-                }
-                let operand_start = self.value_stack.len();
-                self.tasks.push(EvaluationTask::FinishExpression {
-                    opcode,
-                    operand_start,
-                });
-                if remaining != 0 {
-                    self.tasks
-                        .push(EvaluationTask::ExpressionChildren { next, remaining });
-                }
-                Ok(TaskRun::Advanced)
-            }
-            EvaluationTask::ExpressionChildren { next, remaining } => {
-                if remaining == 0 {
-                    return if next.is_none() {
-                        Ok(TaskRun::Advanced)
-                    } else {
-                        Err(SelectedTraceMatchEvaluationRejection::ProgramMalformed)
-                    };
-                }
-                let required = self.task_requirement(2);
-                if !self.has_capacity(required) {
-                    return Ok(TaskRun::NeedCapacity(required));
-                }
-                let edge = self.source_edge(
-                    next.ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?,
-                )?;
-                self.tasks.push(EvaluationTask::ExpressionChildren {
-                    next: edge.next,
-                    remaining: remaining - 1,
-                });
-                self.tasks.push(EvaluationTask::Expression(edge.child));
-                Ok(TaskRun::Advanced)
-            }
-            EvaluationTask::FinishExpression {
-                opcode,
-                operand_start,
-            } => {
-                let operand_count = self
-                    .value_stack
-                    .len()
-                    .checked_sub(operand_start)
-                    .ok_or(SelectedTraceMatchEvaluationRejection::ProgramMalformed)?;
-                let required = self.capacity().merge(SelectedTraceMatchEvaluationCapacity {
-                    recipes: self.recipes.len().saturating_add(1),
-                    recipe_operands: self.recipe_operands.len().saturating_add(operand_count),
-                    values: operand_start.saturating_add(1),
-                    ..Default::default()
-                });
-                if !self.has_capacity(required) {
-                    return Ok(TaskRun::NeedCapacity(required));
-                }
-                self.add_recipe(opcode, operand_start)?;
-                Ok(TaskRun::Advanced)
-            }
-        }
     }
 }
