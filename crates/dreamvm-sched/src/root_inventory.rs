@@ -236,16 +236,6 @@ impl RootCategoryCounts {
                 .expect("process GC total root count overflow")
         })
     }
-
-    #[cfg(test)]
-    pub(crate) const fn has_zero_contract(self, category: RootCategory) -> bool {
-        self.zero_contracts[category.index()]
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn is_classified(self, category: RootCategory) -> bool {
-        self.classified[category.index()]
-    }
 }
 
 /// Exact category-major subrange in one verified mutable-slot seal.
@@ -255,29 +245,10 @@ pub(crate) struct RootCategoryRange {
     len: usize,
 }
 
-impl RootCategoryRange {
-    #[cfg(test)]
-    const fn start(self) -> usize {
-        self.start
-    }
-
-    #[cfg(test)]
-    const fn len(self) -> usize {
-        self.len
-    }
-}
-
 /// Verified category-major ranges for one root enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RootCategoryRanges {
     ranges: [RootCategoryRange; RootCategory::COUNT],
-}
-
-impl RootCategoryRanges {
-    #[cfg(test)]
-    const fn get(self, category: RootCategory) -> RootCategoryRange {
-        self.ranges[category.index()]
-    }
 }
 
 /// Structural work performed by one typed root-category seal.
@@ -290,33 +261,6 @@ pub(crate) struct RootSealObservation {
     inbox_back_slots: usize,
 }
 
-impl RootSealObservation {
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn enumerations(self) -> usize {
-        self.enumerations
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn placed_slots(self) -> usize {
-        self.placed_slots
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn retained_zero_categories(self) -> usize {
-        self.retained_zero_categories
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn inbox_front_slots(self) -> usize {
-        self.inbox_front_slots
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn inbox_back_slots(self) -> usize {
-        self.inbox_back_slots
-    }
-}
-
 /// Category and examined-extent report from one root traversal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RootReport {
@@ -325,33 +269,6 @@ pub(crate) struct RootReport {
     x_extent: usize,
     y_extent: usize,
     seal: RootSealObservation,
-}
-
-impl RootReport {
-    #[cfg(test)]
-    pub(crate) const fn lifecycle(self) -> RootLifecycle {
-        self.lifecycle
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn counts(self) -> RootCategoryCounts {
-        self.counts
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn x_extent(self) -> usize {
-        self.x_extent
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn y_extent(self) -> usize {
-        self.y_extent
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn seal(self) -> RootSealObservation {
-        self.seal
-    }
 }
 
 trait RootSink<'roots, Word> {
@@ -2282,8 +2199,6 @@ pub(crate) struct RootInventory<'roots> {
     _zero_roots: RetainedZeroRoots<'roots>,
 
     ranges: RootCategoryRanges,
-    #[cfg(any(test, feature = "test-observability"))]
-    report: RootReport,
 }
 
 /// Unadmitted selected running scope retained only until one heap transaction
@@ -5748,15 +5663,11 @@ impl<'roots> RootInventory<'roots> {
         }
         let zero_categories = zero_roots.categories();
         let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
-        let (adapter, ranges, report) = CollectorRootsetAdapter::from_verified(verified);
-        #[cfg(not(any(test, feature = "test-observability")))]
-        let _ = report;
+        let (adapter, ranges, _) = CollectorRootsetAdapter::from_verified(verified);
         Ok(Self {
             adapter,
             _zero_roots: zero_roots,
             ranges,
-            #[cfg(any(test, feature = "test-observability"))]
-            report,
         })
     }
 
@@ -5889,11 +5800,6 @@ impl<'roots> RootInventory<'roots> {
             _zero_roots.yielding_semantic_pair_post_collection.take(),
         );
         (adapter.into_rootset(), _zero_roots, post_collection)
-    }
-
-    #[cfg(any(test, feature = "test-observability"))]
-    pub(crate) const fn report(&self) -> RootReport {
-        self.report
     }
 }
 
