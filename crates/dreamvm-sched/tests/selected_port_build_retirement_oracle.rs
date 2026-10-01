@@ -43,7 +43,8 @@ fn fixture_bif_table() -> BifTable {
         .iter()
         .copied()
         .filter(|&(module, function, arity)| {
-            !matches!((module, function, arity), ("erlang", "ports", 0))
+            module != "ets"
+                && !matches!((module, function, arity), ("erlang", "ports", 0))
                 && table.lookup(module, function, arity).is_none()
                 && table
                     .resolve_process_bif_index(&Atom::known(module), &Atom::known(function), arity)
