@@ -229,6 +229,10 @@ pub struct SelectedDistSpawnTicketProducer {
 impl SelectedDistSpawnTicketProducer {
     /// Publish the exact canonical result after all resident roots detached.
     #[doc(hidden)]
+    // Rejection returns every admitted move-only role without allocating.
+    #[allow(clippy::result_large_err)]
+    // This existing producer keeps scalar options beside their owned roles.
+    #[allow(clippy::too_many_arguments)]
     pub fn finish(
         &self,
         arity: u32,
@@ -297,6 +301,8 @@ pub struct SelectedDistSpawnTicket {
 
 /// Terminal state observed after one selected yielding BIF completes.
 #[doc(hidden)]
+// Ready carries the admitted publication inline through the terminal handoff.
+#[allow(clippy::large_enum_variant)]
 pub enum SelectedDistSpawnTicketOutcome {
     Ready(SelectedDistSpawnPublication),
     Canceled { retirement_incident: bool },
@@ -317,7 +323,7 @@ impl SelectedDistSpawnTicket {
             state,
             retirement_incident,
         } = self;
-        let outcome = match state.try_borrow_mut() {
+        match state.try_borrow_mut() {
             Ok(mut state) => {
                 match std::mem::replace(&mut *state, SelectedDistSpawnTicketState::Canceled) {
                     SelectedDistSpawnTicketState::Ready(ready) => {
@@ -343,8 +349,7 @@ impl SelectedDistSpawnTicket {
                 }
             }
             Err(_) => SelectedDistSpawnTicketOutcome::Pending,
-        };
-        outcome
+        }
     }
 }
 
@@ -614,7 +619,7 @@ impl SelectedNativeInfoSnapshot {
         domain: dreamvm_term::VmIdentityDomain,
         mut rows: Vec<(Pid, erly_symbols::Atom)>,
     ) -> Self {
-        rows.sort_unstable_by(|a, b| a.0.to_erly().cmp(&b.0.to_erly()));
+        rows.sort_unstable_by_key(|row| row.0.to_erly());
         Self { domain, rows }
     }
 
@@ -875,29 +880,38 @@ pub struct SelectedStartTimerRequest {
 /// `monitor_option_index` head as `{tag, Tag}` under the running root inventory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SelectedSpawnTagPath {
+    /// Zero-based index of the monitor option in the outer option list.
     pub option_index: usize,
+    /// Zero-based index of the tag option in the nested monitor list.
     pub monitor_option_index: usize,
 }
 
 /// Local spawn link semantics retained from OTP's option parser.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SelectedLocalSpawnLink {
+    /// Whether the link uses priority signal delivery.
     pub priority: bool,
 }
 
 /// Alias lifetime selected by `{monitor, [{alias, Mode}]}`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectedLocalSpawnAliasMode {
+    /// Withdraw the alias when its monitor is removed.
     Demonitor,
+    /// Withdraw the alias and monitor after its first reply.
     ReplyDemonitor,
+    /// Retain the alias until explicit unalias.
     ExplicitUnalias,
 }
 
 /// Local spawn monitor semantics retained from OTP's option parser.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SelectedLocalSpawnMonitor {
+    /// Whether the monitor uses priority signal delivery.
     pub priority: bool,
+    /// Optional alias lifetime associated with the monitor.
     pub alias: Option<SelectedLocalSpawnAliasMode>,
+    /// Optional lexical path to the caller-rooted custom tag.
     pub tag_path: Option<SelectedSpawnTagPath>,
 }
 
@@ -907,15 +921,23 @@ pub struct SelectedLocalSpawnMonitor {
 /// detached only after the scheduler retains a private child seat. No PID or
 /// monitor reference is minted by the lexical BIF body.
 pub struct SelectedLocalSpawnRequest {
+    /// Canonical module atom for the child entry.
     pub module: erly_symbols::Atom,
+    /// Canonical function atom for the child entry.
     pub function: erly_symbols::Atom,
+    /// Zero-based lexical argument containing the child argument list.
     pub args_argument: usize,
+    /// Validated length of the child argument list.
     pub arity: usize,
     /// Classify the private child before runtime publication.
     pub system_process: bool,
+    /// Validated process options applied before publication.
     pub opts: crate::SpawnOpts,
+    /// Optional requested scheduler home.
     pub scheduler: Option<usize>,
+    /// Optional link admitted with the child.
     pub link: Option<SelectedLocalSpawnLink>,
+    /// Optional monitor admitted with the child.
     pub monitor: Option<SelectedLocalSpawnMonitor>,
 }
 
@@ -1610,6 +1632,10 @@ impl<'resident> ProcessBifContext<'resident> {
     /// The capability returns only canonical atom identity. It exposes no
     /// atom-table handle or packed registry index, and its closed rejection
     /// preserves atom-table exhaustion as a catchable `system_limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns rejection when the selected owner cannot admit this operation.
     pub fn intern_atom_name(
         &mut self,
         name: &str,
@@ -1725,6 +1751,10 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Canonical local init identity reported by OTP's fun metadata BIF.
     #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if the canonical identity domain rejects the fixed init PID fields.
     pub fn fun_info_init_pid(&self) -> Pid {
         self.residents
             .identity_domain()
@@ -1798,6 +1828,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage a scalar query served by the target's sole owner after older signals.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_system_process_query(
         &mut self,
         target: Pid,
@@ -1822,6 +1854,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage suspension control with a unique caller-ingress completion.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_process_suspension(
         &mut self,
         target: Pid,
@@ -1850,6 +1884,8 @@ impl<'resident> ProcessBifContext<'resident> {
     /// request. A missing target route publishes the same default-`undefined`
     /// caller reply instead.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_introspection(
         &mut self,
         target: Pid,
@@ -1881,6 +1917,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one validated system-task effect for post-call settlement.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_system_task(
         &mut self,
         target: Pid,
@@ -1906,6 +1944,8 @@ impl<'resident> ProcessBifContext<'resident> {
     /// process-owned GC request and ending the current slot. That slot's
     /// boundary therefore collects before the following BEAM instruction.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_self_gc(&mut self, mode: crate::GcRequest) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -1916,6 +1956,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Retain a validated group-leader operation until terminal settlement.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_group_leader(
         &mut self,
         operation: SelectedGroupLeaderOperation,
@@ -1929,6 +1971,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage a caller-owned process-alias transaction.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_alias(&mut self, operation: SelectedProcessAliasOperation) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -1939,6 +1983,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Retain a lexical relationship decision behind its authored trace event.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_relationship_attempt(
         &mut self,
         target: Result<Pid, dreamvm_bif_traits::ExceptionSpec>,
@@ -1958,6 +2004,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one validated current-process flag transition.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_process_flag(&mut self, flag: SelectedProcessFlag) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -1968,6 +2016,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one validated VM-wide system flag transition.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_system_flag(&mut self, flag: SelectedSystemFlag) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -1978,6 +2028,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one validated allocator batch after the return terminal prepares.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_allocator(&mut self, request: SelectedAllocatorRequest) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -1988,6 +2040,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one non-destructive accounting observation.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_statistics(&mut self, query: SelectedStatisticsQuery) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -2020,6 +2074,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one static build capability observation.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_system_info(&mut self, query: SelectedSystemInfoQuery) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -2030,6 +2086,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one closed native diagnostic after the lexical terminal validates.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_native_info(&mut self, query: SelectedNativeInfoQuery) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -2040,6 +2098,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Select a linked callback after its internal control terminal is admitted.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_rustler_call(&mut self, call: SelectedRustlerCall) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -2056,6 +2116,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one validated operation on the caller's sequential token.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_seq_trace(&mut self, operation: SelectedSeqTraceOperation) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -2163,6 +2225,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Retain a validated direct exit while its reason stays in the call roots.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_exit_signal(
         &mut self,
         target: SelectedProcessExitTarget,
@@ -2196,6 +2260,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one identity-only process monitor for post-terminal settlement.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_monitor(
         &mut self,
         reference: dreamvm_term::Ref,
@@ -2215,6 +2281,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one process demonitor after the caller's boolean terminal exists.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_demonitor(
         &mut self,
         reference: Option<dreamvm_term::Ref>,
@@ -2234,6 +2302,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one node watch or OTP connection fallback after preparing `true`.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_monitor_node(
         &mut self,
         node: erly_symbols::Atom,
@@ -2260,6 +2330,8 @@ impl<'resident> ProcessBifContext<'resident> {
     /// whether its resident is still live. `reference` is the exact canonical
     /// identity already installed as the lexical return and is never reminted.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_trace_delivered(
         &mut self,
         target: SelectedTraceDeliveredTarget,
@@ -2291,6 +2363,8 @@ impl<'resident> ProcessBifContext<'resident> {
     /// `yield/0` cannot replay its callback when the process becomes runnable
     /// again.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_yield(&mut self) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -2302,6 +2376,12 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Select one local child admission while retaining all lexical roots.
     /// The scheduler replaces the private `ok` placeholder with the exact
     /// `Pid | {Pid, Ref}` return only after admission preparation succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns rejection when the selected owner cannot admit this operation.
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_local_spawn(&mut self, request: SelectedLocalSpawnRequest) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
@@ -2312,6 +2392,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Retain a validated timer request through the direct BIF settlement.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_start_timer(&mut self, request: SelectedStartTimerRequest) -> Result<(), ()> {
         if self.effect.is_some() || self.residents.current_pid().is_none() {
             return Err(());
@@ -2338,6 +2420,12 @@ impl<'resident> ProcessBifContext<'resident> {
     }
 
     /// Retain one local wheel access until its direct return can be built.
+    ///
+    /// # Errors
+    ///
+    /// Returns rejection when the selected owner cannot admit this operation.
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_local_timer_access(
         &mut self,
         reference: dreamvm_term::Ref,
@@ -2356,6 +2444,12 @@ impl<'resident> ProcessBifContext<'resident> {
     }
 
     /// Retain one sibling wheel access and its parked caller result cell.
+    ///
+    /// # Errors
+    ///
+    /// Returns rejection when the selected owner cannot admit this operation.
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_remote_timer_access(
         &mut self,
         arming_home: usize,
@@ -2378,6 +2472,12 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Retain an asynchronous access until the caller's exact return is
     /// prepared. A no-timer access still retains the original lexical root
     /// through direct self-message construction when `info` is true.
+    ///
+    /// # Errors
+    ///
+    /// Returns rejection when the selected owner cannot admit this operation.
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_async_timer_access(
         &mut self,
         reference: Option<dreamvm_term::Ref>,
@@ -2414,6 +2514,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Arm one distributed-spawn ticket before the yielding option traversal.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_dist_spawn_request(
         &mut self,
         target_node: dreamvm_term::NodeName,
@@ -2464,6 +2566,8 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage a rootless registered-name transaction for the running scheduler.
     #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
     pub fn select_name_registry(
         &mut self,
         operation: crate::name_registry::SelectedNameRegistryOperation,
@@ -2620,7 +2724,6 @@ mod selected_spawn_abandon_tests {
             &requester,
             &request_ref,
         ));
-        drop(residents);
         assert!(!table.has_dist_spawn_reply_state(&requester, &request_ref));
         assert!(table.has_dist_spawn_cleanup(&requester, &request_ref));
     }

@@ -98,7 +98,6 @@ pub type TakeNativeMailboxMessageOwned<C> = for<'heap> fn(
 /// signal remains installed. `Accepted` therefore means the later take and
 /// pending push were allocation-free and the interpreter must stop at the
 /// request's exact service boundary.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedIntrospectSignalAdmission {
@@ -113,7 +112,6 @@ pub enum SelectedIntrospectSignalAdmission {
 }
 
 /// Result of admitting one selected purge CPC while its signal remains boxed.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedInternalSystemTaskAdmission {
@@ -277,11 +275,15 @@ declare_resident_semantic_callbacks! {
             reply: crate::PreparedResidentSignalDelivery,
             snapshot: Option<NativeResidentSnapshot>
         ) -> std::thread::Result<bool>;
+        // The caller interprets this opaque admission refusal at its selected boundary.
+        #[allow(clippy::result_unit_err)]
         fn request_internal_system_code_check(
             requester: &Pid,
             target: &Pid,
             module: AtomIndex
         ) -> Result<dreamvm_resources::ProcessLivenessWait, ()>;
+        // The caller interprets this opaque admission refusal at its selected boundary.
+        #[allow(clippy::result_unit_err)]
         fn publish_hard_purge_kills(residents: &[Pid]) -> Result<bool, ()>;
         fn subscribe_signal(pid: Pid, signal: &str) -> ();
 
@@ -1473,6 +1475,8 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     >;
+    // Keep the exact semantic coordinates and rooted roles in one admission call.
+    #[allow(clippy::too_many_arguments)]
     fn start_or_resume_map_update_rooted_hash(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1562,6 +1566,8 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::PreparedGetMapElementsSelectionBatch,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     >;
+    // Keep the exact semantic coordinates and rooted roles in one admission call.
+    #[allow(clippy::too_many_arguments)]
     fn start_or_resume_map_update_activated_hash(
         &mut self,
         lease: &SchedulerTermLease,
@@ -2609,12 +2615,7 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
     ) -> Result<
-        Option<(
-            OwnedTerm,
-            usize,
-            ResidentFiberReceiveMatchKind,
-            Option<crate::OwnedSeqTraceToken>,
-        )>,
+        Option<ResidentNativeOwnedMatch>,
         ResidentNativeMailboxTakeFailure,
     > {
         self.take_native_mailbox_matching_owned_with_mode(process, lease, refs, false)
@@ -2629,12 +2630,7 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
     ) -> Result<
-        Option<(
-            OwnedTerm,
-            usize,
-            ResidentFiberReceiveMatchKind,
-            Option<crate::OwnedSeqTraceToken>,
-        )>,
+        Option<ResidentNativeOwnedMatch>,
         ResidentNativeMailboxTakeFailure,
     > {
         self.take_native_mailbox_matching_owned_with_mode(process, lease, refs, true)
@@ -2647,12 +2643,7 @@ impl<'scope> ProcessTermContext<'scope> {
         refs: &[DreamRef],
         strict_gen_call: bool,
     ) -> Result<
-        Option<(
-            OwnedTerm,
-            usize,
-            ResidentFiberReceiveMatchKind,
-            Option<crate::OwnedSeqTraceToken>,
-        )>,
+        Option<ResidentNativeOwnedMatch>,
         ResidentNativeMailboxTakeFailure,
     > {
         take_native_mailbox_message_owned_from(
@@ -3594,7 +3585,6 @@ pub struct ResidentOps<'a> {
 }
 
 /// Why one selected native mailbox message could not detach atomically.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentNativeMailboxTakeFailure {
@@ -3626,7 +3616,6 @@ enum ResidentNativeMailboxCandidate {
 }
 
 /// Exact process-owned slot generation for one bounded native mailbox take.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ResidentNativeMailboxDetachRequest {
@@ -3701,7 +3690,6 @@ fn settle_native_mailbox_detach_operation<T>(
 }
 
 /// Why one selected BEAM receive could not prepare its infallible removal.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentReceiveRemovalPreparationFailure {
@@ -3715,7 +3703,6 @@ pub enum ResidentReceiveRemovalPreparationFailure {
 }
 
 /// The fixed OTP reply position matched by one selected BEAM-fiber receive.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentFiberReceiveMatchKind {
@@ -3732,7 +3719,6 @@ pub enum ResidentFiberReceiveMatchKind {
 /// `Any` selects the exact current mailbox head without inspecting its term
 /// shape. `Refs` performs the fixed OTP reply and DOWN classification against
 /// the supplied immutable reference set. Neither form owns a resident root.
-
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum ResidentFiberReceiveSelection<'a> {
@@ -3743,7 +3729,6 @@ pub enum ResidentFiberReceiveSelection<'a> {
 }
 
 /// Why one selected BEAM-fiber candidate could not be inspected or prepared.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentFiberReceivePreparationFailure {
@@ -3770,8 +3755,19 @@ pub struct PreparedResidentFiberReceiveRemoval {
     fiber_wake_timer: Option<DreamRef>,
 }
 
+/// Exact detached native match, watched-ref ordinal, reply shape, and trace token.
+#[doc(hidden)]
+pub type ResidentNativeOwnedMatch = (
+    OwnedTerm,
+    usize,
+    ResidentFiberReceiveMatchKind,
+    Option<crate::OwnedSeqTraceToken>,
+);
+
 /// One bounded selected BEAM-fiber candidate step.
 #[doc(hidden)]
+// The matched variant retains the complete preadmitted move-only cohort inline.
+#[allow(clippy::large_enum_variant)]
 pub enum ResidentFiberReceivePreparation {
     /// No message remains at either selected receive cursor.
     Empty,
@@ -3793,7 +3789,6 @@ pub enum ResidentFiberReceivePreparation {
 }
 
 /// Why one selected native mailbox-await candidate could not advance.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentMailboxAwaitPreparationFailure {
@@ -3806,7 +3801,6 @@ pub enum ResidentMailboxAwaitPreparationFailure {
 }
 
 /// One bounded step of the selected native mailbox-await scan.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentMailboxAwaitPreparation {
@@ -3823,7 +3817,6 @@ pub enum ResidentMailboxAwaitPreparation {
 }
 
 /// Why one selected mailbox-await message projection could not be performed.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentMailboxAwaitProjectionFailure {
@@ -3834,7 +3827,6 @@ pub enum ResidentMailboxAwaitProjectionFailure {
 }
 
 /// Why one matched mailbox-await receive trace could not be prepared.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentMailboxAwaitReceiveTracePreparationFailure {
@@ -3845,7 +3837,6 @@ pub enum ResidentMailboxAwaitReceiveTracePreparationFailure {
 }
 
 /// Why one selected classic-inet mailbox candidate could not be prepared.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentInetControlMailboxPreparationFailure {
@@ -3888,7 +3879,6 @@ pub enum ResidentInetControlMailboxPreparation {
 }
 
 /// Why one selected send source could not become a complete owned transaction.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentSendSourcePreparationFailure {
@@ -3946,7 +3936,6 @@ pub enum ResidentSendSourceDetachProgress {
 }
 
 /// Exact process-owned slot generation for one bounded send detach.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ResidentSendSourceDetachRequest {
@@ -3960,7 +3949,6 @@ pub struct ResidentSendSourceDetachRequest {
 /// consumes the word together with the message roots, so an arbitrary invalid
 /// send target can be reported by ordinary tracing before `badarg` without
 /// retaining an untracked resident word.
-
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub struct ResidentSendAuthoredTargetSource {
@@ -3983,7 +3971,6 @@ impl ResidentSendAuthoredTargetSource {
 /// emits SEND even though receiver-side validation drops the payload. A dead
 /// direct PID and a missing local `{Name, Node}` stop before the lower send and
 /// therefore suppress both token advancement and sequential output.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentSendSeqTraceEffect {
@@ -4037,7 +4024,6 @@ impl ResidentSendSourceDetachSession {
 }
 
 /// One rejected already-owned selected send source.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct ResidentOwnedSendSourcePreparationFailure {
@@ -4056,7 +4042,6 @@ impl ResidentOwnedSendSourcePreparationFailure {
 
 /// One source-conserving selected send transaction detached under the running
 /// process's complete root inventory.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a selected send source must publish or retire"]
@@ -4803,6 +4788,8 @@ impl ProcessTermContext<'_> {
     /// and the single sequential SEND event. No delivery token is attached to
     /// a port operation.
     #[doc(hidden)]
+    // Keep the exact semantic coordinates and rooted roles in one admission call.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_exact_resident_port_send_source_detach(
         &self,
         process: &Process,
@@ -5252,16 +5239,14 @@ impl ProcessTermContext<'_> {
             let payload_message = roles
                 .next()
                 .expect("one selected send retains its payload role");
-            let delivery_token = if let Some(token) = token {
-                Some(crate::OwnedSeqTraceToken::new(
+            let delivery_token = token.map(|token| {
+                crate::OwnedSeqTraceToken::new(
                     roles
                         .next()
                         .expect("one selected send retains its delivery label role"),
                     ResidentSeqTraceMetadata::snapshot(token),
-                ))
-            } else {
-                None
-            };
+                )
+            });
             for _ in 0..ordinary_trace_count {
                 ordinary_trace_messages.push(
                     roles
@@ -5937,10 +5922,10 @@ impl<'a> ResidentOps<'a> {
     }
 
     fn process_heap_observation(&self, pid: &Pid) -> Option<ProcessHeapObservation> {
-        if self.addresses_current(pid) {
-            if let Some(heap) = self.current_heap.as_deref() {
-                return Some(heap.observation());
-            }
+        if self.addresses_current(pid)
+            && let Some(heap) = self.current_heap
+        {
+            return Some(heap.observation());
         }
         self.backend.process_heap_observation(pid)
     }
@@ -6465,17 +6450,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.remove_alias(alias)
     }
 
-    /// Attempt the no-observability resident-local send fast path.
-    #[doc(hidden)]
-    /// Reserve a Rustler-compatible NIF send.
-    #[doc(hidden)]
-
-    /// Stage the trace half of a prepared NIF send.
-    #[doc(hidden)]
-
-    /// Commit a previously admitted NIF send.
-    #[doc(hidden)]
-
     /// Seat one already reserved runtime mailbox as a taskless resident.
     ///
     /// The nonresident file-device bridge is the only host that mints its PID
@@ -6672,7 +6646,7 @@ impl<'a> ResidentOps<'a> {
         monitor_ref: &DreamRef,
     ) -> Option<IoReplyCell> {
         self.write_process(pid, |process| {
-            { process?.take_io_reply_waiter_for_resident_down(monitor_ref) }
+            process?.take_io_reply_waiter_for_resident_down(monitor_ref)
         })
     }
 
@@ -6712,7 +6686,6 @@ impl<'a> ResidentOps<'a> {
     ///
     /// This operation is current-resident only. It returns one opaque scalar
     /// candidate and exposes no mailbox word or trace label to the caller.
-
     #[doc(hidden)]
     pub fn install_exact_current_receive_candidate(
         &self,
@@ -6985,9 +6958,7 @@ impl<'a> ResidentOps<'a> {
             return classification;
         }
         let committed = self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return None;
-            };
+            let process = process?;
             if process.try_reserve_selected_internal_system_task().is_err() {
                 return Some(false);
             }
@@ -7210,7 +7181,6 @@ impl<'a> ResidentOps<'a> {
     /// Read an owned copy of a process's sequential-trace token.
     #[must_use]
     /// Retire only stale token state and queued carriers under the target owner.
-
     #[doc(hidden)]
     pub fn reset_owner_seq_trace_state(&mut self, pid: &Pid) -> bool {
         self.write_process(pid, |process| {
@@ -7520,7 +7490,7 @@ impl<'a> ResidentOps<'a> {
 
         let mut snapshots = snapshots;
 
-        if let (Some(current), Some(heap)) = (self.current, self.current_heap.as_deref()) {
+        if let (Some(current), Some(heap)) = (self.current, self.current_heap) {
             let current = current.pid.to_erly().to_string();
             if let Some(snapshot) = snapshots
                 .iter_mut()
@@ -7540,7 +7510,7 @@ impl<'a> ResidentOps<'a> {
         let mut summary = summary;
 
         if self.addresses_current(pid)
-            && let Some(heap) = self.current_heap.as_deref()
+            && let Some(heap) = self.current_heap
         {
             summary.heap_words = heap.observation().live_words;
         }
@@ -7554,7 +7524,7 @@ impl<'a> ResidentOps<'a> {
 
         let mut stats = stats;
 
-        if let Some(heap) = self.current_heap.as_deref() {
+        if let Some(heap) = self.current_heap {
             stats.total_heap_words = stats
                 .total_heap_words
                 .checked_add(heap.observation().live_words)
@@ -8022,12 +7992,11 @@ impl<'a> ResidentOps<'a> {
     pub fn set_min_bin_vheap_size(&mut self, pid: &Pid, value: usize) -> Option<usize> {
         let vm_floor = self.backend.spawn_defaults().min_bin_vheap_size;
 
-        if self.addresses_current(pid) && self.current_heap.is_some() {
+        if self.addresses_current(pid)
+            && let Some(heap) = self.current_heap
+        {
             let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
-            let prior = self
-                .current_heap
-                .expect("the current heap was checked above")
-                .set_min_bin_vheap_size(rounded);
+            let prior = heap.set_min_bin_vheap_size(rounded);
             return Some(prior);
         }
         self.backend
@@ -9919,12 +9888,7 @@ mod native_mailbox_tests {
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
     ) -> Result<
-        Option<(
-            OwnedTerm,
-            usize,
-            ResidentFiberReceiveMatchKind,
-            Option<crate::OwnedSeqTraceToken>,
-        )>,
+        Option<ResidentNativeOwnedMatch>,
         ResidentNativeMailboxTakeFailure,
     > {
         heap.with_term_scope(|mut scope| {
@@ -9939,12 +9903,7 @@ mod native_mailbox_tests {
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
     ) -> Result<
-        Option<(
-            OwnedTerm,
-            usize,
-            ResidentFiberReceiveMatchKind,
-            Option<crate::OwnedSeqTraceToken>,
-        )>,
+        Option<ResidentNativeOwnedMatch>,
         ResidentNativeMailboxTakeFailure,
     > {
         heap.with_term_scope(|mut scope| {

@@ -102,6 +102,10 @@ pub enum SchedulerBindingFailure {
 
 impl SchedulerBindings {
     /// Read the configured binding policy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn policy(&self) -> &'static str {
         scheduler_bind_order_name(
             self.state
@@ -112,6 +116,14 @@ impl SchedulerBindings {
     }
 
     /// Validate a policy without changing this VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` for an unknown policy, or `Storage` when generation or capacity is exhausted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn prepare(
         &self,
         name: &str,
@@ -146,12 +158,24 @@ impl SchedulerBindings {
     }
 
     /// Check that an admitted policy still belongs to the current generation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn is_current(&self, prepared: &PreparedSchedulerBinding) -> bool {
         let state = self.state.lock().expect("scheduler binding lock poisoned");
         Arc::ptr_eq(&self.state, &prepared.owner) && state.generation == prepared.expected
     }
 
     /// Publish the admitted policy after the prior return terminal is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Stale` when the prepared owner or generation no longer matches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn activate(
         &self,
         prepared: PreparedSchedulerBinding,
@@ -167,6 +191,14 @@ impl SchedulerBindings {
     }
 
     /// Capture a home's original affinity mask once, before any pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` when the home coordinate overflows, or `Storage` when capacity is exhausted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn retain_initial_mask(
         &self,
         home: usize,
@@ -199,12 +231,25 @@ impl SchedulerBindings {
     }
 
     /// Borrow the original mask, including during an already bound thread's retry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn with_initial_mask<R>(&self, home: usize, f: impl FnOnce(Option<&[u32]>) -> R) -> R {
         let state = self.state.lock().expect("scheduler binding lock poisoned");
         f(state.initial_masks.get(home).and_then(Option::as_deref))
     }
 
     /// Serialize a current-generation syscall and its realized observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Stale` for a changed generation or `Invalid` for an absent home.
+    /// The inner result preserves the syscall error without changing the observation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn apply<E>(
         &self,
         generation: u64,
@@ -230,6 +275,15 @@ impl SchedulerBindings {
     ///
     /// The caller must run on that home's thread. The action is a safe OS
     /// affinity syscall only; it must not reenter the owner or run callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Invalid` when the home has no original mask or realized slot.
+    /// The inner result preserves the restore error without retiring the binding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn release_home<E>(
         &self,
         home: usize,
@@ -252,12 +306,20 @@ impl SchedulerBindings {
     }
 
     /// Coherent policy and generation for scheduler-thread entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn configuration(&self) -> (&'static str, u64) {
         let state = self.state.lock().expect("scheduler binding lock poisoned");
         (scheduler_bind_order_name(state.order), state.generation)
     }
 
     /// Current generation for initial scheduler-thread application.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn generation(&self) -> u64 {
         self.state
             .lock()
@@ -266,12 +328,20 @@ impl SchedulerBindings {
     }
 
     /// Read one coherent requested assignment and generation for thread entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn current_request(&self, home: usize) -> (u64, Option<Option<u32>>) {
         let state = self.state.lock().expect("scheduler binding lock poisoned");
         (state.generation, state.requested.get(home).copied())
     }
 
     /// Observe actual OS results while holding this VM's sole binding owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn with_realized<R>(&self, f: impl FnOnce(&[Option<u32>]) -> R) -> R {
         let state = self.state.lock().expect("scheduler binding lock poisoned");
         f(&state.realized)
