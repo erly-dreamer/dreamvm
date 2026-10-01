@@ -4,11 +4,10 @@ Status: selected C1 contract and production ProcessHeap ownership implemented;
 B5 selected by ADR 0049 with admitted-universe stopped collection
 
 ADR 0049 now selects coallocated B5 as the sole production RegionSet. This
-packet retains the historical safe semantic and placement evidence while its
-current-process rows are remeasured against current main. Its nonselection and
-later-ADR claims no longer govern production. The B5
-implementation must rerun density again before the direct heap-only 5b switch,
-and 5c may select attachment separately.
+packet retains the historical safe semantic and placement evidence. Its process
+rows describe the measured experiment, not the current production layout. Its
+nonselection and later-ADR claims no longer govern production. The audited
+foundation schema and density proofs enforce the selected physical gate.
 Production 5b uses owner generation, scope epoch, and neutral nonwrapping
 `DescriptorSlotGeneration`. Every attachment clock, receipt, guard, and
 `RegionAttachment` layout below is historical 5c candidate evidence only.
@@ -38,10 +37,10 @@ embedding the owner in `ProcessHeap`. Its internal `AttachedUnique`, receipt,
 and guard are unavailable to production consumers and select no 5b or 5c
 schema.
 
-## Reproducible current and candidate layout
+## Historical current and candidate layout
 
-The example asserts these exact current 64-bit layouts and replacement
-arithmetic:
+The retired experiment driver asserted these 64-bit layouts and replacement
+arithmetic. Its source remains available in source history:
 
 | Build | Current `ProcessHeap` | Current `Process` | Lazy replacement heap/process | Inline 48-byte owner heap/process | Inline 64-byte owner heap/process |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -65,7 +64,8 @@ occupancy, descriptor-page occupancy, and the size and maximum indirection of
 both resident mailbox arms. An inline owner remains a post-C3 candidate once a
 boxed resident makes its address stable.
 
-Reproduce the assertions with:
+Historical driver commands (the example and its experiment features are
+retired):
 
 ```console
 cargo run -q -p dreamvm-process \

@@ -294,7 +294,8 @@ mise exec -- cargo test -p dreamvm-term --no-default-features \
   region_set_placement_candidates_expose_the_exact_remaining_tradeoff
 ```
 
-Run the cross-crate process density packet:
+Historical cross-crate process layout command (the experiment driver is
+retired and its source remains available in source history):
 
 ```console
 mise exec -- cargo run -q -p dreamvm-process \
@@ -302,4 +303,6 @@ mise exec -- cargo run -q -p dreamvm-process \
   --features term-heap-kernel-migration
 ```
 
-Both are load-independent structural measurements and need no quiet host.
+These recorded experiments are load-independent structural measurements and
+need no quiet host. The retired process driver is not the production density
+gate; the audited foundation schema and density proofs enforce that gate.
