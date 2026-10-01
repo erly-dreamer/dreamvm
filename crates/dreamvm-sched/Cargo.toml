@@ -14,6 +14,7 @@ beam = [
     "dep:core_affinity",
     "dep:crossbeam-deque",
     "dep:dreamvm-bif-erlang",
+    "dep:dreamvm-bif-file",
     "dep:dreamvm-bif-inet",
     "dep:dreamvm-bif-lists",
     "dep:dreamvm-bif-maps",
@@ -92,6 +93,7 @@ dreamvm-trace = { path = "../dreamvm-trace" }
 dreamvm-gc = { path = "../dreamvm-gc", optional = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
+dreamvm-bif-file = { path = "../dreamvm-bif-file", optional = true }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists", optional = true }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps", optional = true }
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
