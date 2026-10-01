@@ -823,6 +823,10 @@ impl CrossSchedPortMonitorDown {
     }
 
     /// Destination process used by the scheduler router.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a live carrier has lost its target before consumption.
     #[must_use]
     pub fn target(&self) -> &Pid {
         self.target
@@ -831,7 +835,11 @@ impl CrossSchedPortMonitorDown {
     }
 
     /// Consume the carrier into its exact resident-delivery roles.
-    #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if a live carrier has lost its target, reference, object, or
+    /// reason before consumption.
     pub fn into_parts(mut self) -> (Pid, Ref, CrossSchedPortMonitorObject, OwnedTerm) {
         (
             self.target

@@ -143,7 +143,7 @@ fn prim_tty_recipe_retains_exact_reader_identity_and_delivery_metadata() {
     let (reader_token, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
         &lease,
         plan,
-        |atom| -> Result<_, core::convert::Infallible> {
+        |atom: Atom| -> Result<_, core::convert::Infallible> {
             Ok(dreamvm_term::atom_registry::intern(atom.as_str()))
         },
     )

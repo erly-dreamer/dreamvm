@@ -325,8 +325,6 @@ impl OsSignalInbox {
         }
     }
 
-    /// Drain every occurrence currently queued for this VM.
-
     /// Exclusively claim the oldest selected occurrence and snapshot fan-out.
     ///
     /// A registered signal server is inserted first when server delivery is
@@ -338,6 +336,11 @@ impl OsSignalInbox {
     ///
     /// Returns [`SelectedOsSignalClaimError::Storage`] if the complete
     /// recipient snapshot cannot reserve storage.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an observed queue front disappears while its exclusive queue
+    /// lock is still held, violating the queue ownership invariant.
     pub fn claim_front(
         self: &Arc<Self>,
         signal_server: Option<Pid>,
@@ -449,8 +452,6 @@ impl OsSignalInbox {
         pending
     }
 
-    /// Snapshot the native subscribers for one signal.
-
     /// Remove a dead native subscriber.
     pub fn prune_subscriber(&self, signal_name: &str, pid: &Pid) -> bool {
         let Some(key) = self.local_pid_key(pid) else {
@@ -481,8 +482,6 @@ impl OsSignalInbox {
             state.server_delivery.remove(signal_name);
         }
     }
-
-    /// Whether this VM currently handles a signal through `erl_signal_server`.
 
     /// Whether a native process in this VM still subscribes to the signal.
     pub fn has_native_subscribers(&self, signal_name: &str) -> bool {

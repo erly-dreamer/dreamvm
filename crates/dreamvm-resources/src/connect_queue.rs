@@ -156,6 +156,11 @@ pub struct PreparedAutoConnect {
 
 impl PreparedAutoConnect {
     /// Publish the admitted dial after the caller's terminal and watch exist.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the admission has lost its node or prepared directory entry,
+    /// violating its single-consumption ownership invariant.
     pub fn commit(mut self) {
         let node = self
             .node
