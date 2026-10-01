@@ -12,15 +12,18 @@ use dreamvm_bif_erlang::BifTable;
 #[cfg(not(feature = "beam"))]
 use dreamvm_host_runtime::ProcessLimit;
 use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec, RecvTimeout,
-    SchedulerRuntime, SpawnError, TryRecvError,
+    PendingWorkLimit, PendingWorkLimits, ProcessSpec, RecvTimeout, SchedulerRuntime,
+    SelectedNativeExitSource, SpawnError, TryRecvError,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, Request, Sig};
-use dreamvm_nif::{Bytes, Decode, Encode, OwnedTerm};
+use dreamvm_nif::{
+    Bytes, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    OwnedTerm,
+};
 #[cfg(not(feature = "beam"))]
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Pid as DreamPid;
-use erly_symbols::{Atom, Ref as ErlRef};
+use erly_symbols::Atom;
 
 #[cfg(feature = "beam")]
 const NODE: &str = "dream@127.0.0.1";
@@ -29,6 +32,25 @@ const NODE: &str = "nonode@nohost";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, String> {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .map_err(|_| "reserve exact reason cursor".to_owned())?,
+            OwnedDecodeProgress::Ready { value, .. } => return Ok(value),
+            OwnedDecodeProgress::Failed { rejection, .. } => return Err(format!("{rejection:?}")),
+            _ => return Err("unsupported owned decode capacity".to_owned()),
+        };
+    }
 }
 
 fn booted_vm() -> SchedulerRuntime {
@@ -196,7 +218,7 @@ fn async_process_pending_limit_exits_owner_with_typed_reason() {
         while let Some(delivery) = ctx.recv::<i64>().await {
             if let Delivery::Down { reason, .. } = delivery {
                 reason_tx
-                    .send(reason.decode::<(Atom, i64)>())
+                    .send(decode_owned::<(Atom, i64)>(reason))
                     .expect("report overflow reason");
                 break;
             }
@@ -501,13 +523,13 @@ fn async_context_owns_scheduler_timers() {
                 .await
                 .expect("arm wrapped timer");
             match ctx
-                .recv::<(Atom, ErlRef, u64)>()
+                .recv::<(Atom, dreamvm_nif::Ref, u64)>()
                 .await
                 .expect("wrapped timer message")
             {
                 Delivery::Info((tag, reference, value)) => {
                     assert_eq!(tag.as_str(), "timeout");
-                    assert_eq!(reference, wrapped.to_erly());
+                    assert_eq!(reference, wrapped);
                     seen_tx.send(value).expect("report timer message");
                 }
                 _ => panic!("unexpected wrapped timer delivery"),
@@ -573,15 +595,14 @@ fn init_err_before_ack_is_a_typed_init_failure() {
     let node = vm.node().clone();
 
     // The body raises before acking: a typed InitFailed, NOT a generic crash.
-    let spec =
-        ProcessSpec::async_task(
-            move |_ctx| async move { Err(ExitReason::shutdown("boom".to_owned())) },
-        )
-        .registered(atom("bad_init"));
+    let spec = ProcessSpec::async_task(move |_ctx| async move {
+        Err(SelectedNativeExitSource::shutdown("boom".to_owned()))
+    })
+    .registered(atom("bad_init"));
 
     match node.spawn_process_blocking(spec) {
         Err(SpawnError::InitFailed { reason }) => assert_eq!(
-            reason.decode::<Shutdown>(),
+            decode_owned::<Shutdown>(reason),
             Ok(Shutdown {
                 reason: "boom".to_owned()
             })
@@ -609,7 +630,7 @@ fn init_panic_before_ack_is_a_typed_init_failure() {
     let outcome = node.spawn_process_blocking(spec);
     match outcome {
         Err(SpawnError::InitFailed { reason }) => assert_eq!(
-            reason.decode::<RustPanic>(),
+            decode_owned::<RustPanic>(reason),
             Ok(RustPanic {
                 message: Bytes::from(b"kaboom in init".to_vec())
             })
@@ -633,7 +654,10 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
             match ctx.recv::<i64>().await {
                 None => return Ok(()),
                 Some(Delivery::Exit { reason, .. }) => {
-                    let _ = tx.send(format!("{:?}", reason.borrow()));
+                    let _ = tx.send(format!(
+                        "{:?}",
+                        dreamvm_etf::owned_to_etf(reason).expect("project exact reason")
+                    ));
                     return Ok(());
                 }
                 Some(_) => {}
@@ -650,7 +674,7 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
     // post-ack. The abnormal exit propagates to the linked trapping observer.
     let worker_spec = ProcessSpec::async_task(move |mut ctx| async move {
         ctx.ready();
-        Err(ExitReason::shutdown("worker_done".to_owned()))
+        Err(SelectedNativeExitSource::shutdown("worker_done".to_owned()))
     })
     .registered(atom("worker"))
     .link_to_parent(observer);
@@ -679,7 +703,9 @@ fn async_context_links_monitors_and_demonitors_live_processes() {
             ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
                 let _ = cancel_exit_rx.await;
-                Err(ExitReason::shutdown("cancelled_target".to_owned()))
+                Err(SelectedNativeExitSource::shutdown(
+                    "cancelled_target".to_owned(),
+                ))
             })
             .registered(atom("cancel_target")),
         )
@@ -691,7 +717,9 @@ fn async_context_links_monitors_and_demonitors_live_processes() {
             ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
                 let _ = watched_exit_rx.await;
-                Err(ExitReason::shutdown("watched_target".to_owned()))
+                Err(SelectedNativeExitSource::shutdown(
+                    "watched_target".to_owned(),
+                ))
             })
             .registered(atom("watched_target")),
         )
@@ -792,7 +820,13 @@ fn async_context_reports_dead_link_and_delivers_dead_monitor_down() {
             }) => {
                 assert_eq!(mref, *monitor.as_ref());
                 assert_eq!(pid, absent_for_body);
-                assert!(format!("{:?}", reason.borrow()).contains("noproc"));
+                assert!(
+                    format!(
+                        "{:?}",
+                        dreamvm_etf::owned_to_etf(reason).expect("project exact reason")
+                    )
+                    .contains("noproc")
+                );
             }
             _ => panic!("dead target monitor must immediately deliver DOWN"),
         }
@@ -819,7 +853,7 @@ fn async_context_exit_delivers_exact_reason_and_ignores_absent_pid() {
                 match ctx.recv::<i64>().await {
                     Some(Delivery::Exit { reason, .. }) => {
                         reason_tx
-                            .send(reason.decode::<i64>().expect("decode exact exit reason"))
+                            .send(decode_owned::<i64>(reason).expect("decode exact exit reason"))
                             .expect("report exit reason");
                     }
                     other => panic!("expected direct EXIT delivery, got {other:?}"),
@@ -882,7 +916,7 @@ fn async_context_exit_normal_respects_the_target_trap_policy() {
             ProcessSpec::async_task(move |mut ctx| async move {
                 match ctx.recv::<i64>().await {
                     Some(Delivery::Exit { reason, .. }) => {
-                        let reason: Atom = reason.decode().expect("decode normal reason");
+                        let reason: Atom = decode_owned(reason).expect("decode normal reason");
                         trapping_tx
                             .send(reason.as_str().to_owned())
                             .expect("report trapped exit");
@@ -955,18 +989,18 @@ fn async_self_exit_is_terminal_and_monitors_receive_exact_reasons() {
     let cases = [
         (
             "normal",
-            OwnedTerm::encode(&atom("normal")),
-            OwnedTerm::encode(&atom("normal")),
+            OwnedTerm::portable_atom(atom("normal")),
+            OwnedTerm::portable_atom(atom("normal")),
         ),
         (
             "arbitrary",
-            OwnedTerm::encode(&77_i64),
-            OwnedTerm::encode(&77_i64),
+            OwnedTerm::portable_small(77).expect("small exit reason"),
+            OwnedTerm::portable_small(77).expect("small exit reason"),
         ),
         (
             "kill",
-            OwnedTerm::encode(&atom("kill")),
-            OwnedTerm::encode(&atom("killed")),
+            OwnedTerm::portable_atom(atom("kill")),
+            OwnedTerm::portable_atom(atom("killed")),
         ),
     ];
 
@@ -1013,8 +1047,8 @@ fn async_self_exit_is_terminal_and_monitors_receive_exact_reasons() {
             .recv_timeout(Duration::from_secs(5))
             .expect("monitor receives self exit");
         assert_eq!(
-            observed.borrow().raw(),
-            expected.borrow().raw(),
+            dreamvm_etf::owned_to_etf(observed).expect("project observed DOWN reason"),
+            dreamvm_etf::owned_to_etf(expected).expect("project expected DOWN reason"),
             "wrong monitor reason for {label} self exit"
         );
         assert!(
@@ -1040,7 +1074,7 @@ fn trapping_async_self_exit_returns_and_delivers_exit() {
             match ctx.recv::<i64>().await {
                 Some(Delivery::Exit { pid, reason }) => {
                     assert_eq!(pid, own);
-                    let reason: Atom = reason.decode().expect("decode normal reason");
+                    let reason: Atom = decode_owned(reason).expect("decode normal reason");
                     seen_tx
                         .send(reason.as_str().to_owned())
                         .expect("report trapped self exit");
@@ -1072,7 +1106,7 @@ fn async_context_unlink_is_idempotent_and_stops_exit_delivery() {
             ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
                 let _ = release_rx.await;
-                Err(ExitReason::shutdown("unlinked".to_owned()))
+                Err(SelectedNativeExitSource::shutdown("unlinked".to_owned()))
             })
             .registered(atom("async_unlink_target")),
         )
