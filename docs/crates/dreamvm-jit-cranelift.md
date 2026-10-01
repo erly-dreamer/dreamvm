@@ -94,9 +94,11 @@ It does not own:
 - application-facing runtime construction, which belongs to the host-runtime
   and native facade crates.
 
-`CraneliftLeafJit` implements the interpreter's `LeafJitHook`. A scheduler
-thread owns its hook and therefore its compiler and cache. The CLI composition
-root installs the hook factory when JIT execution is enabled.
+The runtime does not install a generated execution hook or compiler cache.
+Static object lowering retains its fixed artifact policy; the former live-JIT
+diagnostic constructor and environment-controlled inline policy are absent.
+Object inspection tests retain their private host ISA constructor and scalar
+summary evidence.
 
 ## Historical artifact ABI
 

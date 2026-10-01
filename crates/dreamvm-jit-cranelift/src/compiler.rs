@@ -35,7 +35,9 @@ use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, ExternalName, Function, InstBuilder, LibCall, MemFlagsData, SigRef,
     Signature, SourceLoc, UserExternalName, UserFuncName, Value,
 };
-use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetIsa};
+#[cfg(test)]
+use cranelift_codegen::isa::OwnedTargetIsa;
+use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
@@ -309,38 +311,6 @@ struct PendingCompilerEvidence {
 
 impl DiagnosticDefinitionCapture {
     #[allow(clippy::too_many_arguments)]
-    fn live(
-        module: &DreamModule,
-        func_ir: &FunctionIr,
-        function: NativeFunctionIdentity,
-        producer: NativeDiagnosticProducerIdentity,
-        comparison_artifact: NativeDiagnosticArtifactKey,
-        recipe: NativeEmissionRecipe,
-        symbol: String,
-        source_ips: &[usize],
-        function_names: BTreeMap<u32, NativeFunctionIdentity>,
-    ) -> Self {
-        Self {
-            definition: NativeDiagnosticDefinition::live_jit(
-                module.metadata.source_identity,
-                function,
-                diagnostic_navigation(module, func_ir),
-            ),
-            producer,
-            comparison_artifact,
-            recipe,
-            symbol,
-            catalog_entry: None,
-            function_names,
-            lowering: DiagnosticLoweringCapture::new(source_ips),
-            pending_evidence: None,
-            #[cfg(feature = "test-observability")]
-            current_native: None,
-            placement: None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn static_artifact(
         module: &DreamModule,
         func_ir: &FunctionIr,
@@ -461,6 +431,7 @@ struct DiagnosticLoweringCapture {
     current_native: Rc<RefCell<CurrentNativeLoweringObservation>>,
 }
 
+#[cfg(test)]
 fn diagnostic_isa() -> Result<OwnedTargetIsa, cranelift_module::ModuleError> {
     let mut flags = settings::builder();
     flags.set("preserve_frame_pointers", "true")?;
@@ -707,26 +678,6 @@ fn diagnostic_operand_value(
         Operand::Register(Register::Y(index)) => Some(NativeDiagnosticValue::Y(u32::from(*index))),
         Operand::Literal(_) => None,
     }
-}
-
-fn module_atom(module: &DreamModule, index: ModuleAtomIndex) -> Result<&Atom, JitError> {
-    module.atom(index).ok_or(JitError::ForeignAtomLocus)
-}
-
-fn function_locus(
-    module: &DreamModule,
-    name: &AtomIndex,
-    arity: u32,
-) -> Result<ModuleAtomIndex, JitError> {
-    module
-        .functions
-        .iter()
-        .find(|function| function.arity == arity && module.atom(function.name) == Some(name.atom()))
-        .map(|function| function.name)
-        .ok_or_else(|| JitError::FunctionNotFound {
-            name: name.clone(),
-            arity,
-        })
 }
 
 /// Current-code external dispatch remains an MFA resolution point. Unlike a
@@ -5301,8 +5252,7 @@ const S3_INLINE_BUDGET: usize = 256;
 
 /// Compile-time choices that can change the native definition graph.
 ///
-/// The live JIT keeps its benchmark-only environment controls. Persistent
-/// artifacts use [`Self::ARTIFACT`], whose values are fixed inputs to the
+/// Persistent artifacts use [`Self::ARTIFACT`], whose values are fixed inputs to the
 /// versioned lowering/admission policy rather than ambient process state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NativeLoweringPolicy {
@@ -5315,40 +5265,6 @@ impl NativeLoweringPolicy {
         inline_budget: S3_INLINE_BUDGET,
         force_inline_only: false,
     };
-
-    fn jit() -> Self {
-        Self {
-            inline_budget: s3_inline_budget(),
-            force_inline_only: force_inline_only(),
-        }
-    }
-}
-
-/// The effective inline budget, overridable via `DREAM_JIT_BUDGET` for the S3d
-/// budget-bump A/B (comparing "raise the budget so S3a inlines the repeated head"
-/// against the native JIT->JIT call). Read once. NOT a production knob -- it
-/// exists so the perf lab can measure the inline-N-copies stopgap at realistic
-/// head sizes without a recompile; unset it falls back to `S3_INLINE_BUDGET`.
-fn s3_inline_budget() -> usize {
-    use std::sync::OnceLock;
-    static BUDGET: OnceLock<usize> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        std::env::var("DREAM_JIT_BUDGET")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(S3_INLINE_BUDGET)
-    })
-}
-
-/// When `DREAM_JIT_FORCE_INLINE` is set, `plan_native_targets` returns no native
-/// targets, forcing every eligible callee onto the S3a inline path. Read once.
-/// Bench-only (the budget-bump baseline leg of the S3d A/B), not a production
-/// knob -- it lets the lab measure inline-N-copies vs native-call on the same
-/// module by toggling an env var instead of recompiling.
-fn force_inline_only() -> bool {
-    use std::sync::OnceLock;
-    static FORCE: OnceLock<bool> = OnceLock::new();
-    *FORCE.get_or_init(|| std::env::var_os("DREAM_JIT_FORCE_INLINE").is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -7423,6 +7339,7 @@ fn instruction_writes_x(instr: &Instruction, x: usize) -> bool {
     }
 }
 
+#[cfg(test)]
 fn summarize_ext_raw_fixnum(
     instrs: &[Instruction],
     bif_table: &BifTable,
@@ -7488,6 +7405,7 @@ fn summarize_ext_raw_fixnum(
     Some(raw)
 }
 
+#[cfg(test)]
 fn fixnum_x_operand(op: &Operand) -> Option<usize> {
     match classify_fixnum_operand(op)? {
         FixnumOperand::XReg(i) => Some(i),
@@ -12664,6 +12582,7 @@ fn native_callable(
 /// module-dependent, so a function containing one is NOT safe to native-call
 /// over a foreign caller's shared frame (the record would resolve against the
 /// CALLER's module). Excludes the whole family for robustness.
+#[cfg(feature = "unsafe-jit")]
 fn is_native_record_op(instr: &Instruction) -> bool {
     matches!(
         instr,
@@ -12697,6 +12616,7 @@ fn raw_ext_fixnum_for_instr<'a>(
 /// short-circuits to `true` for that edge: a recursive function is never
 /// `ext_callable` anyway (its `recursive` flag gates it), so the walk only needs
 /// to terminate.
+#[cfg(feature = "unsafe-jit")]
 fn region_module_agnostic(module: &DreamModule, func_ir: &FunctionIr) -> bool {
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
@@ -12704,6 +12624,7 @@ fn region_module_agnostic(module: &DreamModule, func_ir: &FunctionIr) -> bool {
     module_agnostic_walk(module, &label_map, func_ir, &mut stack)
 }
 
+#[cfg(feature = "unsafe-jit")]
 fn module_agnostic_walk(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
