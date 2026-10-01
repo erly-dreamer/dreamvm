@@ -7433,6 +7433,239 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    use core::convert::Infallible;
+    use dreamvm_gc::{ProcessHeap, ProcessTermScope, Rootset};
+    use dreamvm_bif_traits::{
+        BifArgAccessRejection, NativeCallBackend, NativeCallBackendRejection,
+        NativeCallBrand, RegionTermRefPairVisitor, RegionTermRefVisitor,
+        TermScope, TermScopeBackend,
+    };
+    use dreamvm_term::{
+        ExecutionWord, OwnedTerm, PreparedTermBuildPlan, RegionSetPinnedTerm,
+        TermBuildRootMap, VmIdentityRuntimeOwner, atom_registry,
+    };
+
+    struct SocketTestArguments<'scope, 'heap> {
+        words: &'scope [ExecutionWord],
+        scope: std::cell::RefCell<&'scope mut ProcessTermScope<'heap>>,
+    }
+
+    impl TermScopeBackend for SocketTestArguments<'_, '_> {
+        fn argument_count(&self) -> usize { self.words.len() }
+
+        fn with_argument(&self, index: usize, visitor: &mut dyn RegionTermRefVisitor)
+            -> Result<(), BifArgAccessRejection>
+        {
+            let word = *self.words.get(index).ok_or(BifArgAccessRejection::OutOfRange {
+                index, len: self.words.len(),
+            })?;
+            self.scope.borrow_mut().with_term_ref(word, |value| visitor.visit(value))
+                .map_err(BifArgAccessRejection::Resident)
+        }
+
+        fn with_argument_pair(&self, left: usize, right: usize,
+            visitor: &mut dyn RegionTermRefPairVisitor) -> Result<(), BifArgAccessRejection>
+        {
+            let get = |index| self.words.get(index).copied().ok_or(
+                BifArgAccessRejection::OutOfRange { index, len: self.words.len() });
+            self.scope.borrow_mut().with_term_ref_pair(get(left)?, get(right)?,
+                |left, right| visitor.visit(left, right)).map_err(BifArgAccessRejection::Resident)
+        }
+
+        fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+            let word = *self.words.get(index).ok_or(BifArgAccessRejection::OutOfRange {
+                index, len: self.words.len(),
+            })?;
+            self.scope.borrow_mut().with_term_ref(word, |value|
+                value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT))
+                .map_err(BifArgAccessRejection::Resident)?
+                .map_err(BifArgAccessRejection::Projection)
+        }
+    }
+
+    #[derive(Default)]
+    struct SocketTestTerminal {
+        build: Option<PreparedTermBuildPlan>,
+        exception: Option<ExceptionSpec>,
+    }
+
+    impl NativeCallBackend for SocketTestTerminal {
+        fn retain_pin(&mut self, _value: RegionSetPinnedTerm)
+            -> Result<usize, NativeCallBackendRejection>
+        { Err(NativeCallBackendRejection::Invariant) }
+        fn install_return_argument(&mut self, _index: usize) -> bool { false }
+        fn install_return_term(&mut self, _value: RegionSetPinnedTerm) -> bool { false }
+        fn install_return_build(&mut self, arguments: &[usize], pins: &[usize],
+            plan: PreparedTermBuildPlan) -> Result<(), NativeCallBackendRejection>
+        {
+            if !arguments.is_empty() || !pins.is_empty() || self.build.is_some()
+                || self.exception.is_some() {
+                return Err(NativeCallBackendRejection::Invariant);
+            }
+            self.build = Some(plan);
+            Ok(())
+        }
+        fn install_exception(&mut self, exception: ExceptionSpec,
+            _value: Option<RegionSetPinnedTerm>) -> bool
+        {
+            if self.build.is_some() || self.exception.is_some() { return false; }
+            self.exception = Some(exception);
+            true
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SocketTestReply { Atom(String), Data(Vec<u8>) }
+
+    fn selected_socket_test_call(
+        registry: &PrimSocketRegistry,
+        plans: Vec<PreparedTermBuildPlan>,
+        body: for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
+            -> dreamvm_bif_traits::NativeOutcome<'call>,
+    ) -> SocketTestReply {
+        let runtime = VmIdentityRuntimeOwner::new(registry.identity_domain.clone());
+        let (_owner, lease) = runtime.claim_term_domain_owner().expect("test term domain");
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).expect("test heap");
+        let mut words: Vec<ExecutionWord> = Vec::new();
+        for plan in plans {
+            let built = heap.with_term_scope(|mut scope| {
+                scope.prepare_term_build(&lease, plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(words.len(), Box::new([]))
+                        .expect("argument root map"),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |admission| {
+                        let mut roots = Rootset::with_capacity(words.len());
+                        for word in &words {
+                            admission.admit(*word).expect("argument root admission");
+                        }
+                        roots.extend(words.iter_mut());
+                        Ok::<_, Infallible>(roots)
+                    }).expect("argument preparation").build()
+            }).expect("argument build");
+            let mut word = heap.with_term_scope(|scope| scope.nil());
+            built.into_parts().0.publish_into(&mut word);
+            words.push(word);
+        }
+        let mut terminal = SocketTestTerminal::default();
+        heap.with_term_scope(|mut scope| {
+            let brand = NativeCallBrand::new();
+            let arguments = SocketTestArguments { words: &words,
+                scope: std::cell::RefCell::new(&mut scope) };
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+            let mut call = NativeCall::from_backend(&brand, &mut terminal);
+            assert!(matches!(body(&mut call, args), dreamvm_bif_traits::NativeOutcome::Return(_)),
+                "selected socket operation did not return");
+        });
+        assert!(terminal.exception.is_none(), "selected socket exception: {:?}", terminal.exception);
+        let plan = terminal.build.expect("selected return build");
+        let built = heap.with_term_scope(|mut scope| {
+            scope.prepare_term_build(&lease, plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(words.len(), Box::new([]))
+                    .expect("result root map"),
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                |admission| {
+                    let mut roots = Rootset::with_capacity(words.len());
+                    for word in &words {
+                        admission.admit(*word).expect("result root admission");
+                    }
+                    roots.extend(words.iter_mut());
+                    Ok::<_, Infallible>(roots)
+                }).expect("result preparation").build()
+        }).expect("result build");
+        let mut output = heap.with_term_scope(|scope| scope.nil());
+        built.into_parts().0.publish_into(&mut output);
+        let owned: OwnedTerm = heap.with_term_scope(|mut scope|
+            scope.detach_owned_term(&lease, output)).expect("owned result detach");
+        drop(words);
+        heap.with_term_scope(|mut scope| {
+            scope.prepare_same_vm_owned_term_install(&lease, owned,
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                |_| Ok::<_, Infallible>(Rootset::with_capacity(0)))
+                .expect("owned result preparation").install(&mut output)
+        }).expect("owned result install");
+        heap.with_term_scope(|mut scope| scope.with_term_ref(output, |value| {
+            if let Some(atom) = value.as_atom().expect("result atom projection") {
+                return SocketTestReply::Atom(atom.as_str().to_owned());
+            }
+            assert_eq!(value.tuple_arity().expect("result tuple"), Some(2));
+            value.with_tuple_element(0, |tag| assert_eq!(
+                tag.as_atom().unwrap().unwrap().as_str(), "ok")).unwrap().unwrap();
+            value.with_tuple_element(1, |data|
+                SocketTestReply::Data(data.as_binary_bytes().unwrap().expect("result binary")))
+                .unwrap().unwrap()
+        })).expect("owned result projection")
+    }
+
+    fn socket_test_plan(reference: dreamvm_term::Ref) -> PreparedTermBuildPlan {
+        PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.reference(reference)?;
+            builder.select_result(value)
+        }).expect("reference plan")
+    }
+
+    fn socket_test_atom(name: &'static str) -> PreparedTermBuildPlan {
+        PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.atom(Atom::known(name))?;
+            builder.select_result(value)
+        }).expect("atom plan")
+    }
+
+    fn selected_test_recv(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
+        handle: Option<dreamvm_term::Ref>) -> SocketTestReply
+    {
+        let length = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(4)?;
+            builder.select_result(value)
+        }).unwrap();
+        let flags = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(0)?;
+            builder.select_result(value)
+        }).unwrap();
+        selected_socket_test_call(registry, vec![socket_test_plan(socket), length, flags,
+            handle.map_or_else(|| socket_test_atom("zero"), socket_test_plan)],
+            bif_ps_nif_recv_4_selected)
+    }
+
+    fn selected_test_cancel(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
+        handle: dreamvm_term::Ref) -> SocketTestReply
+    {
+        selected_socket_test_call(registry, vec![socket_test_plan(socket),
+            socket_test_atom("recv"), socket_test_plan(handle)], bif_ps_nif_cancel_3_selected)
+    }
+
+    fn selected_test_close(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref)
+        -> SocketTestReply
+    {
+        selected_socket_test_call(registry, vec![socket_test_plan(socket)],
+            bif_ps_nif_close_1_selected)
+    }
+
+    fn selected_test_ref(registry: &PrimSocketRegistry) -> (dreamvm_term::Ref, RefKey) {
+        let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+        (registry.identity_domain.mint_ref(words).expect("fixture reference"), words)
+    }
+
+    fn selected_test_key(reference: &dreamvm_term::Ref) -> RefKey {
+        reference.words().try_into().expect("exact three-word socket reference")
+    }
+
+    fn selected_connected_stream(registry: &Arc<PrimSocketRegistry>,
+        inbox: &Arc<NativeMessageInbox>, owner: &Pid)
+        -> (dreamvm_term::Ref, std::net::TcpStream)
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("peer");
+        let accepted = listener.accept().expect("accept").0;
+        accepted.set_nonblocking(true).expect("nonblocking stream");
+        let stream = TcpStream::from_std(accepted).expect("Tokio stream");
+        let (reference, key) = selected_test_ref(registry);
+        let slot = Arc::new(Slot::new(SocketRegistryEntry::new(reference.clone(),
+            Arc::clone(inbox), false), SockDomain::Inet, SockType::Stream, libc::IPPROTO_TCP,
+            Some(owner.clone()), make_stream_state(stream)));
+        registry.insert(key, slot);
+        (reference, peer)
+    }
+
     fn test_pid(registry: &PrimSocketRegistry, id: u32) -> Pid {
         registry
             .identity_domain
@@ -8856,20 +9089,19 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        let (handle, _) = mint_ref();
+        let (socket, mut peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            recv_return(socket.clone(), 4, handle.clone()),
-            atom("select")
+            selected_test_recv(&registry, socket.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("recv"), handle.clone())
-                .expect("cancel recv"),
-            ok()
+            selected_test_cancel(&registry, socket.clone(), handle.clone()),
+            SocketTestReply::Atom("ok".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("recv"), handle).expect("repeat cancel"),
-            atom("not_found")
+            selected_test_cancel(&registry, socket.clone(), handle),
+            SocketTestReply::Atom("not_found".into())
         );
 
         peer.write_all(b"data").expect("send stream data");
@@ -8878,9 +9110,10 @@ mod tests {
             inbox.drain().is_empty(),
             "cancel left a receive readiness notification"
         );
-        assert_recv_data(&recv_return(socket.clone(), 4, atom("zero")), b"data");
+        assert_eq!(selected_test_recv(&registry, socket.clone(), None),
+            SocketTestReply::Data(b"data".to_vec()));
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -8902,13 +9135,13 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        let (handle, key) = mint_ref();
+        let (socket, mut peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let (handle, key) = selected_test_ref(&registry);
         assert_eq!(
-            recv_return(socket.clone(), 4, handle.clone()),
-            atom("select")
+            selected_test_recv(&registry, socket.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
-        let registration = get_slot(&socket)
+        let registration = registry.get(&selected_test_key(&socket))
             .expect("slot")
             .pending_recv
             .lock()
@@ -8931,17 +9164,17 @@ mod tests {
         });
 
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("recv"), handle)
-                .expect("cancel queued recv"),
-            atom("select_sent")
+            selected_test_cancel(&registry, socket.clone(), handle),
+            SocketTestReply::Atom("select_sent".into())
         );
         assert!(
             inbox.drain().is_empty(),
             "queued receive select survived cancellation"
         );
-        assert_recv_data(&recv_return(socket.clone(), 4, atom("zero")), b"data");
+        assert_eq!(selected_test_recv(&registry, socket.clone(), None),
+            SocketTestReply::Data(b"data".to_vec()));
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -8963,19 +9196,28 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, _peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        let (handle, _) = mint_ref();
+        let (socket, _peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            recv_return(socket.clone(), 4, handle.clone()),
-            atom("select")
+            selected_test_recv(&registry, socket.clone(), Some(handle.clone())),
+            SocketTestReply::Atom("select".into())
         );
-        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+        assert_eq!(selected_test_close(&registry, socket.clone()), SocketTestReply::Atom("ok".into()));
 
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
 
-        assert_socket_abort_message(&messages[0], &socket, &handle);
+        let (payload, token, priority) = messages[0].message.clone().into_parts();
+        assert!(matches!(token, StagedToken::Preserve));
+        assert!(!priority);
+        let OwnedMessagePayload::Recipe(recipe) = payload else {
+            panic!("socket abort must retain its destination recipe")
+        };
+        assert!(matches!(recipe.as_ref(), OwnedMessageBuildRecipe::SocketSelect {
+            socket: actual_socket,
+            event: SocketSelectEvent::Abort { handle: actual_handle, reason },
+        } if actual_socket == &socket && actual_handle == &handle && reason.as_str() == "closed"));
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -8998,11 +9240,11 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
-        let (handle, _) = mint_ref();
-        assert_eq!(recv_return(socket.clone(), 4, handle), atom("select"));
+        let (socket, mut peer) = selected_connected_stream(&registry, &inbox, &owner);
+        let (handle, _) = selected_test_ref(&registry);
+        assert_eq!(selected_test_recv(&registry, socket.clone(), Some(handle)), SocketTestReply::Atom("select".into()));
         assert_eq!(registry.close_owned_by(&owner), 1);
-        assert!(get_slot(&socket).is_none());
+        assert!(registry.get(&selected_test_key(&socket)).is_none());
 
         peer.write_all(b"data").expect("send stream data");
         runtime.block_on(async { tokio::task::yield_now().await });
