@@ -340,6 +340,7 @@ pub struct SelectedTraceMatchProgram {
     edges: Vec<SourceEdge>,
     root: SourceNodeId,
     variable_slots: usize,
+    ets_variable_labels: Vec<u32>,
     ets_pattern: bool,
     ets_object: bool,
     ets_match_spec: bool,
@@ -1702,6 +1703,23 @@ fn reserve_vec<T>(
 }
 
 fn parse_dollar_var(name: &str) -> Result<Option<u32>, SelectedTraceMatchCompileRejection> {
+    let Some(digits) = name.strip_prefix('$') else { return Ok(None) };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return Ok(None);
+    }
+    let variable: u64 = digits.parse().map_err(|_| SelectedTraceMatchCompileRejection::SystemLimit)?;
+    if variable >= MAX_SELECTED_TRACE_VARIABLES as u64 {
+        return Err(SelectedTraceMatchCompileRejection::SystemLimit);
+    }
+    Ok(Some(variable as u32))
+}
+
+// OTP erl_db_util.c::db_is_variable accumulates labels in a C int. The pinned
+// oracle observes wrapping arithmetic; a negative final value is a literal.
+// ETS slots follow numeric label order without allocating through that label.
+fn parse_ets_dollar_var(name: &str) -> Result<Option<u32>, SelectedTraceMatchCompileRejection> {
     let Some(digits) = name.strip_prefix('$') else {
         return Ok(None);
     };
@@ -1711,28 +1729,17 @@ fn parse_dollar_var(name: &str) -> Result<Option<u32>, SelectedTraceMatchCompile
     {
         return Ok(None);
     }
-    let variable: u64 = digits
-        .parse()
-        .map_err(|_| SelectedTraceMatchCompileRejection::SystemLimit)?;
-    if variable >= MAX_SELECTED_TRACE_VARIABLES as u64 {
-        return Err(SelectedTraceMatchCompileRejection::SystemLimit);
-    }
-    Ok(Some(variable as u32))
+    let variable = digits.bytes().fold(0i32, |value, digit| {
+        value.wrapping_mul(10).wrapping_add(i32::from(digit - b'0'))
+    });
+    Ok((variable >= 0).then_some(variable as u32))
 }
 
 /// OTP checks only the map key itself for match-variable syntax before
 /// copying the complete key as a literal. Do not apply the selected variable
 /// slot bound to a nested atom inside that literal key.
 fn otp_map_key_is_variable(name: &str) -> bool {
-    let Some(digits) = name.strip_prefix('$') else {
-        return false;
-    };
-    let bytes = digits.as_bytes();
-    match bytes {
-        [b'0'] => true,
-        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
-        _ => false,
-    }
+    matches!(parse_ets_dollar_var(name), Ok(Some(_)))
 }
 
 fn selected_trace_call_opcode(
@@ -2025,6 +2032,8 @@ pub struct SelectedTraceMatchCompileWorkspace {
     builder: SourceIndexBuilder,
     validation: Vec<ValidationTask>,
     bound_variables: Vec<bool>,
+    ets_variable_labels: Vec<u32>,
+    ets_label_sort_next: Option<usize>,
     validation_started: bool,
     state: CompileState,
     failed_source: Option<OwnedTerm>,
@@ -2077,6 +2086,19 @@ fn pattern_opcode_for(
         SourceNodeKind::Map { .. } => SelectedTracePatternOpcode::MapSubset,
         _ => SelectedTracePatternOpcode::Literal,
     })
+}
+
+fn ets_pattern_opcode_for(
+    builder: &SourceIndexBuilder, node: SourceNodeId,
+) -> Result<SelectedTracePatternOpcode, SelectedTraceMatchCompileRejection> {
+    if let Some(SourceNode { kind: SourceNodeKind::Atom(atom), .. }) = builder.node(node)
+        && atom.as_str() != "_"
+    {
+        return Ok(parse_ets_dollar_var(atom.as_str())?
+            .map(SelectedTracePatternOpcode::Bind)
+            .unwrap_or(SelectedTracePatternOpcode::Literal));
+    }
+    pattern_opcode_for(builder, node)
 }
 
 fn expression_opcode_for(
@@ -2600,6 +2622,8 @@ impl SelectedTraceMatchCompileWorkspace {
             builder: SourceIndexBuilder::new(),
             validation: Vec::new(),
             bound_variables: Vec::new(),
+            ets_variable_labels: Vec::new(),
+            ets_label_sort_next: None,
             validation_started: false,
             state: CompileState::Reading,
             failed_source: None,
@@ -2674,6 +2698,7 @@ impl SelectedTraceMatchCompileWorkspace {
         }
         self.builder.reserve(required)?;
         reserve_vec(&mut self.validation, required.validation_tasks)?;
+        reserve_vec(&mut self.ets_variable_labels, required.variables)?;
         reserve_vec(&mut self.bound_variables, required.variables)
     }
 
@@ -2822,6 +2847,16 @@ impl SelectedTraceMatchCompileWorkspace {
                     }
                 }
                 CompileState::Validating => {
+                    if let Some(index) = self.ets_label_sort_next {
+                        if index > 0 && self.ets_variable_labels[index - 1] > self.ets_variable_labels[index] {
+                            self.ets_variable_labels.swap(index - 1, index);
+                            self.ets_label_sort_next = Some(index - 1);
+                        } else {
+                            self.ets_label_sort_next = None;
+                        }
+                        work_charged += 1;
+                        continue;
+                    }
                     if self.event.0.is_some() || !self.builder.frames.is_empty() {
                         return Err(self.fail(
                             SelectedTraceMatchCompileRejection::SourceProjection,
@@ -2870,8 +2905,21 @@ impl SelectedTraceMatchCompileWorkspace {
                         };
                         let additional = expansion.iter().filter(|task| task.is_some()).count();
                         let required_tasks = self.validation.len().saturating_add(additional);
+                        let sparse_opcode = if self.ets_pattern {
+                            if let ValidationTask::Pattern { node, .. } = task {
+                                match ets_pattern_opcode_for(&self.builder, node) {
+                                    Ok(opcode) => Some((node, opcode)),
+                                    Err(rejection) => return Err(self.fail(rejection, work_charged + 1)),
+                                }
+                            } else { None }
+                        } else { None };
+                        let sparse_required = sparse_opcode.map(|(_, opcode)| {
+                            self.ets_variable_labels.len() + usize::from(matches!(opcode,
+                                SelectedTracePatternOpcode::Bind(label)
+                                    if self.ets_variable_labels.binary_search(&label).is_err()))
+                        });
                         let required_variables =
-                            match required_variable_capacity(&self.builder, task) {
+                            match sparse_required.map(Ok).unwrap_or_else(|| required_variable_capacity(&self.builder, task)) {
                                 Ok(required) => required,
                                 Err(rejection) => {
                                     return Err(self.fail(rejection, work_charged + 1));
@@ -2879,6 +2927,7 @@ impl SelectedTraceMatchCompileWorkspace {
                             };
                         if self.validation.capacity() < required_tasks
                             || self.bound_variables.capacity() < required_variables
+                            || (self.ets_pattern && self.ets_variable_labels.capacity() < required_variables)
                         {
                             self.validation.push(task);
                             return Ok(SelectedTraceMatchCompileProgress::NeedCapacity {
@@ -2892,7 +2941,16 @@ impl SelectedTraceMatchCompileWorkspace {
                                 ),
                             });
                         }
-                        if let Err(rejection) = install_validation_opcode(
+                        if let Some((node, opcode)) = sparse_opcode {
+                            self.builder.nodes[node.0 as usize].pattern_opcode = Some(opcode);
+                            if let SelectedTracePatternOpcode::Bind(label) = opcode
+                                && self.ets_variable_labels.binary_search(&label).is_err()
+                            {
+                                self.ets_variable_labels.push(label);
+                                self.ets_label_sort_next = Some(self.ets_variable_labels.len() - 1);
+                                self.bound_variables.push(true);
+                            }
+                        } else if let Err(rejection) = install_validation_opcode(
                             &mut self.builder,
                             &mut self.bound_variables,
                             self.target,
@@ -2926,6 +2984,7 @@ impl SelectedTraceMatchCompileWorkspace {
                         edges,
                         root,
                         variable_slots: self.bound_variables.len(),
+                        ets_variable_labels: core::mem::take(&mut self.ets_variable_labels),
                         ets_pattern: self.ets_pattern,
                         ets_object: self.ets_object,
                         ets_match_spec: self.ets_match_spec,
@@ -4222,8 +4281,8 @@ impl SelectedEtsPatternMatchWorkspace {
         })
     }
 
-    /// Read one completed binding in numeric variable order. Absent slots
-    /// are omitted by `ets:match/2`; repeated occurrences retain one node.
+    /// Read one completed compact binding slot in numeric label order.
+    /// Unused labels allocate no slot; repeated occurrences retain one node.
     /// The returned node is qualified by the immutable object program.
     #[must_use]
     pub fn binding_node(&self, variable: usize) -> Option<SelectedTraceProgramNode> {
@@ -4238,7 +4297,7 @@ impl SelectedEtsPatternMatchWorkspace {
         })
     }
 
-    /// Upper bound of the numeric binding slots, including absent variables.
+    /// Number of compact binding slots, ordered by their numeric labels.
     #[must_use]
     pub fn binding_slot_count(&self) -> usize {
         self.bindings.len()
@@ -4368,9 +4427,15 @@ impl SelectedEtsPatternMatchWorkspace {
                     {
                         SelectedTracePatternOpcode::Wildcard => {}
                         SelectedTracePatternOpcode::Bind(variable) => {
+                            let index = if self.pattern.ets_variable_labels.is_empty() {
+                                variable as usize
+                            } else {
+                                self.pattern.ets_variable_labels.binary_search(&variable)
+                                    .map_err(|_| SelectedEtsPatternMatchRejection::Projection)?
+                            };
                             let slot = self
                                 .bindings
-                                .get_mut(variable as usize)
+                                .get_mut(index)
                                 .ok_or(SelectedEtsPatternMatchRejection::Projection)?;
                             if let Some(previous) = *slot {
                                 self.tasks.push(EtsMatchTask::Exact {
@@ -4718,6 +4783,7 @@ mod tests {
             edges: builder.edges,
             root: builder.root.unwrap(),
             variable_slots: MAX_SELECTED_TRACE_VARIABLES,
+            ets_variable_labels: Vec::new(),
             ets_pattern: false,
             ets_object: false,
             ets_match_spec: false,
@@ -4731,7 +4797,7 @@ mod tests {
         pattern: bool,
     ) -> Arc<SelectedTraceMatchProgram> {
         let mut builder = build_source_index(&events);
-        let mut bindings = Vec::with_capacity(MAX_SELECTED_TRACE_VARIABLES);
+        let mut labels = Vec::with_capacity(MAX_SELECTED_TRACE_VARIABLES);
         if pattern {
             let mut tasks = vec![ValidationTask::Pattern {
                 node: builder.root.unwrap(),
@@ -4741,14 +4807,15 @@ mod tests {
                 let expansion =
                     validation_expansion(&builder, TraceMatchSpecTarget::Call, false, task)
                         .unwrap();
-                install_validation_opcode(
-                    &mut builder,
-                    &mut bindings,
-                    TraceMatchSpecTarget::Call,
-                    false,
-                    task,
-                )
-                .unwrap();
+                if let ValidationTask::Pattern { node, .. } = task {
+                    let opcode = ets_pattern_opcode_for(&builder, node).unwrap();
+                    builder.nodes[node.0 as usize].pattern_opcode = Some(opcode);
+                    if let SelectedTracePatternOpcode::Bind(label) = opcode
+                        && let Err(index) = labels.binary_search(&label)
+                    {
+                        labels.insert(index, label);
+                    }
+                }
                 if let Some(second) = expansion[1] {
                     tasks.push(second);
                 }
@@ -4765,7 +4832,8 @@ mod tests {
             nodes: builder.nodes,
             edges: builder.edges,
             root: builder.root.unwrap(),
-            variable_slots: bindings.len(),
+            variable_slots: labels.len(),
+            ets_variable_labels: labels,
             ets_pattern: pattern,
             ets_object: !pattern,
             ets_match_spec: false,
@@ -4798,7 +4866,7 @@ mod tests {
         let pattern = synthetic_ets_program(
             vec![
                 Event::BeginTuple { arity: 3 },
-                Event::Atom(Atom::known("$9")),
+                Event::Atom(Atom::known("$1000000")),
                 Event::Atom(Atom::known("$2")),
                 Event::Atom(Atom::known("$2")),
                 Event::End,
@@ -4829,16 +4897,15 @@ mod tests {
                 }
             }
         }
-        assert_eq!(matcher.binding_slot_count(), 10);
-        assert!(matcher.binding_node(0).is_none());
-        assert!(matcher.binding_node(8).is_none());
+        assert_eq!(matcher.binding_slot_count(), 2);
+        assert!(matcher.binding_node(2).is_none());
         let program = matcher.object_program();
         assert!(matches!(
-            program.program_node_shape(matcher.binding_node(2).unwrap()),
+            program.program_node_shape(matcher.binding_node(0).unwrap()),
             Some(SelectedTraceProgramNodeShape::Small(20))
         ));
         assert!(matches!(
-            program.program_node_shape(matcher.binding_node(9).unwrap()),
+            program.program_node_shape(matcher.binding_node(1).unwrap()),
             Some(SelectedTraceProgramNodeShape::Small(10))
         ));
     }

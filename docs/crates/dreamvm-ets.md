@@ -34,7 +34,12 @@ removes only the helper-owned synthetic table when OTP's logger starts.
 checks, and frozen table cursor with `match_object/2`. It returns successful
 bindings in numeric variable order, omits unused variable slots, and emits an
 empty binding list for each matching pattern without variables. Repeated
-variables use the same exact comparison as object matching. The object compiler
+variables use the same exact comparison as object matching. Standalone ETS
+patterns retain compact slots sorted by actual numeric labels, including sparse
+labels above the trace matcher's separate slot bound. Each insertion shifts at
+most one label per charged compiler step; storage refusal preserves its exact
+continuation. Labels follow pinned OTP's wrapping C-int parser, with a negative
+final value treated as literal syntax. The object compiler
 retains canonical node sources, including opaque nested Store edges; a current
 scheduler lease publishes a Store node through the existing constant-size
 Fragment wrapper. Binding extraction preserves MagicRef payloads, binary
