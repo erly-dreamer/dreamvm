@@ -5475,12 +5475,16 @@ mod tests {
         let (raw, receiver) = std::sync::mpsc::channel();
         let sender = ChildRequestSender::new(raw, gate.clone());
         gate.close();
+        let kind = ChildExecutionKind::RustHost(
+            HostAttachmentKey::validated(scheduler.vm_identity_domain(), &pid, generation)
+                .expect("the late ready request belongs to this kernel"),
+        );
 
         let rejected = sender
             .send(SpawnChildRequest::release_startup_wait(
                 pid,
                 generation,
-                ChildExecutionKind::BeamFiber,
+                kind,
             ))
             .expect_err("shutdown sealing rejects a late ready release")
             .into_request();
