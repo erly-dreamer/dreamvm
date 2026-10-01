@@ -1248,7 +1248,6 @@ impl PreparedModuleLiteralValueBatch {
     /// Construct an empty imported-role batch for an enclosing build with no
     /// activated inputs.
     #[doc(hidden)]
-    #[must_use]
     pub fn empty() -> Self {
         Self {
             roles: Box::new([]),

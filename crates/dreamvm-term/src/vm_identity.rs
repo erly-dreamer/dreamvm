@@ -601,6 +601,11 @@ impl PreparedVmNodeEntry {
     ///
     /// All name, slot, and generation storage was reserved during preparation.
     /// The publication lock joins concurrent admissions for the same name.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the directory lock is poisoned or an internal reservation,
+    /// entry, or live-reference invariant is broken.
     pub fn commit_pending(mut self) -> VmNodePendingConnect {
         let node = self
             .node
@@ -657,6 +662,16 @@ impl VmNodePendingConnect {
     /// Failure reserves no controller and leaves the pending token to retire
     /// normally. Replacing a connected controller advances through PENDING
     /// under the same lock; a displaced lease cannot clear the replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityClassificationError::NodeEntryCapacity`] if the
+    /// connection serial or controller count cannot advance.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the directory lock is poisoned or this live pending token
+    /// no longer retains its exact entry generation.
     pub fn publish_connection(
         self,
         creation: u32,

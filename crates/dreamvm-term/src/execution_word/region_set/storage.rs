@@ -17857,7 +17857,6 @@ impl PreparedOwnedTermTermBuild {
 
 impl RecoverablePreparedOwnedTermTermBuild {
     /// Consume into the destination preparation and exact retry recipe.
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (

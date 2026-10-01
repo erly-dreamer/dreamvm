@@ -107,7 +107,6 @@ pub struct PrimLoaderPersistentTermSeed {
 
 impl PrimLoaderPersistentTermSeed {
     /// Consume the seed into the exact key and value owners.
-    #[must_use]
     pub fn into_parts(self) -> (OwnedTerm, OwnedTerm) {
         (self.key, self.value)
     }

@@ -56,6 +56,11 @@ impl SelectedMapIterationPath {
     /// Read one scalar hash from the requalified schedule.
     ///
     /// The source length and hash order stay fixed for the complete decode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied hash schedule violates the fixed source length
+    /// or ordering contract, or an occupied nibble loses its selected entry.
     pub fn step(&mut self, hashes: &[u64]) -> SelectedMapIterationPathStep {
         if let Some(position) = self.ready {
             return SelectedMapIterationPathStep::Ready { ordinal: position };

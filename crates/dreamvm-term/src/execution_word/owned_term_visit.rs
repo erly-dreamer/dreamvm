@@ -583,6 +583,12 @@ impl OwnedTermRoleSelection {
         self.roles.len()
     }
 
+    /// Whether the selection contains no roles.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.roles.is_empty()
+    }
+
     /// Consume the roles in caller path order without allocation.
     #[must_use]
     pub fn into_roles(self) -> Vec<OwnedTerm> {
@@ -1011,14 +1017,12 @@ impl OwnedTermVisitCursor {
     }
 
     /// Recover the exact retained source after completion or rejection.
-    #[must_use]
     pub fn into_source(self) -> OwnedTerm {
         self.source
     }
 
     /// Borrow the exact retained source for a purpose-specific root probe.
     #[doc(hidden)]
-    #[must_use]
     pub fn source(&self) -> &OwnedTerm {
         &self.source
     }
@@ -1027,7 +1031,6 @@ impl OwnedTermVisitCursor {
     ///
     /// The returned tokens have not called their hooks. The caller publishes
     /// them only after all other fallible frame preparation and admission.
-    #[must_use]
     pub fn into_source_and_deferred_magic(self) -> (OwnedTerm, Vec<DeferredMagicReferenceSave>) {
         (self.source, self.deferred_magic.unwrap_or_default())
     }

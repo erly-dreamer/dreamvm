@@ -1293,11 +1293,11 @@ impl<'source> CanonicalBigInt<'source> {
                 }
                 CanonicalBigInt::Borrowed { limbs, .. } => magnitude(limbs.iter().copied())?,
             };
-            return Some(if self.negative() {
+            Some(if self.negative() {
                 -converted
             } else {
                 converted
-            });
+            })
         }
 
         #[cfg(target_pointer_width = "32")]
@@ -12086,7 +12086,7 @@ impl OwnedSemanticMapDiscovery {
                     .resolve_fragment()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let prepared = Self::prepare_object(&edge, root)?;
+                let prepared = Self::prepare_object(edge, root)?;
                 let required = self.required_for_object(&prepared)?;
                 if !self.has_capacity(required) {
                     return Ok(OwnedSemanticMapDiscoveryProgress::NeedCapacity {
@@ -12135,7 +12135,7 @@ impl OwnedSemanticMapDiscovery {
                     let child = backing.resolve_reference(reference)?;
                     match self.visits.get(&child).copied() {
                         None | Some(NestedVisitState::Unseen) => {
-                            let prepared = Self::prepare_object(&edge, child)?;
+                            let prepared = Self::prepare_object(edge, child)?;
                             let required = self.required_for_object(&prepared)?;
                             if !self.has_capacity(required) {
                                 return Ok(OwnedSemanticMapDiscoveryProgress::NeedCapacity {
@@ -13039,6 +13039,10 @@ impl OwnedSemanticFragmentScheduleSlot {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unchanged move-only schedule slot without allocation"
+    )]
     pub(super) fn into_sorter(mut self) -> Result<OwnedSemanticMapSorter, Self> {
         match self.state.take() {
             Some(OwnedSemanticFragmentScheduleState::Ready(sorter)) => Ok(sorter),
@@ -14726,7 +14730,7 @@ impl OwnedSemanticNestedStoreSorter {
             .map
             .entry_from_checkpoint(checkpoint)
             .map_err(map_snapshot_resume_error)?;
-        let root = if self.dependency_scan_root % 2 == 0 {
+        let root = if self.dependency_scan_root.is_multiple_of(2) {
             entry.key()
         } else {
             entry.value()
@@ -15709,6 +15713,10 @@ impl OwnedSemanticCrossBackingSchedule {
         ))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument carries a distinct borrowed source or semantic inventory used by this boundary"
+    )]
     fn borrowed_source_with_sorter<'source>(
         root: &'source PersistentRoot,
         sorter: &'source OwnedSemanticNestedStoreSorter,
@@ -17451,6 +17459,10 @@ impl PersistentMapStore {
         self.persistent_term_value_equals(key, value)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains both unchanged candidate owners without allocation"
+    )]
     pub(super) fn persistent_term_put(
         &self,
         key: PersistentRoot,
@@ -17465,6 +17477,10 @@ impl PersistentMapStore {
             })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the unchanged cohort candidate owners without allocation"
+    )]
     pub(super) fn persistent_term_put_cohort(
         &self,
         key: PersistentRoot,

@@ -87,7 +87,6 @@ pub struct ResidentPersistentTermLookupFailure {
 
 impl ResidentPersistentTermLookupFailure {
     /// Consume the failure into the exact key and rejection.
-    #[must_use]
     pub fn into_parts(self) -> (OwnedTerm, ResidentPersistentTermRejection) {
         (self.key, self.rejection)
     }
@@ -113,7 +112,6 @@ pub struct ResidentPersistentTermCohortMutationFailure {
 
 impl ResidentPersistentTermCohortMutationFailure {
     /// Consume the failure into the exact cohort and rejection.
-    #[must_use]
     pub fn into_parts(self) -> (OwnedTermCohort, ResidentPersistentTermRejection) {
         (self.cohort, self.rejection)
     }
@@ -121,7 +119,6 @@ impl ResidentPersistentTermCohortMutationFailure {
 
 impl ResidentPersistentTermMutationFailure {
     /// Consume the failure into the exact key, value, and rejection.
-    #[must_use]
     pub fn into_parts(self) -> (OwnedTerm, OwnedTerm, ResidentPersistentTermRejection) {
         (self.key, self.value, self.rejection)
     }
@@ -138,7 +135,6 @@ pub struct ResidentPersistentTermEraseFailure {
 
 impl ResidentPersistentTermEraseFailure {
     /// Consume the failure into the exact key and rejection.
-    #[must_use]
     pub fn into_parts(self) -> (OwnedTerm, ResidentPersistentTermRejection) {
         (self.key, self.rejection)
     }
@@ -194,7 +190,6 @@ impl ResidentPersistentTermErase {
     }
 
     /// Consume the result into its unpublished Store version.
-    #[must_use]
     pub fn into_version(self) -> ResidentPersistentTermStoreVersion {
         self.version
     }
@@ -329,6 +324,11 @@ impl OwnedTermBoundedVisitor for PersistentTermWordMeter {
 
 impl ResidentPersistentTermInfoCursor {
     /// Grow only the active semantic visitor's work stack between slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation rejection if the work stack cannot grow, or an
+    /// invariant rejection if no active visitor accepts the requested capacity.
     pub fn reserve_work_capacity(
         &mut self,
         required: usize,
@@ -351,6 +351,16 @@ impl ResidentPersistentTermInfoCursor {
     }
 
     /// Advance bounded snapshot and term measurement work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation rejection when snapshot or visitor preparation fails,
+    /// a system-limit rejection on measurement overflow, or an invariant
+    /// rejection for a zero budget, a completed cursor, or invalid traversal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal traversal transition loses its active term visitor.
     pub fn resume(
         &mut self,
         work_budget: usize,
@@ -462,7 +472,22 @@ impl ResidentPersistentTermSnapshot {
         self.version.len()
     }
 
+    /// Whether the retained version contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.version.is_empty()
+    }
+
     /// Advance by at most one physical Store association.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if association selection or conversion to independent
+    /// owners fails. The checkpoint advances only after both owners are ready.
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "the bounded snapshot step is fallible and retains its checkpoint on failure"
+    )]
     pub fn next(
         &mut self,
     ) -> Result<ResidentPersistentTermSnapshotStep, ResidentPersistentTermRejection> {
@@ -510,7 +535,6 @@ impl Clone for ResidentPersistentTermStoreVersion {
 
 impl ResidentPersistentTermStoreVersion {
     /// Create one empty Store in the exact VM identity domain.
-    #[must_use]
     pub fn new(vm: VmIdentityDomain) -> Self {
         Self {
             store: PersistentMapStore::persistent_term_new(vm),
@@ -530,7 +554,6 @@ impl ResidentPersistentTermStoreVersion {
     }
 
     /// Retain this exact immutable version for bounded physical traversal.
-    #[must_use]
     pub fn begin_snapshot(self) -> ResidentPersistentTermSnapshot {
         ResidentPersistentTermSnapshot {
             version: self,
@@ -539,7 +562,6 @@ impl ResidentPersistentTermStoreVersion {
     }
 
     /// Retain this exact immutable version for bounded `info/0` measurement.
-    #[must_use]
     pub fn begin_info(self) -> ResidentPersistentTermInfoCursor {
         ResidentPersistentTermInfoCursor {
             snapshot: self.begin_snapshot(),
@@ -551,6 +573,11 @@ impl ResidentPersistentTermStoreVersion {
     }
 
     /// Consume one independent key owner and clone the matching value owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged key owner when lookup or value-owner preparation
+    /// fails.
     pub fn lookup(
         &self,
         key: OwnedTerm,
@@ -572,6 +599,11 @@ impl ResidentPersistentTermStoreVersion {
     }
 
     /// Prepare one last-wins point update without publishing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns both candidate owners when comparison or replacement preparation
+    /// fails. This version remains unchanged.
     pub fn put(
         &self,
         key: OwnedTerm,
@@ -659,6 +691,11 @@ impl ResidentPersistentTermStoreVersion {
     }
 
     /// Prepare one atomic insert-if-absent update without publishing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns both candidate owners when comparison or insertion preparation
+    /// fails. This version remains unchanged.
     pub fn put_new(
         &self,
         key: OwnedTerm,
@@ -742,6 +779,10 @@ impl ResidentPersistentTermStoreVersion {
     }
 
     /// Prepare one exact-key erase without publishing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged key owner when lookup or removal preparation fails.
     pub fn erase(
         &self,
         key: OwnedTerm,
@@ -763,6 +804,11 @@ impl ResidentPersistentTermStoreVersion {
     }
 
     /// Clone one coherent owner snapshot from this immutable version.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if snapshot storage or independent owner preparation
+    /// fails.
     pub fn snapshot(&self) -> Result<Vec<(OwnedTerm, OwnedTerm)>, ResidentPersistentTermRejection> {
         let pairs = self
             .store
@@ -781,6 +827,11 @@ impl ResidentPersistentTermStoreVersion {
     }
 
     /// Return the selected Store's complete known retained byte estimate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if traversal fails or the retained-byte estimate
+    /// exceeds its representable limit.
     pub fn memory_bytes(&self) -> Result<u64, ResidentPersistentTermRejection> {
         self.store
             .persistent_term_memory_bytes()
