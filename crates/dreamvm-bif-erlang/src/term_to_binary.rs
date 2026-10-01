@@ -3250,8 +3250,12 @@ mod selected_tests {
         assert_eq!(header.new_uniq, Some([7; 16]));
         assert_eq!(header.env_len, 0);
 
-        let malformed_creator = ErlPid::new(Atom::known("creator@callback.test"), 1 << 28, 0, 3);
-        let malformed = erly_etf::encode_with_prefix(&erly_etf::Term::new_fun(erly_etf::NewFun {
+        // OTP accepts the complete 32-bit id of a foreign NEW_PID_EXT.
+        // Its internal-pid width limit applies only to this VM's own node.
+        let wide_creator = ErlPid::new(Atom::known("creator@callback.test"), 1 << 28, 0, 3);
+        let creator_wire =
+            erly_etf::encode_with_prefix(&erly_etf::Term::Pid(wide_creator.clone()));
+        let wide = erly_etf::encode_with_prefix(&erly_etf::Term::new_fun(erly_etf::NewFun {
             size: 0,
             arity: 0,
             uniq: [9; 16],
@@ -3259,9 +3263,28 @@ mod selected_tests {
             module: Atom::known("callback_fun"),
             old_index: 2,
             old_uniq: 3,
-            pid: malformed_creator,
+            pid: wide_creator,
             free_vars: Vec::new(),
         }));
+        let (wide_document, used) =
+            decode_nif_external_term_selected(&wide, false, &atoms, None, &domain)
+                .expect("pinned OTP accepts a wide foreign creator before init-pid normalization");
+        assert_eq!(used, wide.len());
+        let NifCallTermDocument::Bounded { document, node } = wide_document.as_ref() else {
+            panic!("ETF input produces a bounded callback document")
+        };
+        let NifLoadTermNodeKind::Fun(header) = document.kind(*node).expect("wide-creator fun root")
+        else {
+            panic!("NEW_FUN_EXT produces a fun node")
+        };
+        assert_eq!(header.creator.as_ref(), Some(&expected));
+
+        // Replace the actual creator's NEW_PID_EXT tag with NIL_EXT. OTP
+        // rejects this non-pid child, even though it normalizes valid creators.
+        let creator_start = wide.len() - (creator_wire.len() - 1);
+        assert_eq!(wide[creator_start], 88);
+        let mut malformed = wide;
+        malformed[creator_start] = 106;
         assert!(
             decode_nif_external_term_selected(&malformed, false, &atoms, None, &domain).is_none(),
             "an invalid wire creator must fail before init-pid normalization"
