@@ -379,9 +379,12 @@ impl Scheduler {
             return false;
         };
         let released = lease.release_beam_fiber_startup_wait(pid, generation);
-        lease.finish_parked();
         if released {
+            lease.finish_parked();
             self.kernel.publish_pending_trap(pid);
+        } else {
+            lease.restore_origin()
+                .expect("a refused startup wake restores the exact fiber membership");
         }
         released
     }
@@ -525,5 +528,17 @@ mod startup_wait_tests {
             scheduler.test_take_pending_trap_pids().is_empty(),
             "ordinary timer semantics receive no startup publication"
         );
+
+        let module = installed_fiber_module(&scheduler);
+        let boot = scheduler.atom_table().intern(FIBER_BOOT_FN).unwrap();
+        let runnable = scheduler.spawn_selected_beam_fiber_entry(
+            module, boot, 0, SpawnOpts::default(),
+        );
+        let generation = scheduler.test_resident_generation(&runnable).unwrap();
+        let queued = scheduler.kernel.runnable_resident_count();
+        assert!(queued > 0, "the BEAM fiber entry owns a run-lane receipt");
+        assert!(!scheduler.release_pending_child_startup_wait(&runnable, generation));
+        assert_eq!(scheduler.kernel.runnable_resident_count(), queued,
+            "a refused startup wake preserves the existing run-lane receipt");
     }
 }
