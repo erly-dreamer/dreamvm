@@ -1458,12 +1458,19 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::StatelessBif(request) => {
-            match active_kernel.install_running_resident_stateless_bif(
-                task,
-                &mut heap_scope,
-                &slot.env.bifs.bif_table,
-                request,
-            ) {
+            let materialization = {
+                let _attribution = ProcessSlotAttributionGuard::install(
+                    slot.async_bif_vm_state,
+                    active_kernel.process().pid.clone(),
+                );
+                active_kernel.install_running_resident_stateless_bif(
+                    task,
+                    &mut heap_scope,
+                    &slot.env.bifs.bif_table,
+                    request,
+                )
+            };
+            match materialization {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1927,11 +1934,11 @@ impl Drop for VmGlobalGuard {
 /// outside the interpreter dispatcher.
 ///
 /// The ordinary dispatcher installs these two thread-local process identities
-/// around `Dispatcher::run`. A resident yielding continuation resumes before
-/// that dispatcher boundary, but it is still executing on the same withdrawn
-/// process slot and may finish by admitting a bounded native trap. Keep that
-/// resume under the same attribution contract without retaining either
-/// identity in the continuation.
+/// around `Dispatcher::run`. Resident stateless BIF settlement and yielding
+/// continuation resumption execute outside that dispatcher boundary, but still
+/// belong to the same withdrawn process slot. They may create owned resources
+/// or admit bounded native traps. Keep both under the same attribution contract
+/// without retaining either identity in the continuation.
 
 struct ProcessSlotAttributionGuard<'slot> {
     async_bif_vm_state: &'slot async_bif::AsyncBifVmState,
@@ -5449,12 +5456,19 @@ impl Scheduler {
                             request,
                         ) {
                             crate::process_kernel::RunningResidentNifInitSettlement::ResultReady(request) => {
-                                match active_kernel.install_running_resident_stateless_bif(
-                                    task,
-                                    &mut heap_scope,
-                                    &slot.env.bifs.bif_table,
-                                    request,
-                                ) {
+                                let materialization = {
+                                    let _attribution = ProcessSlotAttributionGuard::install(
+                                        slot.async_bif_vm_state,
+                                        erl_pid.clone(),
+                                    );
+                                    active_kernel.install_running_resident_stateless_bif(
+                                        task,
+                                        &mut heap_scope,
+                                        &slot.env.bifs.bif_table,
+                                        request,
+                                    )
+                                };
+                                match materialization {
                                     RunningResidentMaterialization::Installed => continue,
                                     RunningResidentMaterialization::Retry(request) => {
                                         task.pending_resident_materialization = Some(
@@ -5978,12 +5992,19 @@ impl Scheduler {
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
                         }
-                        match active_kernel.install_running_resident_stateless_bif(
-                            task,
-                            &mut heap_scope,
-                            &slot.env.bifs.bif_table,
-                            request,
-                        ) {
+                        let materialization = {
+                            let _attribution = ProcessSlotAttributionGuard::install(
+                                slot.async_bif_vm_state,
+                                erl_pid.clone(),
+                            );
+                            active_kernel.install_running_resident_stateless_bif(
+                                task,
+                                &mut heap_scope,
+                                &slot.env.bifs.bif_table,
+                                request,
+                            )
+                        };
+                        match materialization {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
                                 task.pending_resident_materialization = Some(

@@ -1115,8 +1115,13 @@ Under `term-heap-kernel-migration`, a selected stateless BIF request is handled
 while the process slot remains withdrawn. The scheduler imports the request's
 activated literals through a complete running `RootInventory`, invokes the
 interpreter's call-local `BifArgs` authority, and settles the owned result
-recipe before replay. Argument returns publish directly. Pinned returns and
-build recipes use `prepare_term_build_with_pins`; named errors build the reason,
+recipe before replay. The selected invocation installs the withdrawn process
+PID in both async-BIF attribution and resource ownership, then clears both
+through an unwind-safe guard before handling its result. Initial requests,
+retained retries, and completed NIF initialization use the same guard. Socket
+providers therefore attribute resources and select notifications to the actual
+caller while using the already entered VM reactor. Argument returns publish
+directly. Pinned returns and build recipes use `prepare_term_build_with_pins`; named errors build the reason,
 synthetic MFA, argument list, and EEP-54 metadata in one resident transaction.
 A generic selected BIF exception asks the interpreter's pinned OTP selector
 for the formatter module associated with the BIF module, so `erlang`, kernel,
