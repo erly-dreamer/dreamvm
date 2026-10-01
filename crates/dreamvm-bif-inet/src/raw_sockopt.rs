@@ -157,6 +157,27 @@ pub(crate) fn raw_getsockopt_into_ordinal(
     }
 }
 
+/// Read the platform linger structure without inventing a descriptor borrow.
+pub(crate) fn read_linger_ordinal(fd: i32) -> io::Result<(bool, i32)> {
+    let mut value = libc::linger { l_onoff: 0, l_linger: 0 };
+    let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+    // SAFETY: value and length are initialized writable objects, and the
+    // supplied length is exactly the platform linger structure size.
+    let result = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER,
+        (&mut value as *mut libc::linger).cast(), &mut length) };
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok((value.l_onoff != 0, value.l_linger)) }
+}
+
+/// Write the platform linger structure; the kernel validates the ordinal.
+pub(crate) fn write_linger_ordinal(fd: i32, onoff: bool, seconds: i32) -> io::Result<()> {
+    let value = libc::linger { l_onoff: i32::from(onoff), l_linger: seconds };
+    // SAFETY: value is a fully initialized platform linger structure, readable
+    // for the syscall duration. Neither pointer nor fd ownership escapes.
+    let result = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER,
+        (&value as *const libc::linger).cast(), std::mem::size_of_val(&value) as libc::socklen_t) };
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Read an arbitrary `getsockopt(2)` value from `fd` into a `Vec<u8>` of
 /// exactly `size` bytes.
 ///

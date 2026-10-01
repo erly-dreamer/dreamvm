@@ -4950,6 +4950,8 @@ enum SelectedOptionValue {
     Bool(bool),
     Integer(i64),
     String(Vec<u8>),
+    Atom(&'static str),
+    Linger(bool, i32),
 }
 
 fn selected_option_string(value: TermRef<'_>, max: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
@@ -5017,7 +5019,7 @@ fn selected_plain_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
     slot: &Slot, level: i32, number: i32,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let Some(option) = selected_plain_option(level, number) else {
-        return selected_open_result(call, args, "invalid", "socket_option");
+        return selected_structured_get(call, args, slot, level, number);
     };
     let size = match option.shape {
         OptShape::Str { max, strip_nul: false } => max + 1,
@@ -5051,10 +5053,22 @@ fn selected_plain_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
             }
         }
     };
+    selected_option_return(call, args, value)
+}
+
+fn selected_option_return<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    value: SelectedOptionValue,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.return_built(args, &[], move |builder| {
         let value = match value {
             SelectedOptionValue::Bool(value) => builder.atom(Atom::known(if value { "true" } else { "false" }))?,
             SelectedOptionValue::Integer(value) => builder.signed_integer(value)?,
+            SelectedOptionValue::Atom(value) => builder.atom(Atom::known(value))?,
+            SelectedOptionValue::Linger(onoff, seconds) => {
+                let onoff = builder.atom(Atom::known(if onoff { "true" } else { "false" }))?;
+                let seconds = builder.small(i64::from(seconds))?;
+                builder.ordered_atom_map(&[(Atom::known("linger"), seconds), (Atom::known("onoff"), onoff)])?
+            }
             SelectedOptionValue::String(bytes) => {
                 let mut list = builder.nil()?;
                 for byte in bytes.into_iter().rev() {
@@ -5070,12 +5084,150 @@ fn selected_plain_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
     }).unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
 }
 
+fn selected_structured_option(level: i32, number: i32) -> Option<(&'static str, &'static str)> {
+    STRUCTURED_OPTIONS.iter().find_map(|(name, options)| {
+        let native_level = match *name {
+            "socket" => libc::SOL_SOCKET,
+            "ip" => libc::IPPROTO_IP,
+            "ipv6" => libc::IPPROTO_IPV6,
+            _ => return None,
+        };
+        if native_level != level { return None; }
+        options.iter().find(|option| selected_nif_option_number(name, option) == Some(number))
+            .map(|option| (*name, *option))
+    })
+}
+
+fn selected_option_host<T>(slot: &Slot, operation: impl FnOnce(i32) -> io::Result<T>) -> Result<T, &'static str> {
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) { return Err("closed"); }
+    operation(slot.primary_fd).map_err(|error| io_reason(&error))
+}
+
+fn selected_option_int(fd: i32, level: i32, number: i32) -> io::Result<i32> {
+    let mut bytes = [0u8; std::mem::size_of::<libc::c_int>()];
+    crate::raw_sockopt::raw_getsockopt_into_ordinal(fd, level, number, &mut bytes)?;
+    Ok(i32::from_ne_bytes(bytes))
+}
+
+fn selected_structured_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    slot: &Slot, level: i32, number: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(kind) = selected_structured_option(level, number) else {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    };
+    let value = if kind == ("socket", "linger") {
+        selected_option_host(slot, crate::raw_sockopt::read_linger_ordinal)
+            .map(|(onoff, seconds)| SelectedOptionValue::Linger(onoff, seconds))
+    } else {
+        let supported = matches!(kind, ("socket", "domain" | "type" | "protocol")
+            | ("ip" | "ipv6", "mtu_discover")
+            | ("ipv6", "multicast_hops" | "unicast_hops"));
+        if !supported { return selected_open_result(call, args, "invalid", "socket_option"); }
+        selected_option_host(slot, |fd| selected_option_int(fd, level, number)).map(|value| {
+            let name = match kind {
+                ("socket", "domain") => match value {
+                    libc::AF_INET => Some("inet"), libc::AF_INET6 => Some("inet6"),
+                    libc::AF_UNIX => Some("local"), _ => None,
+                },
+                ("socket", "type") => match value {
+                    libc::SOCK_STREAM => Some("stream"), libc::SOCK_DGRAM => Some("dgram"),
+                    libc::SOCK_RAW => Some("raw"), libc::SOCK_SEQPACKET => Some("seqpacket"), _ => None,
+                },
+                ("ip", "mtu_discover") => ip_tos_name(IP_MTU_DISCOVER_MODES, value),
+                ("ipv6", "mtu_discover") => ip_tos_name(IPV6_MTU_DISCOVER_MODES, value),
+                _ => None,
+            };
+            name.map(SelectedOptionValue::Atom)
+                .unwrap_or(SelectedOptionValue::Integer(i64::from(value)))
+        })
+    };
+    match value {
+        Ok(value) => selected_option_return(call, args, value),
+        Err(reason) => selected_open_result(call, args, "error", reason),
+    }
+}
+
+fn selected_linger_payload(value: TermRef<'_>) -> Result<Option<(bool, i32)>, ExceptionSpec> {
+    if value.as_atom().map_err(selected_option_projection_failure)?
+        .is_some_and(|atom| atom.as_str() == "abort") { return Ok(Some((true, 0))); }
+    if !matches!(value.class().map_err(selected_option_projection_failure)?, dreamvm_term::LexicalTermClass::Map { .. }) {
+        return Ok(None);
+    }
+    let onoff = value.atom_map_scalar(&Atom::known("onoff"), usize::MAX)
+        .map_err(selected_option_projection_failure)?;
+    let seconds = value.atom_map_scalar(&Atom::known("linger"), usize::MAX)
+        .map_err(selected_option_projection_failure)?;
+    let Some((Some(onoff), _)) = onoff else { return Ok(None); };
+    let onoff = match onoff.as_str() { "true" => true, "false" => false, _ => return Ok(None) };
+    let Some(seconds) = seconds.and_then(|(_, seconds)| seconds).and_then(|seconds| i32::try_from(seconds).ok()) else {
+        return Ok(None);
+    };
+    Ok((seconds >= 0).then_some((onoff, seconds)))
+}
+
+fn selected_named_int_payload(value: TermRef<'_>, kind: (&str, &str)) -> Result<Option<i32>, ExceptionSpec> {
+    let atom = value.as_atom().map_err(selected_option_projection_failure)?;
+    if let Some(atom) = atom {
+        return Ok(match kind {
+            ("ip", "mtu_discover") => ip_tos_code(IP_MTU_DISCOVER_MODES, atom.as_str()),
+            ("ipv6", "mtu_discover") => ip_tos_code(IPV6_MTU_DISCOVER_MODES, atom.as_str()),
+            ("ipv6", "multicast_hops" | "unicast_hops") if atom.as_str() == "default" => Some(-1),
+            _ => None,
+        });
+    }
+    let integer = match value.integer_sign_magnitude().map_err(selected_option_projection_failure)? {
+        TermIntegerSignMagnitude::Nonnegative(value) => i32::try_from(value).ok(),
+        TermIntegerSignMagnitude::Negative(value) => i64::try_from(value).ok()
+            .and_then(i64::checked_neg).and_then(|value| i32::try_from(value).ok()),
+        _ => None,
+    };
+    Ok(integer.filter(|integer| kind.1 != "multicast_hops" && kind.1 != "unicast_hops" || (0..=255).contains(integer)))
+}
+
+fn selected_structured_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    slot: &Slot, level: i32, number: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(kind) = selected_structured_option(level, number) else {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    };
+    if !matches!(kind, ("socket", "linger") | ("ip" | "ipv6", "mtu_discover")
+        | ("ipv6", "multicast_hops" | "unicast_hops")) {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    }
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    let result = args.with_term_ref(3, |value| -> Result<Option<io::Result<()>>, ExceptionSpec> {
+        if kind == ("socket", "linger") {
+            Ok(selected_linger_payload(value)?.map(|(onoff, seconds)|
+                crate::raw_sockopt::write_linger_ordinal(slot.primary_fd, onoff, seconds)))
+        } else {
+            Ok(selected_named_int_payload(value, kind)?.map(|value|
+                crate::raw_sockopt::raw_setsockopt_ordinal(slot.primary_fd, level, number, &value.to_ne_bytes())))
+        }
+    });
+    drop(state);
+    match result {
+        Ok(Ok(Some(Ok(())))) => call.return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure))),
+        Ok(Ok(Some(Err(error)))) => selected_open_result(call, args, "error", io_reason(&error)),
+        Ok(Ok(None)) => selected_open_result(call, args, "invalid", "value"),
+        Ok(Err(exception)) => selected_socket_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) =>
+            selected_socket_raise(call, ExceptionSpec::SystemLimit),
+        Err(_) => selected_socket_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
 fn selected_plain_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
     slot: &Slot, level: i32, number: i32,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let Some(option) = selected_plain_option(level, number).filter(|option| option.access == OptAccess::ReadWrite) else {
-        return selected_open_result(call, args, "invalid", "socket_option");
+    let Some(option) = selected_plain_option(level, number) else {
+        return selected_structured_set(call, args, slot, level, number);
     };
+    if option.access != OptAccess::ReadWrite {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    }
     let state = slot.state.lock().expect("socket slot poisoned");
     if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
     let payload = match args.with_term_ref(3, |value| selected_option_payload(value, option.shape)) {
