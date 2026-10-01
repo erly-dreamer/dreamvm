@@ -344,6 +344,14 @@ impl Scheduler {
         let Some(mut lease) = self.kernel.residents.lease_pid(pid).ok().flatten() else {
             return false;
         };
+        if lease.process().status == ProcessStatus::Runnable {
+            // The startup body can already have queued a retained send or
+            // resolver. Opening its drive gate must preserve that exact lane
+            // membership instead of withdrawing the accepted operation.
+            lease.restore_origin()
+                .expect("startup release restores the exact runnable fiber");
+            return true;
+        }
         if lease.process().status != ProcessStatus::TrapWaiting {
             lease.finish_parked();
             return false;
