@@ -1428,13 +1428,22 @@ impl OwnedTermVisitCursor {
                             if visitor.wants_retained_binary() {
                                 let range = match owner.retained_binary_range(resolved) {
                                     Ok(range) => range,
+                                    Err(
+                                        super::RegionSetTermBuildRejection::Allocation
+                                        | super::RegionSetTermBuildRejection::Capacity,
+                                    ) => {
+                                        fail!(OwnedTermVisitCursorRejection::Storage, work_charged)
+                                    }
                                     Err(_) => fail!(
                                         OwnedTermVisitCursorRejection::Projection,
                                         work_charged
                                     ),
                                 };
                                 match visitor.retain_binary(range) {
-                                    Ok(true) => continue,
+                                    Ok(true) => {
+                                        work_charged += 1;
+                                        continue;
+                                    }
                                     Ok(false) => {}
                                     Err(error) => fail!(
                                         OwnedTermVisitCursorRejection::Visitor(error),

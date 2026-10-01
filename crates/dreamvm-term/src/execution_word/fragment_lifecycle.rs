@@ -5517,10 +5517,13 @@ impl SharedFragmentRoot {
     pub(super) fn retained_binary_range(
         &self,
         resolved: ResolvedFragmentRoot,
-    ) -> Result<super::RetainedBinaryRange, FragmentBuildRejection> {
-        let projection = self.fragment.backing.joined_binary_projection(resolved)?;
+    ) -> Result<super::RetainedBinaryRange, super::RegionSetTermBuildRejection> {
+        let projection = self
+            .fragment
+            .backing
+            .joined_binary_projection(resolved)
+            .map_err(|_| super::RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         super::RetainedBinaryRange::from_fragment_projection(projection)
-            .map_err(|_| FragmentBuildRejection::ManifestMetadata)
     }
 
     pub(super) fn joined_binary_observation(
@@ -9504,6 +9507,59 @@ mod tests {
         assert_eq!(snapshot.live_manifest_requested_bytes, 0);
         assert_eq!(snapshot.live_manifest_retained_binary_bytes, 0);
         assert_eq!(snapshot.retirements, 1);
+    }
+
+    #[test]
+    fn retained_binary_visit_charges_one_leaf_before_yielding() {
+        #[derive(Default)]
+        struct Capture {
+            leaves: usize,
+        }
+        impl OwnedTermBoundedVisitor for Capture {
+            type Error = core::convert::Infallible;
+            fn visit(&mut self, _: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+                panic!("captured binary must not emit ordinary binary events")
+            }
+            fn wants_retained_binary(&self) -> bool {
+                true
+            }
+            fn retain_binary(
+                &mut self,
+                range: crate::RetainedBinaryRange,
+            ) -> Result<bool, Self::Error> {
+                assert_eq!(range.bit_len(), 8);
+                self.leaves += 1;
+                Ok(true)
+            }
+        }
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let source = domain
+            .begin_local(
+                inline_binary_structural_proof(),
+                domain.empty_local_manifest().unwrap(),
+            )
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let mut cursor = OwnedTermVisitCursor::new(source);
+        cursor.reserve_work_capacity(2).unwrap();
+        let mut capture = Capture::default();
+        assert_eq!(
+            cursor.resume(&mut capture, 1).unwrap(),
+            OwnedTermVisitCursorProgress::Pending { work_charged: 1 }
+        );
+        assert_eq!(capture.leaves, 1);
+        assert_eq!(
+            cursor.resume(&mut capture, 1).unwrap(),
+            OwnedTermVisitCursorProgress::Ready { work_charged: 0 }
+        );
+        assert_eq!(capture.leaves, 1);
     }
 
     #[test]
