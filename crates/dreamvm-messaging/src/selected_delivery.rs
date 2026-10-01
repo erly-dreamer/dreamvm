@@ -808,6 +808,7 @@ enum DecodeFinish {
 
 enum SelectedEnvelopePlan<T> {
     Ready(SelectedDeliveryDraft<T>),
+    Metadata(SelectedMetadata),
     Typed {
         payload: OwnedTermRolePath,
         finish: DecodeFinish,
@@ -962,31 +963,34 @@ impl EnvelopeProbe {
             if !mask.contains(KernelMask::NODES) {
                 return Ok(info());
             }
-            let mut node_info = NodeInfoDraft::default();
-            if arity == 3
-                && !self.selected_node_info(
-                    root.tuple_field(2).map_err(storage)?,
-                    &mut node_info,
-                    &mut roles,
-                )?
-            {
-                return Ok(info());
+            let down = tag.as_ref().unwrap().as_str() == "nodedown";
+            if arity == 3 {
+                return Ok(SelectedEnvelopePlan::Metadata(SelectedMetadata::new(
+                    MetadataKind::Node {
+                        node,
+                        down,
+                        info: NodeInfoDraft::default(),
+                    },
+                    MetadataTask::NodeStart(root.tuple_field(2).map_err(storage)?),
+                    roles,
+                )?));
             }
-            let kind = if tag.as_ref().unwrap().as_str() == "nodedown" {
+            let kind = if down {
                 DraftKind::NodeDown {
                     node,
-                    info: node_info,
+                    info: NodeInfoDraft::default(),
                 }
             } else {
                 DraftKind::NodeUp {
                     node,
-                    info: node_info,
+                    info: NodeInfoDraft::default(),
                 }
             };
             return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
                 roles, kind,
             )));
         }
+
         if arity == 4 {
             let subscription = match self.get_reference(root.tuple_field(0).map_err(storage)?)? {
                 EnvelopeHeader::Ref(reference) => reference,
@@ -1000,148 +1004,340 @@ impl EnvelopeProbe {
             if !mask.contains(KernelMask::PG) {
                 return Ok(info());
             }
-            let mut cursor = root.tuple_field(3).map_err(storage)?;
-            let mut pids = Vec::new();
-            loop {
-                match self.get(cursor.clone())? {
-                    EnvelopeHeader::Nil => break,
-                    EnvelopeHeader::Cons => {
-                        let pid = match self.get(cursor.cons_head().map_err(storage)?)? {
-                            EnvelopeHeader::Pid(pid) => pid,
-                            _ => return Ok(info()),
-                        };
-                        pids.try_reserve(1)
-                            .map_err(|_| EnvelopeProbeNext::Storage)?;
-                        pids.push(pid);
-                        cursor = cursor.cons_tail().map_err(storage)?;
-                    }
-                    _ => return Ok(info()),
-                }
-            }
             roles.push(root.tuple_field(2).map_err(storage)?);
-            let kind = if join {
-                DraftKind::PgJoin {
+            return Ok(SelectedEnvelopePlan::Metadata(SelectedMetadata::new(
+                MetadataKind::Pg {
                     subscription,
-                    group_role: 0,
-                    pids,
-                }
-            } else {
-                DraftKind::PgLeave {
-                    subscription,
-                    group_role: 0,
-                    pids,
-                }
-            };
-            return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
-                roles, kind,
-            )));
+                    join,
+                    pids: Vec::new(),
+                },
+                MetadataTask::PgList(root.tuple_field(3).map_err(storage)?),
+                roles,
+            )?));
         }
         Ok(info())
     }
+}
 
-    fn selected_node_info(
-        &self,
+enum MetadataKind {
+    Node {
+        node: NodeName,
+        down: bool,
+        info: NodeInfoDraft,
+    },
+    Pg {
+        subscription: Ref,
+        join: bool,
+        pids: Vec<Pid>,
+    },
+}
+
+#[derive(Clone)]
+enum MetadataTask {
+    NodeStart(OwnedTermRolePath),
+    NodeList(OwnedTermRolePath),
+    NodePair(OwnedTermRolePath),
+    NodeMap {
         root: OwnedTermRolePath,
-        info: &mut NodeInfoDraft,
-        roles: &mut Vec<OwnedTermRolePath>,
-    ) -> Result<bool, EnvelopeProbeNext> {
-        let storage = |_| EnvelopeProbeNext::Storage;
-        match self.get(root.clone())? {
-            EnvelopeHeader::Map(count) => {
-                for index in 0..count {
-                    self.selected_node_info_pair(
-                        root.map_key(index).map_err(storage)?,
-                        root.map_value(index).map_err(storage)?,
-                        info,
-                        roles,
-                    )?;
-                }
-                Ok(true)
-            }
-            _ => {
-                let mut cursor = root;
-                loop {
-                    match self.get(cursor.clone())? {
-                        EnvelopeHeader::Nil => return Ok(true),
-                        EnvelopeHeader::Cons => {
-                            let pair = cursor.cons_head().map_err(storage)?;
-                            if !matches!(self.get(pair.clone())?, EnvelopeHeader::Tuple(2)) {
-                                return Ok(false);
-                            }
-                            self.selected_node_info_pair(
-                                pair.tuple_field(0).map_err(storage)?,
-                                pair.tuple_field(1).map_err(storage)?,
-                                info,
-                                roles,
-                            )?;
-                            cursor = cursor.cons_tail().map_err(storage)?;
-                        }
-                        _ => return Ok(false),
-                    }
-                }
-            }
-        }
-    }
-
-    fn selected_node_info_pair(
-        &self,
+        index: usize,
+        count: usize,
+    },
+    NodeKey {
         key: OwnedTermRolePath,
         value: OwnedTermRolePath,
-        info: &mut NodeInfoDraft,
-        roles: &mut Vec<OwnedTermRolePath>,
-    ) -> Result<(), EnvelopeProbeNext> {
-        let EnvelopeHeader::Atom(key) = self.get(key)? else {
-            return Ok(());
+    },
+    NodeValue {
+        key: Atom,
+        value: OwnedTermRolePath,
+    },
+    PgList(OwnedTermRolePath),
+    PgHead(OwnedTermRolePath),
+}
+
+struct SelectedMetadata {
+    kind: MetadataKind,
+    tasks: Vec<MetadataTask>,
+    roles: Vec<OwnedTermRolePath>,
+}
+
+impl SelectedMetadata {
+    fn new(
+        kind: MetadataKind,
+        first: MetadataTask,
+        roles: Vec<OwnedTermRolePath>,
+    ) -> Result<Self, EnvelopeProbeNext> {
+        let mut tasks = Vec::new();
+        tasks
+            .try_reserve_exact(1)
+            .map_err(|_| EnvelopeProbeNext::Storage)?;
+        tasks.push(first);
+        Ok(Self { kind, tasks, roles })
+    }
+
+    fn finish<T>(self) -> SelectedDeliveryDraft<T> {
+        let kind = match self.kind {
+            MetadataKind::Node {
+                node,
+                down: true,
+                info,
+            } => DraftKind::NodeDown { node, info },
+            MetadataKind::Node {
+                node,
+                down: false,
+                info,
+            } => DraftKind::NodeUp { node, info },
+            MetadataKind::Pg {
+                subscription,
+                join: true,
+                pids,
+            } => DraftKind::PgJoin {
+                subscription,
+                group_role: 0,
+                pids,
+            },
+            MetadataKind::Pg {
+                subscription,
+                join: false,
+                pids,
+            } => DraftKind::PgLeave {
+                subscription,
+                group_role: 0,
+                pids,
+            },
         };
-        match key.as_str() {
-            "connection_id" => {
-                info.connection_id = match self.get(value)? {
-                    EnvelopeHeader::Small(value) => u64::try_from(value).ok(),
-                    _ => None,
-                }
+        SelectedDeliveryDraft::kernel(self.roles, kind)
+    }
+
+    // Each call consumes one parser transition. The current task stays live
+    // across source-free allocation refusal; no metadata prefix is replayed.
+    fn advance(&mut self, source: &OwnedTerm) -> Result<MetadataStep, MetadataRejection> {
+        let Some(task) = self.tasks.last().cloned() else {
+            return Ok(MetadataStep::Done);
+        };
+        if self.tasks.try_reserve(2).is_err() || self.roles.try_reserve(1).is_err() {
+            return Ok(MetadataStep::Storage);
+        }
+        if let MetadataKind::Pg { pids, .. } = &mut self.kind {
+            if pids.try_reserve(1).is_err() {
+                return Ok(MetadataStep::Storage);
             }
-            "node_type" => {
-                info.node_type = match self.get(value)? {
-                    EnvelopeHeader::Atom(atom) if atom.as_str() == "visible" => {
-                        Some(NodeType::Visible)
-                    }
-                    EnvelopeHeader::Atom(atom) if atom.as_str() == "hidden" => {
-                        Some(NodeType::Hidden)
-                    }
-                    _ => None,
-                }
+        }
+        let path = match &task {
+            MetadataTask::NodeStart(path)
+            | MetadataTask::NodeList(path)
+            | MetadataTask::NodePair(path)
+            | MetadataTask::PgList(path)
+            | MetadataTask::PgHead(path) => Some(path.clone()),
+            MetadataTask::NodeKey { key, .. } => Some(key.clone()),
+            MetadataTask::NodeValue { value, .. } => Some(value.clone()),
+            MetadataTask::NodeMap { .. } => None,
+        };
+        let header = if let Some(path) = path {
+            match read_metadata_header(source, path).map_err(|()| MetadataRejection::Projection)? {
+                Some(header) => Some(header),
+                None => return Ok(MetadataStep::Storage),
             }
-            "nodedown_reason" => {
-                info.reason = Some(match self.get(value.clone())? {
-                    EnvelopeHeader::Atom(atom) if atom.as_str() == "disconnect" => {
-                        NodeReasonDraft::Disconnect
-                    }
-                    EnvelopeHeader::Atom(atom) if atom.as_str() == "net_tick_timeout" => {
-                        NodeReasonDraft::NetTickTimeout
-                    }
-                    EnvelopeHeader::Atom(atom) if atom.as_str() == "send_net_tick_failed" => {
-                        NodeReasonDraft::SendNetTickFailed
-                    }
-                    EnvelopeHeader::Atom(atom) if atom.as_str() == "connection_closed" => {
-                        NodeReasonDraft::ConnectionClosed
-                    }
-                    _ => {
-                        roles
-                            .try_reserve(1)
-                            .map_err(|_| EnvelopeProbeNext::Storage)?;
-                        let role = roles.len();
-                        roles.push(value);
-                        NodeReasonDraft::Foreign(role)
-                    }
+        } else {
+            None
+        };
+        let storage = |_| MetadataRejection::Storage;
+        // Prepare every successor path before changing the pending task.
+        let mut next = Vec::new();
+        if next.try_reserve_exact(2).is_err() {
+            return Ok(MetadataStep::Storage);
+        }
+        match task {
+            MetadataTask::NodeStart(root) => match header.unwrap() {
+                EnvelopeHeader::Map(count) => next.push(MetadataTask::NodeMap {
+                    root,
+                    index: 0,
+                    count,
+                }),
+                EnvelopeHeader::Nil => {}
+                EnvelopeHeader::Cons => {
+                    next.push(MetadataTask::NodeList(root.cons_tail().map_err(storage)?));
+                    next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
+                }
+                _ => return Ok(MetadataStep::Mismatch),
+            },
+            MetadataTask::NodeList(root) => match header.unwrap() {
+                EnvelopeHeader::Nil => {}
+                EnvelopeHeader::Cons => {
+                    next.push(MetadataTask::NodeList(root.cons_tail().map_err(storage)?));
+                    next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
+                }
+                _ => return Ok(MetadataStep::Mismatch),
+            },
+            MetadataTask::NodePair(root) => {
+                if !matches!(header.unwrap(), EnvelopeHeader::Tuple(2)) {
+                    return Ok(MetadataStep::Mismatch);
+                }
+                next.push(MetadataTask::NodeKey {
+                    key: root.tuple_field(0).map_err(storage)?,
+                    value: root.tuple_field(1).map_err(storage)?,
                 });
             }
-            _ => {}
+            MetadataTask::NodeMap { root, index, count } => {
+                if index < count {
+                    let key = root.map_key(index).map_err(storage)?;
+                    let value = root.map_value(index).map_err(storage)?;
+                    next.push(MetadataTask::NodeMap {
+                        root,
+                        index: index + 1,
+                        count,
+                    });
+                    next.push(MetadataTask::NodeKey { key, value });
+                }
+            }
+            MetadataTask::NodeKey { value, .. } => {
+                if let EnvelopeHeader::Atom(key) = header.unwrap() {
+                    if matches!(
+                        key.as_str(),
+                        "connection_id" | "node_type" | "nodedown_reason"
+                    ) {
+                        next.push(MetadataTask::NodeValue { key, value });
+                    }
+                }
+            }
+            MetadataTask::NodeValue { key, value } => {
+                let MetadataKind::Node { info, .. } = &mut self.kind else {
+                    unreachable!("node metadata task");
+                };
+                match key.as_str() {
+                    "connection_id" => {
+                        info.connection_id = match header.unwrap() {
+                            EnvelopeHeader::Small(value) => u64::try_from(value).ok(),
+                            _ => None,
+                        }
+                    }
+                    "node_type" => {
+                        info.node_type = match header.unwrap() {
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "visible" => {
+                                Some(NodeType::Visible)
+                            }
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "hidden" => {
+                                Some(NodeType::Hidden)
+                            }
+                            _ => None,
+                        }
+                    }
+                    "nodedown_reason" => {
+                        info.reason = Some(match header.unwrap() {
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "disconnect" => {
+                                NodeReasonDraft::Disconnect
+                            }
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "net_tick_timeout" => {
+                                NodeReasonDraft::NetTickTimeout
+                            }
+                            EnvelopeHeader::Atom(atom)
+                                if atom.as_str() == "send_net_tick_failed" =>
+                            {
+                                NodeReasonDraft::SendNetTickFailed
+                            }
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "connection_closed" => {
+                                NodeReasonDraft::ConnectionClosed
+                            }
+                            _ => {
+                                let role = self.roles.len();
+                                self.roles.push(value);
+                                NodeReasonDraft::Foreign(role)
+                            }
+                        })
+                    }
+                    _ => unreachable!("selected metadata key"),
+                }
+            }
+            MetadataTask::PgList(root) => match header.unwrap() {
+                EnvelopeHeader::Nil => {}
+                EnvelopeHeader::Cons => {
+                    next.push(MetadataTask::PgList(root.cons_tail().map_err(storage)?));
+                    next.push(MetadataTask::PgHead(root.cons_head().map_err(storage)?));
+                }
+                _ => return Ok(MetadataStep::Mismatch),
+            },
+            MetadataTask::PgHead(_) => {
+                let EnvelopeHeader::Pid(pid) = header.unwrap() else {
+                    return Ok(MetadataStep::Mismatch);
+                };
+                let MetadataKind::Pg { pids, .. } = &mut self.kind else {
+                    unreachable!("pg metadata task");
+                };
+                pids.push(pid);
+            }
         }
-        Ok(())
+        self.tasks.pop();
+        self.tasks.extend(next);
+        Ok(MetadataStep::Advanced)
     }
 }
 
+enum MetadataRejection {
+    Storage,
+    Projection,
+}
+
+enum MetadataStep {
+    Advanced,
+    Done,
+    Mismatch,
+    Storage,
+}
+
+fn read_metadata_header(
+    source: &OwnedTerm,
+    path: OwnedTermRolePath,
+) -> Result<Option<EnvelopeHeader>, ()> {
+    let mut paths = Vec::new();
+    if paths.try_reserve_exact(1).is_err() {
+        return Ok(None);
+    }
+    paths.push(path);
+    let selection = match source
+        .clone()
+        .select_same_backing_roles(paths.into_boxed_slice())
+    {
+        Ok(selection) => selection,
+        Err(failure)
+            if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
+    let mut cursor = dreamvm_term::OwnedTermVisitCursor::new_with_deferred_magic(
+        selection.into_roles().pop().expect("one metadata header"),
+    );
+    let mut visitor = EnvelopeHeaderVisitor(None);
+    loop {
+        match cursor.resume(&mut visitor, 1) {
+            Ok(dreamvm_term::OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
+                if cursor.reserve_work_capacity(required).is_err() {
+                    return Ok(None);
+                }
+            }
+            Err(failure) => {
+                use dreamvm_term::OwnedTermVisitCursorRejection as Rejection;
+                match failure.rejection {
+                    Rejection::Storage => return Ok(None),
+                    Rejection::Resource | Rejection::PrivateTerm => {
+                        visitor.0 = Some(EnvelopeHeader::Other)
+                    }
+                    Rejection::Visitor(()) => {}
+                    _ => return Err(()),
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    visitor.0.map(Some).ok_or(())
+}
+
 enum SelectedDeliveryPhase<T: Decode> {
+    Metadata {
+        source: OwnedTerm,
+        state: SelectedMetadata,
+    },
     Probe {
         source: OwnedTerm,
         probe: EnvelopeProbe,
@@ -1329,6 +1525,7 @@ impl<T: Decode> SelectedDeliverySession<T> {
         if work_budget == 0 {
             let source = match self.phase {
                 SelectedDeliveryPhase::Probe { source, .. }
+                | SelectedDeliveryPhase::Metadata { source, .. }
                 | SelectedDeliveryPhase::Typed { source, .. } => source,
             };
             return SelectedDeliveryProgress::Failed {
@@ -1350,6 +1547,9 @@ impl<T: Decode> SelectedDeliverySession<T> {
                     match probe.selected_plan(self.mask) {
                         Ok(SelectedEnvelopePlan::Ready(draft)) => {
                             return Self::finish_source(source, draft, self.scope, charged);
+                        }
+                        Ok(SelectedEnvelopePlan::Metadata(state)) => {
+                            self.phase = SelectedDeliveryPhase::Metadata { source, state };
                         }
                         Ok(SelectedEnvelopePlan::Typed {
                             payload,
@@ -1529,6 +1729,58 @@ impl<T: Decode> SelectedDeliverySession<T> {
                             probe.headers.push((path, header));
                             charged += 1;
                             self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                        }
+                    }
+                }
+                SelectedDeliveryPhase::Metadata { source, mut state } => {
+                    if charged == work_budget {
+                        self.phase = SelectedDeliveryPhase::Metadata { source, state };
+                        return SelectedDeliveryProgress::Pending {
+                            session: self,
+                            work_charged: charged,
+                        };
+                    }
+                    match state.advance(&source) {
+                        Ok(MetadataStep::Advanced) => {
+                            charged += 1;
+                            self.phase = SelectedDeliveryPhase::Metadata { source, state };
+                        }
+                        Ok(MetadataStep::Done) => {
+                            return Self::finish_source(
+                                source,
+                                state.finish(),
+                                self.scope,
+                                charged,
+                            );
+                        }
+                        Ok(MetadataStep::Mismatch) => {
+                            charged += 1;
+                            self.phase = SelectedDeliveryPhase::Typed {
+                                decode: OwnedDecodeSession::new(source.clone()),
+                                source,
+                                finish: DecodeFinish::Info,
+                                roles: Vec::new(),
+                            };
+                        }
+                        Ok(MetadataStep::Storage) => {
+                            self.phase = SelectedDeliveryPhase::Metadata { source, state };
+                            return SelectedDeliveryProgress::Pending {
+                                session: self,
+                                work_charged: charged,
+                            };
+                        }
+                        Err(MetadataRejection::Storage) => {
+                            self.phase = SelectedDeliveryPhase::Metadata { source, state };
+                            return SelectedDeliveryProgress::Pending {
+                                session: self,
+                                work_charged: charged,
+                            };
+                        }
+                        Err(MetadataRejection::Projection) => {
+                            return SelectedDeliveryProgress::Failed {
+                                source,
+                                work_charged: charged,
+                            };
                         }
                     }
                 }
@@ -2048,8 +2300,10 @@ mod tests {
                 let group_id = builder.small(47)?;
                 let group = builder.tuple(&[group_tag, group_id])?;
                 let member = builder.pid(member)?;
-                let nil = builder.nil()?;
-                let members = builder.cons(member, nil)?;
+                let mut members = builder.nil()?;
+                for _ in 0..64 {
+                    members = builder.cons(member, members)?;
+                }
                 let tuple = builder.tuple(&[subscription, join, group, members])?;
                 builder.select_result(tuple)
             }
@@ -2061,12 +2315,56 @@ mod tests {
         ));
         assert_eq!(decoded.1.as_str(), "join");
         assert_eq!((decoded.2.0.as_str(), decoded.2.1), ("group", 47));
-        assert_eq!(decoded.3, vec![member.clone()]);
-        let delivered = drive::<i64>(classify(source, KernelMask::PG));
+        assert_eq!(decoded.3, vec![member.clone(); 64]);
+        let Delivery::Info((_, _, _, pids)) = drive::<(Ref, Atom, (Atom, i64), Vec<Pid>)>(
+            classify(source.clone(), KernelMask::EMPTY),
+        ) else {
+            panic!("a disabled pg mask must preserve typed root decoding");
+        };
+        assert_eq!(pids, vec![member.clone(); 64]);
+        let mut session = classify::<i64>(source, KernelMask::PG);
+        let mut parsed_members = 0;
+        let delivered = loop {
+            match session.resume(1) {
+                SelectedDeliveryProgress::Pending {
+                    session: next,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    if let SelectedDeliveryPhase::Metadata {
+                        state:
+                            SelectedMetadata {
+                                kind: MetadataKind::Pg { pids, .. },
+                                ..
+                            },
+                        ..
+                    } = &next.phase
+                    {
+                        assert!(
+                            pids.len() <= parsed_members + 1,
+                            "one slice may parse at most one member"
+                        );
+                        parsed_members = pids.len();
+                    }
+                    session = next;
+                }
+                SelectedDeliveryProgress::Ready {
+                    delivery,
+                    retired_source,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    assert_eq!(parsed_members, 64);
+                    drop(retired_source);
+                    break delivery;
+                }
+                _ => panic!("bounded pg metadata classification must preserve its source"),
+            }
+        };
         let Delivery::PgJoin { group, pids, .. } = delivered else {
             panic!("expected pg join, got {delivered:?}")
         };
-        assert_eq!(pids, vec![member]);
+        assert_eq!(pids, vec![member; 64]);
         let (tag, id) = decode_owned::<(Atom, i64)>(OwnedDecodeSession::new(group));
         assert_eq!(tag.as_str(), "group");
         assert_eq!(id, 47);
