@@ -299,6 +299,14 @@ fn run_driver(
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn socket sendfile driver");
+    assert!(
+        out.status.success(),
+        "socket sendfile driver failed with {} within {:?}:\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        limit,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| l.contains('|') && !l.trim_start().starts_with('%'))
