@@ -55437,6 +55437,32 @@ impl ProcessKernel {
             }
             return true;
         }
+        // Registry cleanup transfers monitored callers into the parked close.
+        // A protected terminal reply consumes that same sender before DOWN.
+        if purpose == RustHostEffectPurpose::TerminalCallback
+            && let Some(generation) = generation
+            && let (SendDest::LocalAliasRef { alias_ref } | SendDest::AliasRef { alias_ref }) = &dest
+            && alias_ref.local_parts(self.state().identity_domain()).is_some()
+        {
+            let directory = self.state().pid_directory_handle();
+            let completion = claim_deferred_selected_owner_exit(&mut self.residents, &from)
+                .ok().flatten().and_then(|mut claim| {
+                    let prepared = claim.prepared.as_mut().expect("callback retains its close");
+                    if prepared.prepared.directory != generation
+                        || !prepared.owner_exit.matches_resident_close(&directory, &from, generation) {
+                        return None;
+                    }
+                    prepared.owner_exit.take_closed_caller_alias(alias_ref)
+                });
+            if let Some(completion) = completion {
+                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    completion.send_owned(message);
+                })) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return true;
+            }
+        }
         let target = match dest.clone() {
             SendDest::LocalPid(target) => Some((target, None)),
             SendDest::LocalAliasRef { alias_ref } | SendDest::AliasRef { alias_ref }
