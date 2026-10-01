@@ -11033,16 +11033,6 @@ impl ResidentYieldingRootSlab {
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)
     }
 
-    fn replace(
-        &mut self,
-        root: dreamvm_error::YieldingRootId,
-        value: ProcessWord,
-    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        let index = self.validate(root)?;
-        self.slots[index].value = Some(value);
-        Ok(())
-    }
-
     fn slots_mut(
         &mut self,
         left: dreamvm_error::YieldingRootId,
@@ -15278,6 +15268,7 @@ fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> Stri
 /// OTP's public `code` APIs intentionally normalize both a clean miss and an
 /// operational source failure, so this helper discards the typed read error at
 /// that explicit compatibility boundary.
+#[cfg(test)]
 fn read_module_for_code_api(
     recorded_path: Option<std::path::PathBuf>,
     path: &dreamvm_code_server::CodePath,
@@ -15291,6 +15282,7 @@ fn read_module_for_code_api(
     path.resolve_module(name).ok().flatten()
 }
 
+#[cfg(test)]
 fn code_module_status(
     name: &erly_symbols::Atom,
     server: &dreamvm_code_server::CodeServer,
