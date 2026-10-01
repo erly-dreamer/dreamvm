@@ -6507,7 +6507,7 @@ mod tests {
     };
     use dreamvm_process::{OffVmRemoteAction, ProcessPriority, SpawnOpts};
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
-    use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
+    use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
 
     #[test]
     fn host_dynamic_name_uses_otp_persistent_term_key() {
@@ -6977,8 +6977,17 @@ mod tests {
         };
     }
 
-    fn off(term: Term) -> dreamvm_term::OffHeapTerm {
-        dreamvm_term::OffHeapTerm::detach(&term)
+    fn start_selected_test_timer(
+        sched: &mut Scheduler, pid: DreamPid, deadline: u64,
+        payload: OwnedTerm, kind: dreamvm_timer::DeliveryKind,
+    ) -> DreamRef {
+        let state = sched.kernel.state_mut();
+        let reference = state.reserve_selected_timer_ref();
+        state.reserve_selected_timer_insertion().unwrap();
+        state.commit_selected_timer(reference.clone(), deadline,
+            dreamvm_timer::SelectedTimerDestination::Pid(pid), payload, kind)
+            .unwrap_or_else(|_| panic!("the prepared fixture timer commits once"));
+        reference
     }
 
     fn spawn_portable_test_module(
@@ -7732,9 +7741,15 @@ mod tests {
             .vm_identity_domain()
             .mint_port(7)
             .expect("the test port fits this scheduler VM");
-        let reason = ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("port_failure")));
-
-        sched.deliver_port_exit_signal(&port, &pid, reason);
+        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("port_failure"));
+        let delivery = match sched.kernel.state().prepare_resident_port_exit(
+            &pid, &pid, &port, dreamvm_process::PreparedResidentPortExitReason::Abnormal(&reason),
+        ) {
+            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => delivery,
+            _ => panic!("the live port owner accepts its prepared exit"),
+        };
+        sched.kernel.commit_selected_natural_port_exit(delivery).unwrap();
+        sched.drain_taskless_process_work(&pid);
 
         assert!(!sched.is_alive(&pid));
         assert_eq!(
@@ -8458,7 +8473,6 @@ mod tests {
     #[test]
     fn timer_fires_and_delivers_timeout_tuple_with_concurrent_activity() {
         use dreamvm_process::{ProcessStatus, SpawnOpts};
-        use dreamvm_term::{ReprView, Term};
 
         let atom_table = AtomTable::default();
         let (worker_module, worker_fn) = trivial_module(&atom_table, "worker", 1);
@@ -8476,15 +8490,8 @@ mod tests {
         // Register a due-now timer targeting the parked process. Delay 0 means
         // `now_ms()` (any value) is already >= the deadline.
         let now = dreamvm_timer::now_ms();
-        let timer_ref = sched.test_with_resident_ops(|residents| {
-            residents.start_timer(
-                now,
-                0,
-                dreamvm_term::OffHeapTerm::detach(&Term::pid(target_pid.clone())),
-                dreamvm_term::OffHeapTerm::detach(&Term::from(99i64)),
-                dreamvm_timer::DeliveryKind::Wrapped,
-            )
-        });
+        let timer_ref = start_selected_test_timer(&mut sched, target_pid.clone(), now,
+            OwnedTerm::portable_small(99).unwrap(), dreamvm_timer::DeliveryKind::Wrapped);
 
         // Concurrent activity: a worker that runs and exits. Driving it calls
         // run_one, which expires the due timer.
@@ -8500,30 +8507,15 @@ mod tests {
         let _ = sched.run();
 
         // The target's mailbox must now hold {timeout, Ref, 99}.
-        let msgs = sched
-            .test_with_resident(&target_pid, |process| process.inbox.peek_all())
-            .expect("target must still be live (it was parked, not run)");
-        let msg = msgs.first().expect("timer must deliver a timeout message");
-        match msg.view() {
-            ReprView::Tuple(elems) if elems.len() == 3 => {
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "timeout"),
-                    "element 0 must be the atom `timeout`"
-                );
-                match elems[1].view() {
-                    ReprView::Ref(r) => assert_eq!(
-                        r, &timer_ref,
-                        "element 1 must be the timer ref returned by start"
-                    ),
-                    other => panic!("element 1 must be the timer ref, got {other:?}"),
-                }
-                assert!(
-                    matches!(elems[2].view(), ReprView::Int(99)),
-                    "element 2 must be the user payload Msg"
-                );
-            }
-            other => panic!("expected {{timeout, Ref, 99}}, got {other:?}"),
-        }
+        let message = sched.test_take_mailbox_message(&target_pid).unwrap()
+            .expect("the parked target receives the timer message");
+        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("timeout")),
+                erly_etf::Term::Reference(timer_ref.to_erly()),
+                erly_etf::Term::SmallInteger(99),
+            ]));
+        assert!(sched.test_take_mailbox_message(&target_pid).unwrap().is_none());
 
         // And the target must have been flipped Waiting -> Runnable by the
         // timeout delivery (the wakeup path).
@@ -11820,18 +11812,19 @@ mod tests {
                 ..SpawnOpts::default()
             })
             .unwrap();
-        sched
-            .test_with_resident_mut_preserving_membership(&signal_limited, |process| {
-                process.push_signal(dreamvm_process::Signal::Exit {
-                    from: sender_pid.clone(),
-                    reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
-                    link_exit: false,
-                    normal_kills: false,
-                    trace_token: None,
-                    priority: false,
-                });
-            })
-            .unwrap();
+        let stage_exit = |sched: &mut Scheduler, target: &DreamPid| {
+            let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
+                sender_pid.clone(), dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+                vec![OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"))], None, false,
+            ).unwrap();
+            let route = sched.kernel.state().prepare_resident_delivery_route(target).unwrap().unwrap();
+            let delivery = route.prepare_signal_recipe(recipe)
+                .unwrap_or_else(|_| panic!("the exact target accepts its exit recipe"));
+            assert!(sched.kernel.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            }).unwrap());
+        };
+        stage_exit(&mut sched, &signal_limited);
 
         sched.drain_taskless_process_work(&signal_limited);
         assert!(!sched.is_alive(&signal_limited));
@@ -11849,17 +11842,10 @@ mod tests {
         sched
             .test_with_resident_mut_preserving_membership(&message_limited, |process| {
                 process.flags.trap_exit = true;
-                process.push_signal(dreamvm_process::Signal::Exit {
-                    from: sender_pid,
-                    reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
-                    link_exit: false,
-                    normal_kills: false,
-                    trace_token: None,
-                    priority: false,
-                });
             })
             .unwrap();
 
+        stage_exit(&mut sched, &message_limited);
         sched.drain_taskless_process_work(&message_limited);
         assert!(!sched.is_alive(&message_limited));
     }
@@ -12805,8 +12791,7 @@ mod tests {
             .vm_identity_domain()
             .mint_pid(7, 0)
             .expect("active scheduler identity domain");
-        let socket_term =
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
+        let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
         let (_tx, rx) = std::sync::mpsc::channel();
         let id = registry
             .register(owner.clone(), socket_term, SocketKind::Tcp)
@@ -12842,8 +12827,7 @@ mod tests {
             .vm_identity_domain()
             .mint_pid(8, 0)
             .expect("active scheduler identity domain");
-        let socket_term =
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
+        let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
         sched
             .socket_delivery_registry()
             .register(owner, socket_term, SocketKind::Tcp);
@@ -12898,8 +12882,7 @@ mod tests {
         // pure-socket client with an empty port table).
         let registry = sched.socket_delivery_registry();
         let owner = resident_pid(&sched, &pid);
-        let socket_term =
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
+        let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
         let (_tx, rx) = std::sync::mpsc::channel();
         let id = registry
             .register(owner.clone(), socket_term, SocketKind::Tcp)
@@ -12909,14 +12892,8 @@ mod tests {
         let waker = registry.waker();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
-            sched.test_with_resident_ops(|residents| {
-                residents.start_timer_abs(
-                    deadline,
-                    off(Term::pid(pid)),
-                    off(Term::nil()),
-                    dreamvm_timer::DeliveryKind::ReceiveTimeout,
-                );
-            });
+            start_selected_test_timer(&mut sched, pid, deadline, OwnedTerm::portable_nil(),
+                dreamvm_timer::DeliveryKind::ReceiveTimeout);
             sched.park_until_next_timer();
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -12983,14 +12960,8 @@ mod tests {
         let inbox_notify = sched.scheduler_inbox_notify();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
-            sched.test_with_resident_ops(|residents| {
-                residents.start_timer_abs(
-                    deadline,
-                    off(Term::pid(pid)),
-                    off(Term::nil()),
-                    dreamvm_timer::DeliveryKind::ReceiveTimeout,
-                );
-            });
+            start_selected_test_timer(&mut sched, pid, deadline, OwnedTerm::portable_nil(),
+                dreamvm_timer::DeliveryKind::ReceiveTimeout);
             sched.park_until_next_timer();
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -13060,14 +13031,8 @@ mod tests {
         let parked_domain = Arc::clone(&domain);
         let parked_callbacks = Arc::clone(&callbacks);
         let park = tokio::task::spawn_blocking(move || {
-            sched.test_with_resident_ops(|residents| {
-                residents.start_timer_abs(
-                    deadline,
-                    off(Term::pid(pid)),
-                    off(Term::nil()),
-                    dreamvm_timer::DeliveryKind::ReceiveTimeout,
-                );
-            });
+            start_selected_test_timer(&mut sched, pid, deadline, OwnedTerm::portable_nil(),
+                dreamvm_timer::DeliveryKind::ReceiveTimeout);
             sched.park_until_next_timer();
             let pending_before_drain = parked_domain.has_pending_finalizers();
             let callbacks_before_drain =
@@ -13108,10 +13073,8 @@ mod tests {
     /// time to push its data into the channel and `drain_port_messages` returns
     /// non-empty output.
     ///
-    /// Uses a synthetic owner pid that is not resident in the scheduler's
-    /// Store, so the port is not closed on process exit. This isolates
-    /// the mechanism under test (drain_port_messages + park_for_io) from the
-    /// full scheduler lifecycle.
+    /// A parked taskless resident owns the real port and receives its data
+    /// through the selected scheduler delivery path after each I/O wake.
     ///
     /// OTP: `erts/emulator/beam/io.c` `deliver_read_message` -- the port driver
     /// delivers output to the owner's mailbox at every scheduler poll, regardless
@@ -13124,13 +13087,7 @@ mod tests {
         let bif_table = BifTable::new();
         let mut sched = Scheduler::new(atom_table, bif_table);
 
-        // Synthetic owner pid -- not a real scheduler process, so
-        // `close_ports_for_owner` is never called and the port stays alive
-        // for the duration of this test.
-        let synthetic_owner = sched
-            .vm_identity_domain()
-            .mint_pid(999, 0)
-            .expect("the synthetic owner fits this scheduler VM");
+        let owner = sched.test_admit_resident(SpawnOpts::default());
 
         // Open an /bin/echo port.  The reader task fires notify_one() and
         // sends a Data message into the channel within a few ms.
@@ -13141,21 +13098,34 @@ mod tests {
             ..Default::default()
         };
         let handle = tokio::runtime::Handle::current();
-        sched
+        let port = sched
             .port_table_mut()
-            .open_port(&config, synthetic_owner, &handle)
+            .open_port(&config, owner.clone(), &handle)
             .expect("open /bin/echo port must succeed");
 
         // park_for_io yields to tokio so the reader task can deliver its byte.
-        // After it returns, drain_port_messages must be non-empty.
+        // After it returns, selected delivery must publish the data mailbox.
         let got_data = tokio::task::spawn_blocking(move || {
             // One park is enough: the echo reader fires immediately.
             // Give it a 50 ms cap in case the system is slow.
             for _ in 0..10 {
                 sched.park_for_io(10);
-                let msgs = sched.port_table_mut().drain_port_messages();
-                if !msgs.is_empty() {
-                    return true;
+                for _ in 0..64 {
+                    sched.deliver_async_io_messages();
+                    sched.drain_taskless_process_work(&owner);
+                    if let Some(message) = sched.test_take_mailbox_message(&owner).unwrap() {
+                        let message = dreamvm_etf::owned_to_etf(message).unwrap();
+                        if let erly_etf::Term::Tuple(fields) = &message
+                            && fields.len() == 2
+                            && fields[0] == erly_etf::Term::Port(port.to_erly())
+                            && fields[1] == erly_etf::Term::Tuple(vec![
+                                erly_etf::Term::Atom(erly_symbols::Atom::known("data")),
+                                erly_etf::Term::Binary(b"idle-drain-test\n".to_vec()),
+                            ])
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
             false
@@ -13165,7 +13135,7 @@ mod tests {
 
         assert!(
             got_data,
-            "drain_port_messages must return data within 10 x park_for_io(10) iterations"
+            "selected port delivery must return exact data within 10 I/O parks"
         );
     }
 
