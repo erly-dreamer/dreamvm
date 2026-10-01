@@ -191,29 +191,28 @@ fn sendfile_now(fd: i32, file: BorrowedFd<'_>, offset: i64, count: usize, counte
         let want = if count == 0 { CHUNK } else { remaining.min(CHUNK) };
         let result = crate::raw_sockopt::sendfile_ordinal(fd, file, &mut offset, want);
         counters.cnt = counters.cnt.wrapping_add(1);
-        if let Ok(bytes) = result.as_ref() {
-            if *bytes > 0 {
-                total = total.wrapping_add(*bytes as u64);
-                counters.pkg = counters.pkg.wrapping_add(1);
-                counters.byte = counters.byte.wrapping_add(*bytes as u64);
-                counters.pkg_max = counters.pkg_max.max(total);
-                counters.max_cnt = counters.max_cnt.wrapping_add(*bytes as u64);
-                counters.max = counters.max.max(counters.max_cnt);
-                if count > 0 {
-                    remaining -= *bytes;
-                    if remaining == 0 { return Terminal::Complete(total); }
-                }
+        let bytes = result.bytes;
+        if bytes > 0 {
+            total = total.wrapping_add(bytes as u64);
+            counters.pkg = counters.pkg.wrapping_add(1);
+            counters.byte = counters.byte.wrapping_add(bytes as u64);
+            counters.pkg_max = counters.pkg_max.max(total);
+            counters.max_cnt = counters.max_cnt.wrapping_add(bytes as u64);
+            counters.max = counters.max.max(counters.max_cnt);
+            if count > 0 {
+                remaining -= bytes;
+                if remaining == 0 { return Terminal::Complete(total); }
             }
         }
-        match result {
-            Ok(0) => return Terminal::Complete(total),
-            Ok(_) => continue,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+        match result.error {
+            None if bytes == 0 => return Terminal::Complete(total),
+            None => continue,
+            Some(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Some(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 counters.waits = counters.waits.wrapping_add(1);
                 return Terminal::Select(total);
             }
-            Err(error) => {
+            Some(error) => {
                 counters.fails = counters.fails.wrapping_add(1);
                 return Terminal::Error(io_reason(&error));
             }

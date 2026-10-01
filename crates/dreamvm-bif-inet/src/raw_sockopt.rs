@@ -390,61 +390,76 @@ pub(crate) fn write_linger_ordinal(fd: i32, onoff: bool, seconds: i32) -> io::Re
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// Send one bounded file range through an output descriptor ordinal.
+/// Result of one sendfile syscall, including progress on an error return.
+pub(crate) struct SendfileSyscall {
+    /// Bytes transferred by this syscall, including a partial error result.
+    pub bytes: usize,
+    /// Errno from this same syscall, preserved independently of progress.
+    pub error: Option<io::Error>,
+}
+
+/// Send one file range through an output descriptor ordinal.
 ///
-/// The caller locks the sole socket state for this syscall. The output ordinal
-/// is validated by the kernel and never converted into a borrowed or owning
-/// descriptor. The input is the admitted worker's actual owned duplicate.
+/// The caller locks the sole socket state. The kernel validates the output
+/// ordinal; no descriptor borrow or owner is manufactured for it. The input
+/// is the admitted worker's actual owned duplicate. BSD progress and errno
+/// remain together so the consumer can apply OTP's count-before-error rule.
 pub(crate) fn sendfile_ordinal(
     output: i32,
     input: std::os::fd::BorrowedFd<'_>,
     offset: &mut i64,
     count: usize,
-) -> io::Result<usize> {
-    let mut native_offset = *offset as libc::off_t;
+) -> SendfileSyscall {
+    let failure = |error| SendfileSyscall { bytes: 0, error: Some(error) };
+    let native_offset = *offset as libc::off_t;
     if native_offset as i64 != *offset {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        return failure(io::Error::from_raw_os_error(libc::EINVAL));
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        // SAFETY: the offset points to initialized, exclusive off_t storage.
-        // Both descriptor integers are kernel-validated for this one syscall;
-        // no Rust reference or descriptor owner is manufactured for output.
+        let mut native_offset = native_offset;
+        let previous = native_offset;
+        // SAFETY: initialized exclusive off_t storage. The kernel validates
+        // both integers; no output descriptor owner or borrow is fabricated.
         let result = unsafe { libc::sendfile(output, input.as_raw_fd(), &mut native_offset, count) };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            *offset = native_offset as i64;
-            Ok(result as usize)
-        }
+        let error = (result < 0).then(io::Error::last_os_error);
+        let Some(bytes) = native_offset.checked_sub(previous).and_then(|bytes| usize::try_from(bytes).ok()).filter(|bytes| *bytes <= count) else {
+            return failure(io::Error::from(io::ErrorKind::InvalidData));
+        };
+        *offset = native_offset as i64;
+        SendfileSyscall { bytes, error }
     }
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly"))]
     {
-        let mut sent: libc::off_t = 0;
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let result = {
-            sent = libc::off_t::try_from(count).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-            // SAFETY: initialized exclusive byte-count storage and a null
-            // optional header/trailer pointer. The kernel validates ordinals.
-            unsafe { libc::sendfile(input.as_raw_fd(), output, native_offset, &mut sent, std::ptr::null_mut(), 0) }
+        let mut sent = match libc::off_t::try_from(count) {
+            Ok(count) => count,
+            Err(_) => return failure(io::Error::from_raw_os_error(libc::EINVAL)),
         };
         #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-        // SAFETY: initialized exclusive byte-count storage and no optional
-        // headers/trailers. The kernel validates both descriptor integers.
+        let mut sent: libc::off_t = 0;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        // SAFETY: initialized exclusive byte-count storage, no optional
+        // headers/trailers, and kernel-validated descriptor integers.
+        let result = unsafe { libc::sendfile(input.as_raw_fd(), output, native_offset, &mut sent, std::ptr::null_mut(), 0) };
+        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+        // SAFETY: initialized exclusive byte-count storage, no optional
+        // headers/trailers, and kernel-validated descriptor integers.
         let result = unsafe { libc::sendfile(input.as_raw_fd(), output, native_offset, count, std::ptr::null_mut(), &mut sent, 0) };
-        if sent > 0 {
-            *offset = offset.checked_add(sent as i64).ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-            usize::try_from(sent).map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
-        } else if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(0)
-        }
+        let error = (result < 0).then(io::Error::last_os_error);
+        let Some(bytes) = usize::try_from(sent).ok().filter(|bytes| *bytes <= count) else {
+            return failure(io::Error::from(io::ErrorKind::InvalidData));
+        };
+        let Some(next_offset) = offset.checked_add(sent as i64) else {
+            return failure(io::Error::from_raw_os_error(libc::EOVERFLOW));
+        };
+        *offset = next_offset;
+        SendfileSyscall { bytes, error }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly")))]
     {
-        let _ = (output, input, count, &mut native_offset);
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+        let _ = (output, input, count, native_offset);
+        failure(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
 
