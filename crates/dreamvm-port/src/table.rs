@@ -109,7 +109,6 @@ pub struct PortInfoSnapshot {
 /// The table reserves every pending monitor-DOWN slot before this value is
 /// returned. Its commit path removes the port and appends the exact monitor
 /// cohort without further vector growth.
-
 #[doc(hidden)]
 #[must_use = "a prepared port close must commit or retire before table mutation"]
 pub struct PreparedPortClose<'table> {
@@ -128,7 +127,6 @@ pub struct PreparedPortClose<'table> {
 /// remove every selected port and publish its DOWN records without a
 /// recoverable collection-capacity failure after the first mutation. Closing
 /// an OS port may still create Tokio task/channel state.
-
 #[doc(hidden)]
 #[must_use = "a prepared owner close must commit before process retirement"]
 pub struct PreparedPortOwnerClose<'table> {
@@ -146,7 +144,6 @@ pub struct PreparedPortOwnerClose<'table> {
 /// A retained incident came from descriptor shutdown after its port was
 /// withdrawn; later ports still completed before the incident reached the
 /// scheduler containment boundary.
-
 #[doc(hidden)]
 pub struct SelectedPortOwnerCloseCommit {
     closed: Vec<SelectedClosedPort>,
@@ -167,7 +164,6 @@ impl SelectedPortOwnerCloseCommit {
 }
 
 /// Allocation-complete authority for one selected port monitor target half.
-
 #[doc(hidden)]
 #[must_use = "a prepared port monitor must commit before releasing table authority"]
 pub struct PreparedPortMonitor<'table> {
@@ -177,7 +173,6 @@ pub struct PreparedPortMonitor<'table> {
 }
 
 /// Allocation-complete immediate `noproc` DOWN for one absent port monitor.
-
 #[doc(hidden)]
 #[must_use = "a prepared immediate port DOWN must commit before releasing table authority"]
 pub struct PreparedPortMonitorNoproc<'table> {
@@ -186,7 +181,6 @@ pub struct PreparedPortMonitorNoproc<'table> {
 }
 
 /// Borrowing selected teardown of one port-monitor target half.
-
 #[doc(hidden)]
 #[must_use = "a prepared port demonitor must commit before releasing table authority"]
 pub struct PreparedPortDemonitor<'table> {
@@ -203,7 +197,6 @@ pub struct PreparedPortDemonitor<'table> {
 /// guard keeps the exact table borrowed between reservation and host
 /// preparation, so the reserved slot cannot be consumed by an interleaving
 /// open.
-
 #[doc(hidden)]
 #[must_use = "a prepared port-open identity must prepare or release its table borrow"]
 pub struct PreparedPortOpenIdentity<'table> {
@@ -219,7 +212,6 @@ pub struct PreparedPortOpenIdentity<'table> {
 /// Construction may spawn a child or bind a listener, but this carrier is
 /// created only after the upper frame has prepared the exact destination and
 /// lexical continuation. Commit only inserts into a pre-reserved table slot.
-
 #[doc(hidden)]
 #[must_use = "a host-complete port open must commit or retire unpublished"]
 pub struct PreparedPortOpenCommit<'table> {
@@ -231,7 +223,6 @@ pub struct PreparedPortOpenCommit<'table> {
 }
 
 /// One selected encoded trace reserved against a live IP tracer.
-
 #[doc(hidden)]
 #[must_use = "a prepared IP trace must commit or retire"]
 pub struct PreparedSelectedIpTrace<'table> {
@@ -251,7 +242,6 @@ impl PreparedSelectedIpTrace<'_> {
 /// One fully admitted ordered IP trace fanout. It retains no port-table borrow,
 /// so the caller can prepare a send payload before committing the frozen trace
 /// batch under that same scheduler owner. No queue changes until commit.
-
 #[doc(hidden)]
 #[must_use = "a prepared IP trace batch must commit or retire"]
 pub struct PreparedSelectedIpTraceBatch {
@@ -262,7 +252,6 @@ pub struct PreparedSelectedIpTraceBatch {
 /// The only port-table capability lent while a prepared command is pending.
 /// It publishes admitted trace batches without exposing driver replacement,
 /// file mutation, or new command preparation.
-
 #[doc(hidden)]
 pub struct SelectedTracePortCommit<'table> {
     table: &'table mut PortTable,
@@ -270,7 +259,6 @@ pub struct SelectedTracePortCommit<'table> {
 
 /// One completely admitted ordered trace fanout to local OS, RAM, and IP ports.
 /// It owns each ETF source until commit and holds no port-table borrow.
-
 #[doc(hidden)]
 #[must_use = "a prepared trace port batch must commit or retire"]
 pub struct PreparedSelectedTracePortBatch {
@@ -310,7 +298,6 @@ impl PreparedSelectedTracePortBatchEntry {
 }
 
 /// Refusal before any destination has seen a selected trace Port event.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedTracePortBatchError {
@@ -426,7 +413,6 @@ enum PreparedPortOpenSlot {
 }
 
 /// Allocation-complete selected owner-link removal.
-
 #[doc(hidden)]
 #[must_use = "a prepared port unlink must commit or release its table borrow"]
 pub struct PreparedPortUnlink<'table> {
@@ -437,7 +423,6 @@ pub struct PreparedPortUnlink<'table> {
 }
 
 /// Allocation-complete selected port-owner replacement.
-
 #[doc(hidden)]
 #[must_use = "a prepared port connect must commit or release its reservation"]
 pub struct PreparedPortConnect {
@@ -450,7 +435,6 @@ pub struct PreparedPortConnect {
 }
 
 /// One live port-info driver callback retained until its result installs.
-
 #[doc(hidden)]
 #[must_use = "a prepared port-info callback must commit or release its reservation"]
 pub struct PreparedPortInfoActivity {
@@ -507,7 +491,6 @@ impl PreparedPortConnect {
 }
 
 /// Borrowing selected OS-port command with a dormant host worker.
-
 #[doc(hidden)]
 #[must_use = "a prepared port command must install its trap or retire"]
 pub struct PreparedPortCommand<'table> {
@@ -519,7 +502,6 @@ pub struct PreparedPortCommand<'table> {
 }
 
 /// Borrowing selected RAM-file command with every reply allocation complete.
-
 #[doc(hidden)]
 #[must_use = "a prepared RAM-file port command must commit or release its table borrow"]
 pub struct PreparedPortRamCommand<'table, 'command> {
@@ -533,7 +515,6 @@ pub struct PreparedPortRamCommand<'table, 'command> {
 }
 
 /// Allocation-complete immediate IP tracer output callback.
-
 #[doc(hidden)]
 #[must_use = "install the command return before committing the IP callback"]
 pub struct PreparedPortIpTracerCommand {
@@ -567,7 +548,6 @@ impl PreparedPortIpTracerCommand {
 ///
 /// The driver borrow keeps the exact live Port in place until the caller
 /// installs the binary reply and commits the immediate callback.
-
 #[doc(hidden)]
 #[must_use = "install the reply before committing its driver callback"]
 pub struct PreparedIpTracerPortControl<'table> {
@@ -594,7 +574,6 @@ impl PreparedIpTracerPortControl<'_> {
 /// The scheduler must build and arm the reply before calling `commit`. A
 /// dropped transaction closes any candidate socket and leaves the linked
 /// driver unopened, so a refused destination build can retry this call.
-
 #[doc(hidden)]
 #[must_use = "install the reply before committing its driver effect"]
 pub struct PreparedInetPortControl<'table> {
@@ -637,7 +616,6 @@ impl PreparedInetPortControl<'_> {
 /// BIND and LISTEN retain their reply separately because a host syscall runs
 /// only after the scheduler installs a saved-result trap. Dropping this guard
 /// before that admission records no event.
-
 #[doc(hidden)]
 #[must_use = "commit the admitted inet callback or release its reservation"]
 pub struct PreparedInetPortActivity {
@@ -656,7 +634,6 @@ impl PreparedInetPortActivity {
 }
 
 /// An inet callback whose active edge has been published.
-
 #[doc(hidden)]
 #[must_use = "finish the callback after its host effect or private reply"]
 pub struct ActiveInetPortActivity {
@@ -742,7 +719,6 @@ fn selected_inet_control_reply(
 }
 
 /// Private bind reply retained without allocation after a one-shot host bind.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectedInetBindReply {
@@ -824,7 +800,6 @@ impl SelectedInetBindReply {
 ///
 /// This only encodes a typed result. It never calls `bind(2)` and must not
 /// cause the scheduler to repeat that effect after a destination refusal.
-
 #[doc(hidden)]
 pub fn selected_inet_bind_reply(
     result: Result<u16, InetDriverBindError>,
@@ -915,7 +890,6 @@ impl PreparedPortCommand<'_> {
 }
 
 /// Selected command preparation while the exact table remains borrowed.
-
 #[doc(hidden)]
 #[must_use = "a selected port command preparation owns its decoded bytes"]
 pub enum SelectedPortCommandPreparation<'table> {
@@ -952,7 +926,6 @@ impl PreparedPortUnlink<'_> {
 }
 
 /// Allocation-complete selected opaque-data replacement.
-
 #[doc(hidden)]
 #[must_use = "a prepared port-data write must commit or return its exact source"]
 pub struct PreparedPortDataSet<'table> {
@@ -981,7 +954,6 @@ impl PreparedPortDataSet<'_> {
 }
 
 /// Selected preparation of one opaque-data replacement.
-
 #[doc(hidden)]
 #[must_use = "a selected port-data preparation retains its exact source"]
 pub enum SelectedPortDataPreparation<'table> {
@@ -1207,7 +1179,6 @@ impl PreparedPortOpenCommit<'_> {
 }
 
 /// Committed selected close whose displaced opaque data remains owned.
-
 #[doc(hidden)]
 #[must_use = "the displaced port-data source must retire under containment"]
 pub struct SelectedClosedPort {
@@ -1223,13 +1194,16 @@ impl SelectedClosedPort {
     }
 
     /// Retire the displaced opaque source outside port-table authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if the displaced source's drop panics.
     pub fn retire_port_data(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.port_data)))
     }
 }
 
 /// Selected natural-removal result with exact displaced opaque data.
-
 #[doc(hidden)]
 #[must_use = "the displaced port-data source must retire under containment"]
 pub struct SelectedPortRemoval {
@@ -1244,6 +1218,10 @@ impl SelectedPortRemoval {
     }
 
     /// Retire the displaced opaque source outside port-table authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if the displaced source's drop panics.
     pub fn retire_port_data(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.port_data)))
     }
@@ -1643,6 +1621,10 @@ pub struct PortMonitorDown {
 
 impl PortMonitorDown {
     /// Retire one committed DOWN source after its destination publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if retiring the retained reason panics.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
@@ -1653,7 +1635,6 @@ type RetainedPortMonitorReason = OwnedTerm;
 type RetainedPortData = OwnedTerm;
 
 /// Selected result of replacing one live port's opaque data owner.
-
 #[doc(hidden)]
 #[must_use = "the displaced selected port-data owner must retire under containment"]
 pub struct SelectedPortDataUpdate {
@@ -1662,13 +1643,16 @@ pub struct SelectedPortDataUpdate {
 
 impl SelectedPortDataUpdate {
     /// Retire the displaced immutable owner outside port-table authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if the displaced owner's drop panics.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.previous)))
     }
 }
 
 /// Selected outcome of one opaque port-data write attempt.
-
 #[doc(hidden)]
 #[must_use = "the exact selected port-data source must remain owned"]
 pub enum SelectedPortDataSet {
@@ -1679,7 +1663,6 @@ pub enum SelectedPortDataSet {
 }
 
 /// Selected snapshot of one live port's opaque data slot.
-
 #[doc(hidden)]
 pub enum SelectedPortDataSnapshot {
     /// No value was installed, so the caller builds scalar `undefined`.
@@ -1693,14 +1676,12 @@ pub enum SelectedPortDataSnapshot {
 /// Reading the front does not withdraw it. The scheduler first reserves the
 /// observer route and destination recipe, then commits exactly that front.
 /// Dropping the guard before commit leaves the full queue untouched.
-
 #[doc(hidden)]
 pub struct GuardedPortMonitorDowns<'table> {
     pending: &'table mut VecDeque<PortMonitorDown>,
 }
 
 /// One selected host-owned port delivery awaiting destination publication.
-
 #[doc(hidden)]
 #[must_use = "a committed port-delivery source must retire under containment"]
 pub struct SelectedPortDelivery {
@@ -1736,6 +1717,11 @@ impl SelectedPortDelivery {
     }
 
     /// Retire one committed host delivery after destination publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns a contained panic payload if the retained host source panics
+    /// during retirement.
     pub fn retire(self) -> std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self)))
     }
@@ -1747,7 +1733,6 @@ impl SelectedPortDelivery {
 /// after reserving their exact capacity. Dropping the guard leaves every
 /// uncommitted source in this same queue and order for the next scheduler
 /// attempt; it does not try to push host messages back through their receiver.
-
 #[doc(hidden)]
 pub struct GuardedPortDeliveries<'table> {
     table: &'table mut PortTable,
@@ -1758,7 +1743,6 @@ pub struct GuardedPortDeliveries<'table> {
 /// The scheduler freezes OTP-ordered recipients at the first attempt and
 /// advances the front's cursor only after each recipient publication. Dropping
 /// the guard leaves both source and progress installed for retry.
-
 struct SelectedBusyPortSuspend {
     source: (DreamPid, DreamPort),
     recipients: Option<Vec<DreamPid>>,
@@ -1766,7 +1750,6 @@ struct SelectedBusyPortSuspend {
 }
 
 /// Borrowing selected view of rootless busy-port suspend events.
-
 #[doc(hidden)]
 pub struct GuardedBusyPortSuspends<'table> {
     pending: &'table mut VecDeque<SelectedBusyPortSuspend>,
@@ -2205,8 +2188,7 @@ impl PortTable {
     fn occupied_slots(&self) -> usize {
         let occupied = self.ports.len() + self.ram_files.len() + self.ip_tracers.len();
 
-        let occupied = occupied + self.inet_drivers.len();
-        occupied
+        occupied + self.inet_drivers.len()
     }
 
     /// `true` when a new port would exceed the configured `+Q` limit.
@@ -2528,7 +2510,9 @@ impl PortTable {
     /// Admit a complete ordered selected IP trace fanout before any queue
     /// mutation. A refusal returns every exact versioned payload in source
     /// order, including frames already prepared during this attempt.
-
+    // The rejection carries the exact ordered source cohort alongside its
+    // reason; keep that ownership contract visible in the existing signature.
+    #[allow(clippy::type_complexity)]
     #[doc(hidden)]
     pub fn prepare_selected_encoded_ip_trace_batch(
         &mut self,
@@ -2614,7 +2598,9 @@ impl PortTable {
     /// any OS descriptor, RAM driver, or IP queue observes an event. Every
     /// refusal restores the exact input bytes and source order. A local Port
     /// that has already closed is an ordinary skipped route.
-
+    // Every rejected route returns its original bytes and identity in order.
+    // Keep that source-conservation contract explicit in this signature.
+    #[allow(clippy::type_complexity)]
     #[doc(hidden)]
     pub fn prepare_selected_trace_port_batch(
         &mut self,
@@ -3978,8 +3964,7 @@ impl PortTable {
             || self.ram_files.contains_key(&id)
             || self.ip_tracers.contains_key(&id);
 
-        let present = present || self.inet_drivers.contains_key(&id);
-        present
+        present || self.inet_drivers.contains_key(&id)
     }
 
     /// Close one selected port while preserving its displaced data source.
@@ -4563,8 +4548,7 @@ impl PortTable {
             || self.ram_files.contains_key(&port_id)
             || self.ip_tracers.contains_key(&port_id);
 
-        let present = present || self.inet_drivers.contains_key(&port_id);
-        present
+        present || self.inet_drivers.contains_key(&port_id)
     }
 
     /// `true` if the numeric ID names a live port. Public mirror of the
@@ -4733,7 +4717,7 @@ impl PortTable {
                 return Ok(false);
             };
             prepared.commit(monitor);
-            return Ok(true);
+            Ok(true)
         }
     }
 
@@ -4885,10 +4869,10 @@ impl PortTable {
             let Some(down) = self.take_pending_monitor_down(mref)? else {
                 return Ok(false);
             };
-            return down
+            down
                 .retire()
                 .map(|()| true)
-                .map_err(|_| PortIdentityError::Storage);
+                .map_err(|_| PortIdentityError::Storage)
         }
     }
 
