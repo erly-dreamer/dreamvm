@@ -10789,58 +10789,24 @@ mod tests {
     /// OTP: `net_kernel.erl::mark_nodeup_send`.
     #[test]
     fn apply_node_up_delivers_to_subscribers() {
-        use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
-
-        let atom_table = AtomTable::default();
-        let mut sched = make_scheduler_with_atom_table(atom_table);
-
-        // Spawn a process and subscribe it to monitor_nodes (bare form).
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let subscriber = sched.test_admit_resident(SpawnOpts::default());
-        sched
-            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
-                process.flags.monitor_nodes.push(MonitorNodesOpts::BARE);
-            })
-            .unwrap();
-
-        // Drain init-time wakeups.
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::NodeUp {
-            is_hidden: false,
-            node: erly_symbols::NodeName::parse("peer@host").unwrap(),
-            connection_id: None,
-        }]);
-
-        // The subscriber must have received {nodeup, <<"peer@host">>} in its
-        // mailbox (delivered via `deliver_external` -> mailbox, not via signal
-        // queue). No wakeup is expected (deliver_external transitions Waiting ->
-        // Runnable internally when the process is Waiting, but the process was
-        // just spawned and is Runnable by default, so no separate wakeup entry).
-        let messages = sched
-            .test_with_resident(&subscriber, |process| process.inbox.peek_all())
-            .unwrap();
-        assert_eq!(
-            messages.len(),
-            1,
-            "monitor_nodes subscriber must receive one {{nodeup, Node}} message"
-        );
-        match messages[0].view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
-                let peer_idx = sched.env.atom_table().intern("peer@host").unwrap();
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodeup_idx),
-                    "first element must be `nodeup`"
-                );
-                assert!(
-                    matches!(elems[1].view(), ReprView::Atom(idx) if *idx == peer_idx),
-                    "second element must be the peer node atom"
-                );
-            }
-            other => panic!("expected {{nodeup, Node}} 2-tuple; got {other:?}"),
-        }
+        let unsubscribed = sched.test_admit_resident(SpawnOpts::default());
+        sched.test_with_resident_mut_preserving_membership(&subscriber, |process| {
+            process.flags.monitor_nodes.push(dreamvm_process::MonitorNodesOpts::BARE);
+        }).unwrap();
+        sched.dist_inbox_sender().push(DistEvent::NodeUp {
+            is_hidden: false, node: erly_symbols::NodeName::parse("peer@host").unwrap(), connection_id: None,
+        });
+        let _ = sched.run_one();
+        let message = sched.test_take_mailbox_message(&subscriber).unwrap().expect("the subscriber receives nodeup");
+        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("nodeup")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("peer@host")),
+        ]));
+        assert!(sched.test_take_mailbox_message(&subscriber).unwrap().is_none());
+        assert!(sched.test_take_mailbox_message(&unsubscribed).unwrap().is_none());
     }
-
     /// The OS-signal drain fans `{notify, SigAtom}` out to native
     /// `Env::trap_signal` subscribers and services the watcher-arm request.
     #[test]
@@ -11886,221 +11852,127 @@ mod tests {
     /// OTP: `erts/emulator/beam/dist.c::erts_do_net_exits`.
     #[test]
     fn apply_node_down_delivers_signals_and_subscriber_messages() {
-        use dreamvm_process::signal_queue::Signal;
-        use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
-        use dreamvm_resources::DistInboxNodeDownCause;
-        use dreamvm_term::{Pid as DreamPid, ReprView};
-
-        let atom_table = AtomTable::default();
-        let mut sched = make_scheduler_with_atom_table(atom_table);
-
-        // Spawn three local processes: a link-holder, a monitor watcher, and a
-        // monitor_nodes subscriber.
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let linker = sched.test_admit_resident(SpawnOpts::default());
         let watcher = sched.test_admit_resident(SpawnOpts::default());
         let subscriber = sched.test_admit_resident(SpawnOpts::default());
-
-        // Subscribe `subscriber` to monitor_nodes (bare form).
-        sched
-            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
-                process.flags.monitor_nodes.push(MonitorNodesOpts::BARE);
-            })
-            .unwrap();
-
-        let remote = make_erl_pid_remote("gone@host");
+        let remote = DreamPid::external(make_erl_pid_remote("gone@host"));
         let monitor_ref = make_local_ref(&sched, 202);
-
-        sched.test_with_resident_ops(|residents| {
-            residents.take_pending_wakeups();
+        sched.test_with_resident_mut_preserving_membership(&subscriber, |process| {
+            process.flags.monitor_nodes.push(dreamvm_process::MonitorNodesOpts::BARE);
+        }).unwrap();
+        sched.test_with_resident_mut_preserving_membership(&linker, |process| {
+            process.flags.trap_exit = true;
+            process.try_reserve_selected_process_link().unwrap();
+            process.commit_selected_process_link(remote.clone());
+        }).unwrap();
+        sched.test_with_resident_mut_preserving_membership(&watcher, |process| {
+            process.try_reserve_selected_process_monitor_origin().unwrap();
+            process.commit_selected_process_monitor_origin(monitor_ref.clone(), remote.clone());
+        }).unwrap();
+        sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            is_hidden: false, node: erly_symbols::NodeName::parse("gone@host").unwrap(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            notify_node_observers: true, link_pairs: vec![(linker.clone(), remote.clone())],
+            local_monitors: vec![(dreamvm_resources::DistMonitorRecipient::Process(watcher.clone()),
+                monitor_ref.clone(), dreamvm_resources::DistMonitorObject::Pid(remote.clone()))],
         });
-
-        // Apply NodeDown: link (linker, remote), local-origin monitor (watcher
-        // -> remote via monitor_ref).
-        sched.apply_dist_events(vec![DistEvent::NodeDown {
-            is_hidden: false,
-            node: erly_symbols::NodeName::parse("gone@host").unwrap(),
-            cause: DistInboxNodeDownCause::ConnectionClosed,
-            notify_node_observers: true,
-            link_pairs: vec![(
-                resident_pid(&sched, &linker),
-                DreamPid::external(remote.clone()),
-            )],
-            local_monitors: vec![(
-                dreamvm_resources::DistMonitorRecipient::Process(resident_pid(&sched, &watcher)),
-                local_fixture_ref(&sched, &monitor_ref),
-                dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(remote.clone())),
-            )],
-        }]);
-
-        // 1. linker must have a Signal::Exit in its queue.
-        let exit = sched
-            .test_with_resident_mut_preserving_membership(&linker, |process| {
-                let mut found = None;
-                while let Some(sig) = process.next_signal() {
-                    if matches!(sig, Signal::Exit { .. }) {
-                        found = Some(sig);
-                        break;
-                    }
-                }
-                found
-            })
-            .unwrap();
-        let Signal::Exit {
-            reason, link_exit, ..
-        } = exit.expect("linker must get Signal::Exit")
-        else {
-            panic!("expected Signal::Exit");
-        };
-        assert!(link_exit, "nodedown link exit must be link-propagated");
-        let noconn_idx = sched.env.atom_table().intern("noconnection").unwrap();
-        assert!(
-            matches!(&reason, dreamvm_process::ExitReason::Abnormal(t) if matches!(t.view(), ReprView::Atom(idx) if *idx == noconn_idx)),
-            "link exit reason must be `noconnection`"
-        );
-
-        // 2. watcher must have a Signal::Down in its queue.
-        let down = sched
-            .test_with_resident_mut_preserving_membership(&watcher, |process| {
-                let mut found = None;
-                while let Some(sig) = process.next_signal() {
-                    if matches!(sig, Signal::Down { .. }) {
-                        found = Some(sig);
-                        break;
-                    }
-                }
-                found
-            })
-            .unwrap();
-        let Signal::Down { reason, .. } = down.expect("watcher must get Signal::Down") else {
-            panic!("expected Signal::Down");
-        };
-        assert!(
-            matches!(reason.view(), ReprView::Atom(idx) if *idx == noconn_idx),
-            "DOWN reason must be `noconnection`"
-        );
-
-        // 3. subscriber must have {nodedown, <<"gone@host">>} in its mailbox.
-        let subscriber_messages = sched
-            .test_with_resident(&subscriber, |process| {
-                assert_eq!(
-                    process.inbox.message_len(),
-                    1,
-                    "monitor_nodes subscriber must receive one {{nodedown, Node}} message"
-                );
-                process.inbox.peek_all()
-            })
-            .unwrap();
-        match subscriber_messages[0].view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                let nodedown_idx = sched.env.atom_table().intern("nodedown").unwrap();
-                let gone_idx = sched.env.atom_table().intern("gone@host").unwrap();
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodedown_idx),
-                    "first element must be `nodedown`"
-                );
-                assert!(
-                    matches!(elems[1].view(), ReprView::Atom(idx) if *idx == gone_idx),
-                    "second element must be the gone node atom"
-                );
-            }
-            other => panic!("expected {{nodedown, Node}} 2-tuple; got {other:?}"),
+        let _ = sched.run_one();
+        let reason = erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"));
+        let exit = sched.test_take_mailbox_message(&linker).unwrap().expect("the linked peer receives EXIT");
+        assert_eq!(dreamvm_etf::owned_to_etf(exit).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+            erly_etf::Term::Pid(remote.to_erly()), reason.clone(),
+        ]));
+        let down = sched.test_take_mailbox_message(&watcher).unwrap().expect("the monitor receives DOWN");
+        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+            erly_etf::Term::Reference(monitor_ref.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+            erly_etf::Term::Pid(remote.to_erly()), reason,
+        ]));
+        let notification = sched.test_take_mailbox_message(&subscriber).unwrap().expect("the subscriber receives nodedown");
+        assert_eq!(dreamvm_etf::owned_to_etf(notification).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("nodedown")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("gone@host")),
+        ]));
+        for pid in [&linker, &watcher, &subscriber] {
+            assert!(sched.test_take_mailbox_message(pid).unwrap().is_none(), "each subscription completes once");
         }
+        assert_eq!(sched.test_with_resident(&linker, |process| process.selected_process_link_state(&remote)), Some((false, false)));
+        sched.test_with_resident(&watcher, |process| {
+            assert!(!process.rare_opt().unwrap().monitors_out.contains_key(&monitor_ref));
+        }).unwrap();
     }
-
     #[test]
     fn replacement_cleanup_retires_monitors_without_notifying_node_observers() {
         use std::sync::{Arc, Mutex};
-
-        use dreamvm_process::{
-            CompletionSender, MonitorNodesOpts, OffVmRemoteChannelTarget,
-            PendingOffVmRemoteChannelMonitor, SpawnOpts, signal_queue::Signal,
-        };
-        use dreamvm_resources::{DistInboxNodeDownCause, DistMonitorRecipient};
-        use dreamvm_term::{Pid as DreamPid, ReprView};
-
-        let atom_table = AtomTable::default();
-        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let watcher = sched.test_admit_resident(SpawnOpts::default());
         let subscriber = sched.test_admit_resident(SpawnOpts::default());
-        sched
-            .test_with_resident_mut_preserving_membership(&subscriber, |process| {
-                process.flags.monitor_nodes.push(MonitorNodesOpts::BARE);
-            })
-            .expect("subscriber");
-
-        let remote = make_erl_pid_remote("peer@host");
+        sched.test_with_resident_mut_preserving_membership(&subscriber, |process| {
+            process.flags.monitor_nodes.push(dreamvm_process::MonitorNodesOpts::BARE);
+        }).unwrap();
+        let remote = DreamPid::external(make_erl_pid_remote("peer@host"));
         let process_ref = make_local_ref(&sched, 203);
         let channel_ref = make_local_ref(&sched, 204);
-        let local = "nonode@nohost".parse::<erly_symbols::Atom>().expect("atom");
+        sched.test_with_resident_mut_preserving_membership(&watcher, |process| {
+            process.try_reserve_selected_process_monitor_origin().unwrap();
+            process.commit_selected_process_monitor_origin(process_ref.clone(), remote.clone());
+        }).unwrap();
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        assert!(sched.test_insert_channel_alias(
+        sched.eval_handle().try_request_call(
             channel_ref.clone(),
-            CompletionSender::new_monitored(move |outcome| {
-                outcomes_w.lock().expect("outcome lock").push(outcome)
+            dreamvm_process::CompletionSender::new_monitored_owned(move |outcome| {
+                outcomes_w.lock().expect("outcome lock").push(
+                    outcome.map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                        .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                )
             }),
-        ));
-        sched
-            .dist_outbox()
-            .establish_off_vm_channel_monitor(&PendingOffVmRemoteChannelMonitor {
-                ref_: channel_ref.clone(),
-                wire_watcher: DreamPid::external(ErlPid::new(local, 0, 204, 0)),
-                target: OffVmRemoteChannelTarget::Pid(DreamPid::external(remote.clone())),
-                action: OffVmRemoteAction::Call(off(Term::from(1i64))),
-            });
-
-        sched.apply_dist_events(vec![DistEvent::NodeDown {
-            node: erly_symbols::NodeName::parse("peer@host").unwrap(),
-            cause: DistInboxNodeDownCause::ConnectionClosed,
-            is_hidden: false,
-            notify_node_observers: false,
-            link_pairs: vec![],
-            local_monitors: vec![
-                (
-                    DistMonitorRecipient::Process(resident_pid(&sched, &watcher)),
-                    local_fixture_ref(&sched, &process_ref),
-                    dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(remote.clone())),
-                ),
-                (
-                    DistMonitorRecipient::ChannelAlias,
-                    local_fixture_ref(&sched, &channel_ref),
-                    dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(remote)),
-                ),
-            ],
-        }]);
-
-        assert!(matches!(
-            sched
-                .test_with_resident_mut_preserving_membership(&watcher, |process| {
-                    process.next_signal()
-                })
-                .expect("watcher"),
-            Some(Signal::Down { .. })
-        ));
-        let outcomes = outcomes.lock().expect("outcome lock");
-        let [Err(reason)] = outcomes.as_slice() else {
-            panic!("channel monitor must complete with one server-down outcome")
+            dreamvm_node_substrate::SendDest::RemotePid(remote.clone()),
+            selected_test_off_vm_call_source(1),
+        ).expect("the off-VM call enters selected ingress");
+        let _ = sched.run_one();
+        let mut monitors = sched.dist_outbox().take_off_vm_channel_monitors();
+        assert_eq!(monitors.len(), 1);
+        let call = monitors.pop().unwrap();
+        assert_eq!(call.ref_, channel_ref);
+        assert!(sched.dist_outbox().establish_off_vm_channel_monitor(&call));
+        let dreamvm_process::OffVmRemoteAction::Call { payload, admission } = call.action else {
+            panic!("the selected call retains its request admission");
         };
-        assert!(matches!(
-            reason.as_term().view(),
-            ReprView::Atom(index) if index.atom().as_str() == "noconnection"
-        ));
-        assert_eq!(
-            sched
-                .test_with_resident(&subscriber, |process| process.inbox.message_len())
-                .expect("subscriber"),
-            0,
-            "connection replacement must not look like an observable nodedown"
-        );
-        assert!(
-            sched
-                .dist_outbox()
-                .take_off_vm_channel_demonitors()
-                .is_empty(),
-            "terminal cleanup does not emit a demonitor"
-        );
-    }
+        sched.dist_outbox().commit_off_vm_channel_call(admission, payload);
 
+        sched.dist_inbox_sender().push(DistEvent::NodeDown {
+            node: erly_symbols::NodeName::parse("peer@host").unwrap(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            is_hidden: false, notify_node_observers: false, link_pairs: vec![],
+            local_monitors: vec![
+                (dreamvm_resources::DistMonitorRecipient::Process(watcher.clone()), process_ref.clone(),
+                    dreamvm_resources::DistMonitorObject::Pid(remote.clone())),
+                (dreamvm_resources::DistMonitorRecipient::ChannelAlias, channel_ref.clone(),
+                    dreamvm_resources::DistMonitorObject::Pid(remote.clone())),
+            ],
+        });
+        let _ = sched.run_one();
+        let down = sched.test_take_mailbox_message(&watcher).unwrap().expect("the process monitor receives DOWN");
+        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+            erly_etf::Term::Reference(process_ref.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+            erly_etf::Term::Pid(remote.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")),
+        ]));
+        assert_eq!(*outcomes.lock().expect("outcome lock"),
+            vec![Err(erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection")))]);
+        assert!(!sched.has_channel_alias(&channel_ref));
+        assert!(sched.test_take_mailbox_message(&watcher).unwrap().is_none());
+        assert!(sched.test_take_mailbox_message(&subscriber).unwrap().is_none(),
+            "connection replacement must not look like an observable nodedown");
+        assert!(sched.dist_outbox().take_off_vm_channel_demonitors().is_empty(),
+            "terminal cleanup does not emit a demonitor");
+    }
     // -----------------------------------------------------------------------
     // drain_dist_inbox tests (task #5 chunk 3)
     // -----------------------------------------------------------------------
