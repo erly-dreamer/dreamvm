@@ -259,7 +259,7 @@ impl<'a> ServiceContext<'a> {
             .map_err(|_| ProcessEffectError::VmStopped)
     }
 
-    /// Queue a selected one-shot timer from a scheduler-prepared source.
+    /// Queue a one-shot timer that delivers a timeout tuple.
     ///
     /// # Errors
     ///
@@ -279,7 +279,7 @@ impl<'a> ServiceContext<'a> {
         self.arm_timer(destination, delay, message, true)
     }
 
-    /// Queue a selected one-shot timer which delivers the bare message.
+    /// Queue a one-shot timer that delivers the message unchanged.
     ///
     /// # Errors
     ///
