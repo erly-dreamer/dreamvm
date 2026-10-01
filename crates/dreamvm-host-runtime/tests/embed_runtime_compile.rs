@@ -453,9 +453,36 @@ fn vm_config_controls_breaking_import_reloads() {
         .node()
         .compile_and_load_blocking(breaking, Duration::from_secs(10))
         .expect_err("strict mode rejects a breaking reload");
-    assert!(
-        rejection.to_string().contains("native_imports"),
-        "the rejection should name the import policy: {rejection}"
+    let CompileError::Eval {
+        stage: "erlang:load_module/2",
+        source: EvalError::Raised(exception),
+    } = rejection
+    else {
+        panic!("strict reload must retain the loader rejection: {rejection:?}")
+    };
+    assert_eq!(exception.class, ExceptionClass::Error);
+    let reply =
+        dreamvm_etf::owned_to_etf(exception.reason).expect("project strict reload rejection");
+    assert_eq!(
+        reply,
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("case_clause")),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(Atom::known("error")),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(Atom::known("native_imports")),
+                    EtfTerm::List {
+                        elements: vec![EtfTerm::Tuple(vec![
+                            EtfTerm::Atom(Atom::known("strict_config_import_probe")),
+                            EtfTerm::Atom(Atom::known("value")),
+                            EtfTerm::SmallInteger(0),
+                        ])],
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ]),
+            ]),
+        ]),
+        "strict reload must name the missing native import"
     );
     assert_eq!(
         strict_import::value_blocking(strict.node(), Duration::from_secs(2))

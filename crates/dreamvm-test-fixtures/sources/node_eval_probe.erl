@@ -3,7 +3,7 @@
          atom_limit/0, scheduler_info/0, scheduler_mask/2,
          park_scheduler_workers/2, internal_walltime_values/0,
          host_capabilities/0, binary_list/0, vm_information_defaults/0,
-         accounting_statistics/0]).
+         accounting_statistics/0, accounting_statistics/1]).
 
 add(A, B) ->
     A + B.
@@ -13,6 +13,10 @@ pair(A, B) ->
 
 binary_list() ->
     [<<"red">>, <<"dwarf">>].
+
+accounting_statistics(GroupLeader) ->
+    true = group_leader(GroupLeader, self()),
+    accounting_statistics().
 
 accounting_statistics() ->
     {WallBefore, _} = erlang:statistics(wall_clock),

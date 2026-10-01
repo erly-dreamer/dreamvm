@@ -663,15 +663,43 @@ fn vm_information_reads_its_live_owners_and_updated_spawn_defaults() {
 #[test]
 #[cfg(unix)]
 fn accounting_statistics_observe_completed_gc_and_port_work() {
-    let vm = boot();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("I/O host runtime");
+    let mut sched = scheduler();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    for name in ["erlang", "io"] {
+        let bytes =
+            dreamvm_test_fixtures::otp_fixture_bytes(name).expect("committed OTP wrapper module");
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse OTP wrapper");
+        let module = lower(&repr, &table).expect("lower OTP wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate real OTP wrapper");
+    }
+    let group_leader = dreamvm_host_runtime::install_io_host(&mut sched, runtime.handle())
+        .expect("install real I/O host");
+    let vm = SchedulerRuntime::spawn_with_handle(sched, runtime.handle().clone())
+        .expect("scheduler runtime starts");
     let actual: bool = vm
         .node()
         .eval_blocking(
             "node_eval_probe",
             "accounting_statistics",
-            &[] as &[i64],
+            &[group_leader],
             Duration::from_secs(5),
         )
-        .expect("statistics read the current VM's accounting owners");
+        .unwrap_or_else(|error| match error {
+            EvalError::Raised(exception) => panic!(
+                "statistics raise {:?} with stack {:?}",
+                dreamvm_etf::owned_to_etf(exception.reason),
+                dreamvm_etf::owned_to_etf(exception.stacktrace),
+            ),
+            error => panic!("statistics read the current VM's accounting owners: {error}"),
+        });
     assert!(actual);
 }
