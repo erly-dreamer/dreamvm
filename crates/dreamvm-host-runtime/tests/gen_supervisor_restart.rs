@@ -614,7 +614,12 @@ fn auto_shutdown_terminates_surviving_children() {
         (103, &trigger_pid),
         (104, &sup_pid),
     ] {
-        let mref = ErlRef::new(atom(NODE), 0, &[n, 0, 0]).expect("monitor ref");
+        let mref = ErlRef::new(
+            observer_pid.to_erly().node().clone(),
+            observer_pid.creation(),
+            &[n, 0, 0],
+        )
+        .expect("monitor ref");
         let mref = common::local_ref(&sched, mref);
         assert!(
             sched

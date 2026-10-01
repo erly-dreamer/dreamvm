@@ -26134,7 +26134,9 @@ impl RegionSetOwner {
         if !source_matches {
             return Err(reject_sources(
                 shared,
-                FragmentHeapCopyRejection::SourceVmMismatch,
+                FragmentHeapCopyRejection::Admission(
+                    FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+                ),
             ));
         }
         if let Err(rejection) = self.root_scan_identity(lease) {
