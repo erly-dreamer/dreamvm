@@ -1424,7 +1424,12 @@ claims that the behavior is permanently out of scope.
 The workspace denies unsafe code by default. This crate grants
 module-scoped exceptions in these files:
 
-- `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`.
+- `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`,
+  encoded `sendto(2)` destinations, and initialized `sendmsg(2)` headers.
+  The message seam accepts only source-free byte vectors, encoded address
+  storage, and scalar control identities. It uses the platform control-header
+  length and alignment, checks the configured write-control capacity, and
+  initializes padding independently of Rust structure padding.
   Borrowed-descriptor entry points and nonowning ordinal overloads share the
   syscall implementation; the kernel validates ordinals without a fabricated
   Rust descriptor lifetime;

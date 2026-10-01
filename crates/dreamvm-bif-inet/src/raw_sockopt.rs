@@ -82,6 +82,84 @@ pub(crate) fn sendto_ordinal(
     if written < 0 { Err(io::Error::last_os_error()) } else { Ok(written as usize) }
 }
 
+/// Initialized control-message facts, without an Erlang backing owner.
+pub(crate) struct SendControl {
+    pub level: i32,
+    pub kind: i32,
+    pub data: Vec<u8>,
+}
+
+/// Encode the host control ABI inside OTP's configured write-control capacity.
+/// Each header and padding byte is initialized before the synchronous syscall.
+pub(crate) fn sendmsg_control(
+    controls: &[SendControl], capacity: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    // SAFETY: CMSG_LEN computes the platform header offset from zero data.
+    let header = unsafe { libc::CMSG_LEN(0) } as usize;
+    let mut bytes = Vec::new();
+    for control in controls {
+        let Ok(data_length) = u32::try_from(control.data.len()) else { return Ok(None); };
+        let Some(length) = header.checked_add(control.data.len()) else { return Ok(None); };
+        // SAFETY: the length is representable by the host CMSG macro input.
+        let space = unsafe { libc::CMSG_SPACE(data_length) } as usize;
+        if space < length { return Ok(None); }
+        let Some(end) = bytes.len().checked_add(space) else { return Ok(None); };
+        if end > capacity { return Ok(None); }
+        let offset = bytes.len();
+        bytes.try_reserve(space).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        bytes.resize(end, 0);
+        let native_length: libc::size_t = length;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+        let native_length = libc::socklen_t::try_from(length)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut copy_field = |field: usize, value: &[u8]| {
+            bytes[offset + field..offset + field + value.len()].copy_from_slice(value);
+        };
+        copy_field(std::mem::offset_of!(libc::cmsghdr, cmsg_len), &native_length.to_ne_bytes());
+        copy_field(std::mem::offset_of!(libc::cmsghdr, cmsg_level), &control.level.to_ne_bytes());
+        copy_field(std::mem::offset_of!(libc::cmsghdr, cmsg_type), &control.kind.to_ne_bytes());
+        bytes[offset + header..offset + length].copy_from_slice(&control.data);
+    }
+    Ok(Some(bytes))
+}
+
+/// Send one inspected IOV prefix through the exact descriptor ordinal.
+/// All borrowed data and the optional initialized address live through this
+/// call. The kernel validates the descriptor; no Rust fd owner is fabricated.
+pub(crate) fn sendmsg_ordinal(
+    fd: i32, chunks: &[Vec<u8>], flags: i32,
+    address: Option<&socket2::SockAddr>, control: &[u8],
+) -> io::Result<usize> {
+    let mut vectors = Vec::new();
+    vectors.try_reserve_exact(chunks.len())
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    for chunk in chunks {
+        vectors.push(libc::iovec {
+            iov_base: chunk.as_ptr().cast_mut().cast(), iov_len: chunk.len(),
+        });
+    }
+    // SAFETY: a zeroed msghdr represents absent optional fields. Every pointer
+    // below names initialized storage retained throughout sendmsg, which only
+    // reads that storage. No pointer is retained by the kernel after return.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    if let Some(address) = address {
+        message.msg_name = address.as_ptr().cast_mut().cast();
+        message.msg_namelen = address.len();
+    }
+    message.msg_iov = vectors.as_mut_ptr();
+    message.msg_iovlen = vectors.len().try_into()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if !control.is_empty() {
+        message.msg_control = control.as_ptr().cast_mut().cast();
+        message.msg_controllen = control.len().try_into()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    }
+    // SAFETY: all msghdr ranges were initialized and remain alive for this
+    // synchronous read-only syscall. Descriptor validation belongs to kernel.
+    let written = unsafe { libc::sendmsg(fd, &message, flags) };
+    if written < 0 { Err(io::Error::last_os_error()) } else { Ok(written as usize) }
+}
+
 /// Apply the pinned modern IPv4 membership ABI to the current descriptor
 /// ordinal. Only the kernel owns descriptor validation; no Rust borrow is
 /// fabricated for a nonowning adopted descriptor.
