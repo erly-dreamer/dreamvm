@@ -94,88 +94,8 @@ jobs:
         run: mise exec -- just preflight
         working-directory: ${{ github.workspace }}
 
-  # ADR 0009 section 7: every crate that ships a feature-gated unsafe path is
-  # tested in BOTH configurations. The C4 cons-cell slab pool
-  # (`crates/dreamvm-term/src/cons_pool.rs`) is now the DEFAULT cons path, so the
-  # `preflight` job above already exercises it (including the full `cargo test
-  # --workspace` differential -- the `dreamvm --test dets_probe` cross-thread
-  # teardown gate that the 2026-06-13 default-on attempt failed and the
-  # Arc-owned, live-counted slab now passes). This job covers the OTHER config:
-  # the `safe-cons-box` opt-out (the pure-`Box`, zero-`unsafe`-cons path), plus
-  # the Miri soundness gate on the default pool kernel.
-  cons-pool-feature-matrix:
-    name: cons-pool feature matrix (dreamvm-term)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out dreamvm
-        uses: actions/checkout@v4
-
-      - name: Check out erly as sibling path dep
-        run: |
-          if [ -z "${{ vars.ERLY_REPO_URL }}" ]; then
-            echo "ERROR: repository variable ERLY_REPO_URL is not set."
-            exit 1
-          fi
-          git clone --depth 1 \
-            "${{ vars.ERLY_REPO_URL }}" \
-            "${{ github.workspace }}/../erly"
-
-      - name: Install mise and pinned toolchain
-        uses: jdx/mise-action@v2
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      # Miri ships with nightly; install the component for the kernel soundness
-      # gate (ADR 0009 section 6 + ADR 0013).
-      - name: Install Rust nightly + miri
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
-
-      - name: Cache Cargo build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "${{ github.workspace }} -> target"
-
-      # OPT-OUT leg: clippy -D warnings + the full crate test suite with the
-      # safe `Box` path selected (`safe-cons-box`). This is the
-      # `#![forbid(unsafe_code)]`-clean cons path an operator opts in to; the
-      # default (pool) path is covered by `preflight`.
-      - name: clippy + test (safe-cons-box opt-out)
-        run: |
-          cargo clippy -p dreamvm-term --all-targets --features safe-cons-box -- -D warnings
-          cargo test -p dreamvm-term --features safe-cons-box
-        working-directory: ${{ github.workspace }}
-
-      # The workspace sweep below includes the hex-fixture differentials;
-      # seed the hex cache first (see the preflight job's note).
-      - name: Seed the hex cache for the offline mix fixtures
-        run: mise exec -- bash scripts/seed-hex-fixtures.sh
-        working-directory: ${{ github.workspace }}
-
-      # WORKSPACE differential on the opt-out path -- the Box path must stay
-      # behaviourally identical to the (default) pool path the preflight job runs.
-      - name: test workspace (safe-cons-box opt-out)
-        run: cargo test --workspace --features dreamvm-term/safe-cons-box
-        working-directory: ${{ github.workspace }}
-
-      # Miri soundness gate on the cons-pool unsafe kernel (the DEFAULT path now;
-      # no feature flag needed). Default permissive-provenance mode, matching the
-      # N3 tagged-word kernel's posture. Scoped to the kernel + integration tests
-      # (incl. `allocating_thread_dies_first_then_freed_elsewhere`, the
-      # cross-thread teardown hazard); the proptest suite is too slow under Miri
-      # and is covered on the native target.
-      - name: miri (cons-pool kernel)
-        run: |
-          cargo +nightly miri test -p dreamvm-term cons_pool
-        working-directory: ${{ github.workspace }}
-
-  # ADR 0049 selects the private B5 allocation kernel. This lane exercises its
-  # inactive migration precursor and the Fragment and persistent-root
-  # ownership proofs that feed the eventual direct Slice 5b cutover.
+  # ADR 0049 selects the ordinary B5 allocation kernel. This lane exercises
+  # its ownership, Fragment, persistent-root, and strict-provenance proofs.
   region-set-b5-evidence:
     name: RegionSet B5 ownership evidence (dreamvm-term)
     if: github.event_name != 'schedule'
@@ -213,35 +133,24 @@ jobs:
       - name: Clippy, release properties, and ownership UI
         run: |
           cargo +stable clippy -p dreamvm-term --all-targets \
-            --no-default-features \
-            --features term-heap-kernel-migration -- -D warnings
+            -- -D warnings
           cargo +stable test -p dreamvm-term --lib --release \
-            --no-default-features \
-            --features term-heap-kernel-migration \
             execution_word::region_set::storage::tests
           cargo +stable test -p dreamvm-term --lib --release \
-            --no-default-features \
-            --features term-heap-kernel-migration persistent_map
-          cargo +stable test -p dreamvm-term --no-default-features \
-            --features term-heap-kernel-migration \
+            persistent_map
+          cargo +stable test -p dreamvm-term \
             --test fragment_lifecycle_ui
-          cargo +stable test -p dreamvm-term --no-default-features \
-            --features term-heap-kernel-migration \
+          cargo +stable test -p dreamvm-term \
             --test persistent_root_ui
-          cargo +stable test -p dreamvm-term --no-default-features \
-            --features term-heap-kernel-migration \
+          cargo +stable test -p dreamvm-term \
             --test b5_binary_owner_source_guard
-          cargo +stable test -p dreamvm-term --no-default-features \
-            --features term-heap-kernel-migration \
+          cargo +stable test -p dreamvm-term \
             --test b5_resource_owner_source_guard
-          cargo +stable test -p dreamvm-term --no-default-features \
-            --features term-heap-kernel-migration \
+          cargo +stable test -p dreamvm-term \
             --test b5_magic_ref_owner_source_guard
-          cargo +stable test -p dreamvm-term --no-default-features \
-            --features term-heap-kernel-migration \
+          cargo +stable test -p dreamvm-term \
             --test persistent_map_store_source_guard
-          cargo +stable test -p dreamvm-term --no-default-features \
-            --features term-heap-kernel-migration \
+          cargo +stable test -p dreamvm-term \
             --test native_resource_binary_allocations
         working-directory: ${{ github.workspace }}
 
@@ -261,6 +170,7 @@ jobs:
             execution_word::region_set::storage::tests::b5_miri_hamt_alias_fault_commit_and_fragment_teardown_are_exact
             execution_word::region_set::storage::tests::b5_miri_binary_lease_scan_distinguishes_aliases_from_shared_payload
             execution_word::region_set::storage::tests::b5_miri_binary_match_context_only_root_retains_exact_lease
+            execution_word::region_set::storage::tests::fitting_binary_context_build_preserves_roots_reserve_and_refusal
             execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority
             execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact
             execution_word::region_set::storage::tests::b5_miri_resource_grow_collect_and_receiver_loss_preserve_exact_arc
@@ -285,21 +195,15 @@ jobs:
           )
           for test_name in "${b5_tests[@]}"; do
             cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
-              --no-default-features \
-              --features term-heap-kernel-migration \
-              "${test_name}" -- --exact
+                  "${test_name}" -- --exact
           done
         working-directory: ${{ github.workspace }}
 
-  # ADR 0009 section 5 + ADR 0024: `unsafe-jit` is DEFAULT-ON as of the v0.7
-  # perf program, so `preflight` above now builds/tests the JIT surface as the
-  # default. This job keeps the OPT-OUT (pure-interpreter) build covered --
-  # safety-conscious users build without the feature, and that surface must
-  # stay green too -- plus the interp-vs-JIT differential equivalence suite
-  # that pins every JIT'd op to interpreter-identical results. Only execution
-  # is gated behind the feature; compilation stays safe (ADR 0009).
+  # Private object inspection remains default-off under unsafe-jit. The CLI
+  # uses the ordinary interpreter and selected heap; generated runtime entry
+  # requires a separate accepted execution design.
   unsafe-jit:
-    name: jit-equivalence + interpreter-only opt-out
+    name: private object inspection and ordinary CLI
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 
@@ -328,17 +232,13 @@ jobs:
         with:
           workspaces: "${{ github.workspace }} -> target"
 
-      # clippy -D warnings on the unsafe-jit surface + the interp-vs-JIT
-      # differential equivalence suite (the correctness spine: every JIT'd op must
-      # produce interpreter-identical results). Plus the OPT-OUT builds: the
-      # feature-less jit crate and the interpreter-only dreamvm-cli (the safe
-      # variant users opt into now that the shipped default carries the JIT).
-      - name: clippy + equivalence (unsafe-jit) + interpreter-only opt-out
+      # Cover the private inspection feature and its disabled composition.
+      - name: private object checks and ordinary CLI build
         run: |
           cargo clippy -p dreamvm-jit-cranelift --all-targets --features unsafe-jit -- -D warnings
           cargo test -p dreamvm-jit-cranelift --features unsafe-jit
           cargo test -p dreamvm-jit-cranelift
-          cargo build -p dreamvm-cli --no-default-features --features unsafe-arena,embedded-otp,embedded-elixir
+          cargo build -p dreamvm-cli
         working-directory: ${{ github.workspace }}
 
   # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over
