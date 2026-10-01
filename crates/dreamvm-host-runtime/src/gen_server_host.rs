@@ -157,10 +157,10 @@ mod bridge_accounting_tests {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
+    use super::{ReceiveTimeout, ReceiveTimeoutArm};
     use dreamvm_atom_table::AtomTable;
     use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
     use dreamvm_process::PidGenerator;
-    use super::{ReceiveTimeout, ReceiveTimeoutArm};
 
     #[test]
     fn receive_timeout_arm_treats_a_closed_host_op_lane_as_shutdown() {
@@ -2361,7 +2361,8 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                 let mut context = raw::Context::new(&reply_router);
                 G::terminate(reply.reason.clone(), reply.state, &mut context);
             }));
-            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+            if let Err(error) =
+                tx.reply_hosted_callback_etf(reply.reply_to.into_inner(), reply.reply_term)
             {
                 tracing::error!(
                     service_pid = ?pid,

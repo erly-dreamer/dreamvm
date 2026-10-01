@@ -880,6 +880,64 @@ impl DreamSubstrateTx {
         self.push_selected_send(dest, &message)
     }
 
+    /// Queue a termination callback's ETF reply before its hosted exit completes.
+    ///
+    /// The resident lane retains its admitted generation. The scheduler checks
+    /// that generation against the same deferred close and settles the reply
+    /// before consuming later terminal effects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubstrateError::TermConversion`] for an incompatible reply
+    /// capability or payload. Returns [`SubstrateError::ChannelClosed`] if the
+    /// resident terminal lane is absent or ingress refuses the source. A refused
+    /// source is retired under panic containment.
+    #[doc(hidden)]
+    pub fn reply_hosted_callback_etf(
+        &mut self,
+        reply_to: ReplyTo,
+        reply: EtfTerm,
+    ) -> Result<(), SubstrateError> {
+        let (target, reply_tag) = reply_to.into_unscoped_etf_parts().map_err(|capability| {
+            drop(capability);
+            SubstrateError::TermConversion("raw ETF reply capability was VM-scoped".to_owned())
+        })?;
+        let reply_tag = dreamvm_etf::owned_to_etf(reply_tag)
+            .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+        let message = EtfTerm::Tuple(vec![reply_tag, reply]);
+        let dest = match target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid)
+                if pid.local_parts(&self.identity_domain).is_some() =>
+            {
+                SendDest::LocalPid(pid)
+            }
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => SendDest::RemotePid(pid),
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref)
+                if alias_ref.local_parts(&self.identity_domain).is_some() =>
+            {
+                SendDest::LocalAliasRef { alias_ref }
+            }
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref) => {
+                SendDest::AliasRef { alias_ref }
+            }
+        };
+        let source = SelectedHostSendSource::from_etf(&message, &self.identity_domain)
+            .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+        let result = match &self.tx {
+            HostEffectLane::Resident(sender) => sender.send_hosted_callback_source(dest, source),
+            HostEffectLane::Trusted(_) => Err(source),
+        };
+        result.map_err(|source| {
+            if let Some(incident) = source.retire_with_incident()
+                && let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(replacement);
+            }
+            SubstrateError::ChannelClosed
+        })
+    }
+
     /// Selected ETF-boundary hosted exit without constructing a DREAM term on
     /// the callback task.
     #[doc(hidden)]
