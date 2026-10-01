@@ -115,6 +115,9 @@ impl CodeOperationQueue {
         }
     }
 
+    // The optional observation ticket follows this exact queue admission;
+    // grouping it with the route would obscure the production ownership split.
+    #[cfg_attr(feature = "test-observability", allow(clippy::too_many_arguments))]
     fn push(
         &mut self,
         caller: DreamPid,
@@ -1546,6 +1549,9 @@ fn prepare_query(
     }
 }
 
+// Observation and operation kind name the existing lock measurements without
+// changing the independently owned production preparation inputs.
+#[cfg_attr(feature = "test-observability", allow(clippy::too_many_arguments))]
 fn prepare_operation(
     operation: CodeServiceOperation,
     native_imports: Arc<dreamvm_nif::imports::NativeImportState>,
