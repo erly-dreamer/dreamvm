@@ -48347,7 +48347,7 @@ impl ProcessKernel {
                 ),
             };
 
-        let (outcome, _wake, disposition) = match transaction {
+        let (outcome, wake, disposition) = match transaction {
             Ok(transaction) => transaction,
             Err(failure) => {
                 finish_selected_lease_disposition(lease, PeerDisposition::Restore)
@@ -48357,6 +48357,12 @@ impl ProcessKernel {
         };
         finish_selected_lease_disposition(lease, disposition)
             .map_err(ResidentMailboxPublicationFailure::Resident)?;
+        if wake == ResidentDeliveryWake::Owner {
+            // Direct host-mailbox import must hand the committed message to
+            // the restored owner's ordinary receive service.
+            self.nominate_pending_resident_service(&outcome.target, 0, dreamvm_timer::now_ms())
+                .expect("a published host mailbox retains its pre-reserved owner Service seat");
+        }
         Ok(Some(outcome))
     }
 
