@@ -1107,67 +1107,12 @@ impl<'a> ProcessBifCtx<'a> {
         result
     }
 
-    /// Abort an inline callee's unfinished semantic instruction.
-    ///
-    /// The nested dispatcher cannot hand a Service outcome to the scheduler
-    /// because `Env::apply` is synchronous. Clearing here retires the exact
-    /// same-IP operation and instruction barrier before the host reports the
-    /// typed inline-suspension error. No read is reopened.
-    fn finish_inline_lexical_semantic_instruction(&mut self) {
-        if let Some(lexical) = self.lexical_semantics.as_mut() {
-            lexical.workspace.finish_instruction_barrier();
-        }
-    }
-
-    /// Enter one synchronous native-import callback.
-    ///
-    /// Selected inline imports exist only inside the scheduler's lexical join.
-    /// The depth stays on that join so recursive dispatch can reject lifecycle
-    /// and external-service work before it mutates scheduler-owned state.
-    fn begin_inline_apply(&mut self) -> bool {
-        let Some(lexical) = self.lexical_semantics.as_mut() else {
-            return false;
-        };
-        let Some(depth) = lexical.inline_apply_depth.checked_add(1) else {
-            return false;
-        };
-        lexical.inline_apply_depth = depth;
-        true
-    }
-
-    fn finish_inline_apply(&mut self) {
-        let lexical = self
-            .lexical_semantics
-            .as_mut()
-            .expect("an admitted inline apply retains the lexical join");
-        lexical.inline_apply_depth = lexical
-            .inline_apply_depth
-            .checked_sub(1)
-            .expect("an admitted inline apply has positive depth");
-    }
-
     fn inline_apply_active(&self) -> bool {
         self.lexical_semantics
             .as_ref()
             .is_some_and(|lexical| lexical.inline_apply_depth != 0)
     }
 
-    /// Run one inline import while restoring the lexical mode on every exit.
-    ///
-    /// The selected BIF wrapper catches host panics outside this boundary. We
-    /// briefly catch only to execute the finally step, then resume the original
-    /// unwind so the canonical wrapper still constructs `rust_panic`.
-    fn with_inline_apply<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> Option<R> {
-        if !self.begin_inline_apply() {
-            return None;
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
-        self.finish_inline_apply();
-        match result {
-            Ok(result) => Some(result),
-            Err(incident) => std::panic::resume_unwind(incident),
-        }
-    }
 }
 
 /// Per-VM scheduler info for `erlang:system_info/1`.
@@ -7600,19 +7545,6 @@ impl ResidentProcessBifCompletion {
         (self.call, self.invocation, self.effect)
     }
 
-    /// Contain a completion produced inside a synchronous inline import.
-    ///
-    /// Inline Rust callers cannot resume a scheduler-owned process-BIF
-    /// terminal. Every component is still private at this boundary, so
-    /// consuming and dropping the package cancels a future, releases retained
-    /// pins, and discards an unpublished effect before the inline host reports
-    /// `InlineSuspended`.
-    fn contain_inline(self) {
-        let (call, invocation, effect) = self.into_parts();
-        contain_inline_owned_drop(call);
-        contain_inline_owned_drop(invocation);
-        contain_inline_owned_drop(effect);
-    }
 }
 
 /// Destroy one unpublished inline-continuation payload without allowing a
@@ -16779,11 +16711,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         pending.original_x0 = None;
     }
 
-    fn contain_inline_module_activation_retry(&mut self) {
-        if let Some(retry) = self.pending_module_activation_retry.take() {
-            contain_inline_owned_drop(retry);
-        }
-    }
 
     /// Whether a parked trap is an internal module-activation wait.
     #[doc(hidden)]
@@ -16933,12 +16860,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         usize::from(self.pending_callable_admission_root.is_some())
     }
 
-    fn contain_inline_callable_admission(&mut self) {
-        self.pending_callable_admission_root = None;
-        if let Some(admission) = self.pending_callable_admission.take() {
-            contain_inline_owned_drop(admission);
-        }
-    }
 
     /// Borrow the module that owns the current instruction pointer.
     ///
