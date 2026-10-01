@@ -3,6 +3,7 @@
 #![cfg(feature = "test-observability")]
 
 use std::sync::Arc;
+use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -167,10 +168,14 @@ impl Scenario {
     }
 
     fn spawn_probe(&mut self) -> dreamvm_term::Pid {
+        self.spawn_named_probe("probe")
+    }
+
+    fn spawn_named_probe(&mut self, name: &str) -> dreamvm_term::Pid {
         let function = self
             .scheduler
             .atom_table()
-            .intern("probe")
+            .intern(name)
             .expect("intern selected port-retirement probe");
         self.scheduler.spawn_activated_module(
             Arc::clone(&self.owner),
@@ -287,4 +292,47 @@ fn run_probe(refuse_arm: bool, expected: &str) {
 fn direct_port_reports_injected_term_build_retirement_after_success_and_arm_failure() {
     run_probe(false, "port_success");
     run_probe(true, "caught_system_limit");
+}
+
+#[test]
+fn direct_port_data_retains_dynamic_nested_maps_and_live_ets_reference() {
+    let runtime = tokio::runtime::Runtime::new().expect("create selected port-data runtime");
+    let _runtime_guard = runtime.enter();
+    let mut scenario = Scenario::new();
+    let port_owner = scenario.scheduler.test_admit_resident(SpawnOpts::default());
+    let port = scenario.scheduler.port_table_mut().register_ram_file(true, port_owner)
+        .expect("register the live RAM-file port for data publication");
+    let entry = scenario.spawn_named_probe("probe_data");
+    scenario.drive_to_probe_wait(&entry);
+    let message = erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(Atom::known("continue")),
+        erly_etf::Term::Port(port.to_erly()),
+    ]);
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &message, scenario.scheduler.vm_identity_domain(),
+    ).expect("the exact local port identity enters the selected message source");
+    scenario.scheduler.host_op_sender().send_selected_host_source(
+        entry.clone(), dreamvm_node_substrate::SendDest::LocalPid(entry.clone()), source,
+    ).unwrap_or_else(|_| panic!("the waiting port-data probe accepts its source"));
+    let actual = scenario.drive_to_exit(&entry);
+    assert_eq!(actual, "port_data_success");
+    assert_eq!(scenario.scheduler.port_table_mut().is_ram_file(&port), Ok(false),
+        "exit/2 consumes the live port after its dynamic map data is recovered");
+
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the pinned OTP port-data oracle is installed");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
+         process_flag(trap_exit,true), Port=open_port({{spawn,\"ram_file\"}},[binary]), \
+         self() ! {{continue,Port}}, Result={FIXTURE}:probe_data(), \
+         io:format(\"~0p~n\",[Result]), halt().",
+        fixture.display(),
+    );
+    let output = Command::new(otp.root().join("bin/erl"))
+        .args(["-noshell", "-eval"]).arg(eval).output()
+        .expect("run the pinned OTP direct port-data oracle");
+    assert!(output.status.success(), "OTP port-data oracle fails: {}",
+        String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), actual);
 }
