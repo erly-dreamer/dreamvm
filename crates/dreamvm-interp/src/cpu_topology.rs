@@ -209,12 +209,22 @@ impl CpuTopology {
     /// OTP atom name (e.g. `"spread"`, `"thread_no_node_processor_spread"`).
     /// `unbound` and unrecognised names fall back to the canonical
     /// (`cpu_cmp`) order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if scratch or output storage for the CPU ordering cannot be
+    /// reserved. Use [`Self::try_spread_order`] to handle that refusal.
     pub fn spread_order(&self, bind_type: &str) -> Vec<u32> {
         self.try_spread_order(bind_type)
             .expect("CPU spread ordering storage")
     }
 
     /// Apply the canonical bind comparator with checked scratch admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reservation error if the ordering's scratch or output
+    /// vectors cannot admit the topology's logical CPUs.
     pub fn try_spread_order(
         &self,
         bind_type: &str,

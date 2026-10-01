@@ -1319,7 +1319,6 @@ fn selected_postappend_failure(
 /// copy work. This pass performs no allocation or scheduler-visible retry.
 /// Every successful binary put charges before the next put, while failure is
 /// retained as one durable terminal and never replays the walker.
-
 pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
     process: &mut crate::ProcessImpl<P>,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -1578,7 +1577,7 @@ pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
         .phase_one_writer;
     match finish {
         crate::WritableConstructionFinishDisposition::CheckedZeroIdentity => {
-            if source_bits == 0 && tail_bits != 0 || tail_bits != 0 {
+            if tail_bits != 0 {
                 return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
             }
         }

@@ -22,9 +22,8 @@ use erly_symbols::Atom;
 /// Bytes retained by a normalized `code:load_binary/3` request.
 ///
 /// The selected service carries host bytes after copying them from the
-/// caller's process heap. The old composition retains its detached term.
+/// caller's process heap.
 #[doc(hidden)]
-
 pub type CodeServiceBinary = Vec<u8>;
 
 /// Private result tag for an off-thread release-registry check.
@@ -462,7 +461,6 @@ impl LoadBinaryPurgeService {
     ///
     /// The recipe retains only process-independent owners or host DTOs until
     /// it installs through the exact destination resident.
-
     pub fn complete(&self, outcome: TrapCompletion, reductions: u32) {
         self.complete_inner(outcome, reductions);
     }

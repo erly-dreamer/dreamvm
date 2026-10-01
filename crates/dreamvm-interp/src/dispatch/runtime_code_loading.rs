@@ -8,7 +8,6 @@
 ///
 /// Slot dispatch snapshots can retain deleted generations. Hidden direct
 /// activations are executable owners but do not publish ordinary loaded code.
-
 pub(crate) fn selected_code_visibility(
     code_server: Option<&std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     query: dreamvm_process::process_bif::SelectedCodeVisibilityQuery,
