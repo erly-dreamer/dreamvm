@@ -9,7 +9,10 @@ wrappers. The ordinary runtime stores inert `ExecutionWord` values under one
 B5 `RegionSetOwner`; a copied word carries no right to read, retain, mutate,
 or release the value it names. The owner validates storage and supplies a
 scoped projection. Detached `OwnedTerm` and Fragment roots carry values across
-process, table, literal, and Rust boundaries. The old owning `Term`, detached
+process, table, literal, and Rust boundaries. Lexical tuple reads validate the
+exact direct coordinate, tuple header and bounded field words without scanning
+the owner's unrelated descriptor directory. Cold children retain their own
+exact owner qualification when projected. The old owning `Term`, detached
 `OffHeapTerm`, arena collector, and representation views are retired.
 
 This is a VM foundation crate, not the application authoring API. Rust

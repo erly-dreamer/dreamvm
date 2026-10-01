@@ -13489,7 +13489,11 @@ impl RegionSetTermRef<'_> {
         if reference.kind() != DirectKind::Boxed {
             return Ok(None);
         }
-        let source = LiveB5Source::open(self.owner)
+        // This lexical owner is already published. Tuple readers use only
+        // its direct coordinate, start, header and bounded field words;
+        // cold children qualify their own exact descriptor when projected.
+        // No unrelated descriptor directory needs preparation here.
+        let source = LiveB5Source::open_region_set_detach(self.owner)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let (space, start, kind) = source
             .direct_coordinate(reference, RelocationWordLocation::Root(0))
