@@ -69184,6 +69184,91 @@ mod tests {
     }
 
     #[test]
+    fn lexical_map_list_visits_hybrid_base_and_overlay_after_collection() {
+        let domain = Domain::new();
+        let base_key = atom("base_sources").atom().clone();
+        let overlay_key = atom("slist").atom().clone();
+        let loopback = atom("loopback").atom().clone();
+        let broadcast = atom("broadcast").atom().clone();
+        let mut input = direct_input(2, DirectStartShape::Cons);
+        input.words[0] = ObjectStorageWord::execution(
+            ExecutionWord::atom(atom_registry::intern_atom(&loopback).index()).unwrap(),
+        );
+        let mut base_owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: input,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        ).unwrap();
+        let base_list = base_owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let detached = base_owner.detach_fragment_root_batch(&domain.lease, &[base_list]).unwrap();
+        let shared = detached.fragment.into_shared().unwrap();
+        let base_value = PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0)
+            .unwrap();
+        drop(shared);
+        base_owner.close();
+        let store = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(PersistentRoot::inline(PortableImmediate::atom(base_key.clone())), base_value)],
+        ).unwrap());
+        let hash = store.map_update_hash_for_test(
+            &PersistentRoot::inline(PortableImmediate::atom(overlay_key.clone())),
+        ).unwrap();
+        let mut input = direct_input(2, DirectStartShape::Cons);
+        input.words[0] = ObjectStorageWord::execution(
+            ExecutionWord::atom(atom_registry::intern_atom(&broadcast).index()).unwrap(),
+        );
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: input,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                    ResidentMapOriginDescriptor::new(vec![
+                        ExecutionWord::atom(atom_registry::intern_atom(&overlay_key).index()).unwrap(),
+                        ExecutionWord::nil(),
+                    ].into_boxed_slice()).unwrap(),
+                ))].into_boxed_slice(),
+                hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
+                    store, 1, 1, hash,
+                )].into_boxed_slice(),
+                descriptor_capacity: 2,
+            },
+        ).unwrap();
+        let overlay_list = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        owner.overwrite_descriptor_child_for_test(
+            NonZeroU32::new(1).unwrap(), 1, overlay_list,
+        ).unwrap();
+        let mut roots = [external_word(2)];
+        for collect in [false, true] {
+            if collect {
+                owner.compact_stopped_roots(
+                    &domain.lease, RegionSetCollectionKind::Full, &mut roots,
+                ).unwrap();
+            }
+            for (key, expected) in [(&base_key, &loopback), (&overlay_key, &broadcast)] {
+                owner.with_owner_term_ref(roots[0], |map| {
+                    let mut observed = Vec::new();
+                    assert_eq!(map.visit_atom_map_list(key, 4, |field| {
+                        observed.push(field);
+                        true
+                    }).unwrap(), Some(RegionSetListVisit::Proper { elements: 1 }));
+                    assert_eq!(observed, vec![LexicalBoundedMapField::Atom(expected.clone())]);
+                }).unwrap();
+            }
+        }
+        owner.close();
+    }
+
+    #[test]
     fn lexical_list_visit_and_selected_walk_report_an_exact_cycle() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build(
