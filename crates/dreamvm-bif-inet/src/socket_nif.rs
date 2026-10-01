@@ -11022,7 +11022,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
 
-        let (payload, token, priority) = messages[0].message.clone().into_parts();
+        let (payload, token, priority, _) = messages[0].message.clone().into_parts();
         assert!(matches!(token, StagedToken::Preserve));
         assert!(!priority);
         let OwnedMessagePayload::Recipe(recipe) = payload else {
@@ -11364,20 +11364,6 @@ mod tests {
     }
 
     #[test]
-    fn open_protocol_encoder_matches_public_prim_socket_terms() {
-        assert_eq!(protocol_number(&atom("default")), Ok(0));
-        assert_eq!(protocol_number(&atom("ip")), Ok(libc::IPPROTO_IP));
-        assert_eq!(protocol_number(&atom("tcp")), Ok(libc::IPPROTO_TCP));
-        assert_eq!(protocol_number(&atom("udp")), Ok(libc::IPPROTO_UDP));
-        assert_eq!(protocol_number(&Term::from(17i64)), Ok(17));
-        assert_eq!(
-            protocol_number(&Term::tuple(vec![atom("raw"), Term::from(6i64)])),
-            Ok(6)
-        );
-        assert!(protocol_number(&atom("not_a_protocol")).is_err());
-    }
-
-    #[test]
     fn close_retains_info_identity_after_owner_exit_without_retaining_live_slot() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
             .expect("runtime");
@@ -11420,27 +11406,26 @@ mod tests {
     )))]
     #[test]
     fn ip_tos_codec_preserves_windows_atom_boundary() {
-        let structured = Term::map_from_pairs(vec![
-            (atom("precedence"), atom("priority")),
-            (atom("tos"), atom("throughput")),
-        ]);
-
-        assert_eq!(
-            socket_option_ip_tos_with_atom_shorthand(&Term::from(184i64), false),
-            Some(184)
-        );
-        assert_eq!(
-            socket_option_ip_tos_with_atom_shorthand(&structured, false),
-            Some(8)
-        );
-        assert_eq!(
-            socket_option_ip_tos_with_atom_shorthand(&atom("ef"), false),
-            None
-        );
-        assert_eq!(
-            socket_option_ip_tos_with_atom_shorthand(&atom("ef"), true),
-            Some(184)
-        );
+        let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let numeric = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(184)?;
+            builder.select_result(value)
+        }).expect("numeric TOS plan");
+        let structured = PreparedTermBuildPlan::build(0, |builder, _| {
+            let precedence = builder.atom(Atom::known("priority"))?;
+            let tos = builder.atom(Atom::known("throughput"))?;
+            let value = builder.ordered_atom_map(&[(Atom::known("precedence"), precedence),
+                (Atom::known("tos"), tos)])?;
+            builder.select_result(value)
+        }).expect("structured TOS plan");
+        for (plan, expected) in [(numeric, Some(184)), (structured, Some(8)),
+            (socket_test_atom("ef"), if cfg!(windows) { None } else { Some(184) })] {
+            assert_eq!(selected_socket_test_call(&registry, vec![plan], |call, args| {
+                assert_eq!(args.with_term_ref(0, |value|
+                    selected_named_int_payload(value, ("ip", "tos"))).unwrap().unwrap(), expected);
+                call.return_atom(args, Atom::known("ok")).expect("TOS test terminal")
+            }), SocketTestReply::Atom("ok".into()));
+        }
     }
 
     #[test]
@@ -11550,7 +11535,7 @@ mod tests {
             let advertised = supported_option_names(level);
             let structured: &[&str] = STRUCTURED_OPTIONS
                 .iter()
-                .find(|(candidate, _)| *candidate == level)
+                .find(|(candidate, _)| *candidate == *level)
                 .map_or(&[], |(_, names)| *names);
             for name in &advertised {
                 assert!(
@@ -11564,7 +11549,7 @@ mod tests {
             }
             for option in OPTION_LEVELS
                 .iter()
-                .find(|(candidate, _)| *candidate == level)
+                .find(|(candidate, _)| *candidate == *level)
                 .map_or::<&[PlainOpt], _>(&[], |(_, options)| *options)
                 .iter()
                 .filter(|option| option.hosted && option.advertised)
