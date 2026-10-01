@@ -1173,7 +1173,7 @@ impl NodeSubstrate for DreamSubstrateTx {
             }
         };
 
-        { self.push_selected_send(dest, &message) }
+        self.push_selected_send(dest, &message)
     }
 
     fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
