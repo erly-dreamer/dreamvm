@@ -10499,42 +10499,48 @@ mod tests {
         assert!(matches!(signal, Signal::Demonitor { ref_id } if ref_id == ref_));
     }
 
-    /// `apply_dist_events` with `DistEvent::MonitorPExit` pushes a
-    /// `Signal::Down` onto the live watcher's signal queue and records a wakeup.
+    /// A distribution monitor exit folds into the subscribed watcher's DOWN
+    /// mailbox message and wakes its real scheduler task.
     #[test]
     fn apply_monitor_p_exit_live_target_pushes_down_signal() {
-        use dreamvm_process::signal_queue::Signal;
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let watcher_pid = spawn_waiting_pid(&mut sched);
+        let watcher_pid = spawn_waiting_dist_beam(&mut sched);
         let watched = make_erl_pid_remote("remote@host");
+        let watched_pid = DreamPid::external(watched.clone());
         let ref_ = make_local_ref(&sched, 77);
-        let reason = Term::atom_indexed(sched.env.atom_table().intern("normal").unwrap());
+        sched.test_with_resident_mut_preserving_membership(&watcher_pid, |process| {
+            process.try_reserve_selected_process_monitor_origin().unwrap();
+            process.commit_selected_process_monitor_origin(ref_.clone(), watched_pid.clone());
+        }).unwrap();
 
-        sched.apply_dist_events(vec![DistEvent::MonitorPExit {
+        sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
             recipient: dreamvm_resources::DistMonitorRecipient::Process(resident_pid(
                 &sched,
                 &watcher_pid,
             )),
             ref_: local_fixture_ref(&sched, &ref_),
-            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(watched)),
-            reason: off(reason),
-        }]);
+            from: dreamvm_resources::DistMonitorObject::Pid(watched_pid.clone()),
+            reason: dreamvm_resources::SelectedEtfExitReason::Normal,
+        });
+        let _ = sched.run_one();
 
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&watcher_pid, |process| {
-                process.next_signal().expect("Down signal must be queued")
-            })
-            .unwrap();
-        assert!(
-            matches!(sig, Signal::Down { .. }),
-            "DistEvent::MonitorPExit must push Signal::Down; got {sig:?}"
-        );
-        assert!(
-            !sched.test_pending_wakeup_nominations().is_empty(),
-            "MonitorPExit to Waiting process must record a wakeup"
-        );
+        let down = sched.test_take_mailbox_message(&watcher_pid).unwrap()
+            .expect("the subscribed watcher receives DOWN");
+        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+            erly_etf::Term::Reference(ref_.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+            erly_etf::Term::Pid(watched_pid.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("normal")),
+        ]));
+        sched.test_with_resident(&watcher_pid, |process| {
+            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+            assert!(!process.rare_opt().unwrap().monitors_out.contains_key(&ref_));
+        }).unwrap();
+        assert!(sched.has_runnable_work(), "the watcher remains scheduled after its bounded slice");
+        assert!(sched.test_take_mailbox_message(&watcher_pid).unwrap().is_none());
     }
 
     /// `apply_dist_events` with `DistEvent::MonitorPExit` to a dead watcher
@@ -10547,24 +10553,18 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let watched = make_erl_pid_remote("remote@host");
         let ref_ = make_local_ref(&sched, 88);
-        let reason = Term::atom_indexed(sched.env.atom_table().intern("noproc").unwrap());
-
-        // Drain any init-time wakeups before the test event.
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::MonitorPExit {
+        sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
             recipient: dreamvm_resources::DistMonitorRecipient::Process(absent_local_pid(
                 &sched, &dead,
             )),
             ref_: local_fixture_ref(&sched, &ref_),
             from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(watched)),
-            reason: off(reason),
-        }]);
+            reason: dreamvm_resources::SelectedEtfExitReason::Normal,
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
-        assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "MonitorPExit to dead pid must not record a wakeup"
-        );
+        assert!(!sched.has_runnable_work(), "a dead watcher creates no runnable work");
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
     }
 
     #[test]
@@ -10576,28 +10576,45 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
         let ref_ = make_local_ref(&sched, 89);
         let watched = make_erl_pid_remote("remote@host");
-        let reason = Term::atom_indexed(sched.env.atom_table().intern("noproc").unwrap());
+        let reason = erly_etf::Term::Atom(erly_symbols::Atom::known("noproc"));
+        let recipe = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+            &reason, sched.vm_identity_domain(),
+            dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024),
+        ).expect("the exact channel reason compiles before ingress");
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
         sched.test_insert_channel_alias(
             ref_.clone(),
-            CompletionSender::new_monitored(move |outcome| {
-                outcomes_w.lock().expect("outcome lock").push(outcome)
+            CompletionSender::new_monitored_owned(move |outcome| {
+                outcomes_w.lock().expect("outcome lock").push(
+                    outcome.map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                        .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                )
             }),
         );
 
-        sched.apply_dist_events(vec![DistEvent::MonitorPExit {
+        sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
             recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
             ref_: local_fixture_ref(&sched, &ref_),
             from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(watched)),
-            reason: off(reason.clone()),
-        }]);
+            reason: dreamvm_resources::SelectedEtfExitReason::abnormal(recipe),
+        });
+        let _ = sched.run_one();
 
         assert_eq!(
             *outcomes.lock().expect("outcome lock"),
-            vec![Err(off(reason))]
+            vec![Err(reason)]
         );
         assert!(!sched.has_channel_alias(&ref_));
+        sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
+            recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
+            ref_: ref_.clone(),
+            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(make_erl_pid_remote("remote@host"))),
+            reason: dreamvm_resources::SelectedEtfExitReason::Normal,
+        });
+        let _ = sched.run_one();
+        assert_eq!(outcomes.lock().expect("outcome lock").len(), 1,
+            "a retired channel alias cannot complete its one-shot sender twice");
         assert!(
             sched
                 .dist_outbox()
