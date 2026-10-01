@@ -89,7 +89,12 @@ codec_result(Term, {External, Hash}) ->
     true = binary_to_term(External) =:= Term,
     case is_map(Term) of
         true -> ok;
-        false -> true = External =:= term_to_binary(Term)
+        false ->
+            Expected = term_to_binary(Term),
+            case External =:= Expected of
+                true -> ok;
+                false -> error({codec_external_mismatch, Term, External, Expected})
+            end
     end.
 
 subbinary_lengths(_, []) -> ok;

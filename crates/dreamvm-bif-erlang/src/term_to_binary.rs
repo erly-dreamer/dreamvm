@@ -642,6 +642,9 @@ impl SelectedEtfContinuation {
                     let Some(bits) = context.etf_bitstring_chunk(root, bit_offset, width)? else {
                         return Ok(SelectedEtfEncodeAdvance::Badarg);
                     };
+                    // Integer extraction is right-aligned; ETF chunks carry
+                    // their significant bits at the high end of the word.
+                    let bits = bits << (64 - u32::from(width));
                     let result =
                         Self::push_encode_event(stream, Event::BinaryChunk { bits, width });
                     frames.push(SelectedEtfEncodeFrame::Binary {
