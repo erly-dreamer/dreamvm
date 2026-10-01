@@ -1203,6 +1203,11 @@ static PROCESS_INFO_SELECTED_TRANSPORT_BEAM: &[u8] =
 static SELECTED_PORT_BUILD_RETIREMENT_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_port_build_retirement.beam");
 
+/// Socket address validation and descriptor origin/lifetime differential probe.
+/// Both CLI engines execute this same compiled escript body.
+static DREAM_SOCKET_SOCKADDR_CTYPE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/dream_socket_sockaddr_ctype_probe.beam");
+
 /// Complete selected lexical counters MagicRef fixture. It covers every public
 /// counters MFA, exact error metadata, a forced once-terminal retry, and a
 /// payload-bearing reference crossing scheduler homes. `add/3` and `sub/3` wrap at
@@ -2396,6 +2401,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_blocked_states" => PROCESS_INFO_BLOCKED_STATES_BEAM,
         "process_info_selected_transport" => PROCESS_INFO_SELECTED_TRANSPORT_BEAM,
         "selected_port_build_retirement" => SELECTED_PORT_BUILD_RETIREMENT_BEAM,
+        "dream_socket_sockaddr_ctype_probe" => DREAM_SOCKET_SOCKADDR_CTYPE_PROBE_BEAM,
         "selected_counters_magic_ref" => SELECTED_COUNTERS_MAGIC_REF_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
@@ -3114,6 +3120,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_name_export_observation",
         "selected_persistent_term_hybrid_detach",
         "selected_port_build_retirement",
+        "dream_socket_sockaddr_ctype_probe",
         "selected_process_dictionary",
         "selected_receive_candidate_source_stability",
         "selected_self_gc_settlement",
