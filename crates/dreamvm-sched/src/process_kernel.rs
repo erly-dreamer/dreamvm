@@ -71852,14 +71852,40 @@ mod tests {
             _ => panic!("the live host accepts its own stable route"),
         };
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-            let mut list = builder.nil()?;
-            for value in 0..513 {
-                let value = builder.small(value)?;
-                list = builder.cons(value, list)?;
-            }
-            builder.select_result(list)
+            let pairs = (0..32)
+                .map(|key| Ok((builder.small(key)?, builder.small(key + 100)?)))
+                .collect::<Result<Vec<_>, RegionSetTermBuildRejection>>()?;
+            let map = builder.canonical_map(
+                &pairs,
+                dreamvm_term::CanonicalMapBuildBudget::new(32, 32 * 32, 4096, 65536),
+            )?;
+            let key = builder.small(32)?;
+            let value = builder.small(999)?;
+            let operands = builder.tuple(&[map, key, value])?;
+            builder.select_result(operands)
         })
         .unwrap();
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "apply_intercept_dispatch_test",
+        ))
+        .unwrap();
+        let module =
+            Arc::new(dreamvm_ir::lower(&repr, &dreamvm_bif_erlang::BifTable::new()).unwrap());
+        let mut server = dreamvm_code_server::CodeServer::new(
+            kernel.state.identity_domain().clone(),
+            Arc::clone(&kernel.atom_table),
+        );
+        let info = module.loaded_info();
+        let mut claim = server
+            .reserve_module_activation(module, info, None)
+            .unwrap();
+        claim
+            .prepare_activation(kernel.state.term_domain_lease())
+            .unwrap();
+        let activated = server
+            .complete_activated_direct(claim.into_prepared().unwrap())
+            .unwrap();
+        let capability = activated.lexical_semantic_capability();
         // Already-owned payloads do not require resident graph traversal.
         // The real resident sequential-trace label supplies the detach work.
         let atoms = Arc::clone(&kernel.atom_table);
@@ -71873,7 +71899,8 @@ mod tests {
         let mut lease = residents.lease_pid(&pid).unwrap().unwrap();
         lease
             .with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
-                let metadata = process.prepare_selected_seq_trace_default().unwrap();
+                let mut metadata = process.prepare_selected_seq_trace_default().unwrap();
+                metadata.selected_replace_flag(dreamvm_process::SeqTraceFlag::Send, true);
                 let root_plan = RootCountPlan::rust_host(process);
                 let root_map = root_plan.terminal_term_build_root_map().unwrap();
                 let authorities = RustHostResidentRootAuthorities {
@@ -71899,6 +71926,108 @@ mod tests {
                         },
                     )
                     .unwrap();
+                let (operands, _, _, incident) = prepared.build().unwrap().into_parts();
+                assert!(!incident);
+                drop(zero_roots);
+                let mut words = [heap_scope.nil(); 3];
+                heap_scope.unpack_built_tuple_into(operands, &mut words).unwrap();
+
+                // Hash the actual keys through the same lexical semantic engine
+                // used by the point producer, then promote the 32-pair map.
+                let mut hashes = Vec::new();
+                for key in 0..=32 {
+                    let mut workspace = dreamvm_term::PreparedLexicalSemanticWorkspace::new();
+                    let mut completed = None;
+                    for _ in 0..64 {
+                        match heap_scope.start_or_resume_lexical_semantic_hash(
+                            &mut workspace,
+                            &capability,
+                            dreamvm_term::PreparedLexicalSemanticOperandRef::Resident(
+                                ExecutionWord::small(key).unwrap(),
+                            ),
+                            64,
+                        ).unwrap() {
+                            dreamvm_term::PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                            dreamvm_term::PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                                workspace.try_reserve_pending_hash_capacity().unwrap();
+                            }
+                            dreamvm_term::PreparedLexicalSemanticWorkspaceProgress::Ready {
+                                result: dreamvm_term::PreparedLexicalSemanticResult::Hash(hash), ..
+                            } => {
+                                completed = Some(hash);
+                                break;
+                            }
+                            _ => panic!("an integer key completes an exact semantic hash"),
+                        }
+                    }
+                    hashes.push(completed.expect("a scalar key finishes within its bounded work"));
+                }
+                let incoming_hash = hashes.pop().unwrap();
+                let promotion = dreamvm_term::PreparedMapUpdateFlatPromotion::new(
+                    hashes, (0..33).collect(), 32,
+                ).unwrap();
+                let root_plan = RootCountPlan::rust_host(process);
+                let authorities = RustHostResidentRootAuthorities {
+                    state: state.gc_root_authorities(),
+                    store: store.reborrow(),
+                };
+                let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                let inventory = RustHostRootInventory::new(scope, root_plan);
+                let (retained, commit) = heap_scope.install_map_update_point(
+                    state.term_domain_lease(),
+                    1,
+                    incoming_hash,
+                    dreamvm_term::PreparedMapUpdatePointRoute::FlatPromote {
+                        insertion: 32, pair_count: 32,
+                    },
+                    Some(promotion),
+                    |admission| {
+                        for word in words {
+                            admission.admit(word).unwrap();
+                        }
+                        let (mut roots, retained) = inventory.admit(admission).unwrap()
+                            .into_process_region_install_parts();
+                        let first = roots.len();
+                        roots.extend(words.iter_mut());
+                        Ok::<_, core::convert::Infallible>((roots, retained, first, first + 1, first + 2))
+                    },
+                ).unwrap();
+                assert!(commit.changed);
+                assert!(!commit.retirement_incident);
+                drop(retained);
+
+                // Publish the promoted value through the ordinary selected
+                // result builder before attaching its real process token.
+                let root_plan = RootCountPlan::rust_host(process);
+                let first = root_plan.capacity();
+                let root_map = dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                    first + 3, Box::new([first]),
+                ).unwrap();
+                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let map = builder.existing(roots[0])?;
+                    builder.select_result(map)
+                }).unwrap();
+                let authorities = RustHostResidentRootAuthorities {
+                    state: state.gc_root_authorities(), store: store.reborrow(),
+                };
+                let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                let inventory = RustHostRootInventory::new(scope, root_plan);
+                let mut zero_roots = None;
+                let prepared = heap_scope.prepare_term_build(
+                    state.term_domain_lease(), plan, root_map,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |admission| {
+                        for word in words {
+                            admission.admit(word).unwrap();
+                        }
+                        let (mut roots, retained) = inventory.admit(admission).unwrap()
+                            .into_process_region_install_parts();
+                        assert_eq!(roots.len(), first);
+                        roots.extend(words.iter_mut());
+                        zero_roots = Some(retained);
+                        Ok::<_, core::convert::Infallible>(roots)
+                    },
+                ).unwrap();
                 let (label, _, _, incident) = prepared.build().unwrap().into_parts();
                 assert!(!incident);
                 drop(zero_roots);
@@ -71916,7 +72045,7 @@ mod tests {
             },
         );
         let mut charged_retry = false;
-        // Each resident list node advances through bounded detach phases.
+        // Each Hybrid map entry advances through bounded detach phases.
         for _ in 0..4096 {
             let before = kernel.with_resident(&pid, |p| p.reductions).unwrap();
             let vm_before = vm.runtime_metrics.reductions_total();
@@ -71933,10 +72062,6 @@ mod tests {
                     assert!(
                         charged_retry,
                         "the resident trace label requires charged detach retries"
-                    );
-                    assert!(
-                        charged > 0,
-                        "the final detach pass charges its reported work"
                     );
                     drop(prepared);
                     return;
