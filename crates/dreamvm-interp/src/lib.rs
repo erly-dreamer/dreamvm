@@ -56117,41 +56117,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )));
         };
         let owner = self.cur_module.owner().dispatch_borrow();
-        match self.process.consume_ets_terminal(&owner, operation) {
-            Ok(Some(ResidentEtsTerminal::Ready)) => {
-                if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
-                    self.process.x_regs[0] = result;
-                }
-                return Some(self.advance_after_intercept(is_tail));
-            }
-            Ok(Some(ResidentEtsTerminal::Badarg)) => {
-                return Some(Err(self
-                    .process
-                    .request_bif_badarg_materialization(
-                        static_module,
-                        static_function,
-                        arity as usize,
-                    )
-                    .unwrap_or_else(
-                        InterpError::ResidentExceptionMaterializationFailed,
-                    )));
-            }
-            Ok(Some(ResidentEtsTerminal::SystemLimit)) => {
-                return Some(Err(self
-                    .process
-                    .request_system_limit_materialization()
-                    .unwrap_or_else(
-                        InterpError::ResidentExceptionMaterializationFailed,
-                    )));
-            }
-            Ok(None) => {}
-            Err(failure) => return Some(Err(InterpError::EtsSettlementFailed(failure))),
-        }
         if self.process.resident_ets.is_none() {
-            if let Err(failure) =
-                self.process
-                    .begin_ets_settlement(owner, operation, Arc::clone(&registry))
-            {
+            if let Err(failure) = self.process.begin_ets_settlement(
+                owner.shared_dispatch_borrow(),
+                operation,
+                Arc::clone(&registry),
+            ) {
                 return Some(Err(InterpError::EtsSettlementFailed(failure)));
             }
             self.process
@@ -56162,6 +56133,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         loop {
+            match self.process.consume_ets_terminal(&owner, operation) {
+                Ok(Some(ResidentEtsTerminal::Ready)) => {
+                    if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
+                        self.process.x_regs[0] = result;
+                    }
+                    return Some(self.advance_after_intercept(is_tail));
+                }
+                Ok(Some(ResidentEtsTerminal::Badarg)) => {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization(
+                            static_module,
+                            static_function,
+                            arity as usize,
+                        )
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+                Ok(Some(ResidentEtsTerminal::SystemLimit)) => {
+                    return Some(Err(self
+                        .process
+                        .request_system_limit_materialization()
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+                Ok(None) => {}
+                Err(failure) => return Some(Err(InterpError::EtsSettlementFailed(failure))),
+            }
             let stage = self
                 .process
                 .resident_ets
