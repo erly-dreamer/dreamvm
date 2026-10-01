@@ -1086,7 +1086,13 @@ impl HostOpSender {
     }
 
     fn send_recover(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
-        if let Some(gate) = &self.ingress_gate {
+        // An admitted resident keeps its exact PID/generation capability while
+        // cooperative shutdown drains. Its effects still pass the scheduler's
+        // generation checks; new off-VM operations remain behind the fence.
+        let resident_effect = matches!(&op, HostOp::Resident { .. });
+        if let Some(gate) = &self.ingress_gate
+            && !resident_effect
+        {
             let mut pending = Some(op);
             let accepted = gate
                 .with_open(|| {

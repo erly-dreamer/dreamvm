@@ -2583,12 +2583,18 @@ impl Scheduler {
         self.env.boot_mode.set(mode);
     }
 
+    /// Stop external admission while cooperative shutdown runs resident work.
+    #[doc(hidden)]
+    pub fn begin_cooperative_shutdown(&mut self) {
+        self.kernel.begin_cooperative_shutdown();
+    }
+
     /// Enter the one-way VM-wide shutdown phase.
     ///
-    /// Runtime owners call this when a host shutdown request becomes
-    /// authoritative. The operation is idempotent and nonblocking. It seals
-    /// new term publication under the migration kernel while each scheduler
-    /// separately drains its local process and native-resource state.
+    /// Runtime owners call this after cooperative host shutdown completes or
+    /// expires, or when an immediate halt becomes authoritative. The operation
+    /// is idempotent and nonblocking. It seals new term publication; cooperative
+    /// hooks and resident cleanup must finish before that seal.
     /// Scheduler-local [`Self::begin_shutdown_drain`] deliberately does not
     /// call this method because a sibling worker drain is not itself a VM-wide
     /// shutdown decision.

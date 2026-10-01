@@ -42631,6 +42631,16 @@ impl ProcessKernel {
         first.map_or(Ok(()), Err)
     }
 
+    /// Stop accepting external work while admitted residents finish cleanup.
+    ///
+    /// Accepted queues remain available to the ordinary drive loop. Resident
+    /// effects retain their generation-checked lane until terminal retirement.
+    #[doc(hidden)]
+    pub fn begin_cooperative_shutdown(&mut self) {
+        self.selected_ingress_gate.close();
+        self.bounded_rx.close();
+    }
+
     /// Retire selected ingress which cannot outlive this scheduler owner.
     ///
     /// Semantic-source destructors run inside explicit containment. A startup

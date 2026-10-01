@@ -824,6 +824,11 @@ impl SchedulerRuntime {
                         if let Some(service) = service.take() {
                             service.finish_shutdown(&mut scheduler, &drive_handle);
                         }
+                        // All sibling services have acknowledged their drain.
+                        // Seal publication after the primary service releases
+                        // its final cooperative work, including timeout paths.
+                        #[cfg(feature = "beam")]
+                        scheduler.begin_vm_shutdown();
                         let _ = request.reply.send(outcome);
                         return;
                     }
@@ -865,7 +870,7 @@ impl SchedulerRuntime {
                     }
                 }
                 // Cover the ungraceful `stop_and_join` and Drop path. An
-                // explicit shutdown request seals in `drain_for_shutdown` and
+                // explicit shutdown request seals after cooperative services and
                 // returns above; reaching here means the VM-wide stop flag is
                 // the authority transition instead.
                 #[cfg(feature = "beam")]
@@ -1110,12 +1115,10 @@ fn drain_for_shutdown(
     requested: Option<Duration>,
     sibling_shutdown_handles: &[SiblingShutdownHandle],
 ) -> ShutdownOutcome {
-    // The primary coordinator has accepted a shutdown request for the whole
-    // VM. Seal VM-wide publication before any per-worker drain begins. Sibling
-    // `begin_shutdown_drain` calls below remain local cleanup and deliberately
-    // do not repeat or originate this authority transition.
-    #[cfg(feature = "beam")]
-    scheduler.begin_vm_shutdown();
+    // Reject new external work while preserving term/code authority for the
+    // accepted work, kernel hook, and application shutdown callbacks. The
+    // coordinator seals those owners after all cooperative services finish.
+    scheduler.begin_cooperative_shutdown();
     let mut timeout_ms = requested.map(|timeout| {
         let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         if timeout.is_zero() { 0 } else { millis.max(1) }
@@ -1209,6 +1212,7 @@ fn drain_sibling_for_shutdown(
     runtime: &tokio::runtime::Handle,
     deadline: Option<Instant>,
 ) -> ShutdownOutcome {
+    scheduler.begin_cooperative_shutdown();
     // Every physical owner participates in shutdown. A worker reported above
     // `schedulers_online` can still own parked processes, so it must apply
     // teardown signals and empty that local table before the VM joins it.
