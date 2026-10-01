@@ -35,10 +35,10 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::install_file_server_2;
-use dreamvm_mailbox::RecvResult;
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid};
+use erly_etf::Term as EtfTerm;
 use erly_file_host_core::{FileHostConfig, FileRoot};
 use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
@@ -51,22 +51,24 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn atom_term(s: &str) -> DreamTerm {
-    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+fn atom_term(s: &str) -> EtfTerm {
+    EtfTerm::Atom(atom(s))
 }
 
 /// A charlist term for a path string (cons of small ints, nil tail).
-fn charlist(s: &str) -> DreamTerm {
-    let mut term = DreamTerm::nil();
-    for &b in s.as_bytes().iter().rev() {
-        term = DreamTerm::cons(DreamTerm::int(i64::from(b)), term);
+fn charlist(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.bytes().map(EtfTerm::SmallInteger).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    term
 }
 
 /// A proper list term `[read]`.
-fn read_mode_list() -> DreamTerm {
-    DreamTerm::cons(atom_term("read"), DreamTerm::nil())
+fn read_mode_list() -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![atom_term("read")],
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
 fn runtime() -> Runtime {
@@ -116,27 +118,26 @@ fn open_returns_device_pid_then_get_line_reads_content() {
 
     // ---- Step 1: {open, "poem.txt", [read]} -> {ok, DevicePid} ------------
     let open_mref = ErlRef::new(atom(NODE), DEVICE_READ_CREATION, &[1, 0, 0]).expect("3-word ref");
-    let open_envelope = DreamTerm::tuple(vec![
+    let open_envelope = EtfTerm::Tuple(vec![
         atom_term("$gen_call"),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller_pid.clone()),
-            DreamTerm::reference(common::local_ref(&sched, open_mref.clone())),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(caller_pid.to_erly()),
+            EtfTerm::Reference(open_mref.clone()),
         ]),
-        DreamTerm::tuple(vec![
+        EtfTerm::Tuple(vec![
             atom_term("open"),
             charlist("poem.txt"),
             read_mode_list(),
         ]),
     ]);
     assert!(
-        sched
-            .test_with_resident_ops(|residents| { residents.send(&supervisor_pid, open_envelope) }),
+        send_request(&sched, &caller_pid, &supervisor_pid, &open_envelope),
         "open envelope must enqueue into file_server_2's mailbox"
     );
 
     let open_reply = poll_for_reply(&mut sched, &caller_pid, 400);
     // {Mref, {ok, DevicePid}}
-    let device_pid = extract_open_ok_pid(&open_reply, &open_mref);
+    let device_pid = extract_open_ok_pid(&sched, &open_reply, &open_mref);
 
     // The device pid must now have a real ProcessTable slot (the file-device
     // service created it) so the upcoming io_request lands.
@@ -177,14 +178,14 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     park(&mut sched, &caller_pid);
     let close_reply_as =
         ErlRef::new(atom(NODE), DEVICE_READ_CREATION, &[4, 0, 0]).expect("3-word ref");
-    let close_req = DreamTerm::tuple(vec![
+    let close_req = EtfTerm::Tuple(vec![
         atom_term("file_request"),
-        DreamTerm::pid(caller_pid.clone()),
-        DreamTerm::reference(common::local_ref(&sched, close_reply_as.clone())),
+        EtfTerm::Pid(caller_pid.to_erly()),
+        EtfTerm::Reference(close_reply_as.clone()),
         atom_term("close"),
     ]);
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(&device_pid, close_req)),
+        send_request(&sched, &caller_pid, &device_pid, &close_req),
         "close request must enqueue into the device pid's mailbox"
     );
     let close_reply = poll_for_reply(&mut sched, &caller_pid, 400);
@@ -247,21 +248,20 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
             Some(RegName::Pid(pid)) => pid,
             other => panic!("file_server_2 must be registered, got {other:?}"),
         };
-    let open_envelope = DreamTerm::tuple(vec![
+    let open_envelope = EtfTerm::Tuple(vec![
         atom_term("$gen_call"),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller_pid.clone()),
-            DreamTerm::reference(common::local_ref(&sched, open_mref.clone())),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(caller_pid.to_erly()),
+            EtfTerm::Reference(open_mref.clone()),
         ]),
-        DreamTerm::tuple(vec![
+        EtfTerm::Tuple(vec![
             atom_term("open"),
             charlist("poem.txt"),
             read_mode_list(),
         ]),
     ]);
     assert!(
-        sched
-            .test_with_resident_ops(|residents| { residents.send(&supervisor_pid, open_envelope) }),
+        send_request(&sched, &caller_pid, &supervisor_pid, &open_envelope),
         "open envelope must enqueue into file_server_2's mailbox"
     );
 
@@ -285,18 +285,18 @@ fn io_get_line(
 ) -> String {
     let reply_as = ErlRef::new(atom(NODE), creation, reply_words).expect("3-word ref");
     // {io_request, From, ReplyAs, {get_line, latin1, ''}}
-    let req = DreamTerm::tuple(vec![
+    let req = EtfTerm::Tuple(vec![
         atom_term("io_request"),
-        DreamTerm::pid(caller.clone()),
-        DreamTerm::reference(common::local_ref(sched, reply_as.clone())),
-        DreamTerm::tuple(vec![
+        EtfTerm::Pid(caller.to_erly()),
+        EtfTerm::Reference(reply_as.clone()),
+        EtfTerm::Tuple(vec![
             atom_term("get_line"),
             atom_term("latin1"),
-            DreamTerm::nil(),
+            EtfTerm::Nil,
         ]),
     ]);
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(device_pid, req)),
+        send_request(sched, caller, device_pid, &req),
         "io_request must enqueue into the device pid's mailbox"
     );
     let reply = poll_for_reply(sched, caller, 400);
@@ -314,126 +314,101 @@ fn park(sched: &mut Scheduler, pid: &Pid) {
         .expect("process alive");
 }
 
-/// `{Mref, {ok, DevicePid}}` -> the device pid.
-fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &ErlRef) -> Pid {
-    let ReprView::Tuple(pair) = reply.view() else {
-        panic!("open reply must be a 2-tuple {{Mref, Reply}}, got {reply:?}");
+fn send_request(sched: &Scheduler, caller: &Pid, target: &Pid, request: &EtfTerm) -> bool {
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        request,
+        sched.vm_identity_domain(),
+    )
+    .expect("classify file request in the caller VM");
+    sched
+        .host_op_sender()
+        .send_selected_host_source(
+            caller.clone(),
+            dreamvm_node_substrate::SendDest::LocalPid(target.clone()),
+            source,
+        )
+        .is_ok()
+}
+
+fn tuple(term: &EtfTerm, arity: usize) -> &[EtfTerm] {
+    let EtfTerm::Tuple(fields) = term else {
+        panic!("expected tuple, got {term:?}")
     };
-    assert_eq!(pair.len(), 2, "open reply tuple arity: {pair:?}");
-    match pair[0].view() {
-        ReprView::Ref(r) => {
-            assert_eq!(r.to_erly(), *expect_mref, "open reply tag must be the Mref")
-        }
-        other => panic!("open reply tag must be the Mref, got {other:?}"),
-    }
-    match pair[1].view() {
-        ReprView::Tuple(ok) if ok.len() == 2 => {
-            assert!(
-                matches!(ok[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-                "open reply must be {{ok, Pid}}, got {:?}",
-                ok[0]
-            );
-            match ok[1].view() {
-                ReprView::Pid(p) => p.clone(),
-                other => panic!("open reply pid slot must be a Pid, got {other:?}"),
-            }
-        }
-        other => panic!("open reply must be {{ok, DevicePid}}, got {other:?}"),
-    }
+    assert_eq!(fields.len(), arity, "reply tuple arity");
+    fields
+}
+
+/// `{Mref, {ok, DevicePid}}` -> the device pid.
+fn extract_open_ok_pid(sched: &Scheduler, reply: &EtfTerm, expect_mref: &ErlRef) -> Pid {
+    let pair = tuple(reply, 2);
+    assert_eq!(
+        pair[0],
+        EtfTerm::Reference(expect_mref.clone()),
+        "open reply tag"
+    );
+    let ok = tuple(&pair[1], 2);
+    assert_eq!(ok[0], atom_term("ok"), "open reply status");
+    let EtfTerm::Pid(pid) = &ok[1] else {
+        panic!("open reply must contain a PID: {reply:?}")
+    };
+    common::local_pid(sched, pid.clone())
 }
 
 /// Assert the `gen_server:call` reply `{Mref, {error, Reason}}`.
-fn assert_open_error(reply: &DreamTerm, expect_mref: &ErlRef, expect_reason: &str) {
-    let ReprView::Tuple(pair) = reply.view() else {
-        panic!("open reply must be a 2-tuple {{Mref, Reply}}, got {reply:?}");
-    };
-    assert_eq!(pair.len(), 2, "open reply tuple arity: {pair:?}");
-    match pair[0].view() {
-        ReprView::Ref(r) => {
-            assert_eq!(r.to_erly(), *expect_mref, "open reply tag must be the Mref")
-        }
-        other => panic!("open reply tag must be the Mref, got {other:?}"),
-    }
-    let ReprView::Tuple(error) = pair[1].view() else {
-        panic!("open reply must be {{error, Reason}}, got {:?}", pair[1]);
-    };
-    assert_eq!(error.len(), 2, "open error tuple arity: {error:?}");
-    assert!(
-        matches!(error[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
-        "open reply must be {{error, Reason}}, got {:?}",
-        pair[1]
-    );
-    assert!(
-        matches!(error[1].view(), ReprView::Atom(a) if a.atom().as_str() == expect_reason),
-        "open error reason must be {expect_reason}, got {:?}",
-        error[1]
+fn assert_open_error(reply: &EtfTerm, expect_mref: &ErlRef, expect_reason: &str) {
+    assert_eq!(
+        reply,
+        &EtfTerm::Tuple(vec![
+            EtfTerm::Reference(expect_mref.clone()),
+            EtfTerm::Tuple(vec![atom_term("error"), atom_term(expect_reason)]),
+        ])
     );
 }
 
-/// `{io_reply, ReplyAs, Line}` -> the line as a String (latin1 charlist).
-fn extract_io_reply_line(reply: &DreamTerm, expect_reply_as: &ErlRef) -> String {
-    let ReprView::Tuple(t) = reply.view() else {
-        panic!("io_reply must be a 3-tuple, got {reply:?}");
-    };
-    assert_eq!(t.len(), 3, "io_reply arity: {t:?}");
-    assert!(
-        matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_reply"),
-        "io_reply tag mismatch: {:?}",
-        t[0]
+/// `{io_reply, ReplyAs, Line}` -> the line as a String.
+fn extract_io_reply_line(reply: &EtfTerm, expect_reply_as: &ErlRef) -> String {
+    let fields = tuple(reply, 3);
+    assert_eq!(fields[0], atom_term("io_reply"));
+    assert_eq!(
+        fields[1],
+        EtfTerm::Reference(expect_reply_as.clone()),
+        "io reply tag"
     );
-    match t[1].view() {
-        ReprView::Ref(r) => assert_eq!(
-            r.to_erly(),
-            *expect_reply_as,
-            "io_reply ReplyAs must echo the request's tag"
-        ),
-        other => panic!("io_reply ReplyAs must be the ref, got {other:?}"),
-    }
-    charlist_to_string(&t[2])
+    charlist_to_string(&fields[2])
 }
 
-/// `{file_reply, ReplyAs, ok}` assertion.
-fn assert_file_reply_ok(reply: &DreamTerm, expect_reply_as: &ErlRef) {
-    let ReprView::Tuple(t) = reply.view() else {
-        panic!("file_reply must be a 3-tuple, got {reply:?}");
-    };
-    assert_eq!(t.len(), 3, "file_reply arity: {t:?}");
-    assert!(
-        matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "file_reply"),
-        "file_reply tag mismatch: {:?}",
-        t[0]
-    );
-    match t[1].view() {
-        ReprView::Ref(r) => {
-            assert_eq!(r.to_erly(), *expect_reply_as, "file_reply ReplyAs mismatch")
-        }
-        other => panic!("file_reply ReplyAs must be the ref, got {other:?}"),
-    }
-    assert!(
-        matches!(t[2].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-        "file_reply payload must be ok, got {:?}",
-        t[2]
+/// Assert the complete `{file_reply, ReplyAs, ok}` response.
+fn assert_file_reply_ok(reply: &EtfTerm, expect_reply_as: &ErlRef) {
+    assert_eq!(
+        reply,
+        &EtfTerm::Tuple(vec![
+            atom_term("file_reply"),
+            EtfTerm::Reference(expect_reply_as.clone()),
+            atom_term("ok"),
+        ])
     );
 }
 
-/// Decode a latin1 charlist (list of small ints) into a String.
-fn charlist_to_string(term: &DreamTerm) -> String {
-    let mut s = String::new();
-    let mut cur = term.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return s,
-            ReprView::Cons(h, t) => {
-                match h.view() {
-                    ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
-                        s.push(char::from_u32(n as u32).expect("valid codepoint"));
-                    }
-                    other => panic!("charlist element must be a codepoint int, got {other:?}"),
-                }
-                cur = t.clone();
-            }
-            other => panic!("expected a charlist, got {other:?}"),
+fn charlist_to_string(term: &EtfTerm) -> String {
+    match term {
+        EtfTerm::Nil => String::new(),
+        EtfTerm::List { elements, tail } => {
+            assert_eq!(**tail, EtfTerm::Nil, "line must be a proper charlist");
+            elements
+                .iter()
+                .map(|value| {
+                    let value = match value {
+                        EtfTerm::SmallInteger(value) => u32::from(*value),
+                        EtfTerm::Integer(value) => {
+                            u32::try_from(*value).expect("nonnegative codepoint")
+                        }
+                        other => panic!("charlist codepoint expected: {other:?}"),
+                    };
+                    char::from_u32(value).expect("valid codepoint")
+                })
+                .collect()
         }
+        other => panic!("charlist expected: {other:?}"),
     }
 }
 
@@ -441,16 +416,18 @@ fn charlist_to_string(term: &DreamTerm) -> String {
 /// Each iteration runs one slot (draining HostOps + driving the hosts) then
 /// checks the mailbox; a short sleep lets the concurrent tokio drive task make
 /// progress between slots.
-fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize) -> EtfTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(caller, |process| {
-                process.inbox.try_receive(|_| true)
-            })
-            .expect("caller alive");
-        if let RecvResult::Consumed(msg) = received {
-            return msg;
+        match sched.test_take_mailbox_message(caller) {
+            Ok(Some(message)) => {
+                return dreamvm_etf::owned_to_etf(message).expect("project file reply");
+            }
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));
     }
