@@ -2599,8 +2599,8 @@ construction and resource retirement run outside the guard. Publication
 rechecks that revision and live sequential-tracer validity before installing
 the terminal and updating the existing scalar owners. Refusal preserves the
 prior state. Both internal wall-time entry points reach this same effect;
-accounting returns `ok`, and the system-flag wrapper returns the previous
-boolean without a separate yielding mutation or thread-local VM fallback.
+both return the previous boolean without a separate yielding mutation or
+thread-local VM fallback.
 
 `VmRegistries` retains only the current selected system-profile settings,
 canonical trace sessions, scalar system-flag owners, and canonical owned

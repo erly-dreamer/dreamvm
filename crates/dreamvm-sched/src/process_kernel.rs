@@ -32911,14 +32911,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     unreachable!("binding policy settles through exact home controls")
                 }
                 Flag::MicrostateAccounting(_) => boolean(vm.msacc_enabled.load(Ordering::Relaxed)),
-                Flag::SchedulerWallTime { answer, .. } => match answer {
-                    dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::Ok => {
-                        Prior::Atom(erly_symbols::Atom::known("ok"))
-                    }
-                    dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::PreviousBoolean => {
-                        boolean(vm.wall_time_enabled.load(Ordering::Relaxed))
-                    }
-                },
+                Flag::SchedulerWallTime { .. } => {
+                    boolean(vm.wall_time_enabled.load(Ordering::Relaxed))
+                }
                 Flag::SequentialTracer(_) => match vm
                     .system_seq_tracer
                     .read()

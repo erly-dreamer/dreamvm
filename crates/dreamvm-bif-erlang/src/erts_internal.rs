@@ -1795,10 +1795,7 @@ pub fn bif_erts_internal_scheduler_wall_time_selected<'call>(
     if matches!(&outcome, NativeOutcome::Return(_)) {
         process
             .select_system_flag(
-                dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime {
-                    enable,
-                    answer: dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::Ok,
-                },
+                dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime { enable },
             )
             .expect("wall-time call owns one system flag effect");
     }
@@ -1814,7 +1811,7 @@ pub fn bif_erts_internal_scheduler_wall_time_selected<'call>(
 /// DREAM uses the current VM's accounting flag and returns its previous
 /// boolean. The scheduler prepares that result before enabling, disabling,
 /// or resetting the accounting epoch. Internal accounting calls use the same
-/// writer and return `ok`.
+/// writer and return the previous boolean.
 ///
 /// `Enable` must be a boolean atom; anything else is `badarg` (matching the C
 /// BIF's argument validation).
@@ -1858,11 +1855,7 @@ pub fn bif_erts_internal_system_flag_scheduler_wall_time_selected<'call>(
     if matches!(&outcome, NativeOutcome::Return(_)) {
         process
             .select_system_flag(
-                dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime {
-                    enable,
-                    answer:
-                        dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::PreviousBoolean,
-                },
+                dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime { enable },
             )
             .expect("wall-time wrapper owns one system flag effect");
     }

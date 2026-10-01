@@ -1079,15 +1079,6 @@ pub enum SelectedSeqTraceItem {
     Spawn,
 }
 
-/// Terminal returned by the shared scheduler wall-time accounting writer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SelectedWallTimeFlagAnswer {
-    /// Internal accounting primitive acknowledgement.
-    Ok,
-    /// Public system flag's previous accounting state.
-    PreviousBoolean,
-}
-
 /// Validated scalar or lexical-role request for one VM-wide system flag.
 #[derive(Clone, Debug)]
 #[doc(hidden)]
@@ -1132,8 +1123,6 @@ pub enum SelectedSystemFlag {
     SchedulerWallTime {
         /// New accounting mode.
         enable: bool,
-        /// Exact public or internal terminal contract.
-        answer: SelectedWallTimeFlagAnswer,
     },
     /// Set or disable the local sequential tracer.
     SequentialTracer(Option<Pid>),
