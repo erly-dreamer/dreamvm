@@ -4911,6 +4911,12 @@ fn portable_hash_owned_rejection(
     }
 }
 
+type PreparedMapUpdateCandidateRoute<'receipt> = (
+    &'receipt Arc<PersistentSemanticPlan>,
+    PersistentMapUpdateQueryRoute,
+    OtpHamtQueryRoute<ResidentMapOriginToken, ResidentMapOriginToken>,
+);
+
 impl RegionSetOwner {
     /// Start one portable-hash session over an exact resident root.
     ///
@@ -8122,6 +8128,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "owner, root inventory, entry checkpoint, child role and field stay separately qualified"
+    )]
     fn hybrid_base_binding_need(
         &self,
         owner: &RegionSetOwner,
@@ -17679,6 +17689,10 @@ impl PreparedTermBuildPlan {
     /// succeeded. Success retires the originals and transfers only the
     /// prepared same-backing authorities into the destination transaction.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unchanged move-only plan and source owners without another allocation"
+    )]
     pub fn prepare_same_vm_owned_term_term_build_recoverable<Resolve, ResolveError>(
         self,
         owned: Vec<OwnedTerm>,
@@ -17997,6 +18011,10 @@ impl PreparedTermBuildPlan {
             .map_err(|(_plan, rejection)| rejection)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unchanged move-only plan and source owners without another allocation"
+    )]
     fn prepare_with_root_binding_recovering<ResolveError>(
         self,
         mut resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
@@ -27036,6 +27054,10 @@ impl RegionSetOwner {
 
     /// Prepare a source-free need for one current overlay candidate key.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "lease, receipt, source generation, root role and candidate identify distinct admission coordinates"
+    )]
     pub fn prepare_map_update_resident_semantic_root_need(
         &self,
         lease: &SchedulerTermLease,
@@ -27303,6 +27325,10 @@ impl RegionSetOwner {
     /// the owner swap, and rejection returns the exact move-only receipt and
     /// unchanged root box for retry or terminal retirement.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact move-only receipt and complete root inventory for retry"
+    )]
     pub fn install_prepared_map_update_point(
         &mut self,
         lease: &SchedulerTermLease,
@@ -27323,6 +27349,10 @@ impl RegionSetOwner {
 
     /// Install one point with an optional move-only Flat promotion witness.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact move-only receipt and complete root inventory for retry"
+    )]
     pub fn install_prepared_map_update_point_with_flat_promotion(
         &mut self,
         lease: &SchedulerTermLease,
@@ -27346,6 +27376,10 @@ impl RegionSetOwner {
     /// totals. The immediate-only append route proves that it cannot add or
     /// remove a binary lease; every other route performs the full B5 census.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact move-only receipt and complete root inventory for retry"
+    )]
     pub fn install_prepared_map_update_point_with_binary_baseline(
         &mut self,
         lease: &SchedulerTermLease,
@@ -27367,6 +27401,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact move-only receipt and complete root inventory for retry"
+    )]
     fn install_prepared_map_update_point_with_fault(
         &mut self,
         lease: &SchedulerTermLease,
@@ -27387,6 +27425,10 @@ impl RegionSetOwner {
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact move-only receipt and complete root inventory for retry"
+    )]
     fn install_prepared_map_update_point_with_flat_promotion_fault(
         &mut self,
         lease: &SchedulerTermLease,
@@ -27407,6 +27449,14 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact move-only receipt and complete root inventory for retry"
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "receipt, roots, promotion, binary baseline and fault selector retain independent ownership contracts"
+    )]
     fn install_prepared_map_update_point_with_faults(
         &mut self,
         lease: &SchedulerTermLease,
@@ -28878,6 +28928,10 @@ impl RegionSetOwner {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "source, receipt, generation, root role and candidate are independently revalidated against the lease"
+    )]
     fn revalidate_map_update_candidate_route<'receipt>(
         &self,
         lease: &SchedulerTermLease,
@@ -28888,14 +28942,7 @@ impl RegionSetOwner {
         hash: MapKeyHash64,
         candidate: usize,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
-    ) -> Result<
-        (
-            &'receipt Arc<PersistentSemanticPlan>,
-            PersistentMapUpdateQueryRoute,
-            OtpHamtQueryRoute<ResidentMapOriginToken, ResidentMapOriginToken>,
-        ),
-        PreparedMapUpdateSemanticPlanRejection,
-    > {
+    ) -> Result<PreparedMapUpdateCandidateRoute<'receipt>, PreparedMapUpdateSemanticPlanRejection> {
         let plan = match self.revalidate_map_update_semantic_plan(
             lease,
             receipt,
@@ -30288,6 +30335,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "root inventory, version, source role, position, projection role and budget remain distinct"
+    )]
     fn start_or_resume_resident_map_representation_snapshot(
         &self,
         lease: &SchedulerTermLease,
@@ -31556,6 +31607,10 @@ impl RegionSetOwner {
 
     /// Hash one activated map-update operand in the GC-refreshed workspace.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "activated operand, capability, ordinal and retained workspace have separate borrow roles"
+    )]
     pub fn start_or_resume_map_update_activated_hash(
         &self,
         lease: &SchedulerTermLease,
@@ -31787,6 +31842,10 @@ impl RegionSetOwner {
     /// the activated module's VM. The source and destination remain confined
     /// to the caller's stopped root inventory.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "source, destination root and activated capability have independent qualification contracts"
+    )]
     pub fn fulfill_lexical_map_update_resident_semantic_root(
         &self,
         lease: &SchedulerTermLease,
@@ -39505,6 +39564,10 @@ impl RegionSetOwner {
         workspace.take_get_map_elements_selection()
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "left and right operands remain independently borrowed, with a separate charged-work output"
+    )]
     fn start_or_resume_lexical_semantic_pair_inner(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
@@ -39533,6 +39596,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "left and right sources remain independently borrowed, with a separate charged-work output"
+    )]
     fn start_or_resume_lexical_semantic_sources_inner(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
@@ -46904,16 +46971,18 @@ fn trace_b5_reachability(
     Ok(reachability)
 }
 
+type PreparedB5ReachabilityTrace = (
+    B5Reachability,
+    Vec<(ExecutionWord, RelocationWordLocation)>,
+    HashSet<OtpHamtAllocationIdentity>,
+    usize,
+);
+
 fn new_b5_reachability_trace(
     source: &LiveB5Source<'_>,
     root_bound: usize,
 ) -> Result<
-    (
-        B5Reachability,
-        Vec<(ExecutionWord, RelocationWordLocation)>,
-        HashSet<OtpHamtAllocationIdentity>,
-        usize,
-    ),
+    PreparedB5ReachabilityTrace,
     B5RelocationRejection,
 > {
     let traversal_bound = b5_trace_traversal_bound(source, root_bound)?;
@@ -77558,6 +77627,10 @@ mod tests {
         owner.close();
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fixture drives distinct candidate, resident-root and activated-source roles through the production boundary"
+    )]
     fn try_finish_map_update_semantic_pair_for_test(
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
@@ -77664,6 +77737,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fixture retains each snapshot generation, entry, role and complete root inventory independently"
+    )]
     fn finish_resident_snapshot_entry_for_test(
         owner: &mut RegionSetOwner,
         lease: &SchedulerTermLease,
@@ -81640,7 +81717,7 @@ mod tests {
             "MapSchedule",
         ] {
             assert!(
-                capacity_needs.iter().any(|need| match (expected, need) {
+                capacity_needs.iter().any(|need| matches!((expected, need),
                     ("Traversal", RegionSetPortableHashCapacityNeed::Traversal { .. })
                     | ("ResidentRoots", RegionSetPortableHashCapacityNeed::ResidentRoots { .. })
                     | ("MapFrames", RegionSetPortableHashCapacityNeed::MapFrames { .. })
@@ -81649,10 +81726,8 @@ mod tests {
                         "MapSemanticRoots",
                         RegionSetPortableHashCapacityNeed::MapSemanticRoots { .. },
                     )
-                    | ("MapSchedule", RegionSetPortableHashCapacityNeed::MapSchedule { .. }) =>
-                        true,
-                    _ => false,
-                }),
+                    | ("MapSchedule", RegionSetPortableHashCapacityNeed::MapSchedule { .. })
+                )),
                 "Hybrid progression must expose the {expected} capacity boundary"
             );
         }
