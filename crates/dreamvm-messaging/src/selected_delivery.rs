@@ -2,8 +2,8 @@
 
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{
-    ConvError, Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-    OwnedTerm, SelectedDecodeProgress, SelectedNodeId, SelectedNodeKind, SelectedTermDocument,
+    Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
+    SelectedNodeId, SelectedNodeKind, SelectedTermDocument,
 };
 use dreamvm_term::{OwnedTermRolePath, OwnedTermRoleSelectionFailure, Pid, Ref};
 use erly_symbols::{Atom, NodeName};
@@ -316,6 +316,10 @@ enum EnvelopeHeader {
     Atom(Atom),
     Pid(Pid),
     Ref(Ref),
+    MagicRef(Ref),
+    Nil,
+    Small(i64),
+    Map(usize),
     Other,
 }
 
@@ -325,6 +329,7 @@ struct EnvelopeProbe {
 
 enum EnvelopeProbeNext {
     Header(OwnedTermRolePath),
+    ReferenceHeader(OwnedTermRolePath),
     Storage,
 }
 
@@ -333,8 +338,22 @@ impl EnvelopeProbe {
         self.headers
             .iter()
             .find(|(known, _)| *known == path)
-            .map(|(_, header)| header.clone())
+            .map(|(_, header)| match header {
+                EnvelopeHeader::MagicRef(reference) => EnvelopeHeader::Ref(reference.clone()),
+                header => header.clone(),
+            })
             .ok_or(EnvelopeProbeNext::Header(path))
+    }
+
+    fn get_reference(&self, path: OwnedTermRolePath) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
+        if self
+            .headers
+            .iter()
+            .any(|(known, header)| *known == path && matches!(header, EnvelopeHeader::MagicRef(_)))
+        {
+            return Err(EnvelopeProbeNext::ReferenceHeader(path));
+        }
+        self.get(path)
     }
 
     fn draft(&self) -> Result<OpenGenServerDeliveryDraft, EnvelopeProbeNext> {
@@ -366,7 +385,7 @@ impl EnvelopeProbe {
                     _ => return Ok(OpenGenServerDeliveryDraft::info()),
                 };
                 let tag_path = from_path.tuple_field(1).map_err(storage)?;
-                let (reply_ref, alias) = match self.get(tag_path.clone())? {
+                let (reply_ref, alias) = match self.get_reference(tag_path.clone())? {
                     EnvelopeHeader::Ref(reference) => (reference, false),
                     EnvelopeHeader::Cons => {
                         let head_path = tag_path.cons_head().map_err(storage)?;
@@ -383,7 +402,7 @@ impl EnvelopeProbe {
                             }
                             _ => return Ok(OpenGenServerDeliveryDraft::info()),
                         };
-                        match self.get(reference_path)? {
+                        match self.get_reference(reference_path)? {
                             EnvelopeHeader::Ref(reference) => (reference, true),
                             _ => return Ok(OpenGenServerDeliveryDraft::info()),
                         }
@@ -448,6 +467,9 @@ impl dreamvm_term::OwnedTermBoundedVisitor for EnvelopeHeaderVisitor {
             Event::Atom(atom) => EnvelopeHeader::Atom(atom),
             Event::Pid(pid) => EnvelopeHeader::Pid(pid),
             Event::Reference(reference) => EnvelopeHeader::Ref(reference),
+            Event::Nil => EnvelopeHeader::Nil,
+            Event::Small(value) => EnvelopeHeader::Small(value),
+            Event::BeginMap { pair_count } => EnvelopeHeader::Map(pair_count),
             _ => EnvelopeHeader::Other,
         });
         // Only the selected root announcement belongs to envelope parsing.
@@ -497,7 +519,7 @@ impl OpenGenServerDeliverySession {
                     };
                 }
                 Err(EnvelopeProbeNext::Storage) => break,
-                Err(EnvelopeProbeNext::Header(path)) => {
+                Err(EnvelopeProbeNext::Header(path) | EnvelopeProbeNext::ReferenceHeader(path)) => {
                     if self.probe.headers.try_reserve(1).is_err() {
                         break;
                     }
@@ -696,8 +718,6 @@ enum DraftKind<T> {
 pub struct SelectedDeliveryDraft<T> {
     roles: Vec<OwnedTermRolePath>,
     kind: DraftKind<T>,
-    required_mask: Option<KernelMask>,
-    fallback: Option<T>,
 }
 
 impl<T> SelectedDeliveryDraft<T> {
@@ -705,53 +725,11 @@ impl<T> SelectedDeliveryDraft<T> {
         Self {
             roles: vec![OwnedTermRolePath::root()],
             kind: DraftKind::Foreign { source_role: 0 },
-            required_mask: None,
-            fallback: None,
         }
     }
 
-    fn kernel(
-        required_mask: KernelMask,
-        roles: Vec<OwnedTermRolePath>,
-        kind: DraftKind<T>,
-    ) -> Self {
-        Self {
-            roles,
-            kind,
-            required_mask: Some(required_mask),
-            fallback: None,
-        }
-    }
-
-    fn with_kernel_fallback(mut self, value: T) -> Self {
-        self.fallback = Some(value);
-        self
-    }
-
-    fn select_mask(self, mask: KernelMask) -> Self {
-        let Self {
-            roles,
-            kind,
-            required_mask,
-            fallback,
-        } = self;
-        match required_mask {
-            Some(required) if !mask.contains(required) => match fallback {
-                Some(value) => Self {
-                    roles: Vec::new(),
-                    kind: DraftKind::Info(value),
-                    required_mask: None,
-                    fallback: None,
-                },
-                None => Self::foreign(),
-            },
-            _ => Self {
-                roles,
-                kind,
-                required_mask: None,
-                fallback: None,
-            },
-        }
+    fn kernel(roles: Vec<OwnedTermRolePath>, kind: DraftKind<T>) -> Self {
+        Self { roles, kind }
     }
 
     fn finish(self, roles: Vec<OwnedTerm>) -> Option<Delivery<T>> {
@@ -822,328 +800,225 @@ impl<T> SelectedDeliveryDraft<T> {
 }
 
 #[doc(hidden)]
-pub enum DecodeFinish<T> {
+enum DecodeFinish {
     Call(ReplyDraft),
     Cast,
     Info,
-    Kernel(SelectedDeliveryDraft<T>),
 }
 
-/// Bounded classifier/typed-decoder state.
-#[doc(hidden)]
-pub enum SelectedDeliveryDecodeState<T: Decode> {
-    Ready(Option<SelectedDeliveryDraft<T>>),
+enum SelectedEnvelopePlan<T> {
+    Ready(SelectedDeliveryDraft<T>),
     Typed {
-        state: T::State,
-        finish: DecodeFinish<T>,
+        payload: OwnedTermRolePath,
+        finish: DecodeFinish,
         roles: Vec<OwnedTermRolePath>,
     },
-    Terminal,
 }
 
-fn atom_name(document: &SelectedTermDocument, node: SelectedNodeId) -> Option<&str> {
-    document.atom_name(node)
-}
-
-fn tuple_arity(document: &SelectedTermDocument, node: SelectedNodeId) -> Option<usize> {
-    match document.kind(node)? {
-        SelectedNodeKind::Tuple { arity } => Some(*arity),
-        _ => None,
-    }
-}
-
-fn pid(document: &SelectedTermDocument, node: SelectedNodeId) -> Option<Pid> {
-    match document.kind(node)? {
-        SelectedNodeKind::Pid(pid) => Some(pid.clone()),
-        _ => None,
-    }
-}
-
-fn reference(document: &SelectedTermDocument, node: SelectedNodeId) -> Option<Ref> {
-    match document.kind(node)? {
-        SelectedNodeKind::Reference(reference) => Some(reference.clone()),
-        _ => None,
-    }
-}
-
-fn reply_draft(
-    document: &SelectedTermDocument,
-    from: SelectedNodeId,
-) -> Option<(ReplyDraft, OwnedTermRolePath)> {
-    if tuple_arity(document, from)? != 2 {
-        return None;
-    }
-    let from_pid = pid(document, document.child_at(from, 0)?)?;
-    let tag = document.child_at(from, 1)?;
-    if let Some(reply_ref) = reference(document, tag) {
-        return Some((
-            ReplyDraft {
-                from_pid,
-                reply_ref,
-                tag_role: 0,
-                alias: false,
-            },
-            OwnedTermRolePath::root()
-                .tuple_field(1)
-                .ok()?
-                .tuple_field(1)
-                .ok()?,
-        ));
-    }
-    let SelectedNodeKind::Cons = document.kind(tag)? else {
-        return None;
-    };
-    let head = document.child_at(tag, 0)?;
-    let tail = document.child_at(tag, 1)?;
-    let reply_ref = if atom_name(document, head) == Some("alias") {
-        reference(document, tail)?
-    } else if matches!(document.kind(head), Some(SelectedNodeKind::Cons))
-        && atom_name(document, document.child_at(head, 0)?) == Some("alias")
-    {
-        reference(document, document.child_at(head, 1)?)?
-    } else {
-        return None;
-    };
-    Some((
-        ReplyDraft {
-            from_pid,
-            reply_ref,
-            tag_role: 0,
-            alias: true,
-        },
-        OwnedTermRolePath::root()
-            .tuple_field(1)
-            .ok()?
-            .tuple_field(1)
-            .ok()?,
-    ))
-}
-
-fn down_object(document: &SelectedTermDocument, node: SelectedNodeId) -> Option<DownObject> {
-    if let Some(pid) = pid(document, node) {
-        return Some(DownObject::Pid(pid));
-    }
-    if tuple_arity(document, node)? != 2 {
-        return None;
-    }
-    let name = match document.kind(document.child_at(node, 0)?)? {
-        SelectedNodeKind::Atom(name) => name.clone(),
-        _ => return None,
-    };
-    let node = NodeName::parse(atom_name(document, document.child_at(node, 1)?)?).ok()?;
-    Some(DownObject::NameOnNode { name, node })
-}
-
-fn pid_list(document: &SelectedTermDocument, mut node: SelectedNodeId) -> Option<Vec<Pid>> {
-    let mut out = Vec::new();
-    loop {
-        match document.kind(node)? {
-            SelectedNodeKind::Nil => return Some(out),
-            SelectedNodeKind::Cons => {
-                out.push(pid(document, document.child_at(node, 0)?)?);
-                node = document.child_at(node, 1)?;
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn begin_typed<T: Decode>(
-    document: &SelectedTermDocument,
-    node: SelectedNodeId,
-    finish: DecodeFinish<T>,
-) -> Result<SelectedDeliveryDecodeState<T>, ConvError> {
-    match T::begin_decode(document, node) {
-        Ok(state) => Ok(SelectedDeliveryDecodeState::Typed {
-            state,
-            finish,
+impl EnvelopeProbe {
+    fn selected_plan<T>(
+        &self,
+        mask: KernelMask,
+    ) -> Result<SelectedEnvelopePlan<T>, EnvelopeProbeNext> {
+        let storage = |_| EnvelopeProbeNext::Storage;
+        let root = OwnedTermRolePath::root();
+        let info = || SelectedEnvelopePlan::Typed {
+            payload: root.clone(),
+            finish: DecodeFinish::Info,
             roles: Vec::new(),
-        }),
-        Err(_) => Ok(SelectedDeliveryDecodeState::Ready(Some(
-            SelectedDeliveryDraft::foreign(),
-        ))),
-    }
-}
-
-fn role_path_error() -> ConvError {
-    ConvError::wrong_type("semantic role path", "allocation refused")
-}
-
-fn small_u64(document: &SelectedTermDocument, node: SelectedNodeId) -> Option<u64> {
-    match document.kind(node)? {
-        SelectedNodeKind::Small(value) => u64::try_from(*value).ok(),
-        _ => None,
-    }
-}
-
-fn apply_node_info_pair(
-    document: &SelectedTermDocument,
-    key: SelectedNodeId,
-    value: SelectedNodeId,
-    value_path: OwnedTermRolePath,
-    info: &mut NodeInfoDraft,
-    roles: &mut Vec<OwnedTermRolePath>,
-) {
-    match atom_name(document, key) {
-        Some("connection_id") => info.connection_id = small_u64(document, value),
-        Some("node_type") => {
-            info.node_type = match atom_name(document, value) {
-                Some("visible") => Some(NodeType::Visible),
-                Some("hidden") => Some(NodeType::Hidden),
-                _ => None,
-            }
+        };
+        let arity = match self.get(root.clone())? {
+            EnvelopeHeader::Tuple(arity) => arity,
+            _ => return Ok(info()),
+        };
+        if arity == 0 {
+            return Ok(info());
         }
-        Some("nodedown_reason") => {
-            info.reason = Some(match atom_name(document, value) {
-                Some("disconnect") => NodeReasonDraft::Disconnect,
-                Some("net_tick_timeout") => NodeReasonDraft::NetTickTimeout,
-                Some("send_net_tick_failed") => NodeReasonDraft::SendNetTickFailed,
-                Some("connection_closed") => NodeReasonDraft::ConnectionClosed,
-                _ => {
-                    let role = roles.len();
-                    roles.push(value_path);
-                    NodeReasonDraft::Foreign(role)
+        let tag = match self.get(root.tuple_field(0).map_err(storage)?)? {
+            EnvelopeHeader::Atom(atom) => Some(atom),
+            _ => None,
+        };
+        let mut roles = Vec::new();
+        roles
+            .try_reserve_exact(2)
+            .map_err(|_| EnvelopeProbeNext::Storage)?;
+        if arity == 5 && tag.as_ref().is_some_and(|tag| tag.as_str() == "DOWN") {
+            if !matches!(self.get(root.tuple_field(2).map_err(storage)?)?, EnvelopeHeader::Atom(atom) if atom.as_str() == "process")
+            {
+                return Ok(info());
+            }
+            let mref = match self.get_reference(root.tuple_field(1).map_err(storage)?)? {
+                EnvelopeHeader::Ref(reference) => reference,
+                _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
+            };
+            let object_path = root.tuple_field(3).map_err(storage)?;
+            let object = match self.get(object_path.clone())? {
+                EnvelopeHeader::Pid(pid) => DownObject::Pid(pid),
+                EnvelopeHeader::Tuple(2) => {
+                    let name = match self.get(object_path.tuple_field(0).map_err(storage)?)? {
+                        EnvelopeHeader::Atom(atom) => atom,
+                        _ => {
+                            return Ok(SelectedEnvelopePlan::Ready(
+                                SelectedDeliveryDraft::foreign(),
+                            ));
+                        }
+                    };
+                    let node = match self.get(object_path.tuple_field(1).map_err(storage)?)? {
+                        EnvelopeHeader::Atom(atom) => match NodeName::parse(atom.as_str()) {
+                            Ok(node) => node,
+                            Err(_) => {
+                                return Ok(SelectedEnvelopePlan::Ready(
+                                    SelectedDeliveryDraft::foreign(),
+                                ));
+                            }
+                        },
+                        _ => {
+                            return Ok(SelectedEnvelopePlan::Ready(
+                                SelectedDeliveryDraft::foreign(),
+                            ));
+                        }
+                    };
+                    DownObject::NameOnNode { name, node }
                 }
+                _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
+            };
+            roles.push(root.tuple_field(4).map_err(storage)?);
+            return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft {
+                roles,
+                kind: DraftKind::Down {
+                    mref,
+                    object,
+                    reason_role: 0,
+                },
+            }));
+        }
+        if arity == 3 && tag.as_ref().is_some_and(|tag| tag.as_str() == "EXIT") {
+            let pid = match self.get(root.tuple_field(1).map_err(storage)?)? {
+                EnvelopeHeader::Pid(pid) => pid,
+                _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
+            };
+            roles.push(root.tuple_field(2).map_err(storage)?);
+            return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft {
+                roles,
+                kind: DraftKind::Exit {
+                    pid,
+                    reason_role: 0,
+                },
+            }));
+        }
+        // The existing call probe preserves all accepted alias-tag forms and
+        // never visits an arbitrary payload or tag suffix.
+        if (arity == 3 && tag.as_ref().is_some_and(|tag| tag.as_str() == "$gen_call"))
+            || (arity == 2 && tag.as_ref().is_some_and(|tag| tag.as_str() == "$gen_cast"))
+        {
+            let mut draft = self.draft()?;
+            let payload = root
+                .tuple_field(if arity == 3 { 2 } else { 1 })
+                .map_err(storage)?;
+            let _ = self.get(payload.clone())?;
+            return Ok(match draft.kind {
+                OpenGenServerDraftKind::Call { reply, .. } => SelectedEnvelopePlan::Typed {
+                    payload: root.tuple_field(2).map_err(storage)?,
+                    finish: DecodeFinish::Call(reply),
+                    roles: {
+                        draft.roles.truncate(1);
+                        draft.roles
+                    },
+                },
+                OpenGenServerDraftKind::Cast { .. } => SelectedEnvelopePlan::Typed {
+                    payload: root.tuple_field(1).map_err(storage)?,
+                    finish: DecodeFinish::Cast,
+                    roles,
+                },
+                _ => SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign()),
             });
         }
-        _ => {}
-    }
-}
-
-fn node_info_draft(
-    document: &SelectedTermDocument,
-    node: SelectedNodeId,
-    root_path: OwnedTermRolePath,
-) -> Result<Option<(NodeInfoDraft, Vec<OwnedTermRolePath>)>, ConvError> {
-    let mut info = NodeInfoDraft::default();
-    let mut roles = Vec::new();
-    if let Some(pair_count) = document.map_pair_count(node) {
-        roles.try_reserve_exact(1).map_err(|_| role_path_error())?;
-        for index in 0..pair_count {
-            let Some(key) = document.child_at(node, index * 2) else {
-                return Ok(None);
-            };
-            let Some(value) = document.child_at(node, index * 2 + 1) else {
-                return Ok(None);
-            };
-            apply_node_info_pair(
-                document,
-                key,
-                value,
-                root_path.map_value(index).map_err(|_| role_path_error())?,
-                &mut info,
-                &mut roles,
-            );
-        }
-        return Ok(Some((info, roles)));
-    }
-
-    let mut cursor = node;
-    let mut cursor_path = root_path;
-    loop {
-        match document.kind(cursor) {
-            Some(SelectedNodeKind::Nil) => return Ok(Some((info, roles))),
-            Some(SelectedNodeKind::Cons) => {
-                let Some(entry) = document.child_at(cursor, 0) else {
-                    return Ok(None);
-                };
-                if tuple_arity(document, entry) != Some(2) {
-                    return Ok(None);
+        if arity == 2 && tag.as_ref().is_some_and(|tag| tag.as_str() == "notify") {
+            if let EnvelopeHeader::Atom(atom) = self.get(root.tuple_field(1).map_err(storage)?)? {
+                if let Some(signal) = Sig::from_atom_name(atom.as_str()) {
+                    return Ok(if mask.contains(KernelMask::SIGNALS) {
+                        SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
+                            roles,
+                            DraftKind::Signal(signal),
+                        ))
+                    } else {
+                        info()
+                    });
                 }
-                let key = document.child_at(entry, 0).expect("validated tuple");
-                let value = document.child_at(entry, 1).expect("validated tuple");
-                let value_path = cursor_path
-                    .cons_head()
-                    .and_then(|path| path.tuple_field(1))
-                    .map_err(|_| role_path_error())?;
-                apply_node_info_pair(document, key, value, value_path, &mut info, &mut roles);
-                cursor = document.child_at(cursor, 1).expect("cons tail");
-                cursor_path = cursor_path.cons_tail().map_err(|_| role_path_error())?;
             }
-            _ => return Ok(None),
         }
-    }
-}
-
-fn kernel_draft<T>(
-    document: &SelectedTermDocument,
-    root: SelectedNodeId,
-) -> Result<Option<SelectedDeliveryDraft<T>>, ConvError> {
-    let Some(arity) = tuple_arity(document, root) else {
-        return Ok(None);
-    };
-    if arity == 2 && atom_name(document, document.child_at(root, 0).unwrap()) == Some("notify") {
-        let signal = document
-            .child_at(root, 1)
-            .and_then(|node| atom_name(document, node))
-            .and_then(Sig::from_atom_name);
-        return Ok(signal.map(|signal| {
-            SelectedDeliveryDraft::kernel(
-                KernelMask::SIGNALS,
-                Vec::new(),
-                DraftKind::Signal(signal),
-            )
-        }));
-    }
-
-    if arity == 2 || arity == 3 {
-        let down = match atom_name(document, document.child_at(root, 0).unwrap()) {
-            Some("nodeup") => Some(false),
-            Some("nodedown") => Some(true),
-            _ => None,
-        };
-        if let Some(down) = down {
-            let Some(node) = document
-                .child_at(root, 1)
-                .and_then(|node| atom_name(document, node))
-                .and_then(|name| NodeName::parse(name).ok())
-            else {
-                return Ok(None);
+        if (arity == 2 || arity == 3)
+            && tag
+                .as_ref()
+                .is_some_and(|tag| matches!(tag.as_str(), "nodeup" | "nodedown"))
+        {
+            let node = match self.get(root.tuple_field(1).map_err(storage)?)? {
+                EnvelopeHeader::Atom(atom) => match NodeName::parse(atom.as_str()) {
+                    Ok(node) => node,
+                    Err(_) => return Ok(info()),
+                },
+                _ => return Ok(info()),
             };
-            let (info, roles) = if arity == 2 {
-                (NodeInfoDraft::default(), Vec::new())
+            if !mask.contains(KernelMask::NODES) {
+                return Ok(info());
+            }
+            let mut node_info = NodeInfoDraft::default();
+            if arity == 3
+                && !self.selected_node_info(
+                    root.tuple_field(2).map_err(storage)?,
+                    &mut node_info,
+                    &mut roles,
+                )?
+            {
+                return Ok(info());
+            }
+            let kind = if tag.as_ref().unwrap().as_str() == "nodedown" {
+                DraftKind::NodeDown {
+                    node,
+                    info: node_info,
+                }
             } else {
-                let info_node = document.child_at(root, 2).expect("validated tuple");
-                let info_path = OwnedTermRolePath::root()
-                    .tuple_field(2)
-                    .map_err(|_| role_path_error())?;
-                let Some(info) = node_info_draft(document, info_node, info_path)? else {
-                    return Ok(None);
-                };
-                info
+                DraftKind::NodeUp {
+                    node,
+                    info: node_info,
+                }
             };
-            let kind = if down {
-                DraftKind::NodeDown { node, info }
-            } else {
-                DraftKind::NodeUp { node, info }
-            };
-            return Ok(Some(SelectedDeliveryDraft::kernel(
-                KernelMask::NODES,
-                roles,
-                kind,
+            return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
+                roles, kind,
             )));
         }
-    }
-
-    if arity == 4 {
-        let Some(subscription) = reference(document, document.child_at(root, 0).unwrap()) else {
-            return Ok(None);
-        };
-        let join = match atom_name(document, document.child_at(root, 1).unwrap()) {
-            Some("join") => Some(true),
-            Some("leave") => Some(false),
-            _ => None,
-        };
-        if let Some(join) = join {
-            let Some(pids) = document
-                .child_at(root, 3)
-                .and_then(|node| pid_list(document, node))
-            else {
-                return Ok(None);
+        if arity == 4 {
+            let subscription = match self.get_reference(root.tuple_field(0).map_err(storage)?)? {
+                EnvelopeHeader::Ref(reference) => reference,
+                _ => return Ok(info()),
             };
-            let path = OwnedTermRolePath::root()
-                .tuple_field(2)
-                .map_err(|_| role_path_error())?;
+            let join = match self.get(root.tuple_field(1).map_err(storage)?)? {
+                EnvelopeHeader::Atom(atom) if atom.as_str() == "join" => true,
+                EnvelopeHeader::Atom(atom) if atom.as_str() == "leave" => false,
+                _ => return Ok(info()),
+            };
+            if !mask.contains(KernelMask::PG) {
+                return Ok(info());
+            }
+            let mut cursor = root.tuple_field(3).map_err(storage)?;
+            let mut pids = Vec::new();
+            loop {
+                match self.get(cursor.clone())? {
+                    EnvelopeHeader::Nil => break,
+                    EnvelopeHeader::Cons => {
+                        let pid = match self.get(cursor.cons_head().map_err(storage)?)? {
+                            EnvelopeHeader::Pid(pid) => pid,
+                            _ => return Ok(info()),
+                        };
+                        pids.try_reserve(1)
+                            .map_err(|_| EnvelopeProbeNext::Storage)?;
+                        pids.push(pid);
+                        cursor = cursor.cons_tail().map_err(storage)?;
+                    }
+                    _ => return Ok(info()),
+                }
+            }
+            roles.push(root.tuple_field(2).map_err(storage)?);
             let kind = if join {
                 DraftKind::PgJoin {
                     subscription,
@@ -1157,195 +1032,132 @@ fn kernel_draft<T>(
                     pids,
                 }
             };
-            return Ok(Some(SelectedDeliveryDraft::kernel(
-                KernelMask::PG,
-                vec![path],
-                kind,
+            return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
+                roles, kind,
             )));
         }
+        Ok(info())
     }
-    Ok(None)
+
+    fn selected_node_info(
+        &self,
+        root: OwnedTermRolePath,
+        info: &mut NodeInfoDraft,
+        roles: &mut Vec<OwnedTermRolePath>,
+    ) -> Result<bool, EnvelopeProbeNext> {
+        let storage = |_| EnvelopeProbeNext::Storage;
+        match self.get(root.clone())? {
+            EnvelopeHeader::Map(count) => {
+                for index in 0..count {
+                    self.selected_node_info_pair(
+                        root.map_key(index).map_err(storage)?,
+                        root.map_value(index).map_err(storage)?,
+                        info,
+                        roles,
+                    )?;
+                }
+                Ok(true)
+            }
+            _ => {
+                let mut cursor = root;
+                loop {
+                    match self.get(cursor.clone())? {
+                        EnvelopeHeader::Nil => return Ok(true),
+                        EnvelopeHeader::Cons => {
+                            let pair = cursor.cons_head().map_err(storage)?;
+                            if !matches!(self.get(pair.clone())?, EnvelopeHeader::Tuple(2)) {
+                                return Ok(false);
+                            }
+                            self.selected_node_info_pair(
+                                pair.tuple_field(0).map_err(storage)?,
+                                pair.tuple_field(1).map_err(storage)?,
+                                info,
+                                roles,
+                            )?;
+                            cursor = cursor.cons_tail().map_err(storage)?;
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+            }
+        }
+    }
+
+    fn selected_node_info_pair(
+        &self,
+        key: OwnedTermRolePath,
+        value: OwnedTermRolePath,
+        info: &mut NodeInfoDraft,
+        roles: &mut Vec<OwnedTermRolePath>,
+    ) -> Result<(), EnvelopeProbeNext> {
+        let EnvelopeHeader::Atom(key) = self.get(key)? else {
+            return Ok(());
+        };
+        match key.as_str() {
+            "connection_id" => {
+                info.connection_id = match self.get(value)? {
+                    EnvelopeHeader::Small(value) => u64::try_from(value).ok(),
+                    _ => None,
+                }
+            }
+            "node_type" => {
+                info.node_type = match self.get(value)? {
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "visible" => {
+                        Some(NodeType::Visible)
+                    }
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "hidden" => {
+                        Some(NodeType::Hidden)
+                    }
+                    _ => None,
+                }
+            }
+            "nodedown_reason" => {
+                info.reason = Some(match self.get(value.clone())? {
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "disconnect" => {
+                        NodeReasonDraft::Disconnect
+                    }
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "net_tick_timeout" => {
+                        NodeReasonDraft::NetTickTimeout
+                    }
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "send_net_tick_failed" => {
+                        NodeReasonDraft::SendNetTickFailed
+                    }
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "connection_closed" => {
+                        NodeReasonDraft::ConnectionClosed
+                    }
+                    _ => {
+                        roles
+                            .try_reserve(1)
+                            .map_err(|_| EnvelopeProbeNext::Storage)?;
+                        let role = roles.len();
+                        roles.push(value);
+                        NodeReasonDraft::Foreign(role)
+                    }
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
-impl<T: Decode> Decode for SelectedDeliveryDraft<T> {
-    type State = SelectedDeliveryDecodeState<T>;
-
-    fn begin_decode(
-        document: &SelectedTermDocument,
-        root: SelectedNodeId,
-    ) -> Result<Self::State, ConvError> {
-        if let Some(kernel) = kernel_draft(document, root)? {
-            return match T::begin_decode(document, root) {
-                Ok(state) => Ok(SelectedDeliveryDecodeState::Typed {
-                    state,
-                    finish: DecodeFinish::Kernel(kernel),
-                    roles: Vec::new(),
-                }),
-                Err(_) => Ok(SelectedDeliveryDecodeState::Ready(Some(kernel))),
-            };
-        }
-        let Some(SelectedNodeKind::Tuple { arity }) = document.kind(root) else {
-            return begin_typed(document, root, DecodeFinish::Info);
-        };
-        let tag = document
-            .child_at(root, 0)
-            .and_then(|node| atom_name(document, node));
-        match (*arity, tag) {
-            (3, Some("$gen_call")) => {
-                let Some(from) = document.child_at(root, 1) else {
-                    return Ok(Self::State::Ready(Some(Self::foreign())));
-                };
-                let Some((reply, path)) = reply_draft(document, from) else {
-                    return Ok(Self::State::Ready(Some(Self::foreign())));
-                };
-                let payload = document.child_at(root, 2).expect("validated tuple arity");
-                match T::begin_decode(document, payload) {
-                    Ok(state) => Ok(SelectedDeliveryDecodeState::Typed {
-                        state,
-                        finish: DecodeFinish::Call(reply),
-                        roles: vec![path],
-                    }),
-                    Err(_) => Ok(SelectedDeliveryDecodeState::Ready(Some(Self::foreign()))),
-                }
-            }
-            (2, Some("$gen_cast")) => begin_typed(
-                document,
-                document.child_at(root, 1).expect("validated tuple arity"),
-                DecodeFinish::Cast,
-            ),
-            (5, Some("DOWN"))
-                if atom_name(document, document.child_at(root, 2).expect("tuple field"))
-                    == Some("process") =>
-            {
-                let Some(mref) = reference(document, document.child_at(root, 1).unwrap()) else {
-                    return Ok(Self::State::Ready(Some(Self::foreign())));
-                };
-                let Some(object) = down_object(document, document.child_at(root, 3).unwrap())
-                else {
-                    return Ok(Self::State::Ready(Some(Self::foreign())));
-                };
-                Ok(Self::State::Ready(Some(Self {
-                    roles: vec![OwnedTermRolePath::root().tuple_field(4).map_err(|_| {
-                        ConvError::wrong_type("role path storage", "allocation refused")
-                    })?],
-                    kind: DraftKind::Down {
-                        mref,
-                        object,
-                        reason_role: 0,
-                    },
-                    required_mask: None,
-                    fallback: None,
-                })))
-            }
-            (3, Some("EXIT")) => {
-                let Some(pid) = pid(document, document.child_at(root, 1).unwrap()) else {
-                    return Ok(Self::State::Ready(Some(Self::foreign())));
-                };
-                Ok(Self::State::Ready(Some(Self {
-                    roles: vec![OwnedTermRolePath::root().tuple_field(2).map_err(|_| {
-                        ConvError::wrong_type("role path storage", "allocation refused")
-                    })?],
-                    kind: DraftKind::Exit {
-                        pid,
-                        reason_role: 0,
-                    },
-                    required_mask: None,
-                    fallback: None,
-                })))
-            }
-            _ => begin_typed(document, root, DecodeFinish::Info),
-        }
-    }
-
-    fn resume_decode(
-        state: &mut Self::State,
-        document: &SelectedTermDocument,
-        work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
-        match state {
-            SelectedDeliveryDecodeState::Ready(value) => match value.take() {
-                Some(value) if work_budget > 0 => SelectedDecodeProgress::Ready {
-                    value,
-                    work_charged: 1,
-                },
-                _ => SelectedDecodeProgress::Pending { work_charged: 0 },
-            },
-            SelectedDeliveryDecodeState::Typed {
-                state: child,
-                finish: _,
-                roles: _,
-            } => match T::resume_decode(child, document, work_budget) {
-                SelectedDecodeProgress::Pending { work_charged } => {
-                    SelectedDecodeProgress::Pending { work_charged }
-                }
-                SelectedDecodeProgress::NeedCapacity {
-                    work_charged,
-                    additional,
-                } => SelectedDecodeProgress::NeedCapacity {
-                    work_charged,
-                    additional,
-                },
-                SelectedDecodeProgress::Failed { work_charged, .. } => {
-                    let finish =
-                        match std::mem::replace(state, SelectedDeliveryDecodeState::Terminal) {
-                            SelectedDeliveryDecodeState::Typed { finish, .. } => finish,
-                            _ => unreachable!("selected typed delivery state"),
-                        };
-                    let value = match finish {
-                        DecodeFinish::Kernel(kernel) => kernel,
-                        DecodeFinish::Call(_) | DecodeFinish::Cast | DecodeFinish::Info => {
-                            Self::foreign()
-                        }
-                    };
-                    SelectedDecodeProgress::Ready {
-                        value,
-                        work_charged,
-                    }
-                }
-                SelectedDecodeProgress::Ready {
-                    value,
-                    work_charged,
-                } => {
-                    let (finish, roles) =
-                        match std::mem::replace(state, SelectedDeliveryDecodeState::Terminal) {
-                            SelectedDeliveryDecodeState::Typed { finish, roles, .. } => {
-                                (finish, roles)
-                            }
-                            _ => unreachable!("selected typed delivery state"),
-                        };
-                    let kind = match finish {
-                        DecodeFinish::Call(reply) => DraftKind::Call { msg: value, reply },
-                        DecodeFinish::Cast => DraftKind::Cast(value),
-                        DecodeFinish::Info => DraftKind::Info(value),
-                        DecodeFinish::Kernel(kernel) => {
-                            return SelectedDecodeProgress::Ready {
-                                value: kernel.with_kernel_fallback(value),
-                                work_charged,
-                            };
-                        }
-                    };
-                    SelectedDecodeProgress::Ready {
-                        value: Self {
-                            roles,
-                            kind,
-                            required_mask: None,
-                            fallback: None,
-                        },
-                        work_charged,
-                    }
-                }
-            },
-            SelectedDeliveryDecodeState::Terminal => {
-                SelectedDecodeProgress::Pending { work_charged: 0 }
-            }
-        }
-    }
+enum SelectedDeliveryPhase<T: Decode> {
+    Probe {
+        source: OwnedTerm,
+        probe: EnvelopeProbe,
+    },
+    Typed {
+        source: OwnedTerm,
+        decode: OwnedDecodeSession<T>,
+        finish: DecodeFinish,
+        roles: Vec<OwnedTermRolePath>,
+    },
 }
 
 /// One bounded selected mailbox-classification workspace.
 #[must_use = "selected mailbox classification must resume or recover its source"]
 pub struct SelectedDeliverySession<T: Decode> {
-    decode: OwnedDecodeSession<SelectedDeliveryDraft<T>>,
+    phase: SelectedDeliveryPhase<T>,
     mask: KernelMask,
     scope: Option<ReplyScope>,
 }
@@ -1445,103 +1257,376 @@ impl<T: Decode> SelectedDeliveryProgress<T> {
 impl<T: Decode> SelectedDeliverySession<T> {
     /// Grow only the opaque owned-term cursor between bounded slices.
     pub fn reserve_cursor_capacity(self, required: usize) -> Self {
-        let Self {
-            decode,
-            mask,
-            scope,
-        } = self;
-        let decode = match decode.reserve_cursor_capacity(required) {
-            Ok(session) => session,
-            Err(failure) => failure.session,
+        let Self { phase, mask, scope } = self;
+        let phase = match phase {
+            SelectedDeliveryPhase::Typed {
+                source,
+                decode,
+                finish,
+                roles,
+            } => {
+                let decode = match decode.reserve_cursor_capacity(required) {
+                    Ok(session) => session,
+                    Err(failure) => failure.session,
+                };
+                SelectedDeliveryPhase::Typed {
+                    source,
+                    decode,
+                    finish,
+                    roles,
+                }
+            }
+            phase => phase,
         };
-        Self {
-            decode,
-            mask,
-            scope,
+        Self { phase, mask, scope }
+    }
+
+    fn finish_source(
+        source: OwnedTerm,
+        draft: SelectedDeliveryDraft<T>,
+        scope: Option<ReplyScope>,
+        work_charged: usize,
+    ) -> SelectedDeliveryProgress<T> {
+        let mut draft = draft;
+        if draft.roles.is_empty() {
+            return SelectedDeliveryProgress::Ready {
+                delivery: bind_scope(
+                    draft.finish(Vec::new()).expect("zero-role delivery"),
+                    scope.as_ref(),
+                ),
+                retired_source: Some(source),
+                work_charged,
+            };
+        }
+        let paths = std::mem::take(&mut draft.roles).into_boxed_slice();
+        match source.select_same_backing_roles(paths) {
+            Ok(selection) => SelectedDeliveryProgress::Ready {
+                delivery: bind_scope(
+                    draft
+                        .finish(selection.into_roles())
+                        .expect("envelope schema roles"),
+                    scope.as_ref(),
+                ),
+                retired_source: None,
+                work_charged,
+            },
+            Err(failure) => SelectedDeliveryProgress::RoleSelectionFailed {
+                failure,
+                draft,
+                scope,
+                work_charged,
+            },
         }
     }
 
-    /// Advance classification under one positive work budget.
+    /// Advance opaque envelope probes or the selected typed payload decoder.
     ///
     /// # Panics
     ///
     /// Panics if an internally constructed delivery draft disagrees with its
     /// selected role count or schema.
-    pub fn resume(self, work_budget: usize) -> SelectedDeliveryProgress<T> {
-        let Self {
-            decode,
-            mask,
-            scope,
-        } = self;
-        match decode.resume(work_budget) {
-            OwnedDecodeProgress::Pending {
-                session,
-                work_charged,
-            } => SelectedDeliveryProgress::Pending {
-                session: Self {
-                    decode: session,
-                    mask,
-                    scope,
-                },
-                work_charged,
-            },
-            OwnedDecodeProgress::NeedCapacity {
-                session,
-                request,
-                work_charged,
-            } => SelectedDeliveryProgress::NeedCapacity {
-                session: Self {
-                    decode: session,
-                    mask,
-                    scope,
-                },
-                request,
-                work_charged,
-            },
-            OwnedDecodeProgress::Ready {
+    pub fn resume(mut self, work_budget: usize) -> SelectedDeliveryProgress<T> {
+        if work_budget == 0 {
+            let source = match self.phase {
+                SelectedDeliveryPhase::Probe { source, .. }
+                | SelectedDeliveryPhase::Typed { source, .. } => source,
+            };
+            return SelectedDeliveryProgress::Failed {
                 source,
-                value: draft,
-                work_charged,
-            } => {
-                let draft = draft.select_mask(mask);
-                if draft.roles.is_empty() {
-                    let delivery = draft.finish(Vec::new()).expect("zero-role delivery");
-                    SelectedDeliveryProgress::Ready {
-                        delivery: bind_scope(delivery, scope.as_ref()),
-                        retired_source: Some(source),
-                        work_charged,
+                work_charged: 0,
+            };
+        }
+        let mut charged = 0;
+        loop {
+            match self.phase {
+                SelectedDeliveryPhase::Probe { source, mut probe } => {
+                    if charged == work_budget {
+                        self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                        return SelectedDeliveryProgress::Pending {
+                            session: self,
+                            work_charged: charged,
+                        };
                     }
-                } else {
-                    let mut draft = draft;
-                    let paths = std::mem::take(&mut draft.roles).into_boxed_slice();
-                    match source.select_same_backing_roles(paths) {
-                        Ok(selection) => {
-                            let delivery = draft
-                                .finish(selection.into_roles())
-                                .expect("role selection matches selected delivery draft");
-                            SelectedDeliveryProgress::Ready {
-                                delivery: bind_scope(delivery, scope.as_ref()),
-                                retired_source: None,
-                                work_charged,
-                            }
+                    match probe.selected_plan(self.mask) {
+                        Ok(SelectedEnvelopePlan::Ready(draft)) => {
+                            return Self::finish_source(source, draft, self.scope, charged);
                         }
-                        Err(failure) => SelectedDeliveryProgress::RoleSelectionFailed {
-                            failure,
-                            draft,
-                            scope,
+                        Ok(SelectedEnvelopePlan::Typed {
+                            payload,
+                            finish,
+                            roles,
+                        }) => {
+                            let mut paths = Vec::new();
+                            if paths.try_reserve_exact(1).is_err() {
+                                self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                                return SelectedDeliveryProgress::Pending {
+                                    session: self,
+                                    work_charged: charged,
+                                };
+                            }
+                            paths.push(payload.clone());
+                            let selection = match source.clone().select_same_backing_roles(paths.into_boxed_slice()) {
+                                Ok(selection) => selection,
+                                Err(failure) if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                                    self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                                    return SelectedDeliveryProgress::Pending { session: self, work_charged: charged };
+                                }
+                                Err(_) => return SelectedDeliveryProgress::Failed { source, work_charged: charged },
+                            };
+                            let payload_source = selection
+                                .into_roles()
+                                .pop()
+                                .expect("one typed payload role");
+                            if let Some((_, EnvelopeHeader::MagicRef(reference))) =
+                                probe.headers.iter().find(|(path, _)| *path == payload)
+                            {
+                                // The one-node document is the complete scalar
+                                // announcement already validated by the root
+                                // cursor. A mismatch must not publish recovery
+                                // associations for an untouched foreign owner.
+                                use dreamvm_bif_traits::{
+                                    NifLoadTermDocumentParts, NifLoadTermNode,
+                                };
+                                let document = SelectedTermDocument::from_bounded_visit(
+                                    NifLoadTermDocumentParts {
+                                        nodes: vec![NifLoadTermNode {
+                                            kind: SelectedNodeKind::Reference(reference.clone()),
+                                            parent: None,
+                                            first_child: None,
+                                            last_child: None,
+                                            next_sibling: None,
+                                        }],
+                                        root: SelectedNodeId(0),
+                                        limbs: Vec::new(),
+                                        bytes: Vec::new(),
+                                        native_field_names: Vec::new(),
+                                    },
+                                );
+                                if T::begin_decode(&document, document.root()).is_err() {
+                                    return Self::finish_source(
+                                        source,
+                                        SelectedDeliveryDraft::foreign(),
+                                        self.scope,
+                                        charged,
+                                    );
+                                }
+                            }
+                            self.phase = SelectedDeliveryPhase::Typed {
+                                source,
+                                decode: OwnedDecodeSession::new(payload_source),
+                                finish,
+                                roles,
+                            };
+                        }
+                        Err(EnvelopeProbeNext::Storage) => {
+                            self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                            return SelectedDeliveryProgress::Pending {
+                                session: self,
+                                work_charged: charged,
+                            };
+                        }
+                        Err(
+                            request @ (EnvelopeProbeNext::Header(_)
+                            | EnvelopeProbeNext::ReferenceHeader(_)),
+                        ) => {
+                            let publish_reference =
+                                matches!(request, EnvelopeProbeNext::ReferenceHeader(_));
+                            let path = match request {
+                                EnvelopeProbeNext::Header(path)
+                                | EnvelopeProbeNext::ReferenceHeader(path) => path,
+                                EnvelopeProbeNext::Storage => unreachable!("header request"),
+                            };
+                            let mut paths = Vec::new();
+                            if probe.headers.try_reserve(1).is_err()
+                                || paths.try_reserve_exact(1).is_err()
+                            {
+                                self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                                return SelectedDeliveryProgress::Pending {
+                                    session: self,
+                                    work_charged: charged,
+                                };
+                            }
+                            paths.push(path.clone());
+                            let selection = match source.clone().select_same_backing_roles(paths.into_boxed_slice()) {
+                                Ok(selection) => selection,
+                                Err(failure) if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                                    self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                                    return SelectedDeliveryProgress::Pending { session: self, work_charged: charged };
+                                }
+                                Err(_) => return SelectedDeliveryProgress::Failed { source, work_charged: charged },
+                            };
+                            let mut cursor =
+                                dreamvm_term::OwnedTermVisitCursor::new_with_deferred_magic(
+                                    selection.into_roles().pop().expect("one header role"),
+                                );
+                            let mut visitor = EnvelopeHeaderVisitor(None);
+                            loop {
+                                match cursor.resume(&mut visitor, 1) {
+                                    Ok(
+                                        dreamvm_term::OwnedTermVisitCursorProgress::NeedCapacity {
+                                            required,
+                                            ..
+                                        },
+                                    ) => {
+                                        if cursor.reserve_work_capacity(required).is_err() {
+                                            self.phase =
+                                                SelectedDeliveryPhase::Probe { source, probe };
+                                            return SelectedDeliveryProgress::Pending {
+                                                session: self,
+                                                work_charged: charged,
+                                            };
+                                        }
+                                    }
+                                    Err(failure) => {
+                                        use dreamvm_term::OwnedTermVisitCursorRejection as Rejection;
+                                        match failure.rejection {
+                                            Rejection::Storage => {
+                                                self.phase =
+                                                    SelectedDeliveryPhase::Probe { source, probe };
+                                                return SelectedDeliveryProgress::Pending {
+                                                    session: self,
+                                                    work_charged: charged,
+                                                };
+                                            }
+                                            Rejection::Resource | Rejection::PrivateTerm => {
+                                                visitor.0 = Some(EnvelopeHeader::Other)
+                                            }
+                                            Rejection::Visitor(()) => {}
+                                            _ => {
+                                                return SelectedDeliveryProgress::Failed {
+                                                    source,
+                                                    work_charged: charged,
+                                                };
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            let Some(mut header) = visitor.0 else {
+                                return SelectedDeliveryProgress::Failed {
+                                    source,
+                                    work_charged: charged,
+                                };
+                            };
+                            let (_, deferred_magic) = cursor.into_source_and_deferred_magic();
+                            if publish_reference {
+                                for publication in deferred_magic {
+                                    if publication.publish().is_err() {
+                                        return SelectedDeliveryProgress::Failed {
+                                            source,
+                                            work_charged: charged + 1,
+                                        };
+                                    }
+                                }
+                                probe.headers.retain(|(known, _)| *known != path);
+                            } else if !deferred_magic.is_empty() {
+                                if let EnvelopeHeader::Ref(reference) = header {
+                                    header = EnvelopeHeader::MagicRef(reference);
+                                }
+                            }
+                            probe.headers.push((path, header));
+                            charged += 1;
+                            self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                        }
+                    }
+                }
+                SelectedDeliveryPhase::Typed {
+                    source,
+                    decode,
+                    finish,
+                    roles,
+                } => {
+                    if charged == work_budget {
+                        self.phase = SelectedDeliveryPhase::Typed {
+                            source,
+                            decode,
+                            finish,
+                            roles,
+                        };
+                        return SelectedDeliveryProgress::Pending {
+                            session: self,
+                            work_charged: charged,
+                        };
+                    }
+                    match decode.resume(work_budget - charged) {
+                        OwnedDecodeProgress::Pending {
+                            session,
                             work_charged,
-                        },
+                        } => {
+                            self.phase = SelectedDeliveryPhase::Typed {
+                                source,
+                                decode: session,
+                                finish,
+                                roles,
+                            };
+                            return SelectedDeliveryProgress::Pending {
+                                session: self,
+                                work_charged: charged + work_charged,
+                            };
+                        }
+                        OwnedDecodeProgress::NeedCapacity {
+                            session,
+                            request,
+                            work_charged,
+                        } => {
+                            self.phase = SelectedDeliveryPhase::Typed {
+                                source,
+                                decode: session,
+                                finish,
+                                roles,
+                            };
+                            return SelectedDeliveryProgress::NeedCapacity {
+                                session: self,
+                                request,
+                                work_charged: charged + work_charged,
+                            };
+                        }
+                        OwnedDecodeProgress::Ready {
+                            source: payload,
+                            value,
+                            work_charged,
+                        } => {
+                            drop(payload);
+                            let kind = match finish {
+                                DecodeFinish::Call(reply) => DraftKind::Call { msg: value, reply },
+                                DecodeFinish::Cast => DraftKind::Cast(value),
+                                DecodeFinish::Info => DraftKind::Info(value),
+                            };
+                            return Self::finish_source(
+                                source,
+                                SelectedDeliveryDraft { roles, kind },
+                                self.scope,
+                                charged + work_charged,
+                            );
+                        }
+                        OwnedDecodeProgress::Failed {
+                            source: payload,
+                            rejection,
+                            work_charged,
+                        } => {
+                            drop(payload);
+                            return match rejection {
+                                dreamvm_nif::OwnedDecodeRejection::Typed(_)
+                                | dreamvm_nif::OwnedDecodeRejection::Resource
+                                | dreamvm_nif::OwnedDecodeRejection::PrivateTerm => {
+                                    Self::finish_source(
+                                        source,
+                                        SelectedDeliveryDraft::foreign(),
+                                        self.scope,
+                                        charged + work_charged,
+                                    )
+                                }
+                                _ => SelectedDeliveryProgress::Failed {
+                                    source,
+                                    work_charged: charged + work_charged,
+                                },
+                            };
+                        }
                     }
                 }
             }
-            OwnedDecodeProgress::Failed {
-                source,
-                work_charged,
-                ..
-            } => SelectedDeliveryProgress::Failed {
-                source,
-                work_charged,
-            },
         }
     }
 }
@@ -1559,7 +1644,12 @@ fn bind_scope<T>(delivery: Delivery<T>, scope: Option<&ReplyScope>) -> Delivery<
 /// Begin classifying one exact canonical mailbox owner.
 pub fn classify<T: Decode>(msg: OwnedTerm, mask: KernelMask) -> SelectedDeliverySession<T> {
     SelectedDeliverySession {
-        decode: OwnedDecodeSession::new(msg),
+        phase: SelectedDeliveryPhase::Probe {
+            source: msg,
+            probe: EnvelopeProbe {
+                headers: Vec::new(),
+            },
+        },
         mask,
         scope: None,
     }
@@ -1573,7 +1663,12 @@ pub fn classify_scoped<T: Decode>(
     scope: &ReplyScope,
 ) -> SelectedDeliverySession<T> {
     SelectedDeliverySession {
-        decode: OwnedDecodeSession::new(msg),
+        phase: SelectedDeliveryPhase::Probe {
+            source: msg,
+            probe: EnvelopeProbe {
+                headers: Vec::new(),
+            },
+        },
         mask,
         scope: Some(scope.clone()),
     }
@@ -1882,6 +1977,59 @@ mod tests {
         let (tag, code) = decode_owned::<(Atom, i64)>(OwnedDecodeSession::new(reason));
         assert_eq!(tag.as_str(), "shutdown");
         assert_eq!(code, 73);
+
+        let resource = dreamvm_nif::Resource::new_unregistered(79_u64);
+        let expected = resource.as_resource_ref();
+        let plan = PreparedTermBuildPlan::build(0, {
+            let resource = expected.clone();
+            move |builder, _| {
+                let resource = builder.resource(resource)?;
+                builder.select_result(resource)
+            }
+        })
+        .unwrap();
+        let (source, _resource_fixture) = materialize(VmIdentityDomain::new(), plan);
+        let Delivery::Foreign(foreign) = drive::<()>(classify(source.clone(), KernelMask::EMPTY))
+        else {
+            panic!("an unmatched native resource must retain its exact foreign owner")
+        };
+        assert!(
+            foreign
+                .as_resource_ref()
+                .unwrap()
+                .unwrap()
+                .ptr_eq(&expected)
+        );
+        let Delivery::Info(decoded) =
+            drive::<dreamvm_nif::Resource<u64>>(classify(source, KernelMask::EMPTY))
+        else {
+            panic!("a typed root resource must use its exact owned decoder")
+        };
+        assert!(decoded.as_resource_ref().ptr_eq(&expected));
+        drop(foreign);
+        drop(decoded);
+
+        let reason_domain = VmIdentityDomain::new();
+        let pid = reason_domain.mint_pid(19, 0).unwrap();
+        let mref = reason_domain.mint_ref_words(&[17, 19, 23]).unwrap();
+        let reason_plan = PreparedTermBuildPlan::build(0, {
+            let resource = expected.clone();
+            move |builder, _| {
+                let down = builder.atom(Atom::known("DOWN"))?;
+                let process = builder.atom(Atom::known("process"))?;
+                let mref = builder.reference(mref)?;
+                let pid = builder.pid(pid)?;
+                let reason = builder.resource(resource)?;
+                let tuple = builder.tuple(&[down, mref, process, pid, reason])?;
+                builder.select_result(tuple)
+            }
+        })
+        .unwrap();
+        let (source, _reason_fixture) = materialize(reason_domain, reason_plan);
+        let Delivery::Down { reason, .. } = drive::<()>(classify(source, KernelMask::EMPTY)) else {
+            panic!("an opaque native reason must remain a DOWN delivery")
+        };
+        assert!(reason.as_resource_ref().unwrap().unwrap().ptr_eq(&expected));
     }
 
     #[test]

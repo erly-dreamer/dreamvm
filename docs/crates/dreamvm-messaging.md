@@ -37,8 +37,11 @@ event stays `Delivery::Foreign` with its exact source.
 ## Classification and ownership
 
 `classify` and `classify_scoped` return `SelectedDeliverySession<T>`. The
-session owns one canonical source and advances one semantic document and
-decoder under an explicit work budget. Pending and capacity outcomes retain
+session owns one canonical source and probes only envelope schema headers
+before advancing the selected typed payload decoder under an explicit work
+budget. Native resource roots use their exact owned decoder; arbitrary reason,
+group, and reply-tag graphs remain opaque same-backing owners. Pending and
+capacity outcomes retain
 the same session. A typed mismatch yields `Delivery::Foreign` with the
 untouched original source. A successful result selects arbitrary nested
 reason, group, and reply-tag values as exact same-backing child owners; a
