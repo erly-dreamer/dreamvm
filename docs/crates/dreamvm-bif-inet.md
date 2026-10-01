@@ -809,7 +809,7 @@ requestor PIDs through that move. A malformed target yields the wrapper's
 `{error, {invalid, not_owner}}`. A VM-bound liveness view is read under the
 socket registry lock before the return terminal and owner publication. An
 already dead target receives `ok` while the exact descriptor is removed and
-closed, with no closed-info snapshot for the dead owner. Process-close
+closed, retaining the same closed identity used by explicit close. Process-close
 observation uses the same registry lock: if the target begins closing after
 the liveness read, it closes the published controller's descriptor. Pending
 reader and writer requests retain their original requestor PIDs and follow
@@ -1286,11 +1286,11 @@ claims that the behavior is permanently out of scope.
   handle as closed and the `socket:info/0` live-descriptor counts are unaffected.
   OTP keeps that metadata until the `{'$socket', Ref}` term is garbage-collected;
   DREAM's ref-keyed registry has no term-GC hook, so the snapshot is retained
-  until the owning process exits, when it is reclaimed (it cannot orphan-leak past
-  its owner). This is an *additive difference*: a pure-BEAM program observes the
-  same `info/1` map, and only the internal retention duration differs. A hard cap
-  on retained-closed snapshots is a possible follow-on if a long-lived process
-  that closes very many sockets is ever shown to matter. Selected-state flags
+  until the VM registry is dropped. Controller exit also retains this identity,
+  because another process may still hold the reference and observe `closed`.
+  These snapshots retain scalar metadata and counters, not descriptors or
+  resource metadata. The missing reference-GC hook prolongs internal retention.
+  Selected-state flags
   and failure/partial-I/O counter details are not yet claimed to match under
   concurrent operations.
 - `prim_socket:open/4` validates the requested protocol through the host socket
@@ -1557,3 +1557,12 @@ When adding an operation:
 3. Put wait-bearing work behind trap/resume or the select protocol.
 4. Verify owner attribution, VM isolation, close behavior, and off-slot tests.
 5. Update this document if the supported boundary or a known gap changes.
+
+The private `nif_recvfrom/4` leaf receives one message and source address
+through the ordinary read FIFO. It shares `pending_recv`, cancellation, and
+readiness with `nif_recv/4`, rather than retaining a second receive registry.
+Length zero uses the descriptor receive-buffer size and ignores its stream
+read-count setting. Host bytes and initialized address facts survive
+destination-build retries in a yielding result holder, so a consumed message
+is never read again. Poll requests cannot overtake another reader; selected
+requests and `select_read` retain only the canonical readiness reference.

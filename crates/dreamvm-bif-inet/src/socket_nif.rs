@@ -77,6 +77,8 @@ mod socket_descriptor;
 mod socket_sendfile_selected;
 #[path = "socket_meta_selected.rs"]
 mod socket_meta_selected;
+#[path = "socket_recvfrom_selected.rs"]
+mod socket_recvfrom_selected;
 #[path = "socket_options_selected.rs"]
 mod socket_options_selected;
 
@@ -1029,13 +1031,11 @@ impl SocketCounters {
 /// Snapshot of a closed modern socket, retained so `socket:info/1` still reports
 /// OTP's closed-state map after `close` instead of raising `badarg`.
 ///
-/// OTP keeps the socket's NIF resource -- and thus its final metadata -- until
+/// OTP keeps the socket's NIF resource and thus its final metadata until
 /// the `{'$socket', Ref}` term is garbage-collected. DREAM's ref-keyed registry
-/// has no term-GC hook, so a closed snapshot is instead retained until its
-/// owning process exits, when [`PrimSocketRegistry::close_owned_by`] reclaims it.
-/// A pure-BEAM program observes the same `info/1` map either way; only the
-/// internal retention duration differs. This is an additive difference recorded
-/// in the crate scope doc and `docs/process/rust-interop-known-issues.md`.
+/// has no term-GC hook, so scalar closed snapshots remain until the VM registry
+/// is dropped. Controller exit cannot reclaim them because another process may
+/// retain the socket reference. No descriptor or resource metadata is retained.
 ///
 /// The snapshot is dropped from the live `slots` map, so every other operation
 /// still sees the handle as closed (`get_slot` misses -> `{error, closed}`) and
@@ -1045,11 +1045,6 @@ struct ClosedInfo {
     domain: SockDomain,
     typ: SockType,
     protocol: i32,
-    /// The owner at close time, retained solely so `close_owned_by` reclaims
-    /// this snapshot when the process exits -- guaranteeing no orphan leak past
-    /// the owner's death. `info/1` reports `owner => undefined`, as OTP does for
-    /// a closed socket.
-    owner: Pid,
     counters: SocketCounters,
     /// Whether the socket had been bound, which adds `bound` to the read states.
     bound: bool,
@@ -1164,10 +1159,11 @@ impl PrimSocketRegistry {
     }
 
     fn remove(&self, key: &RefKey) -> Option<Arc<Slot>> {
-        self.slots
-            .lock()
-            .expect("prim_socket registry poisoned")
-            .remove(key)
+        let mut slots = self.slots.lock().expect("prim_socket registry poisoned");
+        let slot = slots.get(key)?;
+        slot.closing.store(true, Ordering::Release);
+        self.retain_closed_slot(*key, slot);
+        slots.remove(key)
     }
 
     fn global_counters(&self) -> GlobalSocketCounters {
@@ -1238,28 +1234,42 @@ impl PrimSocketRegistry {
         // selected controlling-process transfer holds this same lock through
         // owner publication, so an exiting old controller cannot reclaim a
         // socket after it has moved to its new controller.
-        let victims: Vec<Arc<Slot>> = {
+        let victims: Vec<(RefKey, Arc<Slot>)> = {
             let mut slots = self.slots.lock().expect("prim_socket registry poisoned");
             let keys: Vec<RefKey> = slots
                 .iter()
                 .filter_map(|(key, slot)| (slot.owner().as_ref() == Some(owner)).then_some(*key))
                 .collect();
             keys.into_iter()
-                .filter_map(|key| slots.remove(&key))
+                .filter_map(|key| {
+                    let slot = slots.get(&key)?;
+                    self.retain_closed_slot(key, slot);
+                    slots.remove(&key).map(|slot| (key, slot))
+                })
                 .collect()
         };
         let mut closed = 0;
-        for slot in victims {
+        for (_, slot) in victims {
             close_slot_after_controller_exit(&slot);
             closed += 1;
         }
-        // Reclaim retained closed-socket snapshots owned by the exiting process,
-        // so a closed handle's `info/1` metadata cannot outlive its owner.
-        self.closed
-            .lock()
-            .expect("prim_socket registry poisoned")
-            .retain(|_, info| &info.owner != owner);
         closed
+    }
+
+    /// Preserve the closed identity before descriptor retirement clears state.
+    fn retain_closed_slot(&self, key: RefKey, slot: &Slot) {
+        let (read_state, write_state) = selected_info_states(slot);
+        self.insert_closed(key, ClosedInfo {
+            domain: slot.domain,
+            typ: slot.typ,
+            protocol: slot.protocol,
+            use_registry: slot.registry.use_registry.load(Ordering::Acquire),
+            origin: slot.origin,
+            counters: slot.counters.lock().expect("socket counters poisoned").clone(),
+            bound: slot.bound.load(Ordering::Acquire),
+            read_state: read_state | 64,
+            write_state: write_state | 64,
+        });
     }
 }
 
@@ -1656,7 +1666,7 @@ fn stop_queue_on_controller_exit(
 
 /// Finish one descriptor already removed from the VM registry by controller
 /// exit. This also serves a transfer to a PID observed dead while the
-/// registry lock is held: no closed-info snapshot is retained for that PID.
+/// registry lock is held. The caller retains the closed identity first.
 fn close_slot_after_controller_exit(slot: &Slot) {
     stop_queue_on_controller_exit(
         &slot.accept_queue,
@@ -1942,6 +1952,9 @@ fn arm_selected_recv_ready(slot: &Arc<Slot>, registration: Arc<SelectRegistratio
                     }
                 }
             }
+            SockState::Raw(socket) => socket.as_fd().try_clone_to_owned().map(Some),
+            SockState::Udp(socket) => socket.as_fd().try_clone_to_owned().map(Some),
+            SockState::Listener(listener) => listener.as_fd().try_clone_to_owned().map(Some),
             SockState::Closed => Ok(None),
             _ => Err(io::ErrorKind::NotConnected.into()),
         }
@@ -2663,33 +2676,6 @@ fn retire_socket_slot(registry: &PrimSocketRegistry, key: Option<RefKey>) -> boo
             .lock()
             .expect("active sendfile poisoned")
             .take();
-        // Retain a closed-state snapshot so `socket:info/1` reports OTP's closed
-        // map instead of `badarg`, until the owner exits (`close_owned_by`
-        // reclaims it). Only retained when an owner exists, so every snapshot has
-        // a reclaim path and cannot orphan-leak past its owner's death.
-        if let Some(owner) = slot.owner() {
-            let bound = slot.bound.load(Ordering::Acquire);
-            let counters = slot
-                .counters
-                .lock()
-                .expect("socket counters poisoned")
-                .clone();
-            registry.insert_closed(
-                key,
-                ClosedInfo {
-                    domain: slot.domain,
-                    typ: slot.typ,
-                    protocol: slot.protocol,
-                    use_registry: slot.registry.use_registry.load(Ordering::Acquire),
-                    origin: slot.origin,
-                    owner,
-                    counters,
-                    bound,
-                    read_state: selected_info_states(&slot).0 | 64,
-                    write_state: selected_info_states(&slot).1 | 64,
-                },
-            );
-        }
         close_slot_state(&slot);
         if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
             notify_socket_registry(
@@ -4969,11 +4955,16 @@ fn selected_set_controller<'call>(
         .unwrap_or_else(|failure| {
             selected_socket_raise(call, selected_socket_install_failure(failure))
         });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) && target_alive {
+        *owner = Some(target);
+    }
+    drop(owner);
+    drop(state);
     let dead_slot = if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         if target_alive {
-            *owner = Some(target);
             None
         } else {
+            registry.retain_closed_slot(key, slot);
             Some(
                 slots
                     .remove(&key)
@@ -4983,8 +4974,6 @@ fn selected_set_controller<'call>(
     } else {
         None
     };
-    drop(owner);
-    drop(state);
     drop(slots);
     if let Some(dead_slot) = dead_slot {
         close_slot_after_controller_exit(&dead_slot);
@@ -7683,7 +7672,7 @@ pub fn bif_ps_nif_cancel_3_selected<'call>(
             owner.as_ref(),
         ),
         "connect" => take_owned_select(&slot.pending_connect, &handle_key, owner.as_ref()),
-        "recv" => take_owned_queued_select(
+        "recv" | "recvfrom" => take_owned_queued_select(
             &slot.read_queue,
             &slot.pending_recv,
             &handle_key,

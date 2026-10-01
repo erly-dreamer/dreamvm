@@ -113,21 +113,20 @@ Owner: `dreamvm-rustler-shim` type surface; see
 
 ## Socket host edges (`dreamvm-bif-inet`)
 
-### Modern `socket:info/1` on a closed handle is retained until owner exit
+### Modern closed socket identity is retained until VM retirement
 
 OTP keeps a socket's NIF resource (and its final metadata) reachable until
 the `{'$socket', Ref}` term is garbage-collected, so `socket:info/1` on a
 just-closed handle returns the closed-state map. DREAM's modern sockets are
 ref-keyed registry entries with no term-GC hook, so `close` instead retains a
 lightweight closed snapshot (held out of the live registry, leaving every other
-operation and the `socket:info/0` live counts unaffected) and reclaims it when
-the owning process exits. A pure-BEAM program observes the same `info/1` map;
-the only divergence is the internal retention duration (retain-until-owner-exit
-vs OTP's term-GC reclaim), an additive difference. Every snapshot has an
-owner-exit reclaim path, so it cannot orphan-leak; a long-lived process that
-closes very many sockets would retain more than OTP until it exits. A hard cap
-on retained-closed snapshots is a possible follow-on if that is ever shown to
-matter.
+operation and the `socket:info/0` live counts unaffected) until the VM registry
+is dropped. Controller exit cannot reclaim closed identity because another
+process may still hold the socket reference. Explicit close, controller death,
+and transfer to a dead controller publish this snapshot before removing the
+live entry. Snapshots retain scalar metadata and counters, no descriptor or
+resource metadata. The missing reference-GC hook prolongs internal retention
+compared with OTP, including in a long-lived VM that closes many sockets.
 
 Owner: `dreamvm-bif-inet` modern socket host.
 
