@@ -62,6 +62,12 @@ impl ResidentEtsSetTableSnapshot {
         self.version.len()
     }
 
+    /// Whether this immutable snapshot has no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.version.len() == 0
+    }
+
     /// Look up one exact key in this immutable snapshot.
     ///
     /// # Errors
