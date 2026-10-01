@@ -19664,19 +19664,21 @@ impl B5LayoutPlan {
             .cold_capacity
             .checked_sub(descriptor.cold_len)
             .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-        // All admitted records have at most the B5 header alignment. Their
-        // padded maximum therefore covers each aligned append independently.
-        if DescriptorRecordKind::ALL
-            .iter()
-            .any(|kind| kind.layout().align() > Layout::new::<B5Header>().align())
-        {
-            return Err(B5BuildRejection::InvalidAllocationLayout);
+        // Include each append's possible leading alignment padding, regardless
+        // of the preceding record's extent. The allocation still needs to
+        // satisfy every admitted record alignment.
+        let mut record_extent = 0;
+        for kind in DescriptorRecordKind::ALL {
+            let layout = kind.layout();
+            if layout.align() > Layout::new::<B5Header>().align() {
+                return Err(B5BuildRejection::InvalidAllocationLayout);
+            }
+            let extent = layout
+                .size()
+                .checked_add(layout.align() - 1)
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            record_extent = record_extent.max(extent);
         }
-        let record_extent = DescriptorRecordKind::ALL
-            .iter()
-            .map(|kind| kind.layout().pad_to_align().size())
-            .max()
-            .unwrap_or(0);
         let reserve = spare
             .checked_mul(record_extent)
             .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
