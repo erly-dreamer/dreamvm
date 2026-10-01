@@ -22068,8 +22068,10 @@ impl RegionSetOwner {
     /// Semantic building and destination atom resolution have already
     /// completed. Every resident child now names a checked complete-inventory
     /// ordinal. Bounded cons construction first uses the audited nonmoving
-    /// writer when vacant capacity suffices. Other direct construction rewrites
-    /// the complete root cohort and result into one replacement candidate,
+    /// writer when vacant capacity suffices. Sealed tuple, immutable binary,
+    /// match-context and fun graphs also append when their checked word and
+    /// record tails fit. Other construction rewrites the complete root cohort
+    /// and result into one replacement candidate,
     /// visible after its single stopped swap. Immediate-only builds retain
     /// the owner.
     ///
@@ -22119,7 +22121,7 @@ impl RegionSetOwner {
             return Ok(commit);
         }
 
-        if let Some(commit) = self.try_install_prepared_binary_context_tail(
+        if let Some(commit) = self.try_install_prepared_term_tail(
             &existing_roots,
             &plan,
             binary_vheap_base,
@@ -23828,8 +23830,8 @@ impl RegionSetOwner {
         Ok(commit)
     }
 
-    /// Append fitting binary windows and match contexts under the same owner.
-    fn try_install_prepared_binary_context_tail(
+    /// Append fitting tuples, binary windows, match contexts and funs under the same owner.
+    fn try_install_prepared_term_tail(
         &mut self,
         roots: &[ExecutionWord],
         plan: &PreparedTermBuild,
@@ -23840,7 +23842,10 @@ impl RegionSetOwner {
             || !plan.nodes.iter().all(|node| {
                 matches!(
                     node,
-                    TermBuildNode::Binary { .. } | TermBuildNode::MatchContext { .. }
+                    TermBuildNode::Binary { .. }
+                        | TermBuildNode::MatchContext { .. }
+                        | TermBuildNode::Tuple { .. }
+                        | TermBuildNode::Fun { .. }
                 )
             })
             || plan.nodes.iter().any(|node| {
@@ -23893,7 +23898,9 @@ impl RegionSetOwner {
                 TermBuildNode::MatchContext { .. } => {
                     Some(DescriptorRecordKind::ResidentMatchContext)
                 }
-                TermBuildNode::Binary {
+                TermBuildNode::Fun { .. } => Some(DescriptorRecordKind::ResidentFun),
+                TermBuildNode::Tuple { .. }
+                | TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Inline(_)),
                     ..
                 } => None,
@@ -23917,7 +23924,7 @@ impl RegionSetOwner {
         }
         // PreparedTermBuild seals the complete reachable node graph, binary
         // extents, placements and packed start shapes before root admission.
-        // Restricting this append to those binary/context nodes keeps that
+        // Restricting this append to binary/context, tuple and fun nodes keeps that
         // proof intact. The exact starts length checked above and the vacant
         // source extent checked below bound every physical word/start write;
         // each typed record and locator is separately checked before commit.
@@ -24032,6 +24039,112 @@ impl RegionSetOwner {
                             None
                         }
                     }
+                }
+                TermBuildNode::Tuple { fields } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Direct {
+                        offset, kind: DirectKind::Boxed
+                    } if offset == words.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    words.push(
+                        ObjectStorageWord::header(
+                            ObjectKind::Tuple,
+                            u64::try_from(fields.len())
+                                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    );
+                    for value in fields {
+                        let index = descriptor
+                            .young_len
+                            .checked_add(words.len())
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let word = resolve_term_build_value(
+                            plan,
+                            roots,
+                            &[],
+                            *value,
+                            &source,
+                            source.base,
+                            &source.direct,
+                            descriptor.young_len,
+                            descriptor.cold_len,
+                            RelocationWordLocation::Direct {
+                                space: DirectSpace::Young,
+                                index,
+                            },
+                            &mut work,
+                        )?;
+                        words.push(ObjectStorageWord::execution(word));
+                    }
+                    None
+                }
+                TermBuildNode::Fun {
+                    module,
+                    function,
+                    creator,
+                    env,
+                    new_uniq,
+                    arity,
+                    fun_label,
+                    index,
+                    old_index,
+                    old_uniq,
+                    kind,
+                } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let slot = descriptor
+                        .cold_len
+                        .checked_add(records.len())
+                        .and_then(|n| n.checked_add(1))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .and_then(NonZeroU32::new)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let mut children = Vec::new();
+                    children
+                        .try_reserve_exact(env.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for (child_index, value) in env.iter().copied().enumerate() {
+                        children.push(resolve_term_build_value(
+                            plan,
+                            roots,
+                            &[],
+                            value,
+                            &source,
+                            source.base,
+                            &source.direct,
+                            descriptor.young_len,
+                            descriptor.cold_len,
+                            RelocationWordLocation::DescriptorChild {
+                                one_based_slot: slot,
+                                index: child_index,
+                            },
+                            &mut work,
+                        )?);
+                    }
+                    let children = finish_exact_box(children, env.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    let fun = ResidentFunDescriptor {
+                        module: resolve_term_build_atom(plan, *module)?,
+                        function: resolve_term_build_atom(plan, *function)?,
+                        creator: creator.clone(),
+                        children: ResidentChildren::new(children),
+                        new_uniq: *new_uniq,
+                        arity: *arity,
+                        fun_label: *fun_label,
+                        index: *index,
+                        old_index: *old_index,
+                        old_uniq: *old_uniq,
+                        kind: *kind,
+                    };
+                    fun.validate_marker(source.marker())
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    Some(ResidentDescriptorInput::Fun(fun))
                 }
                 TermBuildNode::MatchContext {
                     source: value,
@@ -72396,14 +72509,30 @@ mod tests {
             panic!("the fixture keeps the original binary backing");
         };
         let backing = descriptor.owner.storage().refc_info().id;
+        let creator = domain.vm.mint_pid(101, 3).unwrap();
         let make_plan = || {
             PreparedTermBuildPlan::build(0, |builder, _roots| {
-                let result = builder.binary_match_context(&source)?;
+                let context = builder.binary_match_context(&source)?;
+                let fun = builder.loaded_local_fun(
+                    Atom::known("append_fixture"),
+                    Atom::known("captured"),
+                    creator.clone(),
+                    1,
+                    7,
+                    5,
+                    5,
+                    91,
+                    None,
+                    &[context],
+                )?;
+                let result = builder.tuple(&[context, fun])?;
                 builder.select_result(result)
             })
             .unwrap()
             .prepare_same_vm_process_term_build(
-                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                |atom| -> Result<AtomIndex, core::convert::Infallible> {
+                    Ok(atom_registry::intern_atom(&atom))
+                },
                 TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([])).unwrap(),
             )
             .unwrap()
@@ -72411,7 +72540,7 @@ mod tests {
         let mut refused = make_plan();
         refused.root = usize::MAX;
         assert!(matches!(
-            owner.try_install_prepared_binary_context_tail(&roots, &refused, base),
+            owner.try_install_prepared_term_tail(&roots, &refused, base),
             Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
         ));
         assert_eq!(owner_projection_state(&owner), before);
@@ -72431,8 +72560,24 @@ mod tests {
         }
         let result = owner
             .with_owner_term_ref(appended.exported_root, |term| {
-                assert_eq!(term.copy_aligned_bitstring_bytes().unwrap().unwrap(), bytes);
-                term.prepare_binary_match_source().unwrap().unwrap()
+                assert_eq!(term.tuple_arity().unwrap(), Some(2));
+                term.with_tuple_element(1, |fun| {
+                    let metadata = fun.fun_metadata().unwrap().unwrap();
+                    assert_eq!(metadata.creator, Some(creator));
+                    assert_eq!(metadata.environment_len, 1);
+                    assert_eq!(metadata.fun_label, 7);
+                })
+                .unwrap()
+                .unwrap();
+                term.with_tuple_element(0, |context| {
+                    assert_eq!(
+                        context.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                        bytes
+                    );
+                    context.prepare_binary_match_source().unwrap().unwrap()
+                })
+                .unwrap()
+                .unwrap()
             })
             .unwrap();
         let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &result.backing else {
