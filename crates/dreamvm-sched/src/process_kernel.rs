@@ -69489,7 +69489,7 @@ mod tests {
         prepared.startup_selected = true;
         let reason = probe.reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop()
             .expect("one callback retains its detached reason");
-        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Integer(77));
+        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::SmallInteger(77));
         assert_eq!(
             panic_label(finish_prepared_resident_terminal_with_test_claim(
                 lease, prepared, hosts, fibers, &directory, false,
@@ -69613,8 +69613,20 @@ mod tests {
                 &ticket,
             )
             .expect("the exact startup close prevalidates");
-        let ResidentTerminalStart::Prepared(selected) = selected else {
-            panic!("the exact startup close prepares its owned terminal fanout");
+        let selected = match selected {
+            ResidentTerminalStart::Prepared(selected) => selected,
+            #[cfg(feature = "beam")]
+            ResidentTerminalStart::Deferred => {
+                assert_eq!(probe.exits.load(Ordering::SeqCst), 0);
+                assert!(!ticket.is_completed());
+                let due = kernel.pending_owner_exit_retry_deadline()
+                    .expect("the selected startup reason retains its indexed owner-exit purpose");
+                match kernel.drive_due_pending_owner_exit(due) {
+                    Some(PendingSelectedOwnerExitDrive::Prepared(selected)) => selected,
+                    _ => panic!("the startup purpose prepares its exact owned terminal fanout"),
+                }
+            }
+            _ => panic!("the exact startup close retains its owned terminal fanout"),
         };
 
         assert!(!ticket.is_completed());

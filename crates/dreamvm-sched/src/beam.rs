@@ -6979,8 +6979,28 @@ mod tests {
         sched: &mut Scheduler, pid: DreamPid, deadline: u64,
         payload: OwnedTerm, kind: dreamvm_timer::DeliveryKind,
     ) -> DreamRef {
+        let reference = sched.kernel.state().reserve_selected_timer_ref();
+        let payload = if kind == dreamvm_timer::DeliveryKind::Wrapped {
+            // The selected wheel receives the complete envelope from its
+            // producer. This fixture's wrapped payload is one scalar.
+            let value = payload.as_portable_small().expect("the timer fixture payload is scalar");
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let tag = builder.atom(erly_symbols::Atom::known("timeout"))?;
+                let timer = builder.reference(reference.clone())?;
+                let message = builder.small(value)?;
+                let result = builder.tuple(&[tag, timer, message])?;
+                builder.select_result(result)
+            }).unwrap();
+            let (envelope, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                sched.kernel.state().term_domain_lease(), plan,
+                |atom: erly_symbols::Atom| sched.atom_table().intern(atom.as_str()),
+            ).unwrap();
+            assert!(!incident);
+            envelope
+        } else {
+            payload
+        };
         let state = sched.kernel.state_mut();
-        let reference = state.reserve_selected_timer_ref();
         state.reserve_selected_timer_insertion().unwrap();
         state.commit_selected_timer(reference.clone(), deadline,
             dreamvm_timer::SelectedTimerDestination::Pid(pid), payload, kind)
