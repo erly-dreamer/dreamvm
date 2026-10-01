@@ -848,6 +848,10 @@ impl OffVmRemoteChannelTarget {
 /// Work performed after an off-VM remote monitor is established.
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the prepared call payload and send admission move together without allocating at publication"
+)]
 pub enum OffVmRemoteAction {
     /// Wait only; the eventual monitor exit is the completion.
     MonitorOnly,
@@ -1251,6 +1255,10 @@ impl PendingDistLinkExitDrain {
     ///
     /// Returns `entry` unchanged if an earlier restored entry already occupies
     /// the selected drain's front slot.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a rejected front returns its exact retained entry for restoration"
+    )]
     pub fn restore_front(&mut self, entry: PendingDistLinkExit) -> Result<(), PendingDistLinkExit> {
         { self.entries.restore_front(entry) }
     }
@@ -2945,6 +2953,10 @@ struct SelectedOwnerExitPublicationRoute {
 
 /// Allocation-complete stable destination and wake for one selected delivery.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the prepared stable route and wake remain direct allocation-complete publication carriers"
+)]
 enum PreparedResidentDeliveryTarget {
     Routed(SelectedOwnerExitPublicationRoute),
     OwnerLocal(Pid),
@@ -3014,6 +3026,10 @@ impl Drop for PreparedDistNameMonitorBind {
 /// Selected port-exit preparation outcome which never consumes its source.
 #[doc(hidden)]
 #[must_use = "a port-exit reason must publish or retire under containment"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the ready variant retains its complete route and signal batch without a later allocation"
+)]
 pub enum PreparedResidentPortExit {
     /// The stable target, signal entry, and wake are allocation-complete.
     Ready(PreparedResidentPortExitDelivery),
@@ -3067,6 +3083,10 @@ enum SelectedExitTraceDestination {
     Port(DreamPort),
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the prepared process route and trace timestamp keep their independent qualification"
+)]
 enum SelectedPreparedExitRoute {
     Process(
         PreparedResidentDeliveryRoute,
@@ -3078,6 +3098,10 @@ enum SelectedPreparedExitRoute {
 /// One ordered selected process-exit route with its own detached reason.
 #[doc(hidden)]
 #[must_use = "a prepared exit trace must publish or retire"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the prepared process publication stays allocation-complete while port sources retain their own carrier"
+)]
 pub enum SelectedPreparedExitTrace {
     Process(PreparedResidentSignalDelivery),
     Port {
@@ -3424,6 +3448,10 @@ impl PreparedResidentDeliveryRoute {
     /// so a caller can prepare a complete victim batch before publishing any
     /// exit.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_hard_purge_kill(
         self,
         from: Pid,
@@ -3439,6 +3467,10 @@ impl PreparedResidentDeliveryRoute {
     /// Bind one selected classic-inet owner grant without losing its passive
     /// provider source when signal-carrier allocation refuses admission.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_inet_control_owner_grant(
         self,
         grant: dreamvm_resources::inet_control::SelectedInetControlGrant,
@@ -3466,6 +3498,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one allocation-complete inbound distribution link signal.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_dist_link(
         self,
         from: Pid,
@@ -3484,6 +3520,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one allocation-complete link with its canonical session snapshot.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_selected_traced_link(
         self,
         from: Pid,
@@ -3503,6 +3543,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one allocation-complete inbound distribution unlink signal.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_dist_unlink(
         self,
         from: Pid,
@@ -3524,6 +3568,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one allocation-complete inbound distribution unlink acknowledgement.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_dist_unlink_ack(
         self,
         from: Pid,
@@ -3547,6 +3595,10 @@ impl PreparedResidentDeliveryRoute {
     /// caller removes the durable distribution front. No process heap root is
     /// involved because both identities are canonical pids.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_dist_group_leader(
         self,
         new_leader: Pid,
@@ -3565,6 +3617,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one source-conserving resident user message to this stable route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_user_message(
         self,
         message: crate::ResidentStagedMessage,
@@ -3578,6 +3634,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one local user message while retaining the exact route on retry.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_user_message_recover(
         self,
         message: crate::ResidentStagedMessage,
@@ -3601,6 +3661,10 @@ impl PreparedResidentDeliveryRoute {
     /// The alias identity remains in the signal until receiver-side
     /// revalidation, matching OTP's arrival-ordered alias conversion.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_signal_recipe(
         self,
         recipe: crate::ResidentSignalPublicationRecipe,
@@ -3614,6 +3678,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one resident signal while retaining the exact route on retry.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_signal_recipe_recover(
         self,
         recipe: crate::ResidentSignalPublicationRecipe,
@@ -3640,6 +3708,10 @@ impl PreparedResidentDeliveryRoute {
     /// message becomes visible. Publication is therefore allocation-free and
     /// the exact target route remains stable across the common send cutoff.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_process_monitor(
         self,
         ref_id: dreamvm_term::Ref,
@@ -3655,6 +3727,10 @@ impl PreparedResidentDeliveryRoute {
     /// reports `{Name, Node}` rather than the resolved pid. The optional name
     /// is identity-only and adds no resident root role.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_process_monitor_with_name(
         self,
         ref_id: dreamvm_term::Ref,
@@ -3679,6 +3755,10 @@ impl PreparedResidentDeliveryRoute {
     /// Gen-call retains this batch beside its wait so timeout, reply, DOWN,
     /// and send-abort cleanup never allocate or perform a second target read.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_process_demonitor(
         self,
         ref_id: dreamvm_term::Ref,
@@ -3696,6 +3776,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one default-undefined native snapshot to the stable caller route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_native_info_reply(
         self,
         fence: crate::process_bif::SelectedNativeInfoReplyFence,
@@ -3712,6 +3796,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Admit one source-free native diagnostic request at the target owner.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_native_info_request(
         self,
         reply: PreparedResidentSignalDelivery,
@@ -3728,6 +3816,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one default-false liveness reply to this stable caller route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_process_liveness_reply(
         self,
         ack: dreamvm_resources::ProcessLivenessAck,
@@ -3746,6 +3838,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Admit one default-dead control reply into the caller's ordered ingress.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_process_suspension_reply(
         self,
         target: Pid,
@@ -3782,6 +3878,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Admit one exact target-owned suspension request and its caller replies.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_process_suspension_request(
         self,
         requester: Pid,
@@ -3806,6 +3906,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Admit a rootless sequential-token reset and its ordered caller reply.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_reset_seq_trace_request(
         self,
         reply: PreparedResidentSignalDelivery,
@@ -3823,6 +3927,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one ordered liveness request to this stable target route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_process_liveness_request(
         self,
         reply: PreparedResidentSignalDelivery,
@@ -3842,6 +3950,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind a group-leader mutation to its preadmitted ordered caller reply.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_group_leader_request(
         self,
         new_leader: Pid,
@@ -3859,6 +3971,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind a scalar owner query to its stable ordered reply route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_process_boolean_query(
         self,
         query: crate::ProcessBooleanQuery,
@@ -3876,6 +3992,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one VM-private canonical system task to this stable target route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_internal_system_task_request(
         self,
         kind: crate::SystemTaskKind,
@@ -3893,6 +4013,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one default-`undefined` introspection reply to this caller route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_introspect_reply(
         self,
         ack: dreamvm_resources::ResidentIntrospectReplyAck,
@@ -3911,6 +4035,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one ordered introspection request to this stable target route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_introspect_request(
         self,
         items: dreamvm_resources::IntrospectItems,
@@ -3933,6 +4061,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one resident system-task signal to this stable route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_system_task(
         self,
         roots: OwnedTermCohort,
@@ -3986,6 +4118,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one destination-built selected call trace to this stable route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_call_trace(
         self,
         recipe: crate::ResidentCallTraceRecipe,
@@ -4000,6 +4136,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one destination-built selected exception event to this route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_exception_from_trace(
         self,
         recipe: crate::ResidentExceptionFromTraceRecipe,
@@ -4021,6 +4161,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one destination-built selected ordinary send trace to this route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_send_trace(
         self,
         recipe: crate::ResidentSendTraceRecipe,
@@ -4035,6 +4179,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one destination-built ordinary receive event to this route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_receive_trace(
         self,
         message: OwnedTerm,
@@ -4048,6 +4196,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one destination-built selected sequential SEND to this route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_seq_trace_send(
         self,
         recipe: crate::ResidentSeqTraceSendRecipe,
@@ -4079,6 +4231,10 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one destination-built sequential-trace receive event to this route.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failure retains the exact stable route or immutable source recipe for retry and retirement"
+    )]
     pub fn prepare_seq_trace_receive(
         self,
         recipe: crate::ResidentSeqTraceReceiveRecipe,
@@ -4092,6 +4248,10 @@ impl PreparedResidentDeliveryRoute {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "origin-gone delivery is prepared before owner-exit lifecycle mutation and needs no later allocation"
+)]
 enum SelectedOwnerExitSuspendRelease {
     OriginGone(PreparedResidentSignalDelivery),
     Local {
@@ -4812,6 +4972,10 @@ fn selected_link_exit_recipe(
 /// returns while the process status, sequence clock, directory, aliases,
 /// registered name, and every relationship half remain unchanged.
 #[doc(hidden)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "source reason, trace roles, detach authority and terminal handoff remain independently qualified"
+)]
 pub fn prepare_selected_owner_exit<DetachError>(
     owner: &mut impl ResidentOwner,
     pid: &Pid,
@@ -6305,6 +6469,10 @@ pub fn commit_selected_owner_exit(
 /// Both the ordinary and structurally contained terminals must release these
 /// global and peer-local halves. Both ordinary and contained closes then stage
 /// the complete prepared relationship retirement so peer halves cannot leak.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each preprepared relationship, suspension, distribution and fiber cleanup carrier retains its own role"
+)]
 fn cleanup_prepared_selected_owner_exit_metadata(
     owner: &mut impl ResidentOwner,
     pid: &Pid,
@@ -6451,6 +6619,10 @@ impl ProcessState {
 
     /// Resolve one live selected destination and prebuild its exact wake.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps route or reservation refusal to its selected lifecycle terminal"
+    )]
     pub fn prepare_resident_delivery_route(
         &self,
         target: &Pid,
@@ -6518,6 +6690,10 @@ impl ProcessState {
     /// preparation owner's local-commit assumption. A routes-disabled
     /// single-owner runtime keeps the direct owner-local holder.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps route or reservation refusal to its selected lifecycle terminal"
+    )]
     pub fn prepare_transferable_resident_delivery_route(
         &self,
         target: &Pid,
@@ -6664,6 +6840,10 @@ impl ProcessState {
     /// fill, so node-down can prepare its complete ref-keyed cleanup before the
     /// first relationship effect.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn snapshot_selected_inbound_name_monitors_for_peer(
         &self,
         peer_node: &NodeName,
@@ -7581,6 +7761,10 @@ impl ProcessState {
     /// therefore retire one source per scheduler pass without replaying the
     /// node-down front.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn take_selected_dist_spawn_cleanups_for_node(
         &self,
         node: &NodeName,
@@ -7771,6 +7955,10 @@ impl ProcessState {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared registries, identity and term leases and standalone runtime owners have separate lifetime contracts"
+    )]
     fn with_pid_directory_and_term_domain(
         pid_directory: Arc<PidDirectory>,
         atom_table: Arc<AtomTable>,
@@ -8395,6 +8583,10 @@ impl ProcessState {
     /// Reserve one selected distribution queue slot before trace publication.
 
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_owned_dist_send(
         &mut self,
         target: DistSendTarget,
@@ -8413,6 +8605,10 @@ impl ProcessState {
     /// Reserve one selected remote gen-call send with exact cancellation
     /// identity before its monitor or payload becomes visible.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_owned_dist_gen_call_send(
         &mut self,
         target: DistSendTarget,
@@ -8432,6 +8628,10 @@ impl ProcessState {
     /// Reserve one selected off-VM remote call send before its channel alias
     /// or distribution monitor becomes visible.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_owned_dist_off_vm_call_send(
         &mut self,
         target: DistSendTarget,
@@ -8470,6 +8670,10 @@ impl ProcessState {
 
     /// Reserve a rootless group-leader control before its scalar terminal.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_dist_group_leader(
         &mut self,
         target_node: NodeName,
@@ -8504,6 +8708,10 @@ impl ProcessState {
 
     /// Reserve one exact selected remote-exit queue slot before source build.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_owned_dist_exit(
         &mut self,
         target_node: NodeName,
@@ -8735,6 +8943,10 @@ impl ProcessState {
 
     /// Reserve the complete private storage for one selected spawn reply.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_selected_dist_spawn_reply(&self) -> Result<SelectedDistSpawnReplyAdmission, ()> {
         PreparedOwnedBatch::try_with_capacity(1)
             .map(SelectedDistSpawnReplyAdmission)
@@ -8953,6 +9165,10 @@ impl ProcessState {
     /// before the first connection is touched. A concurrent publication makes
     /// restoration fail closed and returns the exact drain unchanged.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rollback returns the unchanged prepared distribution batch without another allocation"
+    )]
     pub fn restore_pending_dist_link_exits(
         &mut self,
         mut pending: PendingDistLinkExitDrain,
@@ -9493,6 +9709,10 @@ impl ProcessState {
     /// temporary `Err(())` means another selected send currently owns the
     /// channel reservation, so later replies cannot overtake it.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps route or reservation refusal to its selected lifecycle terminal"
+    )]
     pub fn reserve_selected_channel_alias(
         &self,
         alias: &DreamRef,
@@ -9528,6 +9748,10 @@ impl ProcessState {
     /// alias already owns the reference. `Err(())` preserves FIFO ordering when
     /// another selected publication owns the channel reservation.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps route or reservation refusal to its selected lifecycle terminal"
+    )]
     pub fn prepare_selected_channel_monitor_down(
         &self,
         alias: &DreamRef,
@@ -9663,6 +9887,10 @@ impl ProcessState {
 
     /// Queue one off-VM remote channel monitor for distribution transport.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps route or reservation refusal to its selected lifecycle terminal"
+    )]
     pub fn prepare_off_vm_remote_channel_monitor(&mut self) -> Result<(), ()> {
         self.pending_off_vm_remote_channel_monitors
             .try_reserve(1)
@@ -10153,6 +10381,10 @@ impl ProcessState {
 
     /// Reserve the exact host storage for one selected timer insertion.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn reserve_selected_timer_insertion(&mut self) -> Result<(), ()> {
         self.timers.reserve_selected_insertion()
     }
@@ -10373,6 +10605,10 @@ impl ProcessState {
     /// leaves the registry entry unchanged so the exact distribution FIFO
     /// event can retry without losing a confirmed relationship teardown.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation terminal"
+    )]
     pub fn prepare_selected_dist_spawn_late_reply(
         &mut self,
         requester: &Pid,
