@@ -653,6 +653,10 @@ pub struct ProcessKillEntry {
 /// corresponding process-liveness operation through its substrate trait
 /// implementation.
 #[derive(Debug)]
+// The allocator delivery is fully admitted before ingress. Keep its exact
+// move-only publication carrier inline without a new boxing allocation or
+// refusal after that admission.
+#[allow(clippy::large_enum_variant)]
 pub enum SubstrateQuery {
     /// Apply Rustler's `enif_send(env, pid, NULL, message)` on the caller's
     /// authoritative scheduler.

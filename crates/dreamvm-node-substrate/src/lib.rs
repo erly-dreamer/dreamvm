@@ -234,7 +234,6 @@ pub enum SubstrateError {
 }
 
 /// Source-preserving refusal to enqueue one selected resident reply.
-
 #[must_use = "a rejected reply value or recipe must be retried or retired"]
 pub enum SelectedSubstrateReplyFailure<T> {
     /// Reply capability scope validation failed before HostOp admission.
@@ -320,7 +319,6 @@ enum HostEffectLane {
 /// retains the rootless completion capability, so cancellation or unwinding
 /// after the scheduler acknowledges preparation still releases the parked
 /// owner-exit transaction exactly once.
-
 #[doc(hidden)]
 pub struct SelectedHostedExitReady {
     reason: Option<dreamvm_term::OwnedTerm>,
@@ -825,7 +823,6 @@ impl DreamSubstrateTx {
 
     /// Compile and queue one selected semantic send without constructing a
     /// DREAM term away from the sender's resident scope.
-
     fn push_selected_send(&self, dest: SendDest, message: &EtfTerm) -> Result<(), SubstrateError> {
         let source = SelectedHostSendSource::from_etf(message, &self.identity_domain)
             .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
@@ -840,7 +837,6 @@ impl DreamSubstrateTx {
     /// Seal and enqueue one selected resident reply without constructing a
     /// DREAM term off-slot.
     #[doc(hidden)]
-
     pub fn reply_term<T: dreamvm_messaging::runtime::Encode + Send + 'static>(
         &mut self,
         reply_to: ReplyTo,
@@ -857,7 +853,6 @@ impl DreamSubstrateTx {
     /// Queue one raw-facade ETF reply through the selected semantic send
     /// transaction without rebuilding a DREAM term on the host task.
     #[doc(hidden)]
-
     pub fn reply_etf(&mut self, reply_to: ReplyTo, reply: EtfTerm) -> Result<(), SubstrateError> {
         let (target, reply_tag) = reply_to.into_unscoped_etf_parts().map_err(|capability| {
             drop(capability);
@@ -887,7 +882,6 @@ impl DreamSubstrateTx {
 
     /// Selected ETF-boundary hosted exit without constructing a DREAM term on
     /// the callback task.
-
     #[doc(hidden)]
     pub fn begin_hosted_exit_etf(
         &mut self,
@@ -906,7 +900,6 @@ impl DreamSubstrateTx {
     }
 
     /// Begin a selected hosted exit with the typed callback's exact owner.
-
     #[doc(hidden)]
     pub fn begin_hosted_exit_owned(
         &mut self,
@@ -969,7 +962,6 @@ impl DreamSubstrateTx {
 
     /// Build and park one typed selected hosted-exit reason, returning the
     /// exact canonical owner used by the termination callback.
-
     #[doc(hidden)]
     pub async fn begin_hosted_exit_typed<T>(
         &mut self,
@@ -1005,7 +997,6 @@ impl DreamSubstrateTx {
     ///
     /// The scheduler retains the complete prepared owner-exit transaction, so
     /// this operation is only the ordered rootless completion fence.
-
     #[doc(hidden)]
     pub fn complete_hosted_exit_owned(&mut self, pid: Pid) -> Result<(), SubstrateError> {
         let pid = self.import_source_erased_pid(pid);

@@ -55,7 +55,6 @@ use crate::{HostOp, OffVmCallSource, SendDest};
 pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
 
 /// Send-safe typed argument sources carried by one selected off-VM eval.
-
 pub type EvalArgs = Vec<SelectedEncodeSource>;
 
 /// The live, VM-local node name observed by off-VM handles.
@@ -474,7 +473,6 @@ impl EvalHandle {
     ///
     /// Returns [`EvalDispatchError::SchedulerGone`] if shutdown seals or
     /// disconnects bounded scheduler ingress before publication.
-
     pub async fn send(
         &self,
         dest: SendDest,
@@ -498,7 +496,6 @@ impl EvalHandle {
     ///
     /// Returns [`EvalDispatchError::SchedulerGone`] if shutdown seals or
     /// disconnects bounded scheduler ingress before publication.
-
     pub fn send_blocking(
         &self,
         dest: SendDest,
@@ -519,7 +516,6 @@ impl EvalHandle {
     ///
     /// Returns [`EvalDispatchError::Full`] when bounded ingress has no
     /// capacity, or [`EvalDispatchError::SchedulerGone`] once it closes.
-
     pub fn try_send(
         &self,
         dest: SendDest,

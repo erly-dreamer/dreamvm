@@ -33,7 +33,6 @@ use crate::{EvalArgs, LiveNodeIdentity};
 /// The gate is held across the open check and channel enqueue. Scheduler
 /// shutdown can therefore close it before swapping receivers without racing a
 /// producer that observed an earlier open state.
-
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct SelectedIngressGate(std::sync::Arc<std::sync::Mutex<bool>>);
@@ -80,7 +79,6 @@ impl Default for SelectedIngressGate {
 /// The resulting permit rechecks the gate while publishing, so a permit which
 /// predates shutdown either publishes before the sealed drain or returns its
 /// exact operation to the caller.
-
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct SelectedBoundedHostOpSender {
@@ -92,7 +90,6 @@ pub struct SelectedBoundedHostOpSender {
 ///
 /// The recovery envelope is pointer-sized. Dropping it without recovering the
 /// operation retires the complete value under panic containment.
-
 #[doc(hidden)]
 #[must_use = "a rejected host operation must be recovered or retired"]
 pub struct SelectedHostOpRejected(Option<Box<HostOp>>);
@@ -145,7 +142,6 @@ enum SelectedBoundedHostOpTryFailure {
 }
 
 /// Bounded-ingress refusal with exact, pointer-sized operation recovery.
-
 #[doc(hidden)]
 #[must_use = "a rejected bounded HostOp must be recovered or retired"]
 pub struct SelectedBoundedHostOpTryError(Box<SelectedBoundedHostOpTryFailure>);
@@ -312,7 +308,6 @@ impl SelectedBoundedHostOpSender {
 }
 
 /// One reserved bounded slot whose final publication remains shutdown-fenced.
-
 #[doc(hidden)]
 pub struct SelectedBoundedHostOpPermit<'sender> {
     permit: Option<tokio::sync::mpsc::Permit<'sender, HostOp>>,
@@ -346,11 +341,9 @@ impl SelectedBoundedHostOpPermit<'_> {
 }
 
 /// Maximum semantic nodes accepted by one selected native-host send.
-
 const SELECTED_HOST_SEND_MAX_TERMS: usize = 65_536;
 
 /// Maximum scalar bytes accepted by one selected native-host send.
-
 const SELECTED_HOST_SEND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
 
 /// Send-safe semantic source for one resident native-host message.
@@ -362,7 +355,6 @@ const SELECTED_HOST_SEND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
 /// and destination authority. Borrowed payloads, `Rc` values, and encoders
 /// tied to thread-local state are deliberately excluded by the source's
 /// `Send + 'static` boundary.
-
 #[doc(hidden)]
 #[must_use = "a selected host send source must be prepared or retired"]
 pub struct SelectedHostSendSource {
@@ -385,7 +377,6 @@ enum SelectedHostSendSourceKind {
 /// second reason authority. The scheduler builds the exact immutable reason
 /// only after it retains the destination process and its complete root
 /// inventory.
-
 #[doc(hidden)]
 #[must_use = "a selected native exit source must be published or retired"]
 pub struct SelectedNativeExitSource {
@@ -532,7 +523,6 @@ impl core::fmt::Debug for SelectedNativeExitSource {
 ///
 /// Only the source-recovering resident methods can construct this wrapper, so
 /// generic resident operation ingress cannot bypass generation admission.
-
 #[doc(hidden)]
 pub struct SelectedNativeExitEnvelope(SelectedNativeExitSource);
 
@@ -556,7 +546,6 @@ impl core::fmt::Debug for SelectedNativeExitEnvelope {
 /// Raw facade callbacks contribute ETF while typed callbacks can transfer an
 /// already-owned reason. Both forms remain outside resident execution words
 /// until the scheduler has retained the exact host generation and root scope.
-
 #[doc(hidden)]
 #[must_use = "a selected hosted-exit source must be prepared or retired"]
 pub enum SelectedHostedExitSource {
@@ -760,7 +749,6 @@ impl core::fmt::Debug for SelectedHostSendSource {
 }
 
 /// Scheduler-local preparation result for one selected host send.
-
 #[doc(hidden)]
 #[must_use = "a selected host send preparation must be settled"]
 pub enum SelectedHostSendPreparation {
@@ -784,7 +772,6 @@ pub enum SelectedHostSendPreparation {
 
 /// A Send-safe semantic request which can seal its lexical plan on the
 /// scheduler thread.
-
 #[doc(hidden)]
 pub trait SelectedOffVmCallRecipe: Send + 'static {
     /// Consume this exact source into canonical roles and one lexical plan.
@@ -795,7 +782,6 @@ pub trait SelectedOffVmCallRecipe: Send + 'static {
 
 /// Failure while sealing one selected off-VM call on its destination
 /// scheduler.
-
 #[doc(hidden)]
 pub enum SelectedOffVmCallRecipeSealFailure {
     /// Transient storage pressure returned the exact semantic source.
@@ -809,7 +795,6 @@ pub enum SelectedOffVmCallRecipeSealFailure {
 /// This carrier crosses the HostOp channel without a lexical build plan. The
 /// scheduler seals that non-Send plan only after receipt and retains the
 /// resulting roles and plan across publication retry.
-
 #[doc(hidden)]
 #[must_use = "an off-VM call source must seal, retry, or retire"]
 pub struct OffVmCallSource {
@@ -851,7 +836,6 @@ impl OffVmCallSource {
 }
 
 /// Public-source result of scheduler-local off-VM call recipe sealing.
-
 #[doc(hidden)]
 pub enum SelectedOffVmCallSealFailure {
     /// Retry with the exact semantic source.
@@ -1023,7 +1007,6 @@ impl HostOpSender {
     }
 
     /// Bind this sender to the scheduler's one shutdown admission fence.
-
     #[doc(hidden)]
     #[must_use]
     pub fn with_selected_ingress_gate(mut self, ingress_gate: SelectedIngressGate) -> Self {
@@ -1117,7 +1100,6 @@ impl HostOpSender {
 
     /// Queue one operation through the shutdown fence and return it unchanged
     /// when the lane is sealed or disconnected.
-
     #[doc(hidden)]
     pub fn send_recovering(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
         self.send_recover(op)
@@ -1130,7 +1112,6 @@ impl HostOpSender {
     ///
     /// Returns the exact source when the subject has no current generation or
     /// scheduler ingress is closed.
-
     pub fn send_selected_host_source(
         &self,
         subject: Pid,
@@ -1169,7 +1150,6 @@ impl HostOpSender {
     /// Returns the exact source when the subject has no current generation or
     /// scheduler ingress is closed. Any acknowledgement receives the matching
     /// process-gone or VM-stopped outcome.
-
     #[allow(clippy::too_many_arguments)]
     pub fn send_selected_native_timer_source(
         &self,
@@ -1224,7 +1204,10 @@ impl HostOpSender {
     }
 
     /// Queue one deferred timer commit for the subject's exact generation.
-
+    ///
+    /// # Errors
+    /// Returns an error if no process directory or current subject generation
+    /// is available, or if the effect channel rejects the commit.
     pub fn send_selected_native_timer_commit(
         &self,
         subject: Pid,
@@ -1246,7 +1229,14 @@ impl HostOpSender {
     }
 
     /// Queue one generation-bound native timer read or cancellation.
-
+    ///
+    /// # Errors
+    /// Returns an error if the subject has no current directory generation or
+    /// the effect channel is closed. A supplied acknowledgement receives
+    /// `ProcessGone` or `VmStopped`, respectively.
+    ///
+    /// # Panics
+    /// Panics if a read is requested without an acknowledgement.
     pub fn send_selected_native_timer_access(
         &self,
         subject: Pid,
@@ -1306,7 +1296,6 @@ impl HostOpSender {
     ///
     /// Returns the exact terminal source when the subject has no current
     /// generation or scheduler ingress is closed.
-
     pub fn send_selected_native_exit_source(
         &self,
         subject: Pid,
@@ -1345,7 +1334,6 @@ impl HostOpSender {
     ///
     /// Returns the exact target and source when the subject has no current
     /// generation or scheduler ingress is closed.
-
     pub fn send_selected_reply_source(
         &self,
         subject: Pid,
@@ -1384,7 +1372,6 @@ impl HostOpSender {
     /// Returns the exact source when the subject has no current generation or
     /// scheduler ingress is closed. Any acknowledgement receives the matching
     /// process-gone or VM-stopped outcome.
-
     pub fn send_selected_exit_source(
         &self,
         subject: Pid,
@@ -1432,7 +1419,6 @@ impl HostOpSender {
     ///
     /// Returns the exact source when the subject has no current generation or
     /// scheduler ingress is closed. Any acknowledgement is rejected.
-
     pub fn send_selected_hosted_exit_source(
         &self,
         subject: Pid,
@@ -1808,7 +1794,6 @@ type ProcessEffectResult = Result<ProcessEffectOutcome, ProcessEffectError>;
 type ProcessEffectSender = tokio::sync::oneshot::Sender<ProcessEffectResult>;
 
 /// Result of building and parking one selected semantic hosted-exit reason.
-
 #[doc(hidden)]
 pub enum SelectedHostedExitBuildOutcome {
     /// The scheduler parked the owner-exit transaction and returned an exact
@@ -1821,7 +1806,6 @@ pub enum SelectedHostedExitBuildOutcome {
 type SelectedHostedExitSender = tokio::sync::oneshot::Sender<SelectedHostedExitBuildOutcome>;
 
 /// One-shot acknowledgement for selected semantic hosted-exit construction.
-
 #[doc(hidden)]
 pub struct SelectedHostedExitAck(std::sync::Arc<std::sync::Mutex<SelectedHostedExitAckState>>);
 
@@ -2016,7 +2000,6 @@ pub enum SendDest {
 /// Timer destinations deliberately exclude remote and alias routes. The
 /// scheduler resolves registered names only when the timer fires, matching the
 /// native process API's existing local timer contract.
-
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectedNativeTimerDestination {
@@ -2905,7 +2888,6 @@ pub struct ResidentHostEffects {
 /// The boxed representation keeps generic recovery errors pointer-sized. A
 /// caller must consume the operation through [`Self::into_op`] and settle its
 /// purpose-specific acknowledgement or semantic source.
-
 #[doc(hidden)]
 #[must_use = "a rejected resident operation must be recovered and settled"]
 pub struct ResidentHostOpRejected(Option<Box<ResidentHostOp>>);
@@ -3019,7 +3001,6 @@ impl ResidentHostEffects {
 
     /// Queue one selected operation, returning the complete operation in a
     /// pointer-sized recovery envelope on stale generation or closed ingress.
-
     #[doc(hidden)]
     pub fn send_recovering(&self, op: ResidentHostOp) -> Result<(), ResidentHostOpRejected> {
         self.send_recover(op)
@@ -3059,7 +3040,6 @@ impl ResidentHostEffects {
 
     /// Queue one move-only selected resident effect, returning it unchanged on
     /// a stale generation or closed scheduler lane.
-
     pub(crate) fn send_recover(&self, op: ResidentHostOp) -> Result<(), ResidentHostOpRejected> {
         if self.directory.directory_generation(&self.pid) != Some(self.generation) {
             return Err(ResidentHostOpRejected(Some(Box::new(op))));
@@ -3085,7 +3065,6 @@ impl ResidentHostEffects {
     ///
     /// Returns the exact source when this resident generation is stale or
     /// scheduler ingress is closed.
-
     pub fn send_selected_host_source(
         &self,
         dest: SendDest,
@@ -3108,7 +3087,6 @@ impl ResidentHostEffects {
     ///
     /// Returns the exact source on rejection. Any acknowledgement receives
     /// the matching process-gone or VM-stopped outcome.
-
     #[allow(clippy::too_many_arguments)]
     pub fn send_selected_native_timer_source(
         &self,
@@ -3156,7 +3134,10 @@ impl ResidentHostEffects {
     }
 
     /// Queue one commit for a timer prepared by this exact resident.
-
+    ///
+    /// # Errors
+    /// Returns an error if the resident generation is no longer current or the
+    /// effect channel rejects the commit.
     pub fn send_selected_native_timer_commit(&self, ref_: Ref) -> Result<(), HostOpSendError> {
         if self.directory.directory_generation(&self.pid) != Some(self.generation) {
             return Err(HostOpSendError);
@@ -3174,7 +3155,14 @@ impl ResidentHostEffects {
     }
 
     /// Queue one read or cancellation for a timer owned by this resident.
-
+    ///
+    /// # Errors
+    /// Returns an error if the resident generation is no longer current or the
+    /// effect channel is closed. A supplied acknowledgement receives
+    /// `ProcessGone` or `VmStopped`, respectively.
+    ///
+    /// # Panics
+    /// Panics if a read is requested without an acknowledgement.
     pub fn send_selected_native_timer_access(
         &self,
         ref_: Ref,
@@ -3277,7 +3265,6 @@ impl ResidentHostEffects {
     ///
     /// Returns the exact terminal source when this resident generation is
     /// stale or scheduler ingress is closed.
-
     pub fn send_selected_native_exit_source(
         &self,
         source: SelectedNativeExitSource,
@@ -3302,7 +3289,6 @@ impl ResidentHostEffects {
     /// Returns the exact source when this resident generation is stale or
     /// scheduler ingress is closed. Any acknowledgement receives the matching
     /// process-gone or VM-stopped outcome.
-
     pub fn send_selected_exit_source(
         &self,
         to: Pid,
@@ -3342,7 +3328,6 @@ impl ResidentHostEffects {
     ///
     /// Returns the exact source when this resident generation is stale or
     /// scheduler ingress is closed. Any acknowledgement is rejected.
-
     pub fn send_selected_hosted_exit_source(
         &self,
         source: SelectedHostedExitSource,

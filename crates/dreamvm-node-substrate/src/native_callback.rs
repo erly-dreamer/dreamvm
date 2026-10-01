@@ -66,7 +66,6 @@ impl NativeCallbackSender {
     ///
     /// Returns the exact prepared result when the native caller has stopped
     /// waiting.
-
     pub fn send_selected(
         self,
         result: SelectedNativeApplyReply,
@@ -89,7 +88,6 @@ impl NativeCallbackSender {
     /// # Errors
     ///
     /// Returns the exact failure when the native caller has stopped waiting.
-
     pub fn send_selected_failure(
         self,
         error: NativeCallbackProjectionError,
@@ -249,7 +247,6 @@ impl Future for NativeCallbackReceiver {
 }
 
 /// Catch-compatible selected callback result shape.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectedNativeApplyOutcome {
@@ -260,7 +257,6 @@ pub enum SelectedNativeApplyOutcome {
 }
 
 /// Move-only selected callback result projected by [`NativeCallbackReceiver`].
-
 #[doc(hidden)]
 pub struct SelectedNativeApplyReply {
     outcome: SelectedNativeApplyOutcome,
@@ -503,7 +499,6 @@ impl std::error::Error for NativeCallbackError {}
 /// The target is canonical scalar identity and `arguments` retains one bounded
 /// semantic recipe per argument in invocation order. No ETF tree, execution
 /// word, or heap owner crosses scheduler ingress.
-
 #[doc(hidden)]
 #[must_use = "a selected MFA source must enter the scheduler or be retired"]
 pub struct SelectedApplyMfaSource {
@@ -559,6 +554,9 @@ impl SelectedApplyMfaSource {
     }
 
     /// Number of destination-neutral arguments retained by this source.
+    ///
+    /// # Panics
+    /// Panics if the source's argument recipes have already been consumed.
     #[must_use]
     pub fn value_count(&self) -> usize {
         self.arguments
@@ -568,6 +566,9 @@ impl SelectedApplyMfaSource {
     }
 
     /// Consume this source into its target and ordered argument recipes.
+    ///
+    /// # Panics
+    /// Panics if the source no longer retains its target or argument recipes.
     #[must_use]
     pub fn into_parts(mut self) -> (Atom, Atom, Vec<SelectedEtfTermBuildRecipe>) {
         (
@@ -600,7 +601,6 @@ impl Drop for SelectedApplyMfaSource {
 }
 
 /// Rootless callable identity for one selected native fun application.
-
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum SelectedNativeApplyFunTarget {
@@ -648,7 +648,6 @@ impl SelectedNativeApplyFunTarget {
 /// argument recipes followed by the local fun's captured environment, all in
 /// invocation order. No ETF tree, execution word, or heap owner crosses the
 /// host-operation channel.
-
 #[doc(hidden)]
 #[must_use = "a selected native fun source must enter the scheduler or be retired"]
 pub struct SelectedNativeApplyFunSource {
