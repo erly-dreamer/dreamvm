@@ -556,17 +556,15 @@ mod tests {
     use core::convert::Infallible;
     use dreamvm_gc::{ProcessHeap, Rootset};
     use dreamvm_term::{
-        ExecutionWord, PreparedTermBuildPlan, ReprView, SchedulerTermLease, Term, TermBuildRootMap,
+        ExecutionWord, PreparedTermBuildPlan, SchedulerTermLease, TermBuildRootMap,
         TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
     };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     struct ListenerFixture {
-        tcp_registry: Arc<crate::tcp::TcpRegistry>,
         delivery_registry: Arc<SocketDeliveryRegistry>,
         old_owner: Pid,
         new_owner: Pid,
-        listener: Term,
         socket: ResourceRef,
     }
 
@@ -581,18 +579,24 @@ mod tests {
             dreamvm_resources::socket_delivery::set_current_registry(Arc::clone(
                 &delivery_registry,
             ));
-            let listener =
-                crate::tcp::test_register_listener_owned(&tcp_registry, old_owner.clone());
-            let socket = match listener.view() {
-                ReprView::Resource(socket) => socket.clone(),
-                _ => panic!("listener helper returned a non-resource term"),
-            };
+            let listener = block_on(tokio::net::TcpListener::bind(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .expect("bind listener fixture");
+            let address = listener.local_addr().expect("listener address");
+            let state = Resource::new_unregistered(ListenerState::new(
+                crate::resource::ListenerKind::Tcp(Arc::new(listener)),
+                crate::resource::Endpoint::Inet(address),
+                Some(old_owner.clone()),
+                crate::resource::SoftOpts::default(),
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            ));
+            let socket = crate::tcp::test_register_listener_on(&tcp_registry, state);
             Self {
-                tcp_registry,
                 delivery_registry,
                 old_owner,
                 new_owner,
-                listener,
                 socket,
             }
         }
@@ -614,7 +618,7 @@ mod tests {
 
     impl Drop for ListenerFixture {
         fn drop(&mut self) {
-            crate::tcp::test_close_listener(&self.tcp_registry, &self.listener);
+            crate::tcp::test_close_tcp_resource(&self.socket);
             dreamvm_resources::socket_delivery::clear_current_registry();
             crate::tcp::clear_current_tcp_registry();
             let _ = &self.delivery_registry;
@@ -814,7 +818,7 @@ mod tests {
     #[test]
     fn closed_listener_is_not_reopened_as_a_transfer_source() {
         let fixture = ListenerFixture::new();
-        crate::tcp::test_close_listener(&fixture.tcp_registry, &fixture.listener);
+        crate::tcp::test_close_tcp_resource(&fixture.socket);
 
         assert!(matches!(
             lookup(fixture.socket.clone(), SelectedInetControlProtocol::Tcp),
@@ -873,7 +877,7 @@ mod tests {
             let delivery_id = delivery_registry
                 .register(
                     old_owner.clone(),
-                    Term::resource(socket.clone()),
+                    socket.clone(),
                     dreamvm_resources::socket_delivery::SocketKind::Udp,
                 )
                 .expect("local UDP delivery registration");
@@ -923,7 +927,7 @@ mod tests {
                 Some(new_owner)
             );
 
-            let _ = crate::udp::bif_udp_close_1_inner(Term::resource(state.as_resource_ref()));
+            crate::udp::close_selected_udp_resource(&state.as_resource_ref());
         }
         crate::udp::clear_current_udp_registry();
         dreamvm_resources::socket_delivery::clear_current_registry();

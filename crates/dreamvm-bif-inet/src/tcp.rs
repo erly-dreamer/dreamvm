@@ -287,6 +287,14 @@ fn register_listener_on(
 }
 
 #[cfg(test)]
+pub(crate) fn test_register_listener_on(
+    registry: &TcpRegistry,
+    resource: Resource<ListenerState>,
+) -> dreamvm_term::ResourceRef {
+    register_listener_on(registry, resource).1
+}
+
+#[cfg(test)]
 fn register_socket(res: Resource<SocketState>) -> (usize, dreamvm_term::ResourceRef) {
     register_socket_on(&current_or_standalone_tcp_registry(), res)
 }
@@ -2888,6 +2896,11 @@ fn selected_tcp_close_raise<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.raise(exception)
         .expect("one selected inet BIF installs at most one terminal")
+}
+
+#[cfg(test)]
+pub(crate) fn test_close_tcp_resource(resource: &dreamvm_term::ResourceRef) {
+    close_selected_tcp_resource(resource);
 }
 
 fn close_selected_tcp_resource(resource: &dreamvm_term::ResourceRef) {

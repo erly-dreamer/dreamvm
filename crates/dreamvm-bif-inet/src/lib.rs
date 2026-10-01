@@ -56,7 +56,7 @@
 //! - [`TcpRegistry`] / [`UdpRegistry`]: per-VM classic socket registries.
 //! - [`PrimSocketRegistry`]: per-VM modern `socket` handle registry.
 //! - [`InetMonitorRegistry`]: per-VM `inet:monitor/1` watcher registry.
-//! - [`trap_io`] / [`trap_io_build`]: async I/O trap adapters over the shared
+//! - [`trap_io`]: async I/O trap admission over the shared
 //!   native trap machinery in `dreamvm-resources`.
 //!
 //! ## Related crates
