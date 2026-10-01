@@ -14,7 +14,7 @@
 //!   - `file:read_file_info/2`  -- ALL THREE `{time, T}` modes (`local` /
 //!     `universal` render a `{{Y,Mo,D},{H,Mi,S}}` calendar tuple; `posix`
 //!     renders a bare integer). The `{time, T}` shape is exactly what crosses
-//!     the `erly_etf::Term` <-> `dreamvm_term::Term` boundary, the conversion-
+//!     the portable ETF <-> process-owned value boundary, the conversion-
 //!     fidelity risk the design flags.
 //!   - `prim_file:read_handle_info/2` -- metadata for an open file after its
 //!     directory entry is unlinked, projected to stable size, type, and link
@@ -32,11 +32,12 @@
 //! ADR 0008: the oracle is C BEAM, not a value typed from memory. We run the
 //! identical `.beam` on OTP 29.0.5, capture `term_to_binary(Result)`, decode it
 //! to portable ETF, and compare it to DREAM's portable result. At the final
-//! assertion, both values are converted to DREAM terms for value equality.
+//! assertion, the committed `compare.beam` fixture compares both values with
+//! Erlang's exact equality under one destination VM.
 //! Comparing decoded values (not raw ETF bytes) is encoding-agnostic: OTP's
 //! and DREAM's
 //! encoders may pick different-but-equal ETF tags (SMALL_INTEGER vs INTEGER,
-//! STRING vs LIST), so structural `Term` equality is the right oracle, not byte
+//! STRING vs LIST), so exact Erlang value equality is the right oracle, not byte
 //! equality of the wire form.
 //!
 //! # Why through the full VM and not the BIF shim
@@ -66,12 +67,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ExitReason;
 use dreamvm_process::ProcessStatus;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BootExecutor, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
@@ -227,13 +223,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
     let mut trap_park_started = None;
     for _ in 0..500_000 {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -311,18 +302,9 @@ fn dream_result(otp_root: &Path, beam_dir: &Path, ebins: &[PathBuf], sandbox: &P
     // Erlang is a list of integers).
     let sandbox_arg = charlist(sandbox.to_string_lossy().as_ref());
     let run_atom = sched.atom_table().intern("run").expect("intern run");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let entry_point = sched
         .prepare_selected_direct_entry(run_atom, &[sandbox_arg])
         .expect("prepare selected file oracle entry");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let entry_point = EntryPoint {
-        function: run_atom,
-        args: vec![
-            dreamvm_etf::etf_to_dream(&sandbox_arg, sched.atom_table())
-                .expect("decode file oracle argument"),
-        ],
-    };
     let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     drive_to_exit(&mut sched, &entry).expect("DREAM file_diff_oracle:run/1 must complete")
@@ -363,14 +345,19 @@ fn dream_file_surface_matches_otp_29() {
     // The DREAM result.
     let dream = dream_result(&otp_root, &beam_dir, &ebins, &sandbox);
 
-    // DREAM Term equality compares integer tags and map contents as Erlang
-    // values. ETF's own equality intentionally distinguishes wire tags, so
-    // use this conversion only at the test assertion boundary.
-    let atoms = AtomTable::default();
-    let dream_value = dreamvm_etf::etf_to_dream(&dream, &atoms).expect("decode DREAM result");
-    let otp_value = dreamvm_etf::etf_to_dream(&otp, &atoms).expect("decode OTP result");
+    // Import both portable results under one destination VM, then compare
+    // with the committed exact-equality fixture. This normalizes integer and
+    // list wire tags and map order while preserving integer/float distinction.
+    let mut comparison = dreamvm::Vm::new();
+    comparison
+        .load_bytes(dreamvm_test_fixtures::fixture_bytes("compare"))
+        .expect("load committed exact-equality fixture");
+    let equal = comparison
+        .run_scheduled_etf("compare", "exact_eq", &[dream.clone(), otp.clone()])
+        .expect("compare file oracle values under the canonical process owner");
     assert_eq!(
-        dream_value, otp_value,
+        equal.as_portable_atom().map(Atom::as_str),
+        Some("true"),
         "DREAM file:* surface diverged from OTP 29.0.5.\n  DREAM: {dream:?}\n  OTP:   {otp:?}"
     );
 
