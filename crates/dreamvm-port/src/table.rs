@@ -821,6 +821,11 @@ impl PreparedPortRamCommand<'_, '_> {
 
     /// Commit the already-reserved file mutation, reply, and accounting edge.
     /// Returns whether the callback captured a runnable-port profile edge.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the retained command guard loses its exact RAM driver,
+    /// violating the prepared table-borrow invariant.
     pub fn commit(self) -> bool {
         let Self {
             table,
@@ -1007,6 +1012,11 @@ impl PreparedPortDemonitor<'_> {
     }
 
     /// Remove the target half and recover any queued DOWN selected by `flush`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the retained monitor cohort or prepared removal position
+    /// becomes invalid despite the exclusive table borrow.
     pub fn commit(self) -> Option<PortMonitorDown> {
         let Self {
             table,
@@ -1039,6 +1049,11 @@ impl<'table> PreparedPortOpenIdentity<'table> {
     /// The upper frame calls this only after it has built the destination term
     /// and armed the exact lexical continuation. Failure drops every
     /// unpublished host resource and leaves the table unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports the host open, spawn, descriptor setup, or listener failure as
+    /// a typed port-open error. No live table slot is published on refusal.
     pub fn prepare_host(
         self,
         handle: &tokio::runtime::Handle,
@@ -1140,6 +1155,11 @@ impl<'table> PreparedPortOpenIdentity<'table> {
 
 impl PreparedPortOpenCommit<'_> {
     /// Publish the pre-reserved table slot without allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prepared identity is foreign to its table or the fresh
+    /// slot is already occupied, violating open-admission invariants.
     pub fn commit(self) -> DreamPort {
         let Self {
             table,
@@ -1606,7 +1626,6 @@ pub enum PortDownObject {
 /// drained by the scheduler and delivered to `observer` as
 /// `{'DOWN', mref, port, object, reason}`.
 #[derive(Debug, Clone)]
-
 pub struct PortMonitorDown {
     /// The monitoring process to notify.
     pub observer: DreamPid,
@@ -1774,6 +1793,10 @@ impl GuardedBusyPortSuspends<'_> {
     ///
     /// The caller reserves and fills `recipients` before this mutation. A
     /// retry keeps the same set even if monitor configuration changes later.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no FIFO front exists or its recipient set was already frozen.
     pub fn freeze_front_recipients(&mut self, recipients: Vec<DreamPid>) {
         let front = self.pending.front_mut().expect("a busy-port front exists");
         assert!(
@@ -1791,6 +1814,11 @@ impl GuardedBusyPortSuspends<'_> {
     }
 
     /// Advance exactly once after the next recipient's publication settles.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the front is absent, recipients are not frozen, or every
+    /// frozen recipient was already marked delivered.
     pub fn mark_front_recipient_delivered(&mut self) {
         let front = self.pending.front_mut().expect("a busy-port front exists");
         let count = front
@@ -1847,6 +1875,16 @@ impl GuardedPortDeliveries<'_> {
     /// Monitor-DOWN capacity is reserved while the exact exit marker remains
     /// installed. The retained table borrow then makes the front pop and port
     /// removal one allocation-free commit.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a foreign port identity or refused monitor-DOWN capacity,
+    /// leaving the exit front installed for retry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the checked exit front disappears despite the retained
+    /// exclusive table borrow, violating the queue invariant.
     pub fn commit_natural_exit_front(
         &mut self,
     ) -> Result<Option<(SelectedPortDelivery, SelectedPortRemoval)>, PortIdentityError> {
