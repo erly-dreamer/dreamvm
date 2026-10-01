@@ -54,6 +54,7 @@ impl YieldingBifSeed for SendfileResourceSeed {
         Ok(Box::new(SendfileResourceContinuation {
             caller: self.0,
             data: *data,
+            resource: None,
         }))
     }
 }
@@ -61,6 +62,7 @@ impl YieldingBifSeed for SendfileResourceSeed {
 struct SendfileResourceContinuation {
     caller: Pid,
     data: YieldingRootId,
+    resource: Option<YieldingRootId>,
 }
 
 impl YieldingBifContinuation for SendfileResourceContinuation {
@@ -68,21 +70,44 @@ impl YieldingBifContinuation for SendfileResourceContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let reference = context.resource_ref(self.data)?;
-        let handle = reference.as_ref().map_or(
-            Err(SelectedHandleFailure::FunctionClause),
-            |reference| selected_handle_from_resource(reference, Some(&self.caller)),
-        );
+        let data = if let Some(data) = self.resource {
+            data
+        } else {
+            // get_fd_data matches the record shape, not its module field.
+            // DREAM's existing raw-file DATA is the actual file resource.
+            if context.tuple_arity(self.data)? != Some(3) {
+                return finish_function_clause(context);
+            }
+            let tag = context.retain_tuple_element(self.data, 0)?;
+            let valid = context
+                .atom_identity(tag)?
+                .is_some_and(|atom| atom.as_str() == "file_descriptor");
+            context.release_root(tag)?;
+            if !valid {
+                return finish_function_clause(context);
+            }
+            let data = context.retain_tuple_element(self.data, 2)?;
+            self.resource = Some(data);
+            data
+        };
+        let reference = context.resource_ref(data)?;
+        let handle = reference
+            .as_ref()
+            .map_or(Err(SelectedHandleFailure::FunctionClause), |reference| {
+                selected_handle_from_resource(reference, Some(&self.caller))
+            });
         match handle {
-            Ok(_) => context.return_root(self.data)?,
+            Ok(_) => context.return_root(data)?,
             Err(SelectedHandleFailure::NotController) => {
                 return handle_failure(context, SelectedHandleFailure::NotController);
             }
             Err(SelectedHandleFailure::FunctionClause) => {
-                context.raise_error(&[self.data], |builder, roots| {
-                    let data = builder.existing(roots.get(0).ok_or(
-                        RegionSetTermBuildRejection::InvalidBuiltTerm,
-                    )?)?;
+                context.raise_error(&[data], |builder, roots| {
+                    let data = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
                     let tag = builder.atom(Atom::known("badmatch"))?;
                     let reason = builder.tuple(&[tag, data])?;
                     builder.select_result(reason)
@@ -93,7 +118,7 @@ impl YieldingBifContinuation for SendfileResourceContinuation {
     }
 }
 
-/// Return the raw descriptor's existing resource under its controlling identity.
+/// Return a full raw descriptor's existing resource under its controlling identity.
 /// Closed resources remain extractable; sendfile validates closure when admitted.
 #[dreamvm_bif_macro::bif(
     module = "prim_file",
@@ -110,7 +135,9 @@ pub fn prim_file_internal_get_nif_resource_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
     if process.current_pid() != Some(caller) {
-        return call.raise(ExceptionSpec::RustPanic).expect("file caller terminal");
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("file caller terminal");
     }
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(SendfileResourceSeed(caller.clone())))
 }

@@ -46,10 +46,12 @@ bodies publish `BifRegistration` through macro inventory. The replaced static
 registry, raw operation modules, owning reply builder, and callback trap-send
 helpers are absent. Workers return semantic replies for construction on the
 resumed caller's heap.
-`prim_file:internal_get_nif_resource/1` consumes the raw descriptor data,
-retains that exact resource as its process root, and returns the same resource
-after checking its controlling identity. Malformed data raises a rooted
-`{badmatch, Data}`; a foreign controller raises `not_on_controlling_process`.
+`prim_file:internal_get_nif_resource/1` consumes the full
+`{file_descriptor, Module, Data}` record. It retains the existing raw-file
+resource in `Data` as a process root and returns that same resource after
+checking its controlling identity. A malformed descriptor raises
+`function_clause`; malformed data raises a rooted `{badmatch, Data}`;
+a foreign controller raises `not_on_controlling_process`.
 Extraction permits a closed resource, as the pinned OTP provider does.
 The scheduler-facing `duplicate_selected_sendfile_resource` operation locks
 the existing file resource and duplicates its live descriptor only after
