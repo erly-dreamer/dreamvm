@@ -2650,7 +2650,7 @@ impl OwnerChildClose {
         (reason, self.ticket)
     }
 
-    #[cfg(test)]
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn complete(self) {
         self.ticket.complete();
     }
