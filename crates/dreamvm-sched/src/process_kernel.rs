@@ -1438,7 +1438,6 @@ fn prepare_selected_send_destination_in(
                             return Err(target);
                         }
                         Destination::LocalPid {
-                            target: pid.clone(),
                             route,
                             priority: policy.priority,
                             roots,
@@ -1527,7 +1526,6 @@ fn prepare_selected_send_destination_in(
                     return Err(target);
                 }
                 Destination::LocalPid {
-                    target: pid.clone(),
                     route,
                     priority: policy.priority,
                     roots,
@@ -1547,7 +1545,6 @@ fn prepare_selected_send_destination_in(
                     return Err(target);
                 }
                 Destination::LocalPid {
-                    target: pid.clone(),
                     route,
                     priority: policy.priority,
                     roots,

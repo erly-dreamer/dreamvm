@@ -1582,9 +1582,7 @@ pub(crate) enum PendingResidentSendTarget {
     MissingRegistered {
         name: erly_symbols::Atom,
     },
-    InvalidTraceable {
-        role: dreamvm_interp::SelectedSendAuthoredTargetRole,
-    },
+    InvalidTraceable {},
     Port {
         port: dreamvm_term::Port,
         authored: dreamvm_process::ResidentSendTraceTarget,
@@ -1614,8 +1612,8 @@ impl From<dreamvm_interp::SelectedSendTarget> for PendingResidentSendTarget {
             dreamvm_interp::SelectedSendTarget::MissingRegistered { name } => {
                 Self::MissingRegistered { name }
             }
-            dreamvm_interp::SelectedSendTarget::InvalidTraceable { role } => {
-                Self::InvalidTraceable { role }
+            dreamvm_interp::SelectedSendTarget::InvalidTraceable { .. } => {
+                Self::InvalidTraceable {}
             }
             dreamvm_interp::SelectedSendTarget::Port {
                 port,
@@ -1714,7 +1712,6 @@ impl PendingResidentSendTarget {
 
 pub(crate) enum PendingResidentSendDestination {
     LocalPid {
-        target: Pid,
         route: dreamvm_process::PreparedResidentDeliveryRoute,
         priority: bool,
         roots: Vec<dreamvm_term::OwnedTerm>,
@@ -1748,7 +1745,6 @@ impl PendingResidentSendDestination {
     ) -> PendingResidentSendPayload {
         match self {
             Self::LocalPid {
-                target: _,
                 route,
                 priority,
                 roots,
