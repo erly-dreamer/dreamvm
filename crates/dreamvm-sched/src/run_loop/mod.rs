@@ -6236,6 +6236,20 @@ impl Scheduler {
                             profile_mfa,
                             request,
                         ) {
+                            Ok(crate::process_kernel::RunningSelectedPortSettlement::Retry { request }) => {
+                                if task.interp.park_direct_port_request(request).is_err() {
+                                    task.interp.cancel_direct_port_source();
+                                    active_kernel.install_running_resident_transaction_failure(task, &mut heap_scope);
+                                    continue;
+                                }
+                                break (
+                                    Err(InterpError::Yielded { resume_ip: task.interp.ip }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Continue) => {
                                 continue;
                             }

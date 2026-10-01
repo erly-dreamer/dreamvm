@@ -1776,3 +1776,10 @@ insertion objects use the complete running root inventory for each advance,
 including resident map semantic roots and refresh after collection. Allocation
 refusal preserves the transaction for retry; immutable publication consumes the
 ready session before advancing the original ETS stage.
+
+Direct port data and exit-reason sources use bounded process cohort detachment.
+The interpreter retains the exact lexical request and purpose recipe between
+steps, including every detach root in the complete running inventory. Resuming
+continues that request before opcode dispatch. The scheduler consumes the
+immutable source before preparing a port effect or arming its terminal credit;
+capacity refusal retains the unpublished transaction for retry.

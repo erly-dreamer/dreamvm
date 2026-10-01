@@ -124,6 +124,7 @@ define_root_categories! {
     ResidentLexicalSemantic => (MutableSlots, "resident_lexical_semantic"),
     ResidentNifInit => (MutableSlots, "resident_nif_init"),
     ResidentEts => (MutableSlots, "resident_ets"),
+    ResidentPortSource => (MutableSlots, "resident_port_source"),
     ResidentWritableConstruction => (MutableSlots, "resident_writable_construction"),
     ResidentPutRecord => (MutableSlots, "resident_put_record"),
     ResidentModuleInfo => (MutableSlots, "resident_module_info"),
@@ -1859,6 +1860,10 @@ impl RootCountPlan {
                 RootCategory::ResidentEts,
             ),
             (
+                InterpreterExecutionRootRole::ResidentPortSource,
+                RootCategory::ResidentPortSource,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentWritableConstruction,
                 RootCategory::ResidentWritableConstruction,
             ),
@@ -3114,6 +3119,20 @@ pub(crate) enum RunningResidentEtsDetachFailure {
 }
 
 pub(crate) enum RunningResidentEtsDetachOutcome {
+    Retry { work_charged: usize },
+    SourcesReady { work_charged: usize },
+}
+
+pub(crate) enum RunningResidentDirectPortDetachFailure {
+    Request(dreamvm_interp::ResidentStatelessBifFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
+}
+
+pub(crate) enum RunningResidentDirectPortDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
 }
@@ -4871,9 +4890,8 @@ impl<'roots> RunningRootInventory<'roots> {
                     .finish_owned_term_cohort_detach(term_lease, detach)
                     .map_err(
                         |failure| RunningResidentPersistentTermDetachFailure::Source {
-                            // The lower finish consumes its session. Its receipt
-                            // proves that every allocation need was already
-                            // satisfied, so any failure here is terminal.
+                            // Finish consumes the session, so failure cannot
+                            // preserve this transaction for another retry.
                             retry_safe: false,
                             failure,
                             work_charged: charged(work_charged),
@@ -5035,9 +5053,8 @@ impl<'roots> RunningRootInventory<'roots> {
                     .finish_owned_term_cohort_detach(term_lease, detach)
                     .map_err(
                         |failure| RunningResidentEtsDetachFailure::Source {
-                            // The lower finish consumes its session. Its receipt
-                            // proves that every allocation need was already
-                            // satisfied, so any failure here is terminal.
+                            // Finish consumes the session, so failure cannot
+                            // preserve this transaction for another retry.
                             retry_safe: false,
                             failure,
                             work_charged: charged(work_charged),
@@ -5049,6 +5066,168 @@ impl<'roots> RunningRootInventory<'roots> {
                     return Err(RunningResidentEtsDetachFailure::Request(failure));
                 }
                 RunningResidentEtsDetachOutcome::SourcesReady {
+                    work_charged: charged(work_charged),
+                }
+            }
+        };
+        drop((process, zero, table));
+        Ok(outcome)
+    }
+
+    pub(crate) fn advance_resident_direct_port_source_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentPortSettlementRequest,
+        argument: usize,
+    ) -> Result<
+        RunningResidentDirectPortDetachOutcome,
+        RunningResidentDirectPortDetachFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a direct port detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a direct port detach retains its complete running root plan"
+        );
+
+        if !interp
+            .direct_port_source_installed(request, argument)
+            .map_err(RunningResidentDirectPortDetachFailure::Request)?
+        {
+            interp
+                .start_direct_port_source_detach(request, argument, heap_scope, term_lease)
+                .map_err(RunningResidentDirectPortDetachFailure::Request)?
+                .map_err(
+                    |failure| RunningResidentDirectPortDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: 0,
+                    },
+                )?;
+            drop((process, zero, table));
+            return Ok(RunningResidentDirectPortDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_direct_port_source_detach_mut(request, |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningResidentDirectPortDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentDirectPortDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                },
+            )?;
+        let progress = interp
+            .with_direct_port_source_detach_mut(request, |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningResidentDirectPortDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentDirectPortDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: refresh_work,
+                },
+            )?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("direct port detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningResidentDirectPortDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_direct_port_source_detach_mut(request, |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningResidentDirectPortDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentDirectPortDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentDirectPortDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_direct_port_source_detach_mut(request, |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningResidentDirectPortDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentDirectPortDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentDirectPortDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_direct_port_source_detach(request)
+                    .map_err(RunningResidentDirectPortDetachFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(
+                        |failure| RunningResidentDirectPortDetachFailure::Source {
+                            // Finish consumes the session, so failure cannot
+                            // preserve this transaction for another retry.
+                            retry_safe: false,
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                if let Err(failure) =
+                    interp.finish_direct_port_source_detach(request, cohort)
+                {
+                    return Err(RunningResidentDirectPortDetachFailure::Request(failure));
+                }
+                RunningResidentDirectPortDetachOutcome::SourcesReady {
                     work_charged: charged(work_charged),
                 }
             }
@@ -5850,6 +6029,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 }
                 InterpreterExecutionRootRole::ResidentNifInit => RootCategory::ResidentNifInit,
                 InterpreterExecutionRootRole::ResidentEts => RootCategory::ResidentEts,
+                InterpreterExecutionRootRole::ResidentPortSource => RootCategory::ResidentPortSource,
                 InterpreterExecutionRootRole::ResidentWritableConstruction => {
                     RootCategory::ResidentWritableConstruction
                 }

@@ -2358,6 +2358,8 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 /// Scheduler disposition of one selected lexical port call.
 #[cfg(feature = "beam")]
 pub(crate) enum RunningSelectedPortSettlement {
+    /// Resume the original call after one bounded source detach step.
+    Retry { request: dreamvm_interp::ResidentPortSettlementRequest },
     /// The synchronous terminal is installed and execution may continue.
     Continue,
     /// An immediate driver callback captured profile edges. End this BEAM
@@ -6248,14 +6250,6 @@ enum SelectedSupervisedHostStop {
     CompleteRetained,
     /// The retained producer panic must replace every mutable prepared owner.
     ReplaceDeferred { message: RustPanicMessage },
-}
-
-/// Why one running process value could not become heap-independent.
-
-#[derive(Debug)]
-pub(crate) enum RunningOwnedTermDetachFailure {
-    RootInventory,
-    Detach(dreamvm_gc::ProcessOwnedTermDetachFailure),
 }
 
 /// Why one root-free terminal plan could not become a heap-independent value.
@@ -12741,35 +12735,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         }
-    }
-
-    /// Detach one running process value under its complete root inventory.
-    ///
-    /// The returned owner contains no process word or heap coordinate. The
-    /// source remains rooted and valid until the caller commits a terminal.
-
-    pub(crate) fn detach_running_owned_term(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        value: dreamvm_term::ExecutionWord,
-    ) -> Result<dreamvm_term::OwnedTerm, RunningOwnedTermDetachFailure> {
-        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        self.with_running_root_inventory(
-            task,
-            x_extent,
-            y_extent,
-            root_plan,
-            |term_lease, inventory| {
-                let detached = heap_scope
-                    .detach_owned_term(term_lease, value)
-                    .map_err(RunningOwnedTermDetachFailure::Detach);
-                drop(inventory);
-                detached
-            },
-        )
-        .map_err(|_| RunningOwnedTermDetachFailure::RootInventory)?
     }
 
     /// Advance and install one exact selected `trace_pattern` source.
@@ -34194,6 +34159,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let (request, recipe) = request.into_recipe();
         let mut pending_request = PendingSelectedPortRequest::new(request);
+        let source_argument = match &recipe {
+            ResidentPortCallRecipe::SetData { source_argument, .. } => Some(*source_argument),
+            ResidentPortCallRecipe::Exit { reason_argument, .. } => Some(*reason_argument),
+            _ => None,
+        };
+        if let Some(argument) = source_argument {
+            use crate::root_inventory::{RunningResidentDirectPortDetachFailure as DetachFailure, RunningResidentDirectPortDetachOutcome as DetachOutcome};
+            // A completed immutable source needs no further source work.
+            if !task.interp.direct_port_source_ready(pending_request.as_ref())? {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let progress = self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
+                    |term_lease, inventory| inventory.advance_resident_direct_port_source_detach(heap_scope, term_lease, pending_request.as_ref(), argument));
+                let retry = match progress {
+                    Ok(Ok(DetachOutcome::Retry { work_charged })) => {
+                        task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX)); true
+                    }
+                    Ok(Ok(DetachOutcome::SourcesReady { work_charged })) => {
+                        task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX)); false
+                    }
+                    Ok(Err(DetachFailure::Request(failure))) => { task.interp.cancel_direct_port_source(); return Err(failure); }
+                    Ok(Err(DetachFailure::Source { failure, work_charged, retry_safe })) => {
+                        task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        if !retry_safe { drop(failure); task.interp.cancel_direct_port_source(); return Err(ResidentStatelessBifFailure::TerminalInstall); }
+                        true
+                    }
+                    Err(_) => true,
+                };
+                if retry { return Ok(RunningSelectedPortSettlement::Retry { request: pending_request.take().restore_recipe(recipe) }); }
+            }
+        }
         let mut info_activity: Option<dreamvm_port::PreparedPortInfoActivity> = None;
         let settlement = match recipe {
             ResidentPortCallRecipe::Immediate(settlement) => settlement,
@@ -35281,7 +35277,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             ResidentPortCallRecipe::SetData {
                 target,
-                source_argument,
+                source_argument: _,
             } => {
                 let port = match target {
                     dreamvm_interp::ResidentPortTarget::Port(port) => port,
@@ -35293,20 +35289,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port
                     }
                 };
-                let source_word = task.interp.prepare_direct_port_argument_return(
-                    pending_request.as_ref(),
-                    source_argument,
-                )?;
-                let source = self
-                    .detach_running_owned_term(task, heap_scope, source_word)
-                    .map_err(|failure| match failure {
-                        RunningOwnedTermDetachFailure::RootInventory => {
-                            ResidentStatelessBifFailure::RootInventory
-                        }
-                        RunningOwnedTermDetachFailure::Detach(_) => {
-                            ResidentStatelessBifFailure::TerminalInstall
-                        }
-                    })?;
+                let source = task.interp.take_direct_port_source(pending_request.as_ref())?
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
                 let atom = self
                     .context
                     .state
@@ -35374,22 +35358,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             ResidentPortCallRecipe::Exit {
                 port,
-                reason_argument,
+                reason_argument: _,
             } => {
-                let reason_word = task.interp.prepare_direct_port_argument_return(
-                    pending_request.as_ref(),
-                    reason_argument,
-                )?;
-                let reason = self
-                    .detach_running_owned_term(task, heap_scope, reason_word)
-                    .map_err(|failure| match failure {
-                        RunningOwnedTermDetachFailure::RootInventory => {
-                            ResidentStatelessBifFailure::RootInventory
-                        }
-                        RunningOwnedTermDetachFailure::Detach(_) => {
-                            ResidentStatelessBifFailure::TerminalInstall
-                        }
-                    })?;
+                let reason = task.interp.take_direct_port_source(pending_request.as_ref())?
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
                 let atom = self
                     .context
                     .state
