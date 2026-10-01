@@ -21,6 +21,38 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::io::AsRawFd;
 
+/// Apply the pinned modern IPv4 membership ABI to the current descriptor
+/// ordinal. Only the kernel owns descriptor validation; no Rust borrow is
+/// fabricated for a nonowning adopted descriptor.
+#[cfg(target_os = "linux")]
+pub(crate) fn write_ipv4_membership_ordinal(
+    fd: i32, option: i32, multiaddr: [u8; 4], interface: [u8; 4],
+    sourceaddr: Option<[u8; 4]>,
+) -> io::Result<()> {
+    let address = |bytes| libc::in_addr { s_addr: u32::from_ne_bytes(bytes) };
+    let result = if let Some(sourceaddr) = sourceaddr {
+        let request = libc::ip_mreq_source {
+            imr_multiaddr: address(multiaddr), imr_interface: address(interface),
+            imr_sourceaddr: address(sourceaddr),
+        };
+        // SAFETY: the initialized C membership structure lives throughout
+        // this synchronous syscall. The kernel validates fd and copies the
+        // exact structure size; neither pointer nor ownership escapes.
+        unsafe { libc::setsockopt(fd, libc::IPPROTO_IP, option,
+            (&request as *const libc::ip_mreq_source).cast(),
+            std::mem::size_of_val(&request) as libc::socklen_t) }
+    } else {
+        let request = libc::ip_mreq {
+            imr_multiaddr: address(multiaddr), imr_interface: address(interface),
+        };
+        // SAFETY: the same initialized-structure syscall contract applies.
+        unsafe { libc::setsockopt(fd, libc::IPPROTO_IP, option,
+            (&request as *const libc::ip_mreq).cast(),
+            std::mem::size_of_val(&request) as libc::socklen_t) }
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Dissolve a datagram socket's default peer with `connect(2)` to an
 /// `AF_UNSPEC` address.
 ///

@@ -1302,6 +1302,11 @@ claims that the behavior is permanently out of scope.
   payload. Its getter builds the returned address tuple in the destination
   heap. Both syscalls use the same Slot primary descriptor under its state
   lock, including nonowning adopted descriptors.
+  On Linux, selected IPv4 membership and source-membership setters project
+  the required `multiaddr`, `interface`, and (for source operations)
+  `sourceaddr` fields through the same source-free address shapes. Extra map
+  fields remain accepted. The audited raw option seam constructs the host
+  `ip_mreq` or `ip_mreq_source` payload; getters retain OTP's set-only refusal.
 - Stream receive failures now report OTP's specific reason: an orderly peer
   shutdown is `{error, closed}`, while a read error carries the mapped errno
   (`econnreset`, `etimedout`, ...), and a `Length > 0` receive that got some

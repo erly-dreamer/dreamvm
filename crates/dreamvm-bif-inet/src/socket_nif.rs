@@ -5205,6 +5205,45 @@ fn selected_ipv4_option_address(value: TermRef<'_>) -> Result<Option<[u8; 4]>, E
     Ok(Some(address))
 }
 
+#[cfg(target_os = "linux")]
+struct SelectedIpv4Membership {
+    multiaddr: [u8; 4],
+    interface: [u8; 4],
+    sourceaddr: Option<[u8; 4]>,
+}
+
+#[cfg(target_os = "linux")]
+fn selected_ipv4_membership(value: TermRef<'_>, source: bool)
+    -> Result<Option<SelectedIpv4Membership>, ExceptionSpec> {
+    let pairs = match value.bounded_map_pairs(usize::MAX, 4)
+        .map_err(selected_option_projection_failure)? {
+        RegionSetBoundedMapProjection::Pairs(pairs) => pairs,
+        RegionSetBoundedMapProjection::NotMap => return Ok(None),
+        RegionSetBoundedMapProjection::Limit { .. } => return Err(ExceptionSpec::SystemLimit),
+    };
+    let address = |name| -> Option<[u8; 4]> {
+        match selected_ioctl_map_value(&pairs, name)? {
+            LexicalBoundedMapField::Atom(atom) => match atom.as_str() {
+                "any" => Some([0, 0, 0, 0]), "loopback" => Some([127, 0, 0, 1]),
+                "broadcast" => Some([255, 255, 255, 255]), _ => None,
+            },
+            LexicalBoundedMapField::SmallTuple(parts) if parts.len() == 4 => {
+                let mut bytes = [0u8; 4];
+                for (byte, part) in bytes.iter_mut().zip(parts.iter()) { *byte = u8::try_from(*part).ok()?; }
+                Some(bytes)
+            }
+            _ => None,
+        }
+    };
+    let Some(multiaddr) = address("multiaddr") else { return Ok(None); };
+    let Some(interface) = address("interface") else { return Ok(None); };
+    let sourceaddr = if source {
+        let Some(sourceaddr) = address("sourceaddr") else { return Ok(None); };
+        Some(sourceaddr)
+    } else { None };
+    Ok(Some(SelectedIpv4Membership { multiaddr, interface, sourceaddr }))
+}
+
 fn selected_named_int_payload(value: TermRef<'_>, kind: (&str, &str)) -> Result<Option<i32>, ExceptionSpec> {
     if kind == ("ip", "tos") && matches!(value.class().map_err(selected_option_projection_failure)?,
         dreamvm_term::LexicalTermClass::Map { .. }) {
@@ -5253,12 +5292,22 @@ fn selected_structured_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     if !matches!(kind, ("socket", "linger") | ("ip" | "ipv6", "mtu_discover")
         | ("ip", "tos")
         | ("ip", "multicast_if")
+        | ("ip", "add_membership" | "drop_membership" | "add_source_membership"
+            | "drop_source_membership" | "block_source" | "unblock_source")
         | ("ipv6", "multicast_hops" | "unicast_hops")) {
         return selected_open_result(call, args, "invalid", "socket_option");
     }
     let state = slot.state.lock().expect("socket slot poisoned");
     if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
     let result = args.with_term_ref(3, |value| -> Result<Option<io::Result<()>>, ExceptionSpec> {
+        #[cfg(target_os = "linux")]
+        if matches!(kind, ("ip", "add_membership" | "drop_membership" | "add_source_membership"
+            | "drop_source_membership" | "block_source" | "unblock_source")) {
+            let source = !matches!(kind.1, "add_membership" | "drop_membership");
+            return Ok(selected_ipv4_membership(value, source)?.map(|request|
+                crate::raw_sockopt::write_ipv4_membership_ordinal(slot.primary_fd, number,
+                    request.multiaddr, request.interface, request.sourceaddr)));
+        }
         if kind == ("socket", "linger") {
             Ok(selected_linger_payload(value)?.map(|(onoff, seconds)|
                 crate::raw_sockopt::write_linger_ordinal(slot.primary_fd, onoff, seconds)))
