@@ -11517,7 +11517,7 @@ mod tests {
     }
 
     #[test]
-    fn close_retains_info_snapshot_reclaimed_on_owner_exit() {
+    fn close_retains_info_identity_after_owner_exit_without_retaining_live_slot() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
             .expect("runtime");
         let _enter = runtime.enter();
@@ -11529,6 +11529,7 @@ mod tests {
         async_bif::set_current_pid(owner.clone());
         let socket = selected_test_open(&registry, false);
         let key = selected_test_key(&socket);
+        let live_slot = Arc::downgrade(&registry.get(&key).expect("live socket slot"));
         let info = |socket| selected_socket_test_call(&registry, vec![socket_test_plan(socket)],
             bif_ps_nif_info_1_selected_shim);
         assert_eq!(info(socket.clone()), SocketTestReply::Info { pairs: 11, owner_undefined: false });
@@ -11536,10 +11537,14 @@ mod tests {
         assert_eq!(info(socket.clone()), SocketTestReply::Info { pairs: 11, owner_undefined: true },
             "info/1 on a just-closed handle returns the closed-state map");
         assert!(registry.closed_info(&key).is_some());
+        assert!(registry.get(&key).is_none());
+        assert!(live_slot.upgrade().is_none(), "closed identity does not retain the live socket");
         registry.close_owned_by(&owner);
-        assert!(registry.closed_info(&key).is_none());
-        assert_eq!(info(socket), SocketTestReply::Exception(ExceptionSpec::Badarg),
-            "a reclaimed closed handle is unknown again");
+        assert!(registry.closed_info(&key).is_some());
+        assert!(registry.get(&key).is_none());
+        assert!(live_slot.upgrade().is_none());
+        assert_eq!(info(socket), SocketTestReply::Info { pairs: 11, owner_undefined: true },
+            "owner exit preserves the closed handle's scalar identity");
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
