@@ -113,13 +113,6 @@ use crate::legacy_layout::{
     JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_NATIVE_RECURSION_YIELD, JITFRAME_OK, JITFRAME_UNWIND,
     JITFRAME_YIELD,
 };
-#[cfg(feature = "unsafe-jit")]
-use crate::legacy_layout::{
-    JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_CONTINUE, JITFRAME_PROCESS_STEP_WAIT,
-};
-// These imports are only used in the unsafe-jit execution path.
-#[cfg(feature = "unsafe-jit")]
-use crate::legacy_layout::{JITFRAME_EXCEPTION, X_REG_COUNT};
 
 // ---------------------------------------------------------------------------
 // JitError
@@ -6558,81 +6551,6 @@ fn lower_body(
     Ok((state, ctx))
 }
 
-/// Lower and define one body without finalizing the backend or fetching an
-/// executable address. Batches declare every function first and call this for
-/// each body before one shared finalize.
-#[allow(clippy::too_many_arguments)]
-fn emit_body(
-    module_backend: &mut impl Module,
-    module: &DreamModule,
-    func_ir: &FunctionIr,
-    instrs: &[Instruction],
-    native_map: &NativeMap,
-    ext: &ExtCallCtx,
-    rec: Option<RecursionCtx>,
-    y_depth: &[usize],
-    func_id: FuncId,
-    bif_table: &BifTable,
-    call_conv: Option<CallConv>,
-    source_ips: Option<&[usize]>,
-    process_mode: bool,
-) -> Result<State, JitError> {
-    emit_body_with_diagnostics(
-        module_backend,
-        module,
-        func_ir,
-        instrs,
-        native_map,
-        ext,
-        rec,
-        y_depth,
-        func_id,
-        bif_table,
-        call_conv,
-        source_ips,
-        process_mode,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_body_with_diagnostics(
-    module_backend: &mut impl Module,
-    module: &DreamModule,
-    func_ir: &FunctionIr,
-    instrs: &[Instruction],
-    native_map: &NativeMap,
-    ext: &ExtCallCtx,
-    rec: Option<RecursionCtx>,
-    y_depth: &[usize],
-    func_id: FuncId,
-    bif_table: &BifTable,
-    call_conv: Option<CallConv>,
-    source_ips: Option<&[usize]>,
-    process_mode: bool,
-    diagnostics: Option<&mut DiagnosticDefinitionCapture>,
-) -> Result<State, JitError> {
-    let mut diagnostics = diagnostics;
-    let (state, mut context) = lower_body(
-        module_backend,
-        module,
-        func_ir,
-        instrs,
-        native_map,
-        ext,
-        rec,
-        y_depth,
-        func_id,
-        bif_table,
-        call_conv,
-        source_ips,
-        process_mode,
-        diagnostics.as_mut().map(|capture| &mut capture.lowering),
-    )?;
-    define_shared_clif(module_backend, func_id, &mut context, diagnostics)?;
-    Ok(state)
-}
-
 #[cfg(test)]
 fn assert_material_addresses_are_not_embedded(
     function: &Function,
@@ -6748,11 +6666,8 @@ impl NativeSymbolNamespace {
 
 /// Declare a native function with a symbol supplied by the backend adapter.
 ///
-/// The declaration mechanism is backend-neutral. The JIT supplies a
-/// process-unique name through [`declare_jit_function`]; a future object
-/// adapter can supply
-/// [`dreamvm_native_code::ArtifactFunctionSymbol::linker_name`] without
-/// changing signature construction or definition lowering.
+/// The object adapter supplies the artifact-local symbol without changing
+/// signature construction or definition lowering.
 fn declare_native_function(
     module_backend: &mut impl Module,
     symbol_name: &str,
@@ -6761,16 +6676,6 @@ fn declare_native_function(
 ) -> Result<FuncId, cranelift_module::ModuleError> {
     let signature = main_sig(module_backend, call_conv);
     module_backend.declare_function(symbol_name, linkage, &signature)
-}
-
-fn emit_main_wrapper(
-    jit_module: &mut impl Module,
-    wrapper_id: FuncId,
-    body_id: FuncId,
-) -> Result<(), JitError> {
-    let mut ctx = lower_main_wrapper(jit_module, wrapper_id, body_id);
-    define_shared_clif(jit_module, wrapper_id, &mut ctx, None)?;
-    Ok(())
 }
 
 fn lower_main_wrapper(
@@ -6801,17 +6706,6 @@ fn lower_main_wrapper(
     builder.finalize();
 
     ctx
-}
-
-fn emit_entry_label_wrapper(
-    jit_module: &mut impl Module,
-    wrapper_id: FuncId,
-    body_id: FuncId,
-    entry_label: u32,
-) -> Result<(), JitError> {
-    let mut ctx = lower_entry_label_wrapper(jit_module, wrapper_id, body_id, entry_label);
-    define_shared_clif(jit_module, wrapper_id, &mut ctx, None)?;
-    Ok(())
 }
 
 fn lower_entry_label_wrapper(
@@ -13115,139 +13009,6 @@ fn recursion_admit(
         }
 
         reachable = !recursion_terminates_block(module, instr);
-    }
-
-    Ok(depth)
-}
-
-fn process_branch_target_labels(instr: &Instruction) -> Vec<u32> {
-    let mut labels = branch_target_labels(instr);
-    match instr {
-        Instruction::LoopRec { fail, .. } => labels.push(fail.0),
-        Instruction::LoopRecEnd { start } | Instruction::Wait { start } => labels.push(start.0),
-        _ => {}
-    }
-    labels
-}
-
-fn process_terminates_block(instr: &Instruction) -> bool {
-    matches!(
-        instr,
-        Instruction::Return
-            | Instruction::FuncInfo { .. }
-            | Instruction::CallOnly { .. }
-            | Instruction::LoopRecEnd { .. }
-            | Instruction::Wait { .. }
-            | Instruction::SelectVal { .. }
-            | Instruction::SelectTupleArity { .. }
-            | Instruction::IsAnyNativeRecord { .. }
-            | Instruction::IsNativeRecord { .. }
-            | Instruction::GetRecordElements { .. }
-            | Instruction::IsRecordAccessible { .. }
-            | Instruction::GetRecordField { .. }
-    )
-}
-
-fn process_unsupported_name(
-    module: &DreamModule,
-    func_ir: &FunctionIr,
-    instr: &Instruction,
-    bif_table: &BifTable,
-    y_open: usize,
-) -> Option<&'static str> {
-    match instr {
-        Instruction::LoopRec { dst, .. } => {
-            if reg_is_y(*dst) {
-                Some("process-LoopRec-YReg")
-            } else {
-                None
-            }
-        }
-        Instruction::LoopRecEnd { .. }
-        | Instruction::RemoveMessage
-        | Instruction::Send
-        | Instruction::Wait { .. } => None,
-        // W3: the shared lowering builds a Y-register dst via a scratch X slot +
-        // shim_move_x_y, valid in process mode too (the process X bank covers the
-        // scratch slots), so a Y-dst put_tuple no longer forces the interpreter.
-        Instruction::PutTuple { .. } => None,
-        Instruction::CallOnly { label, arity } => {
-            if label.0 == func_ir.entry.0 && *arity == func_ir.arity && y_open == 0 {
-                None
-            } else {
-                Some("process-CallOnly")
-            }
-        }
-        Instruction::WaitTimeout { .. } => Some("process-WaitTimeout"),
-        Instruction::Timeout => Some("process-Timeout"),
-        other => unsupported_name(module, other, bif_table),
-    }
-}
-
-fn process_region_admit(
-    module: &DreamModule,
-    func_ir: &FunctionIr,
-    instrs: &[Instruction],
-    bif_table: &BifTable,
-) -> Result<Vec<usize>, &'static str> {
-    let n = instrs.len();
-    let mut depth = vec![0usize; n];
-    let mut label_depth: HashMap<u32, usize> = HashMap::new();
-    let mut y_open: usize = 0;
-    let mut reachable = true;
-
-    for (idx, instr) in instrs.iter().enumerate() {
-        if let Instruction::Label { n: ln } = instr {
-            match label_depth.get(ln) {
-                Some(&d) => {
-                    if reachable && y_open != d {
-                        return Err("process-y-depth-join");
-                    }
-                    y_open = d;
-                }
-                None => {
-                    label_depth.insert(*ln, y_open);
-                }
-            }
-            depth[idx] = y_open;
-            reachable = true;
-            continue;
-        }
-
-        depth[idx] = y_open;
-
-        if let Some(name) = process_unsupported_name(module, func_ir, instr, bif_table, y_open) {
-            return Err(name);
-        }
-
-        match instr {
-            Instruction::Allocate { stack_need, .. }
-            | Instruction::AllocateHeap { stack_need, .. } => {
-                y_open += *stack_need as usize;
-            }
-            Instruction::Deallocate { n } => {
-                y_open = y_open.saturating_sub(*n as usize);
-            }
-            _ => {}
-        }
-
-        for tgt in process_branch_target_labels(instr) {
-            if tgt == 0 {
-                continue;
-            }
-            match label_depth.get(&tgt) {
-                Some(&d) => {
-                    if d != y_open {
-                        return Err("process-y-depth-branch");
-                    }
-                }
-                None => {
-                    label_depth.insert(tgt, y_open);
-                }
-            }
-        }
-
-        reachable = !process_terminates_block(instr);
     }
 
     Ok(depth)

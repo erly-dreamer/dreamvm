@@ -99,6 +99,9 @@ Static object lowering retains its fixed artifact policy; the former live-JIT
 diagnostic constructor and environment-controlled inline policy are absent.
 Object inspection tests retain their private host ISA constructor and scalar
 summary evidence.
+The unused live wrapper emission and process-region admission adapters are
+absent. Closed artifact emission calls the shared body and wrapper lowerers
+directly and retains its own admission checks.
 
 ## Historical artifact ABI
 
