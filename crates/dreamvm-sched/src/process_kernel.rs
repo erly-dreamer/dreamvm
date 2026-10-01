@@ -1843,16 +1843,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    fn resident_execution_kind(
-        &self,
-        pid: &DreamPid,
-    ) -> Result<Option<ResidentExecutionKind>, ResidentSeatError> {
-        match self {
-            Self::Current(lease) => lease.resident_execution_kind(pid),
-            Self::Unleased(store) => store.resident_execution_kind(pid),
-        }
-    }
-
     fn visit_residents(
         &self,
         visit: impl for<'resident> FnMut(&'resident dreamvm_process::Process),
@@ -5953,6 +5943,7 @@ impl NativeFiberRegistry {
             .is_some_and(|key| self.entries.contains_key(&key))
     }
 
+    #[cfg(not(feature = "beam"))]
     fn exact_selected_root_authority(
         &self,
         pid: &DreamPid,
@@ -5975,7 +5966,7 @@ enum PreparedTerminalAttachment {
 }
 
 /// One copy-free, allocation-free resident terminal prevalidation result.
-struct PreparedResidentTerminal {
+pub(crate) struct PreparedResidentTerminal {
     pid: DreamPid,
     directory: dreamvm_process::DirectoryGeneration,
     attachment: PreparedTerminalAttachment,
@@ -7691,7 +7682,7 @@ pub(crate) struct SelectedResidentTerminal {
 /// Rootless source retained until its exact resident heap can build the
 /// canonical pending-work overflow reason.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PendingWorkOverflowReason {
+pub(crate) struct PendingWorkOverflowReason {
     kind: dreamvm_process::PendingWorkKind,
     limit: dreamvm_process::PendingWorkLimit,
 }
@@ -7805,7 +7796,7 @@ impl PendingSelectedResidentTerminal {
     }
 }
 
-enum LivePanicOwnerExitPayload {
+pub(crate) enum LivePanicOwnerExitPayload {
     Rootless(RustPanicMessage),
     Owned { reason: Option<OwnedTerm> },
 }
@@ -7817,7 +7808,7 @@ enum LivePanicOwnerExitPayload {
 /// scheduler-term builder can retain it in place until the immutable owner is
 /// ready. `Owned` adds no process root and retains that immutable source until
 /// fanout replacement succeeds.
-enum DeferredOwnerExitOverride {
+pub(crate) enum DeferredOwnerExitOverride {
     Rootless { message: RustPanicMessage },
     Owned { reason: Option<OwnedTerm> },
 }
@@ -12082,13 +12073,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    fn complete_current_resident_action(&mut self) {
-        let ResidentAccess::Current(resident) = &mut self.context.residents else {
-            unreachable!("an active resident action owns the current lease")
-        };
-        resident.complete_current_pending_action();
-    }
-
     /// Whether this active resident is retained by the Service retry lane.
     pub(crate) fn has_pending_resident_service(&self) -> bool {
         match &self.context.residents {
@@ -12133,18 +12117,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn complete_receive_removal_service(&mut self) -> bool {
         match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident.complete_receive_removal_service(),
-            ResidentAccess::Unleased(_) => {
-                unreachable!("an active BEAM scope cannot be unleased")
-            }
-        }
-    }
-
-    pub(crate) fn resident_execution_kind(
-        &self,
-        pid: &DreamPid,
-    ) -> Result<Option<ResidentExecutionKind>, ResidentSeatError> {
-        match &self.context.residents {
-            ResidentAccess::Current(resident) => resident.resident_execution_kind(pid),
             ResidentAccess::Unleased(_) => {
                 unreachable!("an active BEAM scope cannot be unleased")
             }
@@ -12203,10 +12175,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn arm_receive_timer(&mut self, pid: &DreamPid, deadline: u64, resume_ip: usize) {
         ResidentOwner::arm_receive_timer(&mut self.context, pid, deadline, resume_ip);
-    }
-
-    pub(crate) fn arm_await_timeout(&mut self, pid: &DreamPid, deadline: u64) -> Option<DreamRef> {
-        ResidentOwner::arm_await_timeout(&mut self.context, pid, deadline)
     }
 
     pub(crate) fn install_pending_trap(
