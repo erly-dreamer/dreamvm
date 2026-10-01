@@ -9484,6 +9484,74 @@ mod tests {
         Info { pairs: usize, owner_undefined: bool },
     }
 
+    struct SocketTestYieldingDestination<'lease> {
+        lease: &'lease dreamvm_term::SchedulerTermLease,
+        result: Option<OwnedTerm>,
+    }
+    use dreamvm_error::{YieldingRootId, YieldingMapSnapshotId, YieldingListCell,
+        YieldingResumeFailure, YieldingEquality, YieldingMapSnapshotStep, YieldingBuildTarget};
+
+    impl dreamvm_error::YieldingResumeDestination for SocketTestYieldingDestination<'_> {
+    fn pop_list_root(
+        &mut self,
+        _source: YieldingRootId,
+    ) -> Result<YieldingListCell, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn tuple_arity(
+        &mut self,
+        _tuple: YieldingRootId,
+    ) -> Result<Option<usize>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn retain_tuple_element(
+        &mut self,
+        _tuple: YieldingRootId,
+        _index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn retain_root(
+        &mut self,
+        _source: YieldingRootId,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn release_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn roots_equal(
+        &mut self,
+        _left: YieldingRootId,
+        _right: YieldingRootId,
+        _relation: YieldingEquality,
+    ) -> Result<bool, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn binary_len(&mut self, _root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn copy_binary_window(
+        &mut self,
+        _root: YieldingRootId,
+        _start: usize,
+        _destination: &mut [u8],
+    ) -> Result<bool, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn small_integer(&mut self, _root: YieldingRootId)
+    -> Result<Option<i64>, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn install_map_snapshot_step(
+        &mut self,
+        _snapshot: YieldingMapSnapshotId,
+        _accumulator: YieldingRootId,
+    ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn install_return_root(&mut self, _root: YieldingRootId) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+    fn install_length_badarg(
+        &mut self,
+        _original: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> { panic!("zero-root receive result requested a retained-root operation") }
+        fn install_term_plan(&mut self, plan: PreparedTermBuildPlan,
+            roots: &[YieldingRootId], target: YieldingBuildTarget)
+            -> Result<(), YieldingResumeFailure> {
+            assert!(roots.is_empty());
+            assert!(matches!(target, YieldingBuildTarget::Return));
+            let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                self.lease, plan, |atom| Ok::<_, std::convert::Infallible>(
+                    dreamvm_term::atom_registry::intern_atom(&atom)),
+            ).unwrap_or_else(|_| panic!("received message graph build failed"));
+            assert!(!incident);
+            assert!(self.result.replace(value).is_none());
+            Ok(())
+        }
+    }
+
     struct SocketTestTermDomain {
         domain: dreamvm_term::VmIdentityDomain,
         lease: dreamvm_term::SchedulerTermLease,
@@ -9525,11 +9593,11 @@ mod tests {
         body: impl for<'call> FnOnce(&mut NativeCall<'call>, BifArgs<'call>)
             -> dreamvm_bif_traits::NativeOutcome<'call>,
     ) -> SocketTestReply {
-        let mut heap = ProcessHeap::new_in_term_domain(&lease).expect("test heap");
+        let mut heap = ProcessHeap::new_in_term_domain(lease).expect("test heap");
         let mut words: Vec<ExecutionWord> = Vec::new();
         for plan in plans {
             let built = heap.with_term_scope(|mut scope| {
-                scope.prepare_term_build(&lease, plan,
+                scope.prepare_term_build(lease, plan,
                     TermBuildRootMap::from_complete_inventory_ordinals(words.len(), Box::new([]))
                         .expect("argument root map"),
                     |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
@@ -9547,24 +9615,38 @@ mod tests {
             words.push(word);
         }
         let mut terminal = SocketTestTerminal::default();
-        heap.with_term_scope(|mut scope| {
+        let yielding = heap.with_term_scope(|mut scope| {
             let brand = NativeCallBrand::new();
             let arguments = SocketTestArguments { words: &words,
                 scope: std::cell::RefCell::new(&mut scope) };
             let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
             let mut call = NativeCall::from_backend(&brand, &mut terminal);
-            assert!(matches!(body(&mut call, args),
+            match body(&mut call, args) {
                 dreamvm_bif_traits::NativeOutcome::Return(_)
-                | dreamvm_bif_traits::NativeOutcome::Except(_)),
-                "selected socket operation did not install a terminal");
+                | dreamvm_bif_traits::NativeOutcome::Except(_) => None,
+                dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start) => Some(start),
+                other => panic!("unexpected selected socket outcome: {other:?}"),
+            }
         });
         if let Some(exception) = terminal.exception {
             assert!(terminal.build.is_none());
             return SocketTestReply::Exception(exception);
         }
+        let mut output = heap.with_term_scope(|scope| scope.nil());
+        let owned: OwnedTerm = if let Some(start) = yielding {
+            assert!(terminal.build.is_none());
+            assert_eq!(start.root_seed_count(), 0, "cached receive result has no source roots");
+            assert_eq!(start.map_snapshot_seed_count(), 0);
+            let mut continuation = start.bind(&[], &[]).expect("cached result admission");
+            let mut destination = SocketTestYieldingDestination { lease, result: None };
+            assert!(matches!(continuation.resume(&mut dreamvm_error::YieldingResumeContext::new(
+                &mut destination)).expect("cached result settlement"),
+                dreamvm_error::YieldingBifStep::Complete { .. }));
+            destination.result.expect("cached result destination publication")
+        } else {
         let plan = terminal.build.expect("selected return build");
         let built = heap.with_term_scope(|mut scope| {
-            scope.prepare_term_build(&lease, plan,
+            scope.prepare_term_build(lease, plan,
                 TermBuildRootMap::from_complete_inventory_ordinals(words.len(), Box::new([]))
                     .expect("result root map"),
                 |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
@@ -9577,13 +9659,13 @@ mod tests {
                     Ok::<_, Infallible>(roots)
                 }).expect("result preparation").build()
         }).expect("result build");
-        let mut output = heap.with_term_scope(|scope| scope.nil());
         built.into_parts().0.publish_into(&mut output);
-        let owned: OwnedTerm = heap.with_term_scope(|mut scope|
-            scope.detach_owned_term(&lease, output)).expect("owned result detach");
+        heap.with_term_scope(|mut scope|
+            scope.detach_owned_term(lease, output)).expect("owned result detach")
+        };
         drop(words);
         heap.with_term_scope(|mut scope| {
-            scope.prepare_same_vm_owned_term_install(&lease, owned,
+            scope.prepare_same_vm_owned_term_install(lease, owned,
                 |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
                 |_| Ok::<_, Infallible>(Rootset::with_capacity(0)))
                 .expect("owned result preparation").install(&mut output)
