@@ -2107,7 +2107,7 @@ impl PortTable {
 
     /// The configured port limit (reported by `system_info(port_limit)`).
     pub fn max_ports(&self) -> u32 {
-        { self.id_gen.selected_max_ports() }
+        self.id_gen.selected_max_ports()
     }
 
     /// Snapshot every occupied port slot for the crash dump (`=port:<Id>`).
@@ -2218,7 +2218,7 @@ impl PortTable {
     /// OTP: a full port table makes `create_port` return NULL, and
     /// `erts_open_driver` returns `SYSTEM_LIMIT`.
     pub fn at_port_limit(&self) -> bool {
-        { self.id_gen.selected_at_port_limit() }
+        self.id_gen.selected_at_port_limit()
     }
 
     fn reserve_selected_port_slot(
@@ -2976,7 +2976,7 @@ impl PortTable {
             }));
         }
 
-        { Ok(None) }
+        Ok(None)
     }
 
     /// Prepare the unordered selected `ports/0` destination build input.
@@ -5058,7 +5058,7 @@ impl PortTable {
     #[inline]
     pub fn has_pending_messages(&self) -> bool {
         self.pending_messages.load(Ordering::Relaxed) != 0 || {
-            { !self.pending_port_deliveries.is_empty() }
+            !self.pending_port_deliveries.is_empty()
         }
     }
 }

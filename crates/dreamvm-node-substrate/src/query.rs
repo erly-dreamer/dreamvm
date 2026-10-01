@@ -74,10 +74,15 @@ pub enum AllocatorObservationFailure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchedulerBindingControlResult {
+    /// The exact scheduler applies the requested binding.
     Applied,
+    /// The named scheduler generation is no longer current.
     Stale,
+    /// The request belongs to another VM or scheduler home.
     Domain,
+    /// The host does not support the requested binding operation.
     Unsupported,
+    /// The operating system refuses the binding operation.
     OsFailure,
 }
 

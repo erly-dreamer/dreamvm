@@ -79,7 +79,7 @@ mod selected_tests {
     fn every_registration_uses_the_lexical_intercept_sentinel() {
         assert_eq!(BIF_REGISTRY.len(), 7);
         assert!(BIF_REGISTRY.iter().all(|entry| {
-            entry.func as usize == selected_runtime_intercept_required as usize
+            entry.func as usize == selected_runtime_intercept_required as *const () as usize
                 && entry.cost_metadata == RUNTIME_INTERCEPT_COST_METADATA
         }));
     }

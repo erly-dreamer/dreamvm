@@ -25,6 +25,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     core::hint::black_box(providers).len()
 }
 
+#[cfg(test)]
 mod selected_registration_tests {
     use std::collections::BTreeSet;
 

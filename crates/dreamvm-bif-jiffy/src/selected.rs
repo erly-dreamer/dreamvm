@@ -1776,12 +1776,13 @@ mod tests {
         .bind(&roots, &[])
         .unwrap();
 
-        let mut context = YieldingResumeContext::new(&mut destination);
-        assert!(matches!(
-            continuation.resume(&mut context).unwrap(),
-            YieldingBifStep::Yielded { reductions: 7 }
-        ));
-        drop(context);
+        {
+            let mut context = YieldingResumeContext::new(&mut destination);
+            assert!(matches!(
+                continuation.resume(&mut context).unwrap(),
+                YieldingBifStep::Yielded { reductions: 7 }
+            ));
+        }
         assert_eq!(destination.snapshot_steps, 1);
         assert!(matches!(
             destination.opened_snapshot,

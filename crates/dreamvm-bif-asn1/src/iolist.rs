@@ -33,7 +33,6 @@ pub(crate) enum SelectedIolistFailure {
 }
 
 /// Flatten one selected lexical iolist without retaining a resident handle.
-
 pub(crate) fn flatten_iolist_ref(term: TermRef<'_>) -> Result<Vec<u8>, SelectedIolistFailure> {
     let mut out = Vec::new();
     let mut failure = None;

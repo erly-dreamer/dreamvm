@@ -85,7 +85,6 @@ mod per;
 /// The inventory rows share object files with these callbacks. The facade
 /// calls this link-only anchor before collecting distributed inventory so BER
 /// and PER cannot disappear under linker dead stripping.
-
 #[doc(hidden)]
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {

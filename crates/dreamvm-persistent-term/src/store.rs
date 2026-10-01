@@ -60,24 +60,25 @@ impl PersistentTermTable {
     }
 
     /// Clone the immutable current version under the publication lock.
-    #[must_use]
     pub fn snapshot_version(&self) -> ResidentPersistentTermStoreVersion {
         self.read().clone()
     }
 
     /// Retain one coherent current version for bounded physical traversal.
-    #[must_use]
     pub fn begin_snapshot(&self) -> ResidentPersistentTermSnapshot {
         self.snapshot_version().begin_snapshot()
     }
 
     /// Retain one coherent current version for bounded `info/0` measurement.
-    #[must_use]
     pub fn begin_info(&self) -> ResidentPersistentTermInfoCursor {
         self.snapshot_version().begin_info()
     }
 
     /// Look up one independently owned key in the exact current version.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original key with its semantic or projection rejection.
     pub fn lookup(
         &self,
         key: OwnedTerm,
@@ -86,6 +87,16 @@ impl PersistentTermTable {
     }
 
     /// Atomically install one last-wins key-value pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original key and value if replacement preparation fails.
+    /// The current version remains unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the publication lock is poisoned or a successful put has no
+    /// replacement version, violating the Store mutation invariant.
     pub fn put(
         &self,
         key: OwnedTerm,
@@ -173,6 +184,16 @@ impl PersistentTermTable {
     }
 
     /// Atomically install an absent key or compare its existing value exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original key and value if comparison or preparation fails.
+    /// The current version remains unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the publication lock is poisoned or an inserted entry has no
+    /// replacement version, violating the Store mutation invariant.
     pub fn put_new(
         &self,
         key: OwnedTerm,
@@ -243,6 +264,11 @@ impl PersistentTermTable {
     }
 
     /// Atomically erase one exact key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original key if comparison or replacement preparation fails.
+    /// The current version remains unchanged.
     pub fn erase(&self, key: OwnedTerm) -> Result<bool, ResidentPersistentTermEraseFailure> {
         let mut current = self.write();
         let erased = current.erase(key)?;
@@ -258,11 +284,19 @@ impl PersistentTermTable {
     }
 
     /// Clone one coherent current snapshot without retaining the table lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if projecting or reserving the owned rows fails.
     pub fn snapshot(&self) -> Result<Vec<(OwnedTerm, OwnedTerm)>, ResidentPersistentTermRejection> {
         self.snapshot_version().snapshot()
     }
 
     /// Return the exact current entry count and known retained byte estimate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if measuring the retained graph fails.
     pub fn info(&self) -> Result<(usize, u64), ResidentPersistentTermRejection> {
         let version = self.snapshot_version();
         Ok((version.len(), version.memory_bytes()?))
