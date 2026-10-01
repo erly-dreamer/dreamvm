@@ -71,103 +71,6 @@ struct FiberResumeRecipe {
     result: FiberResumeResult,
 }
 
-#[cfg(test)]
-mod selected_tests {
-    use super::*;
-    use crate::channel::{self, Resume};
-    use dreamvm_error::{ResumeContextTerminal, ResumeDestination, ResumeFailure, TrapCompletion};
-    use futures_util::task::noop_waker_ref;
-
-    #[derive(Default)]
-    struct Destination {
-        returns: usize,
-        raises: usize,
-    }
-
-    impl ResumeDestination for Destination {
-        fn install_return_term(
-            &mut self,
-            _plan: dreamvm_term::PreparedTermBuildPlan,
-        ) -> Result<(), ResumeFailure> {
-            self.returns += 1;
-            Ok(())
-        }
-
-        fn install_raise_term(
-            &mut self,
-            _class: Class,
-            _plan: dreamvm_term::PreparedTermBuildPlan,
-        ) -> Result<(), ResumeFailure> {
-            self.raises += 1;
-            Ok(())
-        }
-
-        fn install_raise_owned_exception(
-            &mut self,
-            _exception: dreamvm_error::OwnedException,
-        ) -> Result<(), ResumeFailure> {
-            self.raises += 1;
-            Ok(())
-        }
-    }
-
-    fn poll_once(future: &mut FiberFuture) -> TrapCompletion {
-        channel::install(Resume::Start);
-        let mut context = Context::from_waker(noop_waker_ref());
-        let Poll::Ready(completion) = Pin::new(future).poll(&mut context) else {
-            panic!("the selected test fiber must complete on its first poll")
-        };
-        assert!(channel::take_down().is_none());
-        completion
-    }
-
-    fn settle(completion: TrapCompletion) -> (ResumeContextTerminal, usize, usize) {
-        let TrapCompletion::Resume(recipe) = completion;
-        let mut destination = Destination::default();
-        let mut context = ResumeContext::new(&mut destination);
-        let _ = recipe
-            .resume(&mut context)
-            .expect("the selected fiber recipe commits");
-        (
-            context.into_terminal(),
-            destination.returns,
-            destination.raises,
-        )
-    }
-
-    #[test]
-    fn selected_coroutine_returns_its_completion_directly() {
-        let coroutine = TestCoroutine::new(|_yielder, ()| {
-            let _ = channel::take_resume();
-            selected_normal_completion()
-        });
-        let mut future = FiberFuture::new(coroutine, "selected-direct".to_owned());
-
-        assert_eq!(
-            settle(poll_once(&mut future)),
-            (ResumeContextTerminal::Returned, 1, 0)
-        );
-    }
-
-    #[test]
-    fn selected_poll_contains_a_panic_as_one_rootless_raise_recipe() {
-        let build = FiberBuild {
-            label: "selected-panic".to_owned(),
-            stack_bytes: DEFAULT_STACK_BYTES,
-            on_init_ack: None,
-            on_pre_ack_fault: None,
-        };
-        let mut future =
-            FiberFuture::from_body(build, |_fiber| panic!("bounded selected fiber panic"))
-                .expect("the selected test stack allocates");
-
-        assert_eq!(
-            settle(poll_once(&mut future)),
-            (ResumeContextTerminal::Raised, 0, 1)
-        );
-    }
-}
-
 impl FiberResumeRecipe {
     fn rust_panic(message: String) -> Self {
         Self {
@@ -475,5 +378,102 @@ impl Drop for FiberFuture {
         {
             std::mem::forget(coroutine);
         }
+    }
+}
+
+#[cfg(test)]
+mod selected_tests {
+    use super::*;
+    use crate::channel::{self, Resume};
+    use dreamvm_error::{ResumeContextTerminal, ResumeDestination, ResumeFailure, TrapCompletion};
+    use futures_util::task::noop_waker_ref;
+
+    #[derive(Default)]
+    struct Destination {
+        returns: usize,
+        raises: usize,
+    }
+
+    impl ResumeDestination for Destination {
+        fn install_return_term(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.returns += 1;
+            Ok(())
+        }
+
+        fn install_raise_term(
+            &mut self,
+            _class: Class,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.raises += 1;
+            Ok(())
+        }
+
+        fn install_raise_owned_exception(
+            &mut self,
+            _exception: dreamvm_error::OwnedException,
+        ) -> Result<(), ResumeFailure> {
+            self.raises += 1;
+            Ok(())
+        }
+    }
+
+    fn poll_once(future: &mut FiberFuture) -> TrapCompletion {
+        channel::install(Resume::Start);
+        let mut context = Context::from_waker(noop_waker_ref());
+        let Poll::Ready(completion) = Pin::new(future).poll(&mut context) else {
+            panic!("the selected test fiber must complete on its first poll")
+        };
+        assert!(channel::take_down().is_none());
+        completion
+    }
+
+    fn settle(completion: TrapCompletion) -> (ResumeContextTerminal, usize, usize) {
+        let TrapCompletion::Resume(recipe) = completion;
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        let _ = recipe
+            .resume(&mut context)
+            .expect("the selected fiber recipe commits");
+        (
+            context.into_terminal(),
+            destination.returns,
+            destination.raises,
+        )
+    }
+
+    #[test]
+    fn selected_coroutine_returns_its_completion_directly() {
+        let coroutine = TestCoroutine::new(|_yielder, ()| {
+            let _ = channel::take_resume();
+            selected_normal_completion()
+        });
+        let mut future = FiberFuture::new(coroutine, "selected-direct".to_owned());
+
+        assert_eq!(
+            settle(poll_once(&mut future)),
+            (ResumeContextTerminal::Returned, 1, 0)
+        );
+    }
+
+    #[test]
+    fn selected_poll_contains_a_panic_as_one_rootless_raise_recipe() {
+        let build = FiberBuild {
+            label: "selected-panic".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        };
+        let mut future =
+            FiberFuture::from_body(build, |_fiber| panic!("bounded selected fiber panic"))
+                .expect("the selected test stack allocates");
+
+        assert_eq!(
+            settle(poll_once(&mut future)),
+            (ResumeContextTerminal::Raised, 0, 1)
+        );
     }
 }
