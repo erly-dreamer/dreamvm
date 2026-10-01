@@ -259,6 +259,8 @@ mod selected_tests {
                 NativeOutcome::TrapFuture(_) => ObservedOutcome::TrapFuture,
                 NativeOutcome::Return(_)
                 | NativeOutcome::YieldingBifStart(_)
+                | NativeOutcome::MailboxAwaitStart(_)
+                | NativeOutcome::ExitBuild(_)
                 | NativeOutcome::NotHandled => {
                     panic!("the bootstrap returns only a trap or exception")
                 }
