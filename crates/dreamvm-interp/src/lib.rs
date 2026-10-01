@@ -22529,10 +22529,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if owned.is_some() {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
+            let row_count = holder.match_row_count.checked_add(1).ok_or(ResidentEtsFailure::Allocation)?;
             holder.match_result_steps.try_reserve(2).map_err(|_| ResidentEtsFailure::Allocation)?;
             holder.match_result_steps.push(ResidentEtsMatchResultStep::Nil);
             holder.match_result_steps.push(ResidentEtsMatchResultStep::List(holder.match_binding_count));
-            holder.match_row_count = holder.match_row_count.checked_add(1).ok_or(ResidentEtsFailure::Allocation)?;
+            holder.match_row_count = row_count;
             holder.match_binding_next = None;
             self.fcalls = self.fcalls.saturating_sub(1);
             return self.finish_ets_match_candidate(request, true);
@@ -22567,41 +22568,53 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let ResidentEtsStage::MatchResultPlan { session, next } = &mut holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
-        let map_failure = |failure| match failure {
-            RegionSetTermBuildRejection::Allocation => ResidentEtsFailure::Allocation,
-            _ => ResidentEtsFailure::Projection,
-        };
-        let charged = if let Some(step) = holder.match_result_steps.get(*next).copied() {
-            match step {
-                ResidentEtsMatchResultStep::Root(ordinal) => {
-                    session.apply_existing_source_root(ordinal).map_err(map_failure)?;
-                    *next += 1;
-                    1
-                }
-                ResidentEtsMatchResultStep::Nil | ResidentEtsMatchResultStep::List(_) => {
-                    let instruction = match step {
-                        ResidentEtsMatchResultStep::Nil => dreamvm_term::SelectedTermBuildStep::Nil,
-                        ResidentEtsMatchResultStep::List(count) => dreamvm_term::SelectedTermBuildStep::List(count),
-                        ResidentEtsMatchResultStep::Root(_) => unreachable!("root steps are handled above"),
-                    };
-                    match session.apply_bounded(instruction, budget).map_err(map_failure)? {
-                        dreamvm_term::SelectedTermBuildProgress::Pending { work } => work,
-                        dreamvm_term::SelectedTermBuildProgress::Complete { work } => {
-                            *next += 1;
-                            work
+        let progress = (|| {
+            if let Some(step) = holder.match_result_steps.get(*next).copied() {
+                let work = match step {
+                    ResidentEtsMatchResultStep::Root(ordinal) => {
+                        session.apply_existing_source_root(ordinal)?;
+                        *next += 1;
+                        1
+                    }
+                    ResidentEtsMatchResultStep::Nil | ResidentEtsMatchResultStep::List(_) => {
+                        let instruction = match step {
+                            ResidentEtsMatchResultStep::Nil => dreamvm_term::SelectedTermBuildStep::Nil,
+                            ResidentEtsMatchResultStep::List(count) => dreamvm_term::SelectedTermBuildStep::List(count),
+                            ResidentEtsMatchResultStep::Root(_) => unreachable!("root steps are handled above"),
+                        };
+                        match session.apply_bounded(instruction, budget)? {
+                            dreamvm_term::SelectedTermBuildProgress::Pending { work } => work,
+                            dreamvm_term::SelectedTermBuildProgress::Complete { work } => {
+                                *next += 1;
+                                work
+                            }
                         }
                     }
-                }
+                };
+                Ok::<_, RegionSetTermBuildRejection>((None, work))
+            } else {
+                session.finish_bounded(budget)
             }
-        } else {
-            let (plan, work) = session.finish_bounded(budget).map_err(map_failure)?;
-            if let Some(plan) = plan {
-                let roots = core::mem::take(&mut holder.match_results);
-                holder.match_result_steps.clear();
-                holder.stage = ResidentEtsStage::ResultImport { owned: Some(roots), plan: Some(plan) };
+        })();
+        let (plan, charged) = match progress {
+            Ok(progress) => progress,
+            Err(failure) => {
+                // The immutable recipe and its canonical source cohort survive
+                // refusal. A rejected builder must restart rather than reuse
+                // partially staged nodes or reachability marks.
+                *session = dreamvm_term::SelectedTermBuildSession::with_source_root_count(holder.match_results.len());
+                *next = 0;
+                return Err(match failure {
+                    RegionSetTermBuildRejection::Allocation => ResidentEtsFailure::Allocation,
+                    _ => ResidentEtsFailure::Projection,
+                });
             }
-            work
         };
+        if let Some(plan) = plan {
+            let roots = core::mem::take(&mut holder.match_results);
+            holder.match_result_steps.clear();
+            holder.stage = ResidentEtsStage::ResultImport { owned: Some(roots), plan: Some(plan) };
+        }
         self.fcalls = self.fcalls.saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
         Ok(())
     }
