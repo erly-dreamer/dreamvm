@@ -7,6 +7,10 @@ process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning
 ProcessState and resident Store, and coordinates sibling scheduler threads.
 
+Direct port settlement retains the exact running process attribution through
+host-worker preparation and trap installation, then releases it before the
+scheduler handles the settlement result.
+
 Selected sendfile duplication is submitted when its admitted trap is polled,
 through the existing VM-accounted blocking workers. Only that worker acquires
 the file resource mutex. It checks cancellation before and after duplication;

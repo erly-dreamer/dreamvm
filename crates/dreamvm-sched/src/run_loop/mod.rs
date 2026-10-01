@@ -6195,16 +6195,23 @@ impl Scheduler {
                             .current_dispatch_activated_module()
                             .unwrap_or(task.module.as_ref());
                         let profile_mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
-                        match active_kernel.settle_running_direct_port_call(
-                            task,
-                            &mut heap_scope,
-                            &mut slot.io.port_table,
-                            &handle,
-                            &slot.env.vm_registries,
-                            &mut *slot.pending_profile_events,
-                            profile_mfa,
-                            request,
-                        ) {
+                        let settlement = {
+                            let _attribution = ProcessSlotAttributionGuard::install(
+                                slot.async_bif_vm_state,
+                                erl_pid.clone(),
+                            );
+                            active_kernel.settle_running_direct_port_call(
+                                task,
+                                &mut heap_scope,
+                                &mut slot.io.port_table,
+                                &handle,
+                                &slot.env.vm_registries,
+                                &mut *slot.pending_profile_events,
+                                profile_mfa,
+                                request,
+                            )
+                        };
+                        match settlement {
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Retry { request }) => {
                                 if task.interp.park_direct_port_request(request).is_err() {
                                     task.interp.cancel_direct_port_source();
