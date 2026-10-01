@@ -42857,7 +42857,7 @@ impl ProcessKernel {
     /// This is scalar test instrumentation. It exposes neither the directory
     /// handle nor mutation authority and remains meaningful when sibling
     /// routing is not installed for a single-scheduler fixture.
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn test_resident_generation(
         &self,
         pid: &DreamPid,
@@ -62364,7 +62364,7 @@ impl ProcessKernel {
         self.residents.has_queued()
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn claim_resident_home(&mut self) -> Result<(), ResidentSeatError> {
         self.residents.claim_current_thread()
     }
@@ -62931,7 +62931,7 @@ impl ProcessKernel {
     }
 
     /// Whether this owner holds no residents at all.
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn has_no_residents(&self) -> bool {
         self.residents.is_empty()
     }
@@ -64309,7 +64309,7 @@ impl ProcessKernel {
     /// placement. Production admission reserves and publishes instead, because
     /// it must seat execution and publish the directory cell in the same
     /// transaction that takes `+P`.
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn spawn_resident(&mut self, opts: SpawnOpts) -> DreamPid {
         self.try_spawn_resident(opts)
             .expect("test resident admission")
@@ -64319,7 +64319,7 @@ impl ProcessKernel {
     ///
     /// The fallible counterpart of [`Self::spawn_resident`], for a test that
     /// drives the limit itself.
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn try_spawn_resident(
         &mut self,
         opts: SpawnOpts,
@@ -64349,9 +64349,58 @@ impl ProcessKernel {
     }
 
     /// How many residents this owner currently holds.
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn resident_count(&self) -> usize {
         self.residents.resident_count()
+    }
+
+    // Native unit fixtures use the same selected admission and scoped operation
+    // paths as the BEAM scheduler's test instrumentation.
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn test_admit_resident(&mut self, opts: SpawnOpts) -> DreamPid {
+        self.spawn_resident(opts)
+    }
+
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn try_test_admit_resident(
+        &mut self,
+        opts: SpawnOpts,
+    ) -> Result<DreamPid, dreamvm_process::SpawnLimitError> {
+        self.try_spawn_resident(opts)
+    }
+
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn test_resident_count(&self) -> usize {
+        self.resident_count()
+    }
+
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn test_contains_resident(&self, pid: &DreamPid) -> bool {
+        self.contains_resident(pid)
+    }
+
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn test_with_resident_ops<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
+    ) -> R {
+        self.claim_resident_home()
+            .expect("test resident operations run on the scheduler home thread");
+        self.with_resident_ops(run)
+    }
+
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn test_with_resident<R>(
+        &self,
+        pid: &DreamPid,
+        inspect: impl for<'scope> FnOnce(&'scope dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.with_resident(pid, inspect)
+    }
+
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn set_max_processes(&self, limit: u32) {
+        self.state.set_max_processes(limit);
     }
 
     /// Read one resident held by this owner.
@@ -70789,6 +70838,7 @@ mod tests {
     /// The same `ResidentOps` calls, run against a real Store lease, must
     /// observe the same current resident, reach a real peer, and leave both
     /// bodies where the Store expects them.
+    #[cfg(feature = "beam")]
     #[test]
     fn the_lease_callback_context_answers_process_aware_operations() {
         let atoms = Arc::new(AtomTable::default());
