@@ -7251,6 +7251,12 @@ where
 /// Install one native-only selected arrival against the exact process word
 /// census and its retained Store, state, and execution-owner proofs.
 #[cfg(not(feature = "beam"))]
+#[allow(
+    clippy::result_large_err,
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    reason = "the exact process, store and holder root proofs stay separate; refusal returns the original publication and prepared failure signal without allocating"
+)]
 fn install_native_selected_resident_inbox_publication<'roots, 'owner>(
     publication: PrevalidatedResidentStagedPublication,
     process: &'roots mut dreamvm_process::Process,
@@ -7313,6 +7319,10 @@ fn install_native_selected_resident_inbox_publication<'roots, 'owner>(
     let retained_zero_roots =
         retained_zero_roots.expect("a native inbox install admits one complete process inventory");
     retained_zero_roots.retain();
+    #[allow(
+        clippy::drop_non_drop,
+        reason = "release the exact inventory proof borrow before returning the committed publication"
+    )]
     drop(retained_zero_roots);
     Ok((postcommit, system_task_failure))
 }
@@ -10648,12 +10658,20 @@ fn retire_selected_native_multi_call_request(request: SelectedNativeMultiCallReq
 }
 
 #[cfg(not(feature = "beam"))]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the admitted multi-call source inline across capacity retries without a new fallible allocation"
+)]
 enum NativeCallAdmissionContinuation {
     Single,
     Multi(SelectedNativeMultiCall),
 }
 
 #[cfg(not(feature = "beam"))]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "cleanup retains the exact multi-call scatter and completed reply inline until the demonitor settles"
+)]
 enum NativeCallCleanupContinuation {
     Single(Resume),
     Multi {
@@ -10773,6 +10791,10 @@ enum PendingNativeGenCallSource {
 }
 
 #[cfg(not(feature = "beam"))]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a polled fiber returns its exact pending desire without allocating after coroutine effects"
+)]
 enum NativeFiberPoll {
     Deferred,
     Pending(Desire),
@@ -10846,6 +10868,10 @@ where
 }
 
 #[cfg(not(feature = "beam"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the exact process, heap and independent retained root proofs accompany the once-only exit recipe"
+)]
 fn build_native_selected_process_exit_reason<'roots, 'owner>(
     process: &'roots mut dreamvm_process::Process,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -44056,6 +44082,10 @@ impl ProcessKernel {
         &mut self,
         target: &DreamPid,
     ) -> ResidentStagedDrainOutcome {
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "a refused or completed arrival retains its exact terminal inline without allocating after effects"
+        )]
         enum Step {
             Published {
                 retirement_incident: bool,
@@ -51538,6 +51568,10 @@ impl ProcessKernel {
     /// transaction used by the BEAM scheduler. An admitted arrival prefix
     /// still needs its native drain before this transaction can claim close.
     #[cfg(not(feature = "beam"))]
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refused native close returns the original terminal and reason without allocating a replacement error owner"
+    )]
     fn prepare_native_selected_resident_terminal(
         &mut self,
         mut selected: SelectedResidentTerminal,
@@ -51669,7 +51703,7 @@ impl ProcessKernel {
         if selection == ResidentTerminalSelection::Deferred {
             // The completion fence reserves its own retry insertion. Awaiting
             // that fence owns the parked close, not the initial prepare retry.
-            drop(terminal.retry.take());
+            let _ = terminal.retry.take();
             park_deferred_selected_owner_exit_on_lease(lease, terminal);
             // The complete close now owns the callback's reason and terminal
             // authority. Release its rootless FIFO head so the callback's
@@ -55661,8 +55695,20 @@ impl ProcessKernel {
                     }));
                 }
             }
-            SelectedInboundExitPublication::Settled { incident, .. }
-            | SelectedInboundExitPublication::Fatal { incident, .. } => {
+            SelectedInboundExitPublication::Settled {
+                retirement_incident,
+                incident,
+            }
+            | SelectedInboundExitPublication::Fatal {
+                retirement_incident,
+                incident,
+            } => {
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::off_vm_exit",
+                        "selected exit source retirement contained a panic"
+                    );
+                }
                 if let Some(incident) = incident {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
@@ -56841,8 +56887,18 @@ impl ProcessKernel {
         #[cfg(not(feature = "beam"))]
         if let Some(pid) = self.residents.pending_action_front_pid() {
             match self.drain_native_selected_resident_staging(&pid) {
-                ResidentStagedDrainOutcome::Drained { .. }
-                | ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
+                ResidentStagedDrainOutcome::Drained {
+                    retirement_incident,
+                }
+                | ResidentStagedDrainOutcome::IntrospectBoundary {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::native_action",
+                            "selected arrival source retirement contained a panic"
+                        );
+                    }
                     progressed = true;
                 }
                 ResidentStagedDrainOutcome::Fatal(mut fatal) => {
@@ -65576,6 +65632,10 @@ impl ProcessKernel {
                 } else {
                     reason
                 };
+                #[allow(
+                    clippy::drop_non_drop,
+                    reason = "end the resume destination's exclusive process and heap loans before charging completed work"
+                )]
                 drop(destination);
                 // Native fibers charge the canonical reduction count directly.
                 // The BEAM latency policy also uses identity cost scaling.
@@ -65720,6 +65780,10 @@ impl ProcessKernel {
     }
 
     #[cfg(not(feature = "beam"))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "retain the exact server, reply, cleanup continuation and prepared demonitor across retry without a new owner"
+    )]
     fn finish_selected_native_gen_call_cleanup(
         &mut self,
         observer: &DreamPid,
@@ -65775,6 +65839,10 @@ impl ProcessKernel {
                 dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
         {
             crate::host_attachment::retire_panic_contained(incident);
+            #[allow(
+                clippy::drop_non_drop,
+                reason = "end the callback context's exclusive kernel borrows before terminating the observer"
+            )]
             drop(context);
             self.terminate_process(observer, ExitReason::SystemLimit);
             return None;
@@ -65786,6 +65854,10 @@ impl ProcessKernel {
             &reply_ref,
             flush,
         );
+        #[allow(
+            clippy::drop_non_drop,
+            reason = "release the callback kernel loans before settling the retained cleanup continuation"
+        )]
         drop(context);
         match continuation {
             NativeCallCleanupContinuation::Single(resume) => {
@@ -66074,8 +66146,20 @@ impl ProcessKernel {
                     Some(Some(Resume::EffectDone))
                 }
             }
-            SelectedInboundExitPublication::Settled { incident, .. }
-            | SelectedInboundExitPublication::Fatal { incident, .. } => {
+            SelectedInboundExitPublication::Settled {
+                retirement_incident,
+                incident,
+            }
+            | SelectedInboundExitPublication::Fatal {
+                retirement_incident,
+                incident,
+            } => {
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::native_fiber",
+                        "selected exit source retirement contained a panic"
+                    );
+                }
                 if let Some(incident) = incident {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
@@ -67319,6 +67403,10 @@ impl ProcessKernel {
     }
 
     #[cfg(not(feature = "beam"))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the once-only delivery and monitor admission keep exact caller, server, alias, deadline and continuation witnesses"
+    )]
     fn commit_selected_native_gen_call_admission(
         &mut self,
         caller: &DreamPid,
@@ -67410,6 +67498,10 @@ impl ProcessKernel {
                 Ok(established) => established,
                 Err(incident) => {
                     crate::host_attachment::retire_panic_contained(incident);
+                    #[allow(
+                        clippy::drop_non_drop,
+                        reason = "end the signal callback's exclusive kernel borrows before terminating the caller"
+                    )]
                     drop(context);
                     self.terminate_process(caller, ExitReason::SystemLimit);
                     return None;
@@ -67420,6 +67512,10 @@ impl ProcessKernel {
                 .is_some()
         };
         if !established {
+            #[allow(
+                clippy::drop_non_drop,
+                reason = "release callback kernel loans before rolling back the caller's monitor and wake timer"
+            )]
             drop(context);
             let _ = self.with_resident_mut(caller, |process| {
                 process.take_selected_process_monitor_origin(&reply_ref)
@@ -67436,6 +67532,10 @@ impl ProcessKernel {
         }
         let publication =
             dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery);
+        #[allow(
+            clippy::drop_non_drop,
+            reason = "end callback kernel loans before settling committed publication or retained cleanup"
+        )]
         drop(context);
         match publication {
             Ok(true) => {}
