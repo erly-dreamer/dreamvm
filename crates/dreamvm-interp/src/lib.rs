@@ -559,7 +559,6 @@ impl InitArgs {
     /// Repeated descriptor ids replace the prior value, matching the cache's
     /// identity by numeric descriptor rather than by the optional `.config`
     /// spelling accepted on the command line.
-
     pub fn with_config_descriptors<I>(self, descriptors: I) -> Self
     where
         I: IntoIterator<Item = (i32, erly_etf::Term)>,
@@ -834,7 +833,6 @@ pub struct ProcessBifCtx<'a> {
     /// This is the same current-process scope bound into `resident_ops`, not a
     /// second heap or compatibility authority. Its dynamic borrow excludes a
     /// lexical argument view from overlapping semantic heap mutation.
-
     #[doc(hidden)]
     pub term_context: Option<&'a dreamvm_process::ProcessTermContext<'a>>,
     /// Task-cold semantic workspace joined to this exact scheduler lease.
@@ -845,7 +843,6 @@ pub struct ProcessBifCtx<'a> {
     /// session. No replayable read receipt is stored. Standalone contexts
     /// retain `None` and fail closed when selected bytecode requests a
     /// semantic read.
-
     #[doc(hidden)]
     pub lexical_semantics: Option<ProcessBifLexicalSemantics<'a>>,
     /// VM identity and registered-name authority for this slot.
@@ -859,7 +856,6 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// Selected trace consumers require this explicit capability. Constructed
     /// contexts keep `None` and fail closed instead of consulting ambient TLS.
-
     #[doc(hidden)]
     pub vm_registries: Option<&'a dreamvm_bif_erlang::VmRegistries>,
     /// Identity of the process running this interpreter slot (pid + packed
@@ -897,7 +893,6 @@ pub struct ProcessBifCtx<'a> {
     /// The selected dispatcher never lends this owner to a raw `Term` BIF.
     /// It retains exact table publications while scheduler-owned detach and
     /// import transactions settle one operation.
-
     #[doc(hidden)]
     pub resident_ets_registry: Option<Arc<ResidentEtsRegistry>>,
     /// The per-scheduler port table, required for port BIF dispatch.
@@ -1533,7 +1528,6 @@ impl HibernateContinuation {
 }
 
 /// Why one selected trace-pattern source could not enter its compiler.
-
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedTracePatternSourceFailure {
@@ -1549,7 +1543,6 @@ pub enum SelectedTracePatternSourceFailure {
 }
 
 /// Move-only request for the exact selected `trace_pattern` source.
-
 #[doc(hidden)]
 #[must_use = "a selected trace-pattern source request must install or terminate"]
 pub struct SelectedTracePatternSourceRequest {
@@ -1559,7 +1552,6 @@ pub struct SelectedTracePatternSourceRequest {
 }
 
 /// Scalar request for the retained call argument source.
-
 #[doc(hidden)]
 pub struct SelectedCallTraceSourceRequest {
     primitive_result: bool,
@@ -1570,7 +1562,6 @@ pub struct SelectedCallTraceSourceRequest {
 }
 
 /// Why one selected call-trace event could not reach its exact tracer route.
-
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedCallTraceEmissionFailure {
@@ -1589,7 +1580,6 @@ pub enum SelectedCallTraceEmissionFailure {
 }
 
 /// One move-only scheduler request for a destination-built call event.
-
 #[doc(hidden)]
 #[must_use = "a selected call-trace request must publish or terminate"]
 pub struct SelectedCallTraceEmissionRequest {
@@ -1599,7 +1589,6 @@ pub struct SelectedCallTraceEmissionRequest {
 }
 
 /// Why one selected send transaction could not preserve OTP publication order.
-
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedSendFailure {
@@ -1621,7 +1610,6 @@ pub enum SelectedSendFailure {
 }
 
 /// Move-only request for one same-IP selected send transaction.
-
 #[doc(hidden)]
 #[must_use = "a selected send request must settle or terminate"]
 pub struct SelectedSendRequest {
@@ -1635,7 +1623,6 @@ pub struct SelectedSendRequest {
 /// The parser retains its resident cursor separately. Once complete, this
 /// rootless value follows the already-classified destination through every
 /// scheduler retry, so neither options nor the target are read twice.
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct SelectedSendPolicy {
@@ -1651,7 +1638,6 @@ pub struct SelectedSendPolicy {
 /// tracing, or publication without consulting the mutable name registry
 /// again. No resident word, borrowed view, or VM capability enters this
 /// carrier.
-
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub enum SelectedSendTarget {
@@ -1691,7 +1677,6 @@ pub enum SelectedSendTarget {
 }
 
 /// Named resident role used only by the invalid-target send terminal.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedSendAuthoredTargetRole {
@@ -1703,7 +1688,6 @@ pub enum SelectedSendAuthoredTargetRole {
 /// The debugger envelope remains in the resident stateless-BIF holder until
 /// the scheduler detaches its payload and ordinary trace roles under the
 /// complete running root inventory. The request carries no process word.
-
 #[doc(hidden)]
 #[must_use = "a runtime debugger send must settle or retire"]
 pub struct RuntimeDebuggerSendRequest {
@@ -1713,7 +1697,6 @@ pub struct RuntimeDebuggerSendRequest {
 }
 
 /// Move-only selected classic-inet ownership transfer admitted by one caller.
-
 #[doc(hidden)]
 #[must_use = "an admitted inet ownership transfer must start or retire"]
 pub struct SelectedInetControlRequest {
@@ -1789,7 +1772,6 @@ impl core::fmt::Debug for SelectedTracePatternSourceRequest {
 /// this package through physical close and only then exposes it through
 /// [`InterpError::OwnedUncaughtException`]. No process word, heap owner, or
 /// resident capability crosses that terminal.
-
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct OwnedUncaughtException {
@@ -1909,19 +1891,16 @@ pub enum InterpError {
 
     /// A selected source operand did not belong to the current activated
     /// generation's exact atom or literal image.
-
     #[doc(hidden)]
     #[error("selected operand carries a foreign activated image locus")]
     ForeignActivatedOperand,
 
     /// The selected process slot did not carry its sole lexical term lender.
-
     #[doc(hidden)]
     #[error("selected dispatch has no current-process lexical term lender")]
     MissingLexicalTermLender,
 
     /// The running Task has not materialized its cold semantic workspace yet.
-
     #[doc(hidden)]
     #[error("operand-local semantic workspace is not materialized at ip {resume_ip}")]
     LexicalSemanticWorkspaceRequested {
@@ -1930,13 +1909,11 @@ pub enum InterpError {
     },
 
     /// Exact resident or activated storage failed a scalar lexical projection.
-
     #[doc(hidden)]
     #[error("selected lexical operand storage is malformed")]
     MalformedLexicalOperand,
 
     /// One bounded operand-local semantic continuation retained this IP.
-
     #[doc(hidden)]
     #[error("operand-local semantic work yielded at ip {resume_ip}")]
     LexicalSemanticService {
@@ -1948,7 +1925,6 @@ pub enum InterpError {
 
     /// One rooted lexical semantic child requires complete-inventory
     /// fulfillment before the unchanged opcode can continue.
-
     #[doc(hidden)]
     #[error("operand-local semantic root requires settlement at ip {resume_ip}")]
     LexicalSemanticRootRequested {
@@ -1959,13 +1935,11 @@ pub enum InterpError {
     },
 
     /// An operand-local semantic invariant rejected the active instruction.
-
     #[doc(hidden)]
     #[error("operand-local semantic authority failed")]
     LexicalSemanticFailure(PreparedLexicalSemanticWorkspaceRejection),
 
     /// One matched GetMapElements pair requires scheduler-owned publication.
-
     #[doc(hidden)]
     #[error("GetMapElements requires scheduler settlement")]
     GetMapElementsSettlementRequested {
@@ -1973,37 +1947,31 @@ pub enum InterpError {
     },
 
     /// The selected GetMapElements transaction failed closed.
-
     #[doc(hidden)]
     #[error("GetMapElements settlement failed: {0}")]
     GetMapElementsSettlementFailed(#[from] GetMapElementsSettlementFailure),
 
     /// One selected map update has retained its complete input authority.
-
     #[doc(hidden)]
     #[error("resident map update requires scheduler settlement")]
     MapUpdateSettlementRequested { request: MapUpdateSettlementRequest },
 
     /// The selected map-update admission or settlement failed closed.
-
     #[doc(hidden)]
     #[error("resident map update settlement failed: {0}")]
     MapUpdateSettlementFailed(#[from] MapUpdateSettlementFailure),
 
     /// One selected Rustler load callback retained its exact module attempt.
-
     #[doc(hidden)]
     #[error("resident NIF initialization requires scheduler settlement")]
     ResidentNifInitSettlementRequested { request: ResidentNifInitRequest },
 
     /// The selected Rustler load transaction failed closed.
-
     #[doc(hidden)]
     #[error("resident NIF initialization failed: {0}")]
     ResidentNifInitSettlementFailed(#[from] ResidentNifInitFailure),
 
     /// One selected writable construction requires scheduler-owned settlement.
-
     #[doc(hidden)]
     #[error("writable binary construction requires scheduler settlement")]
     WritableConstructionSettlementRequested {
@@ -2011,13 +1979,11 @@ pub enum InterpError {
     },
 
     /// The selected writable construction transaction failed closed.
-
     #[doc(hidden)]
     #[error("writable binary construction settlement failed: {0}")]
     WritableConstructionSettlementFailed(#[from] WritableConstructionSettlementFailure),
 
     /// One selected `bs_init_writable` requires scheduler-owned allocation.
-
     #[doc(hidden)]
     #[error("writable binary initialization requires scheduler settlement")]
     WritableInitializationRequested {
@@ -2025,13 +1991,11 @@ pub enum InterpError {
     },
 
     /// The selected `bs_init_writable` heap transaction failed closed.
-
     #[doc(hidden)]
     #[error("writable binary initialization failed: {0}")]
     WritableInitializationFailed(#[from] WritableInitializationFailure),
 
     /// A selected `trace_pattern` source must be detached before compilation.
-
     #[doc(hidden)]
     #[error("selected trace-pattern source requires owned detachment")]
     SelectedTracePatternSourceRequested {
@@ -2040,7 +2004,6 @@ pub enum InterpError {
     },
 
     /// One selected call event must publish before the callee body can run.
-
     #[doc(hidden)]
     #[error("selected call trace requires destination publication")]
     SelectedCallTraceEmissionRequested {
@@ -2048,7 +2011,6 @@ pub enum InterpError {
         request: SelectedCallTraceEmissionRequest,
     },
     /// One selected send must publish trace and payload phases before replay.
-
     #[error("selected send settlement requested")]
     SelectedSendRequested {
         /// Exact same-IP request.
@@ -2056,7 +2018,6 @@ pub enum InterpError {
     },
 
     /// One bounded `erlang:send/3` options slice retained its exact cursor.
-
     #[doc(hidden)]
     #[error("selected send options yielded at ip {resume_ip}")]
     SelectedSendOptionsPending {
@@ -2065,7 +2026,6 @@ pub enum InterpError {
     },
 
     /// One runtime debugger event must publish before its result can return.
-
     #[doc(hidden)]
     #[error("runtime debugger send settlement requested")]
     RuntimeDebuggerSendRequested {
@@ -2074,7 +2034,6 @@ pub enum InterpError {
     },
 
     /// One selected classic-inet reader must quiesce before mailbox transfer.
-
     #[doc(hidden)]
     #[error("selected inet controlling-process transfer requested")]
     SelectedInetControlRequested {
@@ -2083,7 +2042,6 @@ pub enum InterpError {
     },
 
     /// One bounded selected trace compiler or evaluator yielded.
-
     #[doc(hidden)]
     #[error("selected trace semantic work yielded at ip {resume_ip}")]
     SelectedTraceSemanticService {
@@ -2094,18 +2052,15 @@ pub enum InterpError {
     },
 
     /// The selected trace source request or compiler contract failed.
-
     #[doc(hidden)]
     #[error("selected trace-pattern source failed: {0}")]
     SelectedTracePatternSourceFailed(#[source] SelectedTracePatternSourceFailure),
 
     /// The selected call-trace publication contract failed closed.
-
     #[doc(hidden)]
     #[error("selected call-trace publication failed: {0}")]
     SelectedCallTraceEmissionFailed(#[source] SelectedCallTraceEmissionFailure),
     /// Selected send preparation or publication failed closed.
-
     #[error("selected send failed: {0}")]
     SelectedSendFailed(#[source] SelectedSendFailure),
 
@@ -2114,7 +2069,6 @@ pub enum InterpError {
     /// The nested dispatcher emits this before lifecycle or external-service
     /// state changes. Its inline boundary converts it to the documented
     /// `inline_apply_suspended` Erlang error without retaining a continuation.
-
     #[doc(hidden)]
     #[error("inline apply requires a scheduler continuation")]
     InlineApplyContinuationRequired,
@@ -2129,7 +2083,6 @@ pub enum InterpError {
 
     /// An owner-independent selected exception completed physical process
     /// close and may cross the public scheduler boundary.
-
     #[doc(hidden)]
     #[error("uncaught exception: {0:?}")]
     OwnedUncaughtException(OwnedUncaughtException),
@@ -2201,7 +2154,6 @@ pub enum InterpError {
     /// A selected yielding BIF owns its continuation and is ready to execute
     /// in the current withdrawn scheduler slot. This handoff is not a yield;
     /// only the continuation can decide to surrender the slot.
-
     #[doc(hidden)]
     #[error("resident yielding BIF is ready to resume")]
     ResidentYieldingBifReady,
@@ -2211,7 +2163,6 @@ pub enum InterpError {
     /// The instruction has performed no semantic side effect and must be
     /// retried at the request's exact IP after the scheduler publishes its
     /// private resident cohort.
-
     #[doc(hidden)]
     #[error("module operand requires resident materialization")]
     OperandMaterializationRequested {
@@ -2220,7 +2171,6 @@ pub enum InterpError {
     },
 
     /// The private operand request or holder contract was violated.
-
     #[doc(hidden)]
     #[error("operand materialization failed: {0}")]
     OperandMaterializationFailed(#[source] OperandMaterializationFailure),
@@ -2231,7 +2181,6 @@ pub enum InterpError {
     /// register or advanced its instruction pointer. The request retains the
     /// exact activated owner and can be retried without replaying a committed
     /// opcode effect.
-
     #[doc(hidden)]
     #[error("activated list deconstruction requires resident settlement")]
     ListDeconstructionRequested {
@@ -2240,7 +2189,6 @@ pub enum InterpError {
     },
 
     /// The activated list projection could not preserve its atomic terminal.
-
     #[doc(hidden)]
     #[error("list deconstruction failed: {0}")]
     ListDeconstructionFailed(#[source] ListDeconstructionFailure),
@@ -2249,7 +2197,6 @@ pub enum InterpError {
     /// The instruction has reserved its destination and continuation but has
     /// not published either. The exact activated owner remains in the request
     /// across scheduler capacity retry.
-
     #[doc(hidden)]
     #[error("activated tuple element requires resident settlement")]
     TupleElementProjectionRequested {
@@ -2257,7 +2204,6 @@ pub enum InterpError {
         request: TupleElementProjectionRequest,
     },
     /// The activated tuple projection could not preserve its atomic terminal.
-
     #[doc(hidden)]
     #[error("tuple-element projection failed: {0}")]
     TupleElementProjectionFailed(#[source] TupleElementProjectionFailure),
@@ -2267,7 +2213,6 @@ pub enum InterpError {
     /// Every source coordinate, destination reservation, and continuation is
     /// complete before this request exists. No register or instruction effect
     /// has committed, so capacity refusal may retry the exact request.
-
     #[doc(hidden)]
     #[error("update_record requires resident settlement")]
     UpdateRecordMaterializationRequested {
@@ -2276,14 +2221,12 @@ pub enum InterpError {
     },
 
     /// The selected shallow tuple-update transaction was rejected.
-
     #[doc(hidden)]
     #[error("update_record settlement failed: {0}")]
     UpdateRecordMaterializationFailed(#[source] UpdateRecordMaterializationFailure),
 
     /// One selected `persistent_term` call requires scheduler-owned table and
     /// process-heap settlement.
-
     #[doc(hidden)]
     #[error("persistent-term operation requires resident settlement")]
     PersistentTermSettlementRequested {
@@ -2291,26 +2234,22 @@ pub enum InterpError {
     },
 
     /// A selected persistent-term transaction could not preserve its terminal.
-
     #[doc(hidden)]
     #[error("persistent-term settlement failed: {0}")]
     PersistentTermSettlementFailed(#[source] ResidentPersistentTermFailure),
 
     /// One selected ordinary ETS call requires table and heap settlement.
-
     #[doc(hidden)]
     #[error("ETS operation requires resident settlement")]
     EtsSettlementRequested { request: ResidentEtsRequest },
 
     /// A selected ETS point transaction could not preserve its terminal.
-
     #[doc(hidden)]
     #[error("ETS settlement failed: {0}")]
     EtsSettlementFailed(#[source] ResidentEtsFailure),
 
     /// The exact message selected by `loop_rec` must complete its trace-first
     /// removal under the scheduler's complete running root inventory.
-
     #[doc(hidden)]
     #[error("selected receive candidate requires scheduler settlement")]
     ResidentReceiveRemovalRequested {
@@ -2323,7 +2262,6 @@ pub enum InterpError {
     /// No mailbox read, cursor advance, or opcode effect has occurred. The
     /// scheduler parks this same-IP instruction behind the receive Service and
     /// retries after capacity changes.
-
     #[doc(hidden)]
     #[error("selected receive destination requires scheduler service")]
     ResidentReceiveService {
@@ -2334,7 +2272,6 @@ pub enum InterpError {
     },
 
     /// The selected receive candidate or its trace-first transaction failed.
-
     #[doc(hidden)]
     #[error("selected receive settlement failed: {0}")]
     ResidentReceiveFailed(#[source] ResidentReceiveFailure),
@@ -2344,7 +2281,6 @@ pub enum InterpError {
     /// No branch or instruction effect has committed. The scheduler installs
     /// the exact activated case cohort, selects the target under the process
     /// term scope, and retries this instruction at the same IP.
-
     #[doc(hidden)]
     #[error("select_val requires resident materialization")]
     SelectValMaterializationRequested {
@@ -2358,7 +2294,6 @@ pub enum InterpError {
     SelectValMaterializationFailed(#[source] SelectValMaterializationFailure),
 
     /// A fresh native record requires one scheduler-owned resident build.
-
     #[doc(hidden)]
     #[error("put_record requires resident materialization")]
     PutRecordMaterializationRequested {
@@ -2367,7 +2302,6 @@ pub enum InterpError {
     },
 
     /// The private fresh-record transaction was rejected.
-
     #[doc(hidden)]
     #[error("put_record materialization failed: {0}")]
     PutRecordMaterializationFailed(#[source] PutRecordMaterializationFailure),
@@ -2376,7 +2310,6 @@ pub enum InterpError {
     ///
     /// No call effect has committed. The scheduler publishes the complete
     /// answer and retries this exact call site at the same instruction.
-
     #[doc(hidden)]
     #[error("module info requires resident materialization")]
     ModuleInfoMaterializationRequested {
@@ -2385,7 +2318,6 @@ pub enum InterpError {
     },
 
     /// The private module-info request or transaction contract was violated.
-
     #[doc(hidden)]
     #[error("module-info materialization failed: {0}")]
     ModuleInfoMaterializationFailed(#[source] ModuleInfoMaterializationFailure),
@@ -2396,7 +2328,6 @@ pub enum InterpError {
     /// instruction effect. The scheduler consumes the exact root selection,
     /// builds every exception role in one transaction, and then re-enters the
     /// dispatcher so ordinary catch or uncaught routing can consume it.
-
     #[doc(hidden)]
     #[error("resident exception requires atomic materialization")]
     ResidentExceptionMaterializationRequested {
@@ -2405,7 +2336,6 @@ pub enum InterpError {
     },
 
     /// The private resident-exception request or transaction was rejected.
-
     #[doc(hidden)]
     #[error("resident exception materialization failed: {0}")]
     ResidentExceptionMaterializationFailed(#[source] ResidentExceptionMaterializationFailure),
@@ -2416,7 +2346,6 @@ pub enum InterpError {
     /// the complete symbolic stacktrace plan without mutating registers or
     /// stacks. The scheduler builds the caught outputs while the exception
     /// holder remains in the complete running root inventory.
-
     #[doc(hidden)]
     #[error("resident exception requires atomic catch unwind")]
     ResidentExceptionUnwindRequested {
@@ -2425,7 +2354,6 @@ pub enum InterpError {
     },
 
     /// The resident-exception unwind transaction was rejected.
-
     #[doc(hidden)]
     #[error("resident exception unwind failed: {0}")]
     ResidentExceptionUnwindFailed(#[source] ResidentExceptionUnwindFailure),
@@ -2435,7 +2363,6 @@ pub enum InterpError {
     /// The dying process heap no longer owns any escaping value. The
     /// scheduler consumes the purpose-shaped package for exit propagation,
     /// tracing, reporting, and any transient caller delivery.
-
     #[doc(hidden)]
     #[error("resident exception reached its uncaught terminal")]
     ResidentExceptionUncaughtReady {
@@ -2444,7 +2371,6 @@ pub enum InterpError {
     },
 
     /// A compiler-internal re-raise published an already resident exception.
-
     #[doc(hidden)]
     #[error("resident exception is ready for unwind")]
     ResidentExceptionReady,
@@ -2455,7 +2381,6 @@ pub enum InterpError {
     /// not charged, called the body, installed a result, branched, or advanced
     /// the instruction. The scheduler consumes the request while the process
     /// slot remains withdrawn and retries the same IP after publication.
-
     #[doc(hidden)]
     #[error("stateless BIF requires resident dispatch")]
     StatelessBifDispatchRequested {
@@ -2467,7 +2392,6 @@ pub enum InterpError {
     ///
     /// The scheduler consumes the already validated terminal and optional
     /// post-call effect under the withdrawn slot. The body is never replayed.
-
     #[doc(hidden)]
     #[error("process BIF requires direct resident settlement")]
     ProcessBifSettlementReady {
@@ -2480,7 +2404,6 @@ pub enum InterpError {
     ///
     /// The scheduler installs the resident transaction-failure exception and
     /// resumes ordinary unwind. The lexical body is never replayed.
-
     #[doc(hidden)]
     #[error("direct process BIF failed before publication: {failure}")]
     ProcessBifPrepublicationFailed {
@@ -2489,7 +2412,6 @@ pub enum InterpError {
     },
 
     /// One optional selected provider declined before argument mutation.
-
     #[doc(hidden)]
     #[error("selected process BIF provider is not installed")]
     ProcessBifNotHandled,
@@ -2500,7 +2422,6 @@ pub enum InterpError {
     /// The scheduler consumes the one-shot package under the withdrawn slot,
     /// detaches only its purpose-specific argument roles, invokes the port
     /// body once, and installs the private terminal before any visible effect.
-
     #[doc(hidden)]
     #[error("selected port call requires direct resident settlement")]
     ResidentPortSettlementRequested {
@@ -2510,7 +2431,6 @@ pub enum InterpError {
 
     /// A selected port call failed before any terminal or port effect became
     /// visible. The lexical instruction is never replayed.
-
     #[doc(hidden)]
     #[error("selected port call failed before publication: {failure}")]
     ResidentPortPrepublicationFailed {
@@ -2520,7 +2440,6 @@ pub enum InterpError {
 
     /// The selected stateless BIF holder, root transaction, or dispatch
     /// contract was rejected.
-
     #[doc(hidden)]
     #[error("resident stateless BIF dispatch failed: {0}")]
     StatelessBifDispatchFailed(#[source] ResidentStatelessBifFailure),
@@ -2529,7 +2448,6 @@ pub enum InterpError {
     ///
     /// The boxed signal remains installed at its exact arrival slot and the
     /// scheduler nominates the same resident for a bounded service retry.
-
     #[doc(hidden)]
     #[error("resident introspection request admission failed")]
     ResidentIntrospectAdmissionFailed,
@@ -2538,7 +2456,6 @@ pub enum InterpError {
     ///
     /// The boxed task remains installed at its exact arrival slot and the
     /// scheduler nominates the same resident for a bounded service retry.
-
     #[doc(hidden)]
     #[error("resident internal system-task admission failed")]
     ResidentInternalSystemTaskAdmissionFailed,
@@ -2548,7 +2465,6 @@ pub enum InterpError {
     /// Signal folding stops at this exact FIFO position so target-owned service
     /// completes the accepted task before a later public system task can enter
     /// a different pending family and overtake it.
-
     #[doc(hidden)]
     #[error("resident internal system task reached its service boundary")]
     ResidentInternalSystemTaskServiceBoundary,
@@ -2558,7 +2474,6 @@ pub enum InterpError {
     /// Stable ingress stopped at the request's exact FIFO position. The
     /// scheduler services the target before dispatching another instruction or
     /// redriving the untouched producer suffix.
-
     #[doc(hidden)]
     #[error("resident introspection request reached its service boundary")]
     ResidentIntrospectServiceBoundary,
@@ -2568,7 +2483,6 @@ pub enum InterpError {
     /// The interpreter observes only this scalar boundary. It never takes a
     /// signal or projects a resident root; the scheduler-owned ProcessKernel
     /// folds the queue before the same instruction may resume.
-
     #[doc(hidden)]
     #[error("resident signal queue reached its owner service boundary")]
     ResidentSignalServiceBoundary,
@@ -2736,7 +2650,6 @@ pub enum InterpError {
     /// This variant is used only after the process resident has retired. It
     /// preserves the exact node-termination or halt value without recovering a
     /// legacy owning term or retaining any process heap coordinate.
-
     #[doc(hidden)]
     #[error("scheduler drive terminated with an owned exit value")]
     OwnedExit {
@@ -3060,7 +2973,6 @@ impl ExecutionModuleDispatchBorrow {
 /// the interpreter root split. It owns no term roots and exposes the borrowed
 /// literal capability only through a consuming higher-ranked callback, so the
 /// capability cannot escape or enter continuation state.
-
 #[doc(hidden)]
 #[must_use = "the current dispatch authority must be consumed by one stopped transaction"]
 pub struct CurrentDispatchLiteralSemanticAuthority {
@@ -3346,7 +3258,6 @@ impl ReturnFrame {
 /// OTP: the per-frame return-trace state threaded through
 /// `erts_trace_return` / `erts_trace_exception` (`erl_trace.c`).
 #[derive(Debug)]
-
 pub struct ReturnTraceMark {
     /// Per-session call-entry snapshots for normal return and exception unwind.
     /// Provider generation, destination, MFA and timestamp remain frozen until
@@ -3371,7 +3282,6 @@ pub struct ReturnTraceMark {
 
 /// Exact native trace continuation. Result words remain in X0 or the
 /// existing native holder until the shared return-source admission.
-
 struct SelectedNativeTraceOrigin {
     generation: core::num::NonZeroU64,
     owner: ExecutionModuleCatchOwner,
@@ -3392,7 +3302,6 @@ impl std::fmt::Debug for SelectedNativeTraceOrigin {
 
 /// Completed entry admission transferred once to the chosen implementation.
 /// It carries no args, result words, effect state or evaluator authority.
-
 struct SelectedCompletedCallTraceEntry {
     generation: core::num::NonZeroU64,
     owner: ExecutionModuleCatchOwner,
@@ -3405,7 +3314,6 @@ struct SelectedCompletedCallTraceEntry {
 }
 
 /// One session's immutable call snapshot and terminal actions.
-
 #[derive(Debug)]
 struct SelectedReturnTraceRoute {
     session_id: u64,
@@ -3502,7 +3410,6 @@ pub enum InterpreterExecutionRootRole {
 }
 
 /// Failure to preserve the exact one-shot operand materialization contract.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum OperandMaterializationFailure {
@@ -3533,7 +3440,6 @@ pub enum OperandMaterializationFailure {
 }
 
 /// Failure to preserve one exact selected list-deconstruction terminal.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ListDeconstructionFailure {
@@ -3561,7 +3467,6 @@ pub enum ListDeconstructionFailure {
 }
 
 /// Failure to preserve one exact selected tuple-element terminal.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum TupleElementProjectionFailure {
@@ -3586,7 +3491,6 @@ pub enum TupleElementProjectionFailure {
 }
 
 /// Failure to preserve one atomic selected `update_record` transaction.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum UpdateRecordMaterializationFailure {
@@ -3614,7 +3518,6 @@ pub enum UpdateRecordMaterializationFailure {
 }
 
 /// One selected `persistent_term` operation owned by the per-VM table.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentPersistentTermOperation {
@@ -3628,7 +3531,6 @@ pub enum ResidentPersistentTermOperation {
 }
 
 /// Failure to preserve one selected persistent-term transaction.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ResidentPersistentTermFailure {
@@ -3651,7 +3553,6 @@ pub enum ResidentPersistentTermFailure {
 }
 
 /// Rootless exact-call request for a selected persistent-term transaction.
-
 #[doc(hidden)]
 #[must_use = "a persistent-term request must settle or terminate"]
 pub struct ResidentPersistentTermRequest {
@@ -3734,7 +3635,6 @@ enum ResidentPersistentTermReadySources {
 }
 
 /// Next scheduler-owned action for one selected persistent-term call.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentPersistentTermAction {
@@ -3751,7 +3651,6 @@ pub enum ResidentPersistentTermAction {
 
 /// Detached point-operation sources moved between the interpreter holder and
 /// the scheduler-owned table call.
-
 #[doc(hidden)]
 #[must_use = "persistent-term point sources must be restored or consumed"]
 pub enum ResidentPersistentTermPointSources {
@@ -3775,7 +3674,6 @@ impl ResidentPersistentTermPointSources {
 }
 
 /// Allocation-free post-table-mutation terminal for one selected point call.
-
 #[doc(hidden)]
 #[must_use = "a prepared persistent-term point target must publish exactly once"]
 pub struct PreparedResidentPersistentTermPointTarget {
@@ -3786,7 +3684,6 @@ pub struct PreparedResidentPersistentTermPointTarget {
 }
 
 /// One selected ordinary ETS operation owned by the resident table path.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentEtsOperation {
@@ -3815,7 +3712,6 @@ pub enum ResidentEtsOperation {
 }
 
 /// Failure to preserve one selected ETS point transaction.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ResidentEtsFailure {
@@ -3840,7 +3736,6 @@ pub enum ResidentEtsFailure {
 }
 
 /// Rootless exact-call request for one selected ETS point transaction.
-
 #[doc(hidden)]
 #[must_use = "an ETS request must settle or terminate"]
 pub struct ResidentEtsRequest {
@@ -4214,7 +4109,6 @@ struct ResidentEtsHolder {
 }
 
 /// Next scheduler-owned action for one selected ETS point call.
-
 #[doc(hidden)]
 pub enum ResidentEtsAction {
     /// Resume point routing after one bounded insert-batch transition.
@@ -4299,7 +4193,6 @@ pub enum ResidentEtsAction {
 }
 
 /// Failure to preserve one exact selected receive candidate transaction.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ResidentReceiveFailure {
@@ -4325,45 +4218,35 @@ pub enum ResidentReceiveFailure {
 #[derive(Debug, Error)]
 pub enum SelectValMaterializationFailure {
     /// The request no longer names the cohort that reserved it.
-
     #[error("stale select_val materialization request")]
     StaleRequest,
     /// The process consumed every nonwrapping request generation.
-
     #[error("select_val materialization generation exhausted")]
     GenerationExhausted,
     /// A portable operand does not belong to the retained execution owner.
-
     #[error("select_val locus does not belong to its activated execution owner")]
     ForeignLocus,
     /// The complete unpublished source and case holder could not be reserved.
-
     #[error("select_val holder allocation failed")]
     HolderAllocation,
     /// An owner-qualified activated literal could not be selected.
-
     #[error("select_val activated literal is unavailable")]
     ActivatedLiteralUnavailable,
     /// The complete scheduler root inventory could not be admitted.
-
     #[error("select_val root inventory admission failed")]
     RootInventory,
     /// The prepared module-literal transaction could not commit.
-
     #[error("select_val module-literal install failed")]
     HeapInstall,
     /// The source or a validator-admitted case could not be projected.
-
     #[error("select_val scalar projection failed")]
     Projection,
     /// A case escaped the loader's admitted scalar families.
-
     #[error("select_val case is outside the admitted scalar families")]
     InvalidCaseFamily,
 }
 
 /// Failure to preserve one exact fresh native-record transaction.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum PutRecordMaterializationFailure {
@@ -4397,7 +4280,6 @@ pub enum PutRecordMaterializationFailure {
 }
 
 /// Failure to preserve the exact one-shot module-info transaction.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ModuleInfoMaterializationFailure {
@@ -4425,7 +4307,6 @@ pub enum ModuleInfoMaterializationFailure {
 }
 
 /// Failure to preserve one atomic resident-exception publication.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ResidentExceptionMaterializationFailure {
@@ -4928,7 +4809,6 @@ impl ResidentExceptionRootSelection {
 }
 
 /// Typed pre-side-effect request for one complete resident exception.
-
 #[doc(hidden)]
 #[must_use = "an exception request must publish or terminate the resident"]
 pub struct ResidentExceptionMaterializationRequest {
@@ -5026,7 +4906,6 @@ enum ResidentCallFunExceptionKind {
 }
 
 /// Failure to preserve one atomic resident-exception catch unwind.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ResidentExceptionUnwindFailure {
@@ -5054,7 +4933,6 @@ pub enum ResidentExceptionUnwindFailure {
 }
 
 /// Successful terminal selected by one resident-exception unwind.
-
 #[doc(hidden)]
 pub enum ResidentExceptionUnwindDisposition {
     /// A live catch frame atomically received X0 through X3.
@@ -5069,7 +4947,6 @@ pub enum ResidentExceptionUnwindDisposition {
 /// execute until the scheduler settles every call-entry mark. The value is
 /// detached once from the same unwind transaction and cloned immutably for
 /// each destination-neutral trace recipe.
-
 #[doc(hidden)]
 pub struct ResidentCaughtExceptionFromTerminal {
     class: dreamvm_error::Class,
@@ -5097,7 +4974,6 @@ impl ResidentCaughtExceptionFromTerminal {
 /// The ordered cohort contains the original reason, materialized stacktrace,
 /// and final OTP exit reason. Compound roles share one immutable Fragment
 /// backing, which preserves aliases across reporting and signal fanout.
-
 #[doc(hidden)]
 pub struct ResidentExceptionUncaughtTerminal {
     class: dreamvm_error::Class,
@@ -5188,7 +5064,6 @@ struct ResidentStacktraceFrame {
 /// Normalize the boot driver's captured frame tail to OTP's init chain.
 /// The caller reserves the complete depth before capture. Supplied traces do
 /// not pass through this operation.
-
 fn normalize_captured_boot_tail<T>(
     frames: &mut Vec<T>,
     cap: usize,
@@ -5239,7 +5114,6 @@ impl ResidentExceptionFromMark {
 }
 
 /// Typed pre-side-effect request for one caught resident exception.
-
 #[doc(hidden)]
 #[must_use = "an unwind request must publish or terminate the resident"]
 pub struct ResidentExceptionUnwindRequest {
@@ -5391,7 +5265,6 @@ impl From<DispatchSite> for ModuleInfoDispatchSite {
 }
 
 /// Typed pre-side-effect request for one complete module-info answer.
-
 #[doc(hidden)]
 #[must_use = "a module-info request must publish or terminate the resident"]
 pub struct ModuleInfoMaterializationRequest {
@@ -5478,7 +5351,6 @@ enum SelectedTracePatternCompileState {
 /// Before detachment the source remains solely in X1. A bounded detach session
 /// then owns every live source word under the selected root inventory. After
 /// detachment the compiler workspace or completed program is the sole owner.
-
 struct SelectedTracePatternCompileHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
@@ -5493,7 +5365,6 @@ struct SelectedTracePatternCompileHolder {
 /// The holder invokes this only after detachment reaches Compiling or Ready.
 /// Returning `false` identifies the one dispatch attempt that pays the call;
 /// every later compiler, capacity, or publication retry returns `true`.
-
 fn selected_trace_pattern_call_cost_already_paid(call_cost_paid: &mut bool) -> bool {
     let already_paid = *call_cost_paid;
     *call_cost_paid = true;
@@ -5569,7 +5440,6 @@ struct SelectedCallTracePrimitive {
 /// same source. Each event remains in this running process until the scheduler
 /// commits it to the exact tracer producer, so retry cannot let the callee body
 /// overtake the event.
-
 enum SelectedCallTracePurpose {
     Entry,
     EtsPredicate {
@@ -5612,7 +5482,6 @@ struct SelectedCallTraceEvaluationHolder {
 }
 
 /// Same-IP holder for one selected process send and its bounded detach.
-
 struct SelectedSendHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
@@ -5630,7 +5499,6 @@ struct SelectedSendHolder {
 /// `Options` and `Ready` are mutually exclusive. Finishing the bounded list
 /// scan replaces the former with the latter in one lexical callback before
 /// target classification can become visible to the scheduler.
-
 enum SelectedSendState {
     Options(SelectedSendOptionsHolder),
     Ready(SelectedSendHolder),
@@ -5666,7 +5534,6 @@ enum SelectedSendOptionsStep {
 }
 
 /// Rootless lexical continuation for one selected send transaction.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectedSendSite {
     /// The dedicated BEAM `send` instruction returns its message and advances.
@@ -5682,7 +5549,6 @@ enum SelectedSendSite {
 }
 
 /// Rootless result selected before one selected send becomes visible.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectedSendReturnRole {
     Message,
@@ -5690,7 +5556,6 @@ enum SelectedSendReturnRole {
 }
 
 /// Failure to preserve one selected Rustler module-init transaction.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ResidentNifInitFailure {
@@ -5727,7 +5592,6 @@ pub enum ResidentNifInitFailure {
 }
 
 /// One-shot scheduler request for a selected Rustler module-init transaction.
-
 #[doc(hidden)]
 #[must_use = "a resident NIF-init request must resume or terminate"]
 pub struct ResidentNifInitRequest {
@@ -5747,7 +5611,6 @@ impl core::fmt::Debug for ResidentNifInitRequest {
 }
 
 /// Move-only source-free work retained by one selected Rustler init callback.
-
 enum ResidentNifInitStage {
     AwaitingDetach,
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
@@ -5764,7 +5627,6 @@ enum ResidentNifInitStage {
 }
 
 /// Scheduler-visible phase of one resident Rustler initialization.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentNifInitProgressStage {
@@ -5776,7 +5638,6 @@ pub enum ResidentNifInitProgressStage {
 }
 
 /// One source-free message staged by a successful module-init callback.
-
 #[doc(hidden)]
 pub struct ResidentNifInitEffect {
     target: Pid,
@@ -5801,7 +5662,6 @@ impl ResidentNifInitEffect {
 }
 
 /// Exact source-free callback invocation withdrawn from its owning holder.
-
 #[doc(hidden)]
 #[must_use = "a resident NIF-init callback must complete or abort its attempt"]
 pub struct ResidentNifInitCallback {
@@ -5818,7 +5678,6 @@ pub struct ResidentNifInitCallback {
 }
 
 /// Opaque lexical receipt retained after the code-server attempt is consumed.
-
 #[doc(hidden)]
 #[must_use = "a resident NIF-init result receipt must publish one exact result"]
 pub struct ResidentNifInitResultReceipt {
@@ -5828,7 +5687,6 @@ pub struct ResidentNifInitResultReceipt {
 }
 
 /// Exact callback terminal consumed after every staged effect settles.
-
 #[doc(hidden)]
 #[must_use = "a resident NIF-init terminal must finalize its code-server attempt"]
 pub struct ResidentNifInitTerminal {
@@ -5852,7 +5710,6 @@ impl ResidentNifInitTerminal {
 }
 
 /// Process-owned same-IP continuation for one selected Rustler init callback.
-
 struct ResidentNifInitHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
@@ -5883,7 +5740,6 @@ enum SelectedCallTraceInput {
 }
 
 /// Exact interpreter route that requested one selected stateless BIF.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentStatelessBifSite {
@@ -5900,7 +5756,6 @@ pub enum ResidentStatelessBifSite {
 }
 
 /// Exact registration pole selected for one resident BIF request.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentBifTarget {
@@ -5945,7 +5800,6 @@ pub enum ResidentBifTarget {
 }
 
 /// Failure to preserve one selected stateless-BIF transaction.
-
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ResidentStatelessBifFailure {
@@ -5988,7 +5842,6 @@ pub enum ResidentStatelessBifFailure {
 }
 
 /// Move-only selected stateless-BIF request consumed under the withdrawn slot.
-
 #[doc(hidden)]
 #[must_use = "a resident stateless BIF request must publish or terminate"]
 pub struct ResidentStatelessBifRequest {
@@ -6099,7 +5952,6 @@ struct ResidentStatelessBifCohort {
 /// particular, transaction-local [`RegionSetPinnedTerm`] values are forbidden
 /// here because they cannot survive a collection boundary. The badmap marker
 /// re-pins the holder's already-rooted argument for each settlement attempt.
-
 #[doc(hidden)]
 pub enum ResidentStatelessBifOnceTerminal {
     RootlessBuild(PreparedTermBuildPlan),
@@ -6128,7 +5980,6 @@ impl ResidentStatelessBifOnceTerminal {
 }
 
 /// Allocation-free coordinate for a validated selected stateless-BIF holder.
-
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct PreparedResidentStatelessBifTarget {
@@ -6137,7 +5988,6 @@ pub struct PreparedResidentStatelessBifTarget {
 }
 
 /// Call-local lexical argument backend over the exact resident holder.
-
 #[doc(hidden)]
 pub struct ResidentStatelessBifTermBackend<'call, 'heap> {
     arguments: &'call [ProcessWord],
@@ -6222,7 +6072,6 @@ impl TermScopeBackend for ResidentStatelessBifTermBackend<'_, '_> {
 /// The backend borrows the one call-scoped [`ProcessTermContext`] installed by
 /// the scheduler. It does not allocate a shadow operand cohort or create a
 /// second heap lender.
-
 struct DirectProcessBifTermBackend<'call, 'scope> {
     arguments: &'call [ProcessWord],
     context: &'call dreamvm_process::ProcessTermContext<'scope>,
@@ -6865,7 +6714,6 @@ fn selected_port_decode_open(
 }
 
 /// Synchronous terminal recipe staged by one selected BIF body.
-
 #[doc(hidden)]
 pub enum ResidentStatelessBifStagedTerminal {
     /// Take the opcode's exact failure label without constructing an exception.
@@ -7041,7 +6889,6 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend {
 }
 
 /// Owned post-call work produced by exactly one selected body invocation.
-
 #[doc(hidden)]
 pub enum ResidentStatelessBifInvocation {
     /// The optional provider was absent before any terminal or effect.
@@ -7064,7 +6911,6 @@ pub enum ResidentStatelessBifInvocation {
 }
 
 /// Owned result of exactly one lexical selected process-BIF invocation.
-
 #[doc(hidden)]
 #[must_use = "a completed process BIF must settle or contain its process"]
 pub struct ResidentProcessBifCompletion {
@@ -7079,7 +6925,6 @@ pub struct ResidentProcessBifCompletion {
 /// Scalar identities and decoded byte cohorts are already owned by the
 /// recipe. Only arbitrary resident values remain as X-prefix ordinals until
 /// settlement opens the sole running root inventory.
-
 #[doc(hidden)]
 #[must_use = "a resident port call recipe must settle or retire"]
 pub enum ResidentPortCallRecipe {
@@ -7147,7 +6992,6 @@ pub enum ResidentPortCallRecipe {
 }
 
 /// Allocation-free lexical classification of a port designator.
-
 #[doc(hidden)]
 pub enum ResidentPortTarget {
     Port(dreamvm_term::Port),
@@ -7193,7 +7037,6 @@ impl Drop for ResidentCompletedReturnHolder {
 /// The carrier owns no process word, raw resident handle, or port-table
 /// borrow. Destination capacity is reserved before construction, and the
 /// body has not run while this package is in flight.
-
 #[doc(hidden)]
 #[must_use = "a selected port request must settle exactly once"]
 pub struct ResidentPortSettlementRequest {
@@ -7214,7 +7057,6 @@ pub struct ResidentPortSettlementRequest {
 /// The inert word is private to this move-only carrier. Its source slot stays
 /// borrowed by the scheduler's complete inventory until detachment finishes,
 /// so the carrier cannot authorize a stale or unrooted projection.
-
 #[doc(hidden)]
 #[must_use = "a prepared port argument must detach or retire"]
 pub struct PreparedResidentPortArgumentDetach {
@@ -7227,7 +7069,6 @@ pub struct PreparedResidentPortArgumentDetach {
 /// The inert word is private to this move-only carrier. The scheduler creates
 /// it before entering the complete running root inventory, then consumes it
 /// inside that inventory if an exception frame needs the original argument.
-
 #[doc(hidden)]
 #[must_use = "a prepared port argument pin must be consumed or retired"]
 pub struct PreparedResidentPortArgumentPin {
@@ -7304,7 +7145,6 @@ impl core::fmt::Debug for ResidentPortSettlementRequest {
 /// Only [`ProcessImpl::arm_direct_port_call`] constructs this package. Its
 /// destination and continuation coordinates have already been validated, so
 /// the final slot write and IP or tail transition are one infallible consume.
-
 #[doc(hidden)]
 #[must_use = "an armed selected port call must commit or abort exactly once"]
 pub struct ArmedResidentPortSettlementRequest {
@@ -7346,7 +7186,6 @@ impl ResidentPortSettlementRequest {
 /// replay; those holder words remain roots through direct settlement. The call
 /// itself owns only the validated holder coordinate, never a second word
 /// cohort.
-
 #[doc(hidden)]
 pub struct ResidentProcessBifCall {
     bif: dreamvm_process::ProcessBifIndex,
@@ -7369,7 +7208,6 @@ pub struct ResidentProcessBifCall {
 /// The issuing call's arguments remain in its existing register inventory.
 /// This rootless preparation retains only the activated OTP module owner and
 /// its exact exported entry, never another execution or mailbox owner.
-
 #[doc(hidden)]
 pub struct PreparedResidentDemonitorFlush {
     owner: ExecutionModuleOwner,
@@ -7378,7 +7216,6 @@ pub struct PreparedResidentDemonitorFlush {
 }
 
 /// Prepared activated OTP connection fallback for one monitor-node call.
-
 #[doc(hidden)]
 pub struct PreparedResidentMonitorNodeFallback {
     owner: ExecutionModuleOwner,
@@ -7390,7 +7227,6 @@ pub struct PreparedResidentMonitorNodeFallback {
 /// The state records only which destination terminal already committed. The
 /// result or exception itself remains owned by the ordinary register or
 /// exception holder, so this is not a second value authority.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParkedResidentProcessBifTrapStage {
     Awaiting,
@@ -7405,7 +7241,6 @@ enum ParkedResidentProcessBifTrapStage {
 /// covered by the suspended execution root inventory. This holder owns only
 /// scalar call coordinates and the thread-bound dispatch borrow that keeps the
 /// issuing executable generation alive. It therefore adds no GC root role.
-
 struct ParkedResidentProcessBifTrap {
     call: ResidentProcessBifCall,
     stage: ParkedResidentProcessBifTrapStage,
@@ -7522,7 +7357,6 @@ impl ResidentProcessBifCompletion {
 /// settlement to receive such a payload, so cancellation uses the same
 /// two-level panic containment as process-owner retirement: contain the value's
 /// destructor, then contain destruction of the first panic payload itself.
-
 fn contain_inline_owned_drop<T>(value: T) {
     let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))).err();
     if let Some(incident) = incident
@@ -7534,7 +7368,6 @@ fn contain_inline_owned_drop<T>(value: T) {
 }
 
 /// Allocation-free postcommit coordinate for a module-info result.
-
 #[doc(hidden)]
 #[must_use = "a prepared module-info target must publish after commit"]
 pub struct PreparedResidentModuleInfoTarget {
@@ -7543,7 +7376,6 @@ pub struct PreparedResidentModuleInfoTarget {
 }
 
 /// One-shot publication partition for a module-info answer.
-
 #[doc(hidden)]
 #[must_use = "a committed module-info answer must publish before retry"]
 pub struct ResidentModuleInfoResultPartition<'slot> {
@@ -7552,7 +7384,6 @@ pub struct ResidentModuleInfoResultPartition<'slot> {
 }
 
 /// One-shot publication partition for an imported introspection request role.
-
 #[doc(hidden)]
 #[must_use = "a committed introspection source must publish before service"]
 pub struct ResidentIntrospectSourcePartition<'slot> {
@@ -7561,7 +7392,6 @@ pub struct ResidentIntrospectSourcePartition<'slot> {
 }
 
 /// One validated selected process-info key retained without a legacy term.
-
 #[doc(hidden)]
 pub enum SelectedIntrospectParsedKey {
     Atom(erly_symbols::Atom),
@@ -7569,7 +7399,6 @@ pub enum SelectedIntrospectParsedKey {
 }
 
 /// Target-local parsed process-info request and its exact transient pins.
-
 #[doc(hidden)]
 pub struct SelectedIntrospectParsedRequest {
     pub keys: Vec<SelectedIntrospectParsedKey>,
@@ -7579,7 +7408,6 @@ pub struct SelectedIntrospectParsedRequest {
 }
 
 /// Scalar and pinned execution state needed by one selected introspection build.
-
 #[doc(hidden)]
 pub struct SelectedIntrospectExecutionSnapshot {
     pub current: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
@@ -7837,7 +7665,6 @@ enum ResidentOperandPlan {
 /// locus. It exposes neither the locus nor a representation selector. Every
 /// portable role has already become the same opaque activated value before
 /// this request can leave the interpreter.
-
 #[doc(hidden)]
 #[must_use = "an operand materialization request must publish or terminate the resident"]
 pub struct OperandMaterializationRequest {
@@ -7892,7 +7719,6 @@ struct ResidentOperandCohort {
 /// its generation, the `loop_rec` selection coordinate, and the exact
 /// `remove_message` coordinate, so it cannot inspect or remove a mailbox entry
 /// outside that task.
-
 #[doc(hidden)]
 #[must_use = "a selected receive removal request must settle or terminate the resident"]
 pub struct ResidentReceiveRemovalRequest {
@@ -7934,7 +7760,6 @@ enum ResidentOperandDestination {
 }
 
 /// Exact register publication shape for one selected cons projection.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListDeconstructionDestination {
     Head {
@@ -7959,7 +7784,6 @@ enum ListDeconstructionDestination {
 /// value exists. The scheduler installs the exact activated root under the
 /// complete running inventory, projects both children into unpublished local
 /// slots, then consumes a validated target in one infallible register/IP tail.
-
 #[doc(hidden)]
 #[must_use = "a list-deconstruction request must settle or terminate the resident"]
 pub struct ListDeconstructionRequest {
@@ -7998,7 +7822,6 @@ impl ListDeconstructionRequest {
 }
 
 /// Validated allocation-free commit credit for one list projection.
-
 #[doc(hidden)]
 #[must_use = "a prepared list projection must publish exactly once"]
 pub struct PreparedListDeconstructionTarget {
@@ -8013,7 +7836,6 @@ pub struct PreparedListDeconstructionTarget {
 /// value exists. The scheduler installs the exact activated root under the
 /// complete running inventory and consumes a validated target only after the
 /// child is held in unpublished resident scratch.
-
 #[doc(hidden)]
 #[must_use = "a tuple-element request must settle or terminate the resident"]
 pub struct TupleElementProjectionRequest {
@@ -8062,7 +7884,6 @@ impl TupleElementProjectionRequest {
 }
 
 /// Validated allocation-free commit credit for one tuple-child projection.
-
 #[doc(hidden)]
 #[must_use = "a prepared tuple-element projection must publish exactly once"]
 pub struct PreparedTupleElementProjectionTarget {
@@ -8115,7 +7936,6 @@ impl UpdateRecordBuildRecipe {
 /// map from its complete running inventory and imports the literal cohort in
 /// the same private RegionSet transaction. No execution word crosses this
 /// boundary or survives a capacity retry.
-
 #[doc(hidden)]
 #[must_use = "an update_record request must settle or terminate the resident"]
 pub struct UpdateRecordMaterializationRequest {
@@ -8170,7 +7990,6 @@ impl UpdateRecordMaterializationRequest {
 }
 
 /// Allocation-free publication credit for one validated tuple update.
-
 #[doc(hidden)]
 #[must_use = "a prepared update_record target must publish exactly once"]
 pub struct PreparedUpdateRecordMaterializationTarget {
@@ -8180,7 +7999,6 @@ pub struct PreparedUpdateRecordMaterializationTarget {
 }
 
 /// One process-dictionary operation selected by the seven Erlang BIF MFAs.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessDictionaryOperation {
@@ -8204,7 +8022,6 @@ impl ProcessDictionaryOperation {
 }
 
 /// One dictionary coordinate selected as a semantic result-build root.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessDictionaryBuildRoot {
@@ -8276,7 +8093,6 @@ impl ProcessDictionaryResultShape {
 }
 
 /// Prepared semantic result for one process-dictionary holder.
-
 #[doc(hidden)]
 #[must_use = "a prepared process-dictionary result must publish exactly once"]
 pub struct PreparedResidentProcessDictionary {
@@ -8306,7 +8122,6 @@ impl PreparedResidentProcessDictionary {
 }
 
 /// Allocation-free commit credit for one process-dictionary holder.
-
 #[doc(hidden)]
 #[must_use = "a prepared process-dictionary target must commit exactly once"]
 pub struct PreparedResidentProcessDictionaryTarget {
@@ -8318,7 +8133,6 @@ pub struct PreparedResidentProcessDictionaryTarget {
 }
 
 /// Allocation-free postcommit coordinate for the reserved operand holder.
-
 #[doc(hidden)]
 #[must_use = "a prepared operand target must publish after commit"]
 pub struct PreparedResidentOperandTarget {
@@ -8333,7 +8147,6 @@ enum PreparedOperand {
 }
 
 /// One-shot publication partition for the private resident operand cohort.
-
 #[doc(hidden)]
 #[must_use = "a committed operand cohort must publish before the resident resumes"]
 pub struct ResidentOperandResultPartition<'slot> {
@@ -8364,7 +8177,6 @@ impl ResidentOperandResultPartition<'_> {
 /// The activated values are ordered as an optional literal source followed by
 /// every case in bytecode order. Qualification occurs through the exact
 /// execution generation before this move-only request reaches the scheduler.
-
 #[doc(hidden)]
 #[must_use = "a select_val request must publish or terminate the resident"]
 pub struct SelectValMaterializationRequest {
@@ -8531,7 +8343,6 @@ impl PutRecordBuildRecipe {
 }
 
 /// Typed pre-side-effect request for one fresh resident native record.
-
 #[doc(hidden)]
 #[must_use = "a put_record request must publish or terminate the resident"]
 pub struct PutRecordMaterializationRequest {
@@ -8608,7 +8419,6 @@ struct ResidentPutRecordCohort {
 }
 
 /// Allocation-free coordinate for one validated fresh-record holder.
-
 #[doc(hidden)]
 pub struct PreparedResidentPutRecordTarget {
     generation: core::num::NonZeroU64,
@@ -8616,7 +8426,6 @@ pub struct PreparedResidentPutRecordTarget {
 }
 
 /// Sole postcommit result partition for one fresh-record holder.
-
 #[doc(hidden)]
 pub struct ResidentPutRecordResultPartition<'slot> {
     slot: &'slot mut ProcessWord,
@@ -8726,7 +8535,6 @@ impl ResidentMapQueryBifOperation {
 }
 
 /// Operation retained by one selected map-update transaction.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentMapUpdateOperation {
@@ -8736,7 +8544,6 @@ pub enum ResidentMapUpdateOperation {
 }
 
 /// One logical map-update operand after entry-time root deduplication.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResidentMapUpdateOperandLocus {
     Resident(usize),
@@ -8817,7 +8624,6 @@ impl ResidentGetMapElementsHolder {
 }
 
 /// Resumable stable merge state for OTP loader key order.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResidentMapUpdateMergeState {
     width: usize,
@@ -8848,7 +8654,6 @@ impl ResidentMapUpdateMergeState {
 }
 
 /// Pre-settlement stage of one selected map update.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResidentMapUpdateStage {
     ClassifySource,
@@ -8952,7 +8757,6 @@ enum ResidentMapUpdateSelectedRoute {
 }
 
 /// Complete resident authority for one selected map update.
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResidentMapUpdateCompletion {
     Opcode,
@@ -9482,7 +9286,6 @@ impl ResidentMapUpdateHolder {
 }
 
 /// Rootless request for one scheduler-owned map-update transaction.
-
 #[doc(hidden)]
 #[must_use = "a map-update request must settle or retire"]
 pub struct MapUpdateSettlementRequest {
@@ -9495,7 +9298,6 @@ pub struct MapUpdateSettlementRequest {
 }
 
 /// One bounded action selected by the interpreter-owned map-update driver.
-
 #[doc(hidden)]
 #[must_use = "a selected map-update action must settle or retire"]
 pub enum MapUpdateSettlementAction {
@@ -9539,7 +9341,6 @@ pub enum MapUpdateSettlementAction {
 }
 
 /// One terminal disposition for a retained map-update failure.
-
 #[doc(hidden)]
 #[must_use = "a map-update failure must branch, materialize, or retry"]
 pub enum MapUpdateFailureSettlement {
@@ -9556,7 +9357,6 @@ pub enum MapUpdateFailureSettlement {
 /// The need is owner-free. Source and target ordinals name the
 /// `ResidentMapUpdate` category in the next complete running root inventory;
 /// no slot pointer survives the capacity reservation that creates the target.
-
 #[doc(hidden)]
 #[must_use = "a semantic-root admission must fulfill or cancel"]
 pub struct MapUpdateSemanticRootAdmission {
@@ -9572,7 +9372,6 @@ pub struct MapUpdateSemanticRootAdmission {
 }
 
 /// One staged descendant root under the current lexical semantic holder.
-
 #[doc(hidden)]
 #[must_use = "a lexical semantic root admission must fulfill or cancel"]
 #[derive(Debug)]
@@ -9636,7 +9435,6 @@ impl LexicalSemanticRootAdmission {
 }
 
 /// One postvalidation effective activated-operand placeholder.
-
 #[doc(hidden)]
 #[must_use = "an activated map operand admission must install or cancel"]
 pub struct MapUpdateActivatedOperandAdmission {
@@ -9780,7 +9578,6 @@ impl MapUpdateSettlementRequest {
 }
 
 /// Failure of one selected map-update admission or settlement.
-
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum MapUpdateSettlementFailure {
@@ -9795,7 +9592,6 @@ pub enum MapUpdateSettlementFailure {
 }
 
 /// One admitted `bs_create_bin` operand after entry-time register snapshot.
-
 enum ResidentWritableOperandLocus {
     /// Holder-root ordinal rewritten by every stopped owner replacement.
     Resident(usize),
@@ -9828,7 +9624,6 @@ fn visit_resident_writable_segment_operands(
 }
 
 /// One deferred post-sizing segment failure with its exact offender locus.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResidentWritableBuildFailure {
     segment: usize,
@@ -9839,7 +9634,6 @@ struct ResidentWritableBuildFailure {
 }
 
 /// EEP-54 offender source retained after an irreversible append.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResidentWritableFailureOffender {
     /// Arbitrary resident or activated operand retained by the holder.
@@ -9849,7 +9643,6 @@ enum ResidentWritableFailureOffender {
 }
 
 /// Exact continuation stage for one selected writable construction.
-
 enum ResidentWritableConstructionStage {
     /// Entry-time destinations and operands are retained, with no heap effect.
     Admitted,
@@ -9887,7 +9680,6 @@ enum ResidentWritableConstructionStage {
 }
 
 /// Publication law selected by the irreversible writable phase.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum WritableConstructionFinishDisposition {
@@ -9905,7 +9697,6 @@ pub enum WritableConstructionFinishDisposition {
 /// source. Activated append sources are immutable under the retained
 /// instruction owner, while resident sources name one holder-local root that
 /// the scheduler translates through the writable root category.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum WritableConstructionLeadingAppend {
@@ -9920,7 +9711,6 @@ pub enum WritableConstructionLeadingAppend {
 }
 
 /// Complete resident authority for one selected writable construction.
-
 struct ResidentWritableConstructionHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
@@ -9938,7 +9728,6 @@ struct ResidentWritableConstructionHolder {
 }
 
 /// Reversible phase-one payload and scalar coordinates for one writable build.
-
 #[doc(hidden)]
 #[must_use = "phase one must commit or restore its exact placeholder"]
 pub struct WritableConstructionPhaseOne {
@@ -9952,7 +9741,6 @@ pub struct WritableConstructionPhaseOne {
 }
 
 /// Exact immutable activated append source retained across phase one.
-
 #[doc(hidden)]
 pub struct WritableConstructionActivatedSource {
     owner: ExecutionModuleDispatchBorrow,
@@ -9960,7 +9748,6 @@ pub struct WritableConstructionActivatedSource {
 }
 
 /// Outcome of the reversible writable sizing and source-validation pass.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum WritableConstructionPreparation {
@@ -9969,7 +9756,6 @@ pub enum WritableConstructionPreparation {
 }
 
 /// Terminal reached by one non-yielding postappend pass.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum WritableConstructionPostAppendOutcome {
@@ -9993,7 +9779,6 @@ impl WritableConstructionActivatedSource {
 }
 
 /// One-shot destination for the committed unpublished writable writer.
-
 #[doc(hidden)]
 #[must_use = "a committed writable writer must publish into its holder"]
 pub struct WritableConstructionBuildResultPartition<'slot> {
@@ -10009,7 +9794,6 @@ impl WritableConstructionBuildResultPartition<'_> {
 }
 
 /// Rootless one-shot request for the scheduler-owned writable settlement.
-
 #[doc(hidden)]
 #[must_use = "a writable construction request must settle or retire"]
 pub struct WritableConstructionSettlementRequest {
@@ -10025,7 +9809,6 @@ pub struct WritableConstructionSettlementRequest {
 /// word or mutable binary authority leaves the interpreter. The scheduler
 /// retains the exact initialized register extents so every allocation retry
 /// repeats under the same complete running inventory.
-
 #[doc(hidden)]
 #[must_use = "a writable initialization request must publish or terminate"]
 pub struct WritableInitializationRequest {
@@ -10069,7 +9852,6 @@ impl WritableInitializationRequest {
 }
 
 /// Failure of one selected `bs_init_writable` heap transaction.
-
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum WritableInitializationFailure {
@@ -10104,7 +9886,6 @@ impl WritableConstructionSettlementRequest {
 }
 
 /// Failure of one selected writable construction settlement.
-
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum WritableConstructionSettlementFailure {
@@ -10121,7 +9902,6 @@ pub enum WritableConstructionSettlementFailure {
 }
 
 /// Rootless request for one completed GetMapElements semantic selection.
-
 #[doc(hidden)]
 #[must_use = "a GetMapElements request must settle or retire"]
 pub struct GetMapElementsSettlementRequest {
@@ -10157,7 +9937,6 @@ impl GetMapElementsSettlementRequest {
 }
 
 /// One bounded semantic action for the current GetMapElements pair.
-
 #[doc(hidden)]
 #[must_use = "a GetMapElements semantic action must settle or retire"]
 pub enum GetMapElementsSettlementAction {
@@ -10182,7 +9961,6 @@ pub enum GetMapElementsSettlementAction {
 }
 
 /// Terminal disposition for one missing GetMapElements key.
-
 #[doc(hidden)]
 #[must_use = "a missing GetMapElements key must branch, raise, or retry"]
 pub enum GetMapElementsFailureSettlement {
@@ -10192,7 +9970,6 @@ pub enum GetMapElementsFailureSettlement {
 }
 
 /// One source-free semantic-root need under the GetMapElements holder.
-
 #[doc(hidden)]
 #[must_use = "a GetMapElements semantic root must fulfill or cancel"]
 pub struct GetMapElementsSemanticRootAdmission {
@@ -10268,7 +10045,6 @@ impl GetMapElementsSemanticRootAdmission {
 }
 
 /// Failure of one sequential selected GetMapElements pair settlement.
-
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum GetMapElementsSettlementFailure {
@@ -10285,7 +10061,6 @@ pub enum GetMapElementsSettlementFailure {
 }
 
 /// Allocation-free postcommit coordinate for one resident SelectVal cohort.
-
 #[doc(hidden)]
 #[must_use = "a prepared select_val target must publish after commit"]
 pub struct PreparedResidentSelectValTarget {
@@ -10294,7 +10069,6 @@ pub struct PreparedResidentSelectValTarget {
 }
 
 /// One-shot publication partition for the private SelectVal cohort.
-
 #[doc(hidden)]
 #[must_use = "a committed select_val cohort must publish before comparison"]
 pub struct ResidentSelectValResultPartition<'slot> {
@@ -10344,7 +10118,6 @@ enum PreparedYieldingBuildTargetKind {
 /// root word or register borrow and may cross the complete RootInventory
 /// transaction. The ProcessImpl that minted it is the sole type that can turn
 /// it into a postcommit publication partition.
-
 #[doc(hidden)]
 pub struct PreparedYieldingBuildTarget {
     kind: PreparedYieldingBuildTargetKind,
@@ -10352,7 +10125,6 @@ pub struct PreparedYieldingBuildTarget {
 }
 
 /// One-shot postcommit publication partition for a yielding result.
-
 #[doc(hidden)]
 #[must_use = "a committed yielding result must publish into its reserved holder"]
 pub struct YieldingBuildResultPartition<'slot> {
@@ -10366,7 +10138,6 @@ pub struct YieldingBuildResultPartition<'slot> {
 /// kernel's opaque physical checkpoint. It may be abandoned before heap
 /// commit. Its sole production consumer is the scheduler's complete-root map
 /// snapshot terminal.
-
 #[doc(hidden)]
 pub struct PreparedYieldingMapSnapshotStep {
     snapshot: dreamvm_error::YieldingMapSnapshotId,
@@ -10384,7 +10155,6 @@ pub struct PreparedYieldingMapSnapshotStep {
 
 /// Move-only proof for a bounded scalar overlay prefix. No semantic child
 /// roles are admitted, so publication advances only the snapshot cursor.
-
 #[doc(hidden)]
 pub struct PreparedYieldingMapSnapshotBatch {
     snapshot: dreamvm_error::YieldingMapSnapshotId,
@@ -10425,7 +10195,6 @@ impl PreparedYieldingMapSnapshotBatch {
 }
 
 /// One-shot publication of a batch that never admitted semantic roots.
-
 #[doc(hidden)]
 #[must_use = "a committed snapshot batch must publish its result and cursor"]
 pub struct YieldingMapSnapshotBatchResultPartition<'slot> {
@@ -10451,7 +10220,6 @@ impl Drop for YieldingMapSnapshotBatchResultPartition<'_> {
 }
 
 /// Move-only admission for one snapshot-owned semantic root placeholder.
-
 #[doc(hidden)]
 pub struct YieldingMapSnapshotSemanticRootAdmission {
     snapshot: dreamvm_error::YieldingMapSnapshotId,
@@ -10465,7 +10233,6 @@ pub struct YieldingMapSnapshotSemanticRootAdmission {
 }
 
 /// Move-only admission for one yielding semantic-pair descendant root.
-
 #[doc(hidden)]
 pub struct YieldingSemanticPairRootAdmission {
     generation: u64,
@@ -10479,7 +10246,6 @@ pub struct YieldingSemanticPairRootAdmission {
 }
 
 /// Move-only admission for one portable-hash Hybrid descendant root.
-
 #[doc(hidden)]
 pub struct YieldingPortableHashRootAdmission {
     wrapper_generation: u64,
@@ -10491,7 +10257,6 @@ pub struct YieldingPortableHashRootAdmission {
 }
 
 /// Exact capacity family requested by one unchanged snapshot continuation.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum YieldingMapSnapshotReservation {
@@ -10502,7 +10267,6 @@ pub enum YieldingMapSnapshotReservation {
 }
 
 /// Exact capacity family requested by one unchanged yielding comparison.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum YieldingSemanticPairReservation {
@@ -10515,7 +10279,6 @@ pub enum YieldingSemanticPairReservation {
 }
 
 /// One lower portable-hash outcome or an OTP `badarg` source classification.
-
 #[doc(hidden)]
 pub enum ResidentYieldingPortableHashAdvance {
     Progress(dreamvm_term::RegionSetPortableHashProgress),
@@ -10661,7 +10424,6 @@ impl PreparedYieldingMapSnapshotStep {
 }
 
 /// One-shot postcommit publication for an advanced map snapshot.
-
 #[doc(hidden)]
 #[must_use = "an advanced map snapshot must publish its result and checkpoint"]
 pub struct YieldingMapSnapshotResultPartition<'slot> {
@@ -10822,7 +10584,6 @@ struct ResidentYieldingRootSlot {
 /// its generation advances only when a later operation successfully reuses
 /// it. A slot whose generation reached `u64::MAX` is permanently unavailable,
 /// so neither slot nor wrapper identity can wrap onto a stale ID.
-
 struct ResidentYieldingRootSlab {
     wrapper_generation: core::num::NonZeroU64,
     slots: Vec<ResidentYieldingRootSlot>,
@@ -11489,7 +11250,6 @@ struct ResidentYieldingMapSnapshotSlot {
 /// root slab. Physical progress remains a fixed-size allocation-free token
 /// owned by `dreamvm-term`; no Store, HAMT node, execution word, or semantic
 /// comparator crosses this boundary.
-
 struct ResidentYieldingMapSnapshotSlab {
     wrapper_generation: core::num::NonZeroU64,
     slots: Vec<ResidentYieldingMapSnapshotSlot>,
@@ -11813,7 +11573,6 @@ struct ResidentYieldingSemanticPair {
 /// only role ordinals and immutable semantic receipts. Collection rewrites the
 /// words through the interpreter root inventory, then refreshes every
 /// publication-relative identity without replaying completed semantic work.
-
 struct ResidentLexicalSemanticHolder {
     identity: Option<ResidentLexicalSemanticIdentity>,
     roots: Vec<ProcessWord>,
@@ -12113,14 +11872,12 @@ impl ResidentYieldingPortableHash {
 
 /// Ordinary lexical BIF identity and original arguments retained for an exact
 /// synthetic exception frame after one or more yielding slices.
-
 struct ResidentYieldingBifOrigin {
     bif: BifRef,
     arguments: Box<[dreamvm_error::YieldingRootId]>,
 }
 
 /// Mutually exclusive purpose of the same yielding holder during host work.
-
 enum ResidentYieldingParkedPurpose {
     DisplayString {
         prepared_true: dreamvm_error::YieldingRootId,
@@ -12132,7 +11889,6 @@ enum ResidentYieldingParkedPurpose {
 
 /// Canonical process-resident owner of one selected yielding continuation and
 /// every value it retains across slices.
-
 struct ResidentYieldingBif {
     continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
     roots: ResidentYieldingRootSlab,
@@ -12397,7 +12153,6 @@ struct PendingCallableAdmissionRetry {
 /// be detached by a scheduler settlement. Nested apply intercepts retain one
 /// frame each, in outer-to-inner order, until that settlement can replay the
 /// original instruction or commit its terminal.
-
 struct SelectedDynamicApplyOuter {
     resume_ip: usize,
     owner: ExecutionModuleCatchOwner,
@@ -12453,7 +12208,6 @@ impl dreamvm_error::ResumeRecipe for ModuleActivationRetryWake {
 /// retry. The wait itself owns no process term; after it resolves, the
 /// scheduler installs this recipe under the exact destination process before
 /// replaying the retained direct or higher-order call.
-
 struct CallableAdmissionRetryWake;
 
 impl dreamvm_error::ResumeRecipe for CallableAdmissionRetryWake {
@@ -13451,7 +13205,6 @@ fn do_hibernate3<P: SchedulingPolicy>(
 }
 
 /// Prepare `erlang:hibernate/0` under the exact current process heap.
-
 fn do_hibernate0<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -14003,7 +13756,6 @@ enum NetKernelResultAnswer {
 /// host-owned values. The existing stateless-BIF transaction then reserves,
 /// builds, and publishes the selected term without admitting an owning Term or
 /// a process word into this DTO.
-
 #[derive(Clone)]
 enum ResidentCompatibilityBuildAnswer {
     Atom(erly_symbols::Atom),
@@ -14044,7 +13796,6 @@ enum ResidentLoadNifErrorDetail {
 }
 
 /// Root-free routing metadata for one selected runtime debugger event.
-
 #[derive(Clone)]
 struct RuntimeDebuggerNotifyAnswer {
     debugger: Pid,
@@ -16597,7 +16348,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// The scheduler calls this only when the trace target is the running
     /// process. Other processes receive their flag cache at slot entry.
-
     pub fn refresh_selected_current_trace_flags(&mut self, flags: u32) {
         self.trace_flags = flags;
     }
@@ -16766,7 +16516,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// by the outermost input at slot entry. The other apply inputs remain in
     /// the ordinary X-register inventory. The retry itself stays armed for
     /// scheduler trap installation.
-
     fn rebase_direct_callable_admission_retry_x0(&mut self, replay_x0: ProcessWord) {
         let pending = self
             .pending_callable_admission
@@ -16853,7 +16602,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// transaction. The token is never installed in interpreter or scheduler
     /// continuation state.
     #[doc(hidden)]
-
     pub fn current_dispatch_literal_semantic_authority(
         &self,
     ) -> Option<CurrentDispatchLiteralSemanticAuthority> {
@@ -17220,7 +16968,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retire only the physical Y tail that no surviving return or catch edge
     /// can restore.
-
     fn scrub_unrestorable_y_tail(&mut self) {
         let retained_y_ceiling = self
             .catch_stack
@@ -17244,7 +16991,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Both coordinates and any required X-bank growth are admitted before a
     /// source word is copied. The exchange itself is therefore infallible and
     /// allocation-free, including the cross-bank X/Y case.
-
     fn swap_resident_register_words(
         &mut self,
         left: Register,
@@ -17279,7 +17025,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// The scope mints the nil immediate that initializes every resident word
     /// slot. It does not escape into the returned process state.
-
     #[doc(hidden)]
     pub fn new_in_term_scope(pid: Pid, scope: dreamvm_gc::ProcessTermScope<'_>) -> Self {
         Self::new_with_nil(pid, scope.nil())
@@ -17292,7 +17037,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// remains available to the scheduler for the later fused argument import,
     /// and a capacity refusal therefore precedes source withdrawal or heap
     /// mutation.
-
     #[doc(hidden)]
     pub fn prepare_selected_spawn_in_term_scope(
         pid: Pid,
@@ -17312,7 +17056,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// into `X[0]` before the process becomes observable. Neither the nil bank
     /// nor the token word crosses this purpose terminal independently of the
     /// returned interpreter owner.
-
     #[doc(hidden)]
     pub fn new_selected_fiber_bootstrap_in_term_scope(
         pid: Pid,
@@ -17548,7 +17291,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// structural handoff check and lends X0 through the exact current
     /// [`dreamvm_process::ProcessTermContext`] immediately before hibernate
     /// collection.
-
     #[doc(hidden)]
     pub fn assert_hibernate_handoff_with_current_terms(
         &self,
@@ -17581,7 +17323,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The exact current term context mints the scalar word and lends it only
     /// to this assignment. No register word or construction authority is
     /// returned to the scheduler.
-
     #[doc(hidden)]
     pub fn prepare_hibernate0_result(
         &mut self,
@@ -17709,7 +17450,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The scheduler calls this after every retryable result-build step and
     /// immediately before the allocation-free dictionary commit, so neither
     /// capacity refusal nor root admission can charge the body twice.
-
     #[doc(hidden)]
     pub fn charge_resident_process_dictionary_bif(
         &mut self,
@@ -17747,7 +17487,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Exact matching precedes the only capacity reservation. Replacing an
     /// existing `put/2` key therefore cannot fail because unused dictionary
     /// capacity was unavailable. No semantic mutation occurs here.
-
     #[doc(hidden)]
     pub fn prepare_resident_process_dictionary(
         &mut self,
@@ -17867,7 +17606,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The scheduler calls this only after building the result under the
     /// complete running inventory and charging the retained BIF row. All
     /// validation is complete before the first dictionary write.
-
     #[doc(hidden)]
     pub fn finish_resident_process_dictionary(
         &mut self,
@@ -18002,7 +17740,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Select the next bounded scheduler action without moving an owner.
-
     #[doc(hidden)]
     pub fn start_or_resume_persistent_term_settlement(
         &self,
@@ -18044,7 +17781,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether this request already owns its one bounded source detach.
-
     #[doc(hidden)]
     pub fn persistent_term_detach_installed(
         &self,
@@ -18062,7 +17798,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Start one ordered source cohort under the exact process heap owner.
-
     #[doc(hidden)]
     pub fn start_persistent_term_detach(
         &mut self,
@@ -18101,7 +17836,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend the exact bounded source detach inside its owning holder.
-
     #[doc(hidden)]
     pub fn with_persistent_term_detach_mut<R>(
         &mut self,
@@ -18121,7 +17855,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw a ready source detach for its immutable publication.
-
     #[doc(hidden)]
     pub fn take_persistent_term_detach(
         &mut self,
@@ -18147,7 +17880,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one completed source cohort in exact argument order.
-
     #[doc(hidden)]
     pub fn finish_persistent_term_detach(
         &mut self,
@@ -18183,7 +17915,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Move exact detached point sources into the table call.
-
     #[doc(hidden)]
     pub fn take_persistent_term_point_sources(
         &mut self,
@@ -18221,7 +17952,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore an allocation-rejected point call without semantic replay.
-
     #[doc(hidden)]
     pub fn restore_persistent_term_point_sources(
         &mut self,
@@ -18254,7 +17984,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Prevalidate the allocation-free terminal before a point table mutation.
-
     #[doc(hidden)]
     pub fn prepare_persistent_term_point_target(
         &self,
@@ -18285,7 +18014,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one prevalidated point result after the table commit.
-
     #[doc(hidden)]
     pub fn publish_persistent_term_point_result(
         &mut self,
@@ -18312,7 +18040,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one prevalidated `badarg` after the unchanged or committed table call.
-
     #[doc(hidden)]
     pub fn publish_persistent_term_point_badarg(
         &mut self,
@@ -18347,7 +18074,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain one table-owned lookup result for process import.
-
     #[doc(hidden)]
     pub fn install_persistent_term_owned_result(
         &mut self,
@@ -18369,7 +18095,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Start a version-bound get/0 snapshot after exact pair storage reserves.
-
     #[doc(hidden)]
     pub fn install_persistent_term_snapshot(
         &mut self,
@@ -18404,7 +18129,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Advance one get/0 association and prepare its final list at End.
-
     #[doc(hidden)]
     pub fn advance_persistent_term_snapshot(
         &mut self,
@@ -18475,7 +18199,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Start one version-bound bounded info traversal.
-
     #[doc(hidden)]
     pub fn install_persistent_term_info(
         &mut self,
@@ -18505,7 +18228,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Advance bounded info work and prepare the final two-field map.
-
     #[doc(hidden)]
     pub fn advance_persistent_term_info(
         &mut self,
@@ -18585,7 +18307,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Move one prepared import into the fused process-heap transaction.
-
     #[doc(hidden)]
     pub fn take_persistent_term_import(
         &mut self,
@@ -18655,7 +18376,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore an allocation-rejected import without repeating table work.
-
     #[doc(hidden)]
     pub fn restore_persistent_term_import(
         &mut self,
@@ -18686,7 +18406,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one scalar or imported terminal at the reserved X0 slot.
-
     #[doc(hidden)]
     pub fn finish_persistent_term_result(
         &mut self,
@@ -18708,7 +18427,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Read the unchanged lexical default after a missing `get/2` lookup.
-
     #[doc(hidden)]
     pub fn persistent_term_default_word(
         &self,
@@ -18725,7 +18443,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mark the unchanged-table badarg terminal for exception-only replay.
-
     #[doc(hidden)]
     pub fn finish_persistent_term_badarg(
         &mut self,
@@ -18740,7 +18457,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact holder after success or before fatal containment.
-
     #[doc(hidden)]
     pub fn abort_persistent_term_settlement(
         &mut self,
@@ -18752,7 +18468,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Consume a same-IP success or badarg terminal.
-
     fn consume_persistent_term_terminal(
         &mut self,
         owner: &ExecutionModuleDispatchBorrow,
@@ -18900,7 +18615,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Freeze the exact selected directory generation and retain its nil tail.
-
     #[doc(hidden)]
     pub fn begin_ets_all(
         &mut self,
@@ -18955,7 +18669,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Rebuild or move the current one-handle list recipe without recapturing
     /// the directory snapshot.
-
     #[doc(hidden)]
     pub fn take_ets_all_build(
         &mut self,
@@ -18987,7 +18700,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain one completed list cell and advance exactly one frozen handle.
-
     #[doc(hidden)]
     pub fn finish_ets_all_item(
         &mut self,
@@ -19008,7 +18720,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the completed list only after every frozen handle was built.
-
     #[doc(hidden)]
     pub fn finish_ets_all(
         &mut self,
@@ -19125,7 +18836,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Rebuild one frozen `ets:info/2` value recipe without replaying table
     /// resolution or its metadata observation.
-
     #[doc(hidden)]
     pub fn ets_info_build_plan(
         &self,
@@ -19145,7 +18855,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one completely built frozen `ets:info/2` value.
-
     #[doc(hidden)]
     pub fn finish_ets_info(
         &mut self,
@@ -19190,7 +18899,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Freeze one live table publication and retain the empty binary-info
     /// list tail before traversal begins.
-
     #[doc(hidden)]
     pub fn begin_ets_info_binary(
         &mut self,
@@ -19230,7 +18938,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Advance one immutable table or term-graph step without recapturing the
     /// selected publication.
-
     #[doc(hidden)]
     pub fn advance_ets_info_binary(
         &mut self,
@@ -19329,7 +19036,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Move or reconstruct the current one-descriptor build without advancing
     /// the frozen graph cursor.
-
     #[doc(hidden)]
     pub fn take_ets_info_binary_build(
         &mut self,
@@ -19360,7 +19066,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retain one complete descriptor cell and advance the frozen result
     /// sequence exactly once.
-
     #[doc(hidden)]
     pub fn finish_ets_info_binary_item(
         &mut self,
@@ -19381,7 +19086,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the complete version-bound descriptor list.
-
     #[doc(hidden)]
     pub fn finish_ets_info_binary(
         &mut self,
@@ -19434,7 +19138,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Return the options list and exact three-tuple ordinal whose transfer
     /// data must enter the holder's root inventory.
-
     #[doc(hidden)]
     pub fn ets_heir_data_projection(
         &self,
@@ -19450,7 +19153,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Bind one exact projected heir-data field into the mutable ETS root
     /// category before any detach can allocate or collect.
-
     #[doc(hidden)]
     pub fn finish_ets_heir_data_projection(
         &mut self,
@@ -19469,7 +19171,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Return the inventoried heir-data source for table-owned detachment.
-
     #[doc(hidden)]
     pub fn ets_heir_data_source(
         &self,
@@ -19487,7 +19188,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Install the detached heir data and advance without re-reading the
     /// options list.
-
     #[doc(hidden)]
     pub fn finish_ets_heir_data_detach(
         &mut self,
@@ -19523,7 +19223,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Allocate one unpublished table draft. Every refusal restores the exact
     /// name, owner, options, and heir-data owner to the holder.
-
     #[doc(hidden)]
     pub fn prepare_ets_create(
         &mut self,
@@ -19599,7 +19298,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Move the anonymous handle plan into the stopped heap build.
-
     #[doc(hidden)]
     pub fn take_ets_create_build(
         &mut self,
@@ -19628,7 +19326,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retain the built anonymous handle and advance to the allocation-free
     /// directory commit.
-
     #[doc(hidden)]
     pub fn finish_ets_create_build(
         &mut self,
@@ -19653,7 +19350,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one prepared table only after its exact return term is resident.
-
     #[doc(hidden)]
     pub fn commit_ets_create(
         &mut self,
@@ -19701,7 +19397,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Atomically delete one exact qualified live table.
-
     #[doc(hidden)]
     pub fn commit_ets_delete_table(
         &mut self,
@@ -19757,7 +19452,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Return the live source tuple and configured zero-based key field.
-
     #[doc(hidden)]
     pub fn ets_insert_key_projection(
         &self,
@@ -19788,7 +19482,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one allocation-free tuple-key projection into the holder.
-
     #[doc(hidden)]
     pub fn finish_ets_insert_key_projection(
         &mut self,
@@ -19854,7 +19547,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact ETS holder before fatal containment.
-
     #[doc(hidden)]
     pub fn abort_ets_settlement(
         &mut self,
@@ -20145,7 +19837,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Select the next bounded scheduler action for one exact ETS request.
-
     #[doc(hidden)]
     pub fn start_or_resume_ets_settlement(
         &mut self,
@@ -20806,7 +20497,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Freeze the table version traversed by one selected fold.
-
     #[doc(hidden)]
     pub fn begin_ets_fold(
         &mut self,
@@ -20997,7 +20687,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retain a detached copy of the source while the process root continues
     /// to represent the original pattern for exact semantic comparisons.
-
     #[doc(hidden)]
     pub fn install_ets_match_pattern_source(
         &mut self,
@@ -21024,7 +20713,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Charge bounded pattern validation before taking a table snapshot.
-
     #[doc(hidden)]
     pub fn advance_ets_match_pattern_compile(
         &mut self,
@@ -21102,7 +20790,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Advance one raw table key from a version-bound cursor. Both the
     /// candidate and final result enter the process only through the
     /// recoverable ETS import action.
-
     #[doc(hidden)]
     pub fn advance_ets_raw_keys(
         &mut self,
@@ -21207,7 +20894,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Advance one exact fold object without replaying a completed callback.
-
     #[doc(hidden)]
     pub fn advance_ets_fold(
         &mut self,
@@ -21377,7 +21063,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Advance one object of a selected lookup and freeze the final list plan.
-
     #[doc(hidden)]
     pub fn advance_ets_lookup(
         &mut self,
@@ -21628,7 +21313,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Move one prepared ETS import into the fused process-heap transaction.
-
     #[doc(hidden)]
     pub fn take_ets_import(
         &mut self,
@@ -21659,7 +21343,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore one allocation-rejected ETS import without semantic replay.
-
     #[doc(hidden)]
     pub fn restore_ets_import(
         &mut self,
@@ -21687,7 +21370,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Return one still-rooted source for table-owned detachment.
-
     #[doc(hidden)]
     pub fn ets_insert_source_word(
         &self,
@@ -21722,7 +21404,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore one independently detached insert source to the holder.
-
     #[doc(hidden)]
     pub fn install_ets_insert_source(
         &mut self,
@@ -21751,7 +21432,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one allocation-complete set or ordered-set insert.
-
     #[doc(hidden)]
     pub fn commit_ets_insert(
         &mut self,
@@ -21762,7 +21442,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one allocation-complete exact-key bucket removal.
-
     #[doc(hidden)]
     pub fn commit_ets_delete(
         &mut self,
@@ -21824,7 +21503,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one allocation-complete removal, then expose its retained list.
-
     #[doc(hidden)]
     pub fn commit_ets_take(
         &mut self,
@@ -21909,7 +21587,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one imported collision candidate and resume its exact route.
-
     #[doc(hidden)]
     pub fn finish_ets_candidate_import(
         &mut self,
@@ -21992,7 +21669,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Commit one completed object-pattern decision. The table-owned source
     /// survives matching, so the result list retains the exact snapshot
     /// object without copying it through the process heap.
-
     #[doc(hidden)]
     pub fn finish_ets_match_candidate(
         &mut self,
@@ -22059,7 +21735,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Project and compare one snapshot object under bounded host-only work.
     /// Both source owners are immutable detached values; this path neither
     /// mutates the table nor lends a process-heap coordinate across yields.
-
     #[doc(hidden)]
     pub fn advance_ets_match_candidate(
         &mut self,
@@ -22364,7 +22039,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain an imported take result until its table removal commits.
-
     #[doc(hidden)]
     pub fn finish_ets_import_result(
         &mut self,
@@ -22470,7 +22144,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one lookup or membership result at its reserved destination.
-
     #[doc(hidden)]
     pub fn finish_ets_result(
         &mut self,
@@ -22641,7 +22314,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Activated conses return a rootless scheduler request after every
     /// destination has been reserved. A mismatch constructs its resident
     /// `badmatch` request only after the lexical source borrow has ended.
-
     pub(crate) fn selected_list_deconstruction(
         &mut self,
         terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -22733,7 +22405,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// source is inspected. Resident sources project through the sole process
     /// term context. Activated sources leave one rootless exact-owner request
     /// for the scheduler's complete running inventory.
-
     pub(crate) fn selected_tuple_element_projection(
         &mut self,
         terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -22829,7 +22500,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// before the sole resident projection. The projection fills unpublished
     /// scratch only after every field exists, so aliases, duplicate
     /// destinations, and a fail branch cannot expose a partial write.
-
     pub(crate) fn selected_native_record_elements(
         &mut self,
         terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -22926,7 +22596,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// resident projection. A failed guard branches without mutation. A
     /// raising form enters the existing resident exception transaction only
     /// after the lexical read has ended.
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn selected_native_record_field(
         &mut self,
@@ -23063,7 +22732,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// All allocation and coordinate canonicalization complete before the one
     /// lexical shape read. The request then retains only exact register and
     /// activated-image coordinates, plus a sealed semantic recipe.
-
     pub(crate) fn selected_update_record_materialization(
         &mut self,
         terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -23258,7 +22926,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Read the current move-only NIF-init phase after exact request validation.
-
     #[doc(hidden)]
     pub fn resident_nif_init_progress_stage(
         &self,
@@ -23323,7 +22990,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Read the exact resident load-info root before detachment.
-
     #[doc(hidden)]
     pub fn resident_nif_init_detach_source(
         &self,
@@ -23341,7 +23007,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether this request already owns its bounded load-info detach.
-
     #[doc(hidden)]
     pub fn resident_nif_init_detach_installed(
         &self,
@@ -23359,7 +23024,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Move the load-info root into its bounded detach continuation.
-
     #[doc(hidden)]
     pub fn install_resident_nif_init_detach(
         &mut self,
@@ -23380,7 +23044,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend the exact bounded load-info detach inside its owning holder.
-
     #[doc(hidden)]
     pub fn with_resident_nif_init_detach_mut<R>(
         &mut self,
@@ -23399,7 +23062,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw a ready bounded load-info detach for its fused publication.
-
     #[doc(hidden)]
     pub fn take_resident_nif_init_detach(
         &mut self,
@@ -23417,7 +23079,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Transfer one completed detach into the bounded document stage.
-
     #[doc(hidden)]
     pub fn install_resident_nif_init_document_session(
         &mut self,
@@ -23439,7 +23100,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Take the bounded load-info document session for one scheduler slice.
-
     #[doc(hidden)]
     pub fn take_resident_nif_init_document_session(
         &mut self,
@@ -23464,7 +23124,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore the exact bounded load-info document session after a partial slice.
-
     #[doc(hidden)]
     pub fn restore_resident_nif_init_document_session(
         &mut self,
@@ -23484,7 +23143,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the completed source-free document inside the same holder.
-
     #[doc(hidden)]
     pub fn finish_resident_nif_init_document(
         &mut self,
@@ -23505,7 +23163,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw one ready callback while its exact attempt remains resident.
-
     #[doc(hidden)]
     pub fn take_resident_nif_init_callback(
         &mut self,
@@ -23541,7 +23198,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain a successful callback's resources and effects without replay.
-
     #[doc(hidden)]
     pub fn finish_resident_nif_init_callback(
         &mut self,
@@ -23567,7 +23223,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Take the next staged callback effect in source order.
-
     #[doc(hidden)]
     pub fn take_resident_nif_init_effect(
         &mut self,
@@ -23586,7 +23241,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Consume the exact module attempt only after every callback effect.
-
     #[doc(hidden)]
     pub fn take_resident_nif_init_terminal(
         &mut self,
@@ -23629,7 +23283,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Abort any precommit NIF-init stage and recover its exact attempt.
-
     #[doc(hidden)]
     pub fn abort_resident_nif_init(
         &mut self,
@@ -23660,7 +23313,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Retain the selected `load_nif/2` result and transfer its exact build request.
     /// The caller settles this request before opcode replay, so initialization
     /// and library lifecycle admission are not repeated.
-
     #[doc(hidden)]
     pub fn install_resident_nif_init_result(
         &mut self,
@@ -24343,7 +23995,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Read the rootless target of one validated system-logger swap request.
-
     #[doc(hidden)]
     pub fn prepared_system_logger_next(
         &self,
@@ -24601,7 +24252,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether this exact configuration call owns its bounded source detach.
-
     #[doc(hidden)]
     pub fn init_config_fd_detach_installed(
         &mut self,
@@ -24611,7 +24261,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Detach arbitrary authored keys and values under the complete inventory.
-
     #[doc(hidden)]
     pub fn start_init_config_fd_detach(
         &mut self,
@@ -24648,7 +24297,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Resume the retained configuration source session without input replay.
-
     #[doc(hidden)]
     pub fn with_init_config_fd_detach_mut<R>(
         &mut self,
@@ -24664,7 +24312,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw the ready session before its existing cohort publication.
-
     #[doc(hidden)]
     pub fn take_init_config_fd_detach(
         &mut self,
@@ -24677,7 +24324,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain the exact authored source cohort across every cache retry.
-
     #[doc(hidden)]
     pub fn finish_init_config_fd_detach(
         &mut self,
@@ -24709,7 +24355,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Start the updated-map detach while its exact map result stays inventoried.
-
     #[doc(hidden)]
     pub fn start_init_config_fd_result_detach(
         &mut self,
@@ -24754,7 +24399,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain the updated canonical map before acquiring cache publication credit.
-
     #[doc(hidden)]
     pub fn finish_init_config_fd_result_detach(
         &mut self,
@@ -24784,7 +24428,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Advance the retained canonical configuration source recipe.
-
     #[doc(hidden)]
     pub fn advance_init_config_fd_source(
         &mut self,
@@ -24794,7 +24437,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Capture the current cache only after the caller holder is admitted.
-
     #[doc(hidden)]
     pub fn capture_init_config_fd_snapshot(
         &mut self,
@@ -24824,7 +24466,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Observe the next closed configuration operation without lending sources.
-
     #[doc(hidden)]
     pub fn init_config_fd_status(
         &mut self,
@@ -24834,7 +24475,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain resource refusal for the ordinary selected exception terminal.
-
     #[doc(hidden)]
     pub fn init_config_fd_system_limit(
         &mut self,
@@ -24856,7 +24496,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restart only pure destination planning after artifact import refusal.
-
     #[doc(hidden)]
     pub fn retry_init_config_fd_artifact(
         &mut self,
@@ -24866,7 +24505,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain one imported launch value without compiling its source again.
-
     #[doc(hidden)]
     pub fn complete_init_config_fd_artifact(
         &mut self,
@@ -24877,7 +24515,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore the exact launch-map roles and plan after prepublication refusal.
-
     #[doc(hidden)]
     pub fn restore_init_config_fd_launch_map(
         &mut self,
@@ -24890,7 +24527,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain the canonical launch-map result before caller publication.
-
     #[doc(hidden)]
     pub fn complete_init_config_fd_launch_map(
         &mut self,
@@ -24901,14 +24537,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Charge actual configuration source work through the process cost policy.
-
     #[doc(hidden)]
     pub fn charge_init_config_fd_work(&mut self, work: usize) {
         self.charge_raw_reductions(u32::try_from(work).unwrap_or(u32::MAX));
     }
 
     /// Resolve one arbitrary key through the existing canonical map lookup.
-
     #[doc(hidden)]
     pub fn advance_init_config_fd_lookup(
         &mut self,
@@ -24921,7 +24555,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Observe the immutable return source before any cache lock is acquired.
-
     #[doc(hidden)]
     pub fn init_config_fd_return_source(
         &mut self,
@@ -24945,7 +24578,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// A stale snapshot publishes neither. Authored sources survive the retry.
     /// Displaced owners retire only after releasing the cache write lock.
-
     #[doc(hidden)]
     pub fn publish_init_config_fd(
         &mut self,
@@ -25024,7 +24656,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Reserve one configuration association in the existing map transaction.
     /// Imported roots have purpose roles, never fabricated opcode coordinates.
-
     #[doc(hidden)]
     pub fn prepare_init_config_fd_map(
         &mut self,
@@ -25191,7 +24822,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw the exact map-source roles once for destination installation.
-
     #[doc(hidden)]
     pub fn take_init_config_fd_map_source(
         &mut self,
@@ -25201,7 +24831,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore a source-bearing map import receipt before publication.
-
     #[doc(hidden)]
     pub fn restore_init_config_fd_map_source(
         &mut self,
@@ -25218,7 +24847,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Install only a scope-validated built triple into its inventoried roles.
-
     #[doc(hidden)]
     pub fn install_init_config_fd_map_source(
         &mut self,
@@ -25648,7 +25276,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Convert one fully materialized inline process-BIF operand cohort into
     /// the same direct process-BIF call used by CallExt.
-
     fn materialized_inline_process_bif_call(
         &mut self,
         bif: dreamvm_process::ProcessBifIndex,
@@ -25935,7 +25562,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Preadmit one rooted semantic descendant for GetMapElements.
-
     #[doc(hidden)]
     pub fn prepare_get_map_elements_semantic_root_admission(
         &mut self,
@@ -25995,7 +25621,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Commit one fulfilled GetMapElements descendant placeholder.
-
     #[doc(hidden)]
     pub fn finish_get_map_elements_semantic_root_admission(
         &mut self,
@@ -26031,7 +25656,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one unfulfilled GetMapElements descendant placeholder.
-
     #[doc(hidden)]
     pub fn cancel_get_map_elements_semantic_root_admission(
         &mut self,
@@ -26091,7 +25715,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Drive one bounded rooted membership read for GetMapElements.
-
     #[doc(hidden)]
     pub fn start_or_resume_get_map_elements_settlement(
         &mut self,
@@ -26656,7 +26279,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Branch or request the exact `badmatch` exception for a missing key.
-
     #[doc(hidden)]
     pub fn settle_get_map_elements_failure(
         &mut self,
@@ -26756,7 +26378,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw the exact completed semantic selection for scheduler install.
-
     #[doc(hidden)]
     pub fn take_get_map_elements_selection(
         &mut self,
@@ -26771,7 +26392,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retire only the current unpublished pair so the unchanged opcode can
     /// rebuild it without losing the source or already committed prefix.
-
     #[doc(hidden)]
     pub fn retry_get_map_elements_settlement(
         &mut self,
@@ -26793,7 +26413,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Commit one all-present HasMapFields result without publishing a slot.
-
     #[doc(hidden)]
     pub fn finish_has_map_fields_settlement(
         &mut self,
@@ -26831,7 +26450,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retain one scalar selected map-BIF result until the exact opcode or
     /// call site re-enters and performs its ordinary return transition.
-
     #[doc(hidden)]
     pub fn finish_map_query_bif_boolean_settlement(
         &mut self,
@@ -26871,7 +26489,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain one immediate terminal atom for a selected map BIF.
-
     #[doc(hidden)]
     pub fn finish_map_query_bif_missing_atom_settlement(
         &mut self,
@@ -26913,7 +26530,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain the resident default from one missing `maps:get/3` lookup.
-
     #[doc(hidden)]
     pub fn finish_map_query_bif_resident_default_settlement(
         &mut self,
@@ -26963,7 +26579,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one imported activated default into the selected map BIF root.
-
     #[doc(hidden)]
     pub fn finish_map_query_bif_activated_default_settlement(
         &mut self,
@@ -27013,7 +26628,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Transfer a completed take query into the existing point-delete owner.
-
     #[doc(hidden)]
     pub fn bridge_map_take_query(
         &mut self,
@@ -27171,7 +26785,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Locate the retained take value and removed map in the full inventory.
-
     #[doc(hidden)]
     pub fn map_take_result_root_ordinals(
         &self,
@@ -27221,7 +26834,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the prepared take tuple into the sole map transaction result.
-
     #[doc(hidden)]
     pub fn finish_map_take_wrap(
         &mut self,
@@ -27243,7 +26855,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Resolve the complete-inventory ordinal of a retained `maps:find/2`
     /// value before constructing its `{ok, Value}` result.
-
     #[doc(hidden)]
     pub fn map_query_bif_find_result_root_ordinal(
         &self,
@@ -27283,7 +26894,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Replace the retained raw `maps:find/2` value with `{ok, Value}`.
-
     #[doc(hidden)]
     pub fn finish_map_query_bif_find_wrap_settlement(
         &mut self,
@@ -27301,7 +26911,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the current matched value and advance the pair cursor.
-
     #[doc(hidden)]
     pub fn finish_get_map_elements_settlement(
         &mut self,
@@ -27388,7 +26997,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Drop a failed selected map transaction without publishing a register.
-
     #[doc(hidden)]
     pub fn abort_get_map_elements_settlement(
         &mut self,
@@ -27413,7 +27021,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Capacity growth completes before the placeholder is pushed, and no
     /// slot reference survives that growth. The returned ordinals name only
     /// the next complete `ResidentMapUpdate` category inventory.
-
     #[doc(hidden)]
     pub fn prepare_map_update_semantic_root_admission(
         &mut self,
@@ -27565,7 +27172,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one postvalidation effective operand into its inventoried slot.
-
     #[doc(hidden)]
     pub fn finish_map_update_activated_operand_admission(
         &mut self,
@@ -27614,7 +27220,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact uninstalled postvalidation operand placeholder.
-
     #[doc(hidden)]
     pub fn cancel_map_update_activated_operand_admission(
         &mut self,
@@ -27649,7 +27254,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Commit one fulfilled tail placeholder to its holder root ordinal.
-
     #[doc(hidden)]
     pub fn finish_map_update_semantic_root_admission(
         &mut self,
@@ -30149,7 +29753,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The interpreter owns plan, route, candidate, binding, and reduction
     /// progress. The scheduler receives only a fused semantic-root admission
     /// when an overlay candidate must join the complete running inventory.
-
     #[doc(hidden)]
     pub fn start_or_resume_map_update_settlement(
         &mut self,
@@ -31391,7 +30994,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unfulfilled tail placeholder without changing dst.
-
     #[doc(hidden)]
     pub fn cancel_map_update_semantic_root_admission(
         &mut self,
@@ -31442,7 +31044,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// pre-resolved label, and retire the holder allocation-free. Body-form
     /// instructions keep the holder and its offender inventoried until the
     /// resident exception transaction either commits or explicitly retries.
-
     #[doc(hidden)]
     pub fn settle_map_update_failure(
         &mut self,
@@ -31574,7 +31175,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished map update without changing its dst.
-
     #[doc(hidden)]
     pub fn abort_map_update_settlement(
         &mut self,
@@ -31605,7 +31205,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire map-local lexical work that failed before a settlement request.
-
     #[doc(hidden)]
     pub fn abort_active_map_update_semantic_failure(
         &mut self,
@@ -31640,7 +31239,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// final publication requires neither allocation nor another heap read.
     /// A configuration-cache completion retains this result for bounded detach
     /// and version-checked cache publication instead of advancing the opcode.
-
     #[doc(hidden)]
     pub fn finish_map_update_settlement(
         &mut self,
@@ -31731,7 +31329,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore one move-only Flat promotion after a stopped allocation reject.
-
     #[doc(hidden)]
     pub fn restore_map_update_flat_promotion(
         &mut self,
@@ -31772,7 +31369,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Advance after one stopped holder-private point installation.
-
     #[doc(hidden)]
     pub fn finish_map_update_point_install(
         &mut self,
@@ -31845,7 +31441,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Inline apply uses this terminal before translating scheduler control to
     /// `inline_apply_suspended`. Dropping the holder retires every operand root,
     /// move-only host payload, and any unpublished postappend writer together.
-
     #[doc(hidden)]
     pub fn abort_writable_construction_settlement(
         &mut self,
@@ -31874,7 +31469,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one rootless `bs_init_writable` request before heap mutation.
-
     #[doc(hidden)]
     pub fn prepare_writable_initialization(
         &self,
@@ -31891,7 +31485,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the installed accumulator into X0 and advance exactly once.
-
     #[doc(hidden)]
     pub fn finish_writable_initialization(
         &mut self,
@@ -31909,7 +31502,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Select the catchable OTP `system_limit` terminal for an oversized hint.
-
     #[doc(hidden)]
     pub fn request_writable_initialization_system_limit(
         &mut self,
@@ -31944,7 +31536,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Complete the reversible sizing pass for one exact writable request.
-
     #[doc(hidden)]
     pub fn prepare_writable_construction_settlement(
         &mut self,
@@ -31955,7 +31546,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Take the exact phase-one payload while retaining every later put root.
-
     #[doc(hidden)]
     pub fn take_writable_construction_phase_one(
         &mut self,
@@ -32037,7 +31627,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore one uncommitted phase-one payload for unchanged-IP retry.
-
     #[doc(hidden)]
     pub fn restore_writable_construction_phase_one(
         &mut self,
@@ -32076,7 +31665,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// left every root unchanged. This transition therefore occurs only
     /// after [`Self::restore_writable_construction_phase_one`] has restored
     /// the reversible payload.
-
     #[doc(hidden)]
     pub fn record_writable_append_system_limit(
         &mut self,
@@ -32126,7 +31714,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Borrow the sole unpublished writer slot after an irreversible commit.
-
     #[doc(hidden)]
     pub fn writable_construction_result_partition(
         &mut self,
@@ -32157,7 +31744,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Latch phase one, including its exact copied-bit charge, once.
-
     #[doc(hidden)]
     pub fn commit_writable_construction_phase_one(
         &mut self,
@@ -32225,7 +31811,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Stream every ordered postappend put and settle its one-shot terminal.
-
     #[doc(hidden)]
     pub fn finish_writable_construction_postappend(
         &mut self,
@@ -32241,7 +31826,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// exception planning. The failure holder, its unpublished writer, and
     /// every arbitrary offender root remain resident until exception install
     /// succeeds or a terminal containment path explicitly retires them.
-
     #[doc(hidden)]
     pub fn request_writable_construction_exception_materialization(
         &mut self,
@@ -32894,7 +32478,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// pays that cost, including when the budget boundary yields before the
     /// handler runs. Later compiler, capacity, and publication-conflict retries
     /// preserve only their explicit bounded work charges.
-
     fn selected_trace_pattern_call_cost_already_paid(&mut self, resume_ip: usize) -> bool {
         let Some(holder) = self.selected_trace_pattern_compile.as_mut() else {
             return false;
@@ -32912,7 +32495,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether this request already owns its bounded source detach.
-
     #[doc(hidden)]
     pub fn selected_trace_pattern_detach_installed(
         &self,
@@ -32930,7 +32512,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Start one trace-pattern source detach under the exact process owner.
-
     #[doc(hidden)]
     pub fn start_selected_trace_pattern_detach(
         &mut self,
@@ -32974,7 +32555,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend the exact bounded source detach inside its compile holder.
-
     #[doc(hidden)]
     pub fn with_selected_trace_pattern_detach_mut<R>(
         &mut self,
@@ -32994,7 +32574,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw a ready source detach for immutable publication.
-
     #[doc(hidden)]
     pub fn take_selected_trace_pattern_detach(
         &mut self,
@@ -33020,7 +32599,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Install the exact detached source into its process-owned compiler.
-
     #[doc(hidden)]
     pub fn finish_selected_trace_pattern_detach(
         &mut self,
@@ -33065,7 +32643,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Abort an uninstalled selected trace source request.
-
     #[doc(hidden)]
     pub fn abort_selected_trace_pattern_source(
         &mut self,
@@ -33083,7 +32660,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// The argument source remains ahead of every match and callee entry.
-
     #[doc(hidden)]
     pub fn selected_call_trace_source_request(&self) -> Option<SelectedCallTraceSourceRequest> {
         let holder = self.selected_call_trace.as_ref()?;
@@ -33187,7 +32763,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Publish the completed map value at its exact call boundary.
     /// Returns `Some(true)` only for a retained storage retry.
-
     #[doc(hidden)]
     pub fn finish_selected_call_trace_map_lookup(
         &mut self,
@@ -33212,7 +32787,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Admit exact argument seats before moving the pending primitive recipe.
-
     #[doc(hidden)]
     pub fn prepare_selected_call_trace_primitive(
         &mut self,
@@ -33255,7 +32829,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Borrow one retained canonical operand for its exact prepared seat.
-
     #[doc(hidden)]
     pub fn selected_call_trace_primitive_operand(
         &self,
@@ -33271,7 +32844,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one imported operand before the primitive invocation.
-
     #[doc(hidden)]
     pub fn install_selected_call_trace_primitive_operand(
         &mut self,
@@ -33298,7 +32870,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Inspect the validated primitive operator at the current trace boundary.
-
     #[doc(hidden)]
     pub fn selected_call_trace_primitive_opcode(
         &self,
@@ -33313,7 +32884,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate the existing token component catalog against trace operands.
-
     #[doc(hidden)]
     pub fn selected_call_trace_seq_trace_operation(
         &self,
@@ -33341,7 +32911,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Bind one authoritative trace body action to the existing yielding owner.
-
     #[doc(hidden)]
     pub fn selected_call_trace_action_start(
         &self,
@@ -33371,7 +32940,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mark a special operation once before its owner can commit an effect.
-
     #[doc(hidden)]
     pub fn begin_selected_call_trace_special(
         &mut self,
@@ -33391,7 +32959,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate the TCW scalar through its exact inventoried operand seat.
-
     #[doc(hidden)]
     pub fn selected_call_trace_control_word_value(
         &self,
@@ -33419,7 +32986,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Publish the prior TCW using scalar-only work under the owning VM lock.
     /// Operand owners retire only after this callback returns and unlocks.
-
     #[doc(hidden)]
     pub fn publish_selected_call_trace_control_word_result(
         &mut self,
@@ -33433,7 +32999,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Stage a callback-free scalar terminal under the owning state lock.
-
     #[doc(hidden)]
     pub fn publish_selected_call_trace_scalar_result(
         &mut self,
@@ -33454,7 +33019,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Consume the retained scalar terminal outside the owning state lock.
-
     #[doc(hidden)]
     pub fn take_selected_call_trace_scalar_result(
         &mut self,
@@ -33469,7 +33033,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Read the exact current program session for a selected trace action.
-
     #[doc(hidden)]
     pub fn selected_call_trace_action_session(
         &self,
@@ -33492,7 +33055,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Project a silent operand without guessing its physical representation.
     /// Nonboolean values are an OTP-defined no-op.
-
     #[doc(hidden)]
     pub fn selected_call_trace_silent_value(
         &self,
@@ -33520,7 +33082,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Invoke the existing selected primitive exactly once over inventoried seats.
-
     #[doc(hidden)]
     pub fn invoke_selected_call_trace_primitive(
         &mut self,
@@ -33598,7 +33159,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Move primitive operands into the one yielding slab before resuming it.
-
     #[doc(hidden)]
     pub fn install_selected_call_trace_primitive_yielding(
         &mut self,
@@ -33641,7 +33201,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether the sole yielding slab belongs to the current trace expression.
-
     #[doc(hidden)]
     pub fn resident_yielding_is_call_trace(&self) -> bool {
         self.yielding_bif
@@ -33650,7 +33209,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Catch only a semantic primitive exception in the retained ETS expression.
-
     #[doc(hidden)]
     pub fn publish_selected_call_trace_yielding_exception(
         &mut self,
@@ -33682,7 +33240,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mark the exact yielding result ready for bounded canonical detachment.
-
     #[doc(hidden)]
     pub fn complete_selected_call_trace_yielding_result(
         &mut self,
@@ -33715,7 +33272,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Pin one exact primitive operand only for the current terminal lease.
-
     #[doc(hidden)]
     pub fn pin_selected_call_trace_primitive_operand(
         &self,
@@ -33739,7 +33295,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Finish an argument alias or an OTP semantic exception without replay.
-
     #[doc(hidden)]
     pub fn finish_selected_call_trace_primitive_owned(
         &mut self,
@@ -33769,7 +33324,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the result into an inventoried seat before bounded detachment.
-
     #[doc(hidden)]
     pub fn install_selected_call_trace_primitive_result(
         &mut self,
@@ -33793,7 +33347,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Preserve a callback-complete rootless plan across inventory retry.
-
     #[doc(hidden)]
     pub fn restore_selected_call_trace_primitive_plan(
         &mut self,
@@ -33814,7 +33367,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Transfer the retained once-only plan at its exact call boundary.
-
     #[doc(hidden)]
     pub fn take_selected_call_trace_primitive_plan(
         &mut self,
@@ -33829,7 +33381,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Identify a result which must finish detachment before more expression work.
-
     #[doc(hidden)]
     pub const fn selected_call_trace_source_is_primitive_result(
         request: &SelectedCallTraceSourceRequest,
@@ -33838,7 +33389,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Resolve an exact canonical argument alias selected by the primitive.
-
     #[doc(hidden)]
     pub fn selected_call_trace_primitive_argument_source(
         &self,
@@ -33855,7 +33405,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Finish the bounded source projection at the exact call boundary.
-
     #[doc(hidden)]
     pub fn finish_selected_call_trace_expression_projection(
         &mut self,
@@ -33873,7 +33422,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Transfer the compound plan and its canonical source mapping together.
-
     #[doc(hidden)]
     pub fn take_selected_call_trace_expression_build(
         &mut self,
@@ -33895,7 +33443,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain the same compound source mapping after a rootless build refusal.
-
     #[doc(hidden)]
     pub fn restore_selected_call_trace_expression_build(
         &mut self,
@@ -33913,7 +33460,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the once-built canonical compound into the retained expression.
-
     #[doc(hidden)]
     pub fn finish_selected_call_trace_expression_build(
         &mut self,
@@ -33930,7 +33476,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Transfer the sealed literal plan only at its exact running call boundary.
-
     #[doc(hidden)]
     pub fn take_selected_call_trace_literal_plan(
         &mut self,
@@ -33950,7 +33495,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore the same literal plan after a prepublication storage refusal.
-
     #[doc(hidden)]
     pub fn restore_selected_call_trace_literal_plan(
         &mut self,
@@ -33967,7 +33511,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain the committed immutable literal for the existing exact comparer.
-
     #[doc(hidden)]
     pub fn finish_selected_call_trace_literal_source(
         &mut self,
@@ -34149,7 +33692,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw the exact destination recipe while its scheduler route forms.
-
     #[doc(hidden)]
     pub fn take_selected_call_trace_emission(
         &mut self,
@@ -34184,7 +33726,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore an unpublished recipe before yielding the exact call boundary.
-
     #[doc(hidden)]
     pub fn restore_selected_call_trace_emission(
         &mut self,
@@ -34215,7 +33756,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Acknowledge publication before permitting the same-IP call to advance.
-
     #[doc(hidden)]
     pub fn complete_selected_call_trace_emission(
         &mut self,
@@ -34261,7 +33801,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Drop a failed call boundary so no later retry can publish its event.
-
     #[doc(hidden)]
     pub fn abort_selected_call_trace_emission(
         &mut self,
@@ -34297,7 +33836,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Snapshot the unchanged send target and ordinary trace routes.
-
     #[doc(hidden)]
     pub fn selected_send_snapshot(
         &self,
@@ -34322,7 +33860,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Revalidate one prepared send against the exact provider generation.
-
     #[doc(hidden)]
     pub fn validate_selected_send_provider(
         &self,
@@ -34337,7 +33874,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Prevalidate every interpreter mutation required after send publication.
-
     #[doc(hidden)]
     pub fn validate_selected_send_completion(
         &self,
@@ -34367,7 +33903,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Prepare the exact selected send result before any trace or payload is
     /// published. The returned word is borrowed only until the uninterrupted
     /// completion commit and is never retained by the send holder.
-
     #[doc(hidden)]
     pub fn prepare_selected_send_completion(
         &self,
@@ -34399,7 +33934,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Prepare one options-selected atom result for a send that performs no
     /// trace, sequential-trace, or payload publication.
-
     #[doc(hidden)]
     pub fn prepare_selected_send_atom_completion(
         &self,
@@ -34421,7 +33955,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend the still-rooted message argument to the scheduler terminal.
-
     #[doc(hidden)]
     pub fn selected_send_message_word(
         &self,
@@ -34435,7 +33968,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether one exact selected send targets the local port terminal.
-
     #[doc(hidden)]
     pub fn selected_send_targets_port(
         &self,
@@ -34448,7 +33980,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether the port source cohort must retain the whole message result.
-
     #[doc(hidden)]
     pub fn selected_port_send_includes_message_return(
         &self,
@@ -34465,7 +33996,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether the exact port source cohort projects nested command data.
-
     #[doc(hidden)]
     pub fn selected_port_send_projects_command_data(
         &self,
@@ -34482,7 +34012,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend the exact inventoried authored-target role for an invalid send.
-
     #[doc(hidden)]
     pub fn selected_send_authored_target_word(
         &self,
@@ -34503,7 +34032,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Original function identity and argument extent for the selected send error frame.
-
     #[doc(hidden)]
     pub fn selected_send_badarg_signature(
         &self,
@@ -34520,7 +34048,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether this send must install its public send badarg.
-
     #[doc(hidden)]
     pub fn selected_send_requires_badarg(
         &self,
@@ -34534,7 +34061,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether the retry-safe synthetic badarg is already resident.
-
     #[doc(hidden)]
     pub fn selected_send_badarg_prepared(
         &self,
@@ -34546,7 +34072,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Atomically install and mark the synthetic badarg before any trace
     /// publication.
-
     #[doc(hidden)]
     pub fn install_selected_send_badarg(
         &mut self,
@@ -34575,7 +34100,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether the exact send holder already owns its bounded detach session.
-
     #[doc(hidden)]
     pub fn selected_send_detach_installed(
         &self,
@@ -34588,7 +34112,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Install one freshly preadmitted bounded detach into its exact holder.
-
     #[doc(hidden)]
     pub fn install_selected_send_detach(
         &mut self,
@@ -34609,7 +34132,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend one installed bounded detach without releasing holder authority.
-
     #[doc(hidden)]
     pub fn with_selected_send_detach_mut<R>(
         &mut self,
@@ -34627,7 +34149,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Move one ready bounded detach into its single finish terminal.
-
     #[doc(hidden)]
     pub fn take_selected_send_detach(
         &mut self,
@@ -34642,7 +34163,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore a move-only detach when its final publication may retry.
-
     #[doc(hidden)]
     pub fn restore_selected_send_detach(
         &mut self,
@@ -34658,7 +34178,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// message register, and next instruction before any trace or payload can
     /// become visible. No interpreter mutation occurs between that check and
     /// this commit.
-
     #[doc(hidden)]
     pub fn complete_selected_send(&mut self, request: SelectedSendRequest, result: ExecutionWord) {
         self.validate_selected_send_request(&request)
@@ -34695,7 +34214,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The trap owns the eventual result, so this commit advances only the
     /// lexical continuation and reduction charge. A tail call retains the
     /// same direct-return credit used by the existing selected port terminal.
-
     #[doc(hidden)]
     pub fn complete_selected_send_trap(&mut self, request: SelectedSendRequest) {
         self.validate_selected_send_request(&request)
@@ -34727,7 +34245,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire a traced invalid send after its preinstalled badarg is visible.
-
     #[doc(hidden)]
     pub fn complete_selected_send_badarg(&mut self, request: SelectedSendRequest) {
         let holder = self
@@ -34739,7 +34256,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Clear a failed send boundary so it cannot replay after containment.
-
     #[doc(hidden)]
     pub fn abort_selected_send(
         &mut self,
@@ -34775,7 +34291,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Resolve the debugger destination without exposing the retained event.
-
     #[doc(hidden)]
     pub fn runtime_debugger_send_target(
         &self,
@@ -34791,7 +34306,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend the exact resident debugger envelope to the scheduler terminal.
-
     #[doc(hidden)]
     pub fn runtime_debugger_send_message_word(
         &self,
@@ -34802,7 +34316,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Build the exact runtime BIF result before any debugger send becomes
     /// visible.
-
     #[doc(hidden)]
     pub fn prepare_runtime_debugger_send_completion(
         &self,
@@ -34821,7 +34334,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Infallibly replace the delivered envelope after every publication.
-
     #[doc(hidden)]
     pub fn complete_runtime_debugger_send(
         &mut self,
@@ -34839,7 +34351,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire a failed runtime debugger send without replaying its envelope.
-
     #[doc(hidden)]
     pub fn abort_runtime_debugger_send(
         &mut self,
@@ -34879,7 +34390,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate a selected stateless-BIF request before materialization.
-
     #[doc(hidden)]
     pub fn prepare_resident_stateless_bif(
         &self,
@@ -34893,7 +34403,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether this exact holder already owns its activated-literal prefix.
-
     #[doc(hidden)]
     pub fn resident_stateless_bif_literals_ready(
         &self,
@@ -34910,7 +34419,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the ordered activated literal cohort into its reserved slots.
-
     #[doc(hidden)]
     pub fn publish_resident_stateless_bif_literals(
         &mut self,
@@ -34944,7 +34452,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Only zero-pin rootless builds and value-free exceptions can cross this
     /// boundary. Fixed-atom effects publish their already prepared execution
     /// word immediately and never park an atom identity here.
-
     #[doc(hidden)]
     pub fn install_resident_stateless_bif_once_terminal(
         &mut self,
@@ -34995,7 +34502,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// value-bearing terminal, then retires here. The holder's argument stays
     /// in the ordinary execution-root inventory and is freshly pinned for
     /// each later settlement attempt.
-
     #[doc(hidden)]
     pub fn install_resident_map_size_badmap_once_terminal(
         &mut self,
@@ -35036,7 +34542,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw one callback-complete terminal for an exact settlement try.
-
     #[doc(hidden)]
     pub fn take_resident_stateless_bif_once_terminal(
         &mut self,
@@ -35077,7 +34582,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore an unchanged portable terminal after prepublication refusal.
-
     #[doc(hidden)]
     pub fn restore_resident_stateless_bif_once_terminal(
         &mut self,
@@ -35099,7 +34603,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend the exact ordered holder through its lexical term backend.
-
     #[doc(hidden)]
     pub fn resident_stateless_bif_term_backend<'call, 'heap>(
         &'call mut self,
@@ -35121,7 +34624,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Validate and charge the selected `erlang:raise/3` row before its
     /// inventory-only body can run. The exact arguments remain in the holder.
-
     #[doc(hidden)]
     pub fn decide_resident_raise_3(
         &mut self,
@@ -35173,7 +34675,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Prepare OTP's supplied-trace cap and legacy-frame normalization while
     /// the original trace is still a complete resident holder root.
-
     #[doc(hidden)]
     pub fn prepare_resident_raise_3_trace(
         &self,
@@ -35208,7 +34709,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Publish a validated re-raise with the supplied reason and exact or
     /// normalized trace. Both roles enter the existing exception root holder.
-
     #[doc(hidden)]
     pub fn finish_resident_raise_3(
         &mut self,
@@ -35246,7 +34746,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// so the exact BifArgs remains live across the mandatory precharge and
     /// body call. The body is invoked once; the returned package contains only
     /// owned settlement work.
-
     #[doc(hidden)]
     pub fn invoke_resident_stateless_bif(
         &mut self,
@@ -35563,7 +35062,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Both sources remain in the process root inventory through terminal
     /// publication. The returned package owns only terminal recipes, retained
     /// pins, and the validated post-call effect.
-
     #[doc(hidden)]
     fn invoke_direct_process_bif(
         &mut self,
@@ -35780,7 +35278,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Pin one existing X-prefix argument for direct terminal construction.
-
     #[doc(hidden)]
     pub fn pin_direct_process_bif_argument(
         &self,
@@ -35798,7 +35295,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Compare an arbitrary retained label with one rooted direct-call argument.
-
     #[doc(hidden)]
     pub fn exact_equal_direct_process_bif_pinned_argument(
         &self,
@@ -35818,7 +35314,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Detach print message and prepared label in their exact ordered source cohort.
-
     #[doc(hidden)]
     pub fn detach_direct_process_bif_seq_trace_print_roles(
         &self,
@@ -35853,7 +35348,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Detach one tuple child from the direct call's existing X prefix.
-
     #[doc(hidden)]
     pub fn detach_direct_process_bif_tuple_element(
         &self,
@@ -35874,7 +35368,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The lexical producer has validated the proper options list and selected
     /// its last tagged asynchronous option. Projection keeps that list rooted
     /// in the direct call's complete X prefix until immutable detachment ends.
-
     #[doc(hidden)]
     pub fn detach_direct_process_bif_suspend_tag(
         &self,
@@ -35900,7 +35393,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Detach only the final monitor tag under the complete running roots.
-
     #[doc(hidden)]
     pub fn detach_direct_process_bif_monitor_tag(
         &self,
@@ -35926,7 +35418,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Detach one whole argument from the direct call's existing X prefix.
-
     #[doc(hidden)]
     pub fn detach_direct_process_bif_argument(
         &self,
@@ -36199,7 +35690,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Arm the exact continuation credit before a selected port terminal or
     /// pending trap can become visible.
-
     #[doc(hidden)]
     pub fn arm_direct_port_call(
         &mut self,
@@ -36232,7 +35722,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw an armed port continuation before terminal publication.
-
     #[doc(hidden)]
     pub fn abort_direct_port_call(
         &mut self,
@@ -36263,7 +35752,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Prepare one purpose-selected port-call argument for later detachment
     /// under the scheduler's sole running root inventory.
-
     #[doc(hidden)]
     pub fn prepare_direct_port_argument_detach(
         &self,
@@ -36279,7 +35767,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Classify a retained port target after any earlier private BIF checks.
     /// The lexical read returns only a rootless identity, never a term view.
-
     #[doc(hidden)]
     pub fn classify_direct_port_target_argument(
         &self,
@@ -36305,7 +35792,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Prepare one direct port argument for pinning inside the running root
     /// inventory.
-
     #[doc(hidden)]
     pub fn prepare_direct_port_argument_pin(
         &self,
@@ -36366,7 +35852,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Resolve one argument-return word before arming the terminal credit.
-
     #[doc(hidden)]
     pub fn prepare_direct_port_argument_return(
         &self,
@@ -36377,7 +35862,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Resolve one immediate atom word before arming the terminal credit.
-
     #[doc(hidden)]
     pub fn prepare_direct_port_atom_return(
         &self,
@@ -36390,7 +35874,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish a selected port argument return and consume its continuation.
-
     #[doc(hidden)]
     pub fn finish_direct_port_return_word(
         &mut self,
@@ -36401,7 +35884,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one selected port destination build and consume its continuation.
-
     #[doc(hidden)]
     pub fn finish_direct_port_return_build(
         &mut self,
@@ -36441,7 +35923,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The armed terminal owns the exact lexical request. A tail call's
     /// reserved return continuation is cancelled because exception unwinding,
     /// rather than the ordinary tail-return prologue, now owns control flow.
-
     #[doc(hidden)]
     pub fn finish_direct_port_exception(
         &mut self,
@@ -36460,7 +35941,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Consume one selected port continuation after the scheduler has
     /// installed its sole pending-trap authority.
-
     #[doc(hidden)]
     pub fn finish_direct_port_trap(&mut self, armed: ArmedResidentPortSettlementRequest) {
         self.commit_direct_port_continuation(armed.request);
@@ -36518,7 +35998,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Clear a prepared direct return continuation when fatal containment wins.
-
     #[doc(hidden)]
     pub fn cancel_direct_process_bif_tail_return(&mut self) {
         self.direct_tail_return_pending = false;
@@ -36526,7 +36005,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve OTP's flush receive before a demonitor effect can publish.
-
     #[doc(hidden)]
     pub fn prepare_direct_demonitor_flush(
         &mut self,
@@ -36583,7 +36061,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// first matching five-tuple, including ordinary user messages and magic
     /// references. Tail calls keep the original return frame; ordinary calls
     /// reserve one normal cross-module frame before publication.
-
     #[doc(hidden)]
     pub fn finish_direct_demonitor_flush(
         &mut self,
@@ -36643,7 +36120,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve OTP's monitor-node fallback before any node watch can publish.
-
     #[doc(hidden)]
     pub fn prepare_direct_monitor_node_fallback(
         &mut self,
@@ -36692,7 +36168,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// original node, boolean, and options still rooted. The ordinary OTP call
     /// to `net_kernel:passive_cnct/1` owns waiting and its reinvocation; this
     /// redirect adds only the standard cross-module return frame.
-
     #[doc(hidden)]
     pub fn finish_direct_monitor_node_fallback(
         &mut self,
@@ -36750,7 +36225,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish a direct argument terminal before its effect becomes visible.
-
     #[doc(hidden)]
     pub fn finish_direct_process_bif_return_argument(
         &mut self,
@@ -36764,7 +36238,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one private built terminal before its effect becomes visible.
-
     #[doc(hidden)]
     pub fn finish_direct_process_bif_return_build(
         &mut self,
@@ -36800,7 +36273,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate a rootless atom terminal before an irreversible process effect.
-
     #[doc(hidden)]
     pub fn prepare_direct_process_bif_return_atom(
         &self,
@@ -36847,7 +36319,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one owner-local canonical atom without opening a root inventory.
-
     #[doc(hidden)]
     pub fn finish_direct_process_bif_return_atom(
         &mut self,
@@ -36864,7 +36335,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Select the prevalidated direct guard branch.
-
     #[doc(hidden)]
     pub fn finish_direct_process_bif_guard_failure(
         &mut self,
@@ -36880,7 +36350,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Install one direct exception terminal without advancing its call site.
-
     #[doc(hidden)]
     pub fn finish_direct_process_bif_exception(
         &mut self,
@@ -36902,7 +36371,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// private until the future's resume recipe commits a terminal. Rejection
     /// returns the intact call so the scheduler can retire it without losing
     /// executable ownership.
-
     #[doc(hidden)]
     pub fn arm_direct_process_bif_trap(
         &mut self,
@@ -36941,7 +36409,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether one direct process-BIF future retains its lexical continuation.
-
     #[doc(hidden)]
     #[must_use]
     pub fn has_parked_direct_process_bif_trap(&self) -> bool {
@@ -36953,7 +36420,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// This is the paired terminal when future publication or a later effect
     /// commit is refused. A destination that already committed must instead be
     /// consumed through [`Self::finish_parked_direct_process_bif_resume`].
-
     #[doc(hidden)]
     pub fn abort_parked_direct_process_bif_trap(&mut self) -> bool {
         let Some(holder) = self.parked_direct_process_bif_trap.as_ref() else {
@@ -36973,7 +36439,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Generic native and fiber traps retain their X0 destination. A direct
     /// process BIF consumes its exact prepared X0 destination and only then
     /// exposes its ordinary IP or tail-return continuation.
-
     #[doc(hidden)]
     pub fn publish_parked_trap_return_build(&mut self, result: dreamvm_gc::ProcessBuiltTerm) {
         if let Some(holder) = self.parked_direct_process_bif_trap.as_ref() {
@@ -37024,7 +36489,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish a completed trap exception against its saved direct call.
-
     #[doc(hidden)]
     pub fn publish_parked_trap_exception(&mut self, exception: ResidentException) {
         if let Some(holder) = self.parked_direct_process_bif_trap.as_ref() {
@@ -37059,7 +36523,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Failed and unattempted recipes retire the still-unpublished call.
     /// Successful latches must match the exact destination stage that already
     /// committed. The generic native/fiber path reports `Ok(false)`.
-
     #[doc(hidden)]
     pub fn validate_parked_direct_process_bif_resume(
         &self,
@@ -37098,7 +36561,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// to `Returned`. The generic resume validator intentionally accepts a
     /// successful return only after that publication and therefore cannot be
     /// used at this prepublication boundary.
-
     #[doc(hidden)]
     pub fn validate_parked_direct_process_bif_return_prepublication(
         &self,
@@ -37126,14 +36588,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// that performed terminal validation and publication. The take itself is
     /// infallible so no assertion can unwind after a result or exception has
     /// become visible.
-
     #[doc(hidden)]
     pub fn finish_parked_direct_process_bif_resume(&mut self) -> bool {
         self.parked_direct_process_bif_trap.take().is_some()
     }
 
     /// Install one direct yielding continuation over the existing X prefix.
-
     #[doc(hidden)]
     pub fn finish_direct_process_bif_yielding(
         &mut self,
@@ -37158,7 +36618,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Pin one exact argument for post-call terminal construction.
-
     #[doc(hidden)]
     pub fn pin_resident_stateless_bif_argument(
         &self,
@@ -37183,7 +36642,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish a synchronous argument return without exposing its word.
-
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_return_argument(
         &mut self,
@@ -37208,7 +36666,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one fixed atom word prepared before a nonreplayable body ran.
-
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_return_fixed_atom(
         &mut self,
@@ -37228,7 +36685,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one atomically built synchronous return.
-
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_return_build(
         &mut self,
@@ -37248,7 +36704,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Install one binary-match result tuple into its unpublished root suffix.
-
     #[doc(hidden)]
     pub fn finish_resident_binary_match_build(
         &mut self,
@@ -37282,7 +36737,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish a guard failure without allocating an exception.
-
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_guard_failure(
         &mut self,
@@ -37300,7 +36754,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one complete resident exception terminal.
-
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_exception(
         &mut self,
@@ -37324,7 +36777,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish a once-only exception and consume its saved scalar decision.
-
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_once_exception(
         &mut self,
@@ -37355,7 +36807,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one selected asynchronous trap start.
-
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_trap(
         &mut self,
@@ -37374,7 +36825,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one selected yielding admission start.
-
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_yielding(
         &mut self,
@@ -37393,7 +36843,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire an exact unpublished stateless-BIF request after failure.
-
     #[doc(hidden)]
     pub fn abort_resident_stateless_bif(
         &mut self,
@@ -38201,7 +37650,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// with the `erlang:apply/3` MFA. Keep the register file immutable here and
     /// express that reorder solely in the destination-owned build plan, so a
     /// root-inventory retry observes the exact original instruction inputs.
-
     fn request_apply_badarg_materialization(
         &mut self,
         arity: usize,
@@ -38394,7 +37842,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one exception request before its heap transaction begins.
-
     #[doc(hidden)]
     pub fn prepare_resident_exception_materialization(
         &self,
@@ -38404,7 +37851,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished exception request after precommit failure.
-
     #[doc(hidden)]
     pub fn abort_resident_exception_materialization(
         &mut self,
@@ -38453,7 +37899,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Only the exception plan and its pending generation are discarded. The
     /// The exact missing source and already published GetMapElements prefix
     /// remain in the holder, so retry cannot replay membership work.
-
     #[doc(hidden)]
     pub fn retry_get_map_elements_exception_materialization(
         &mut self,
@@ -38478,7 +37923,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Withdraw one retryable map-update exception request without retiring it.
-
     #[doc(hidden)]
     pub fn retry_map_update_exception_materialization(
         &mut self,
@@ -38509,7 +37953,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// rebuild that plan. Clearing only this pending generation lets the
     /// scheduler retry exception construction without replaying phase one or
     /// any ordered put.
-
     #[doc(hidden)]
     pub fn retry_writable_exception_materialization(
         &mut self,
@@ -38545,7 +37988,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// pending exception generation leaves the rootless initialization
     /// request eligible to rebuild the same `system_limit` exception without
     /// changing X0 or the instruction pointer.
-
     #[doc(hidden)]
     pub fn retry_writable_initialization_exception_materialization(
         &mut self,
@@ -38568,7 +38010,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one completely installed resident exception after heap commit.
-
     #[doc(hidden)]
     pub fn finish_resident_exception_materialization(
         &mut self,
@@ -38689,7 +38130,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve one caught exception unwind without mutating live execution.
-
     #[doc(hidden)]
     fn request_resident_exception_unwind(
         &mut self,
@@ -39002,7 +38442,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one unwind request before its heap transaction begins.
-
     #[doc(hidden)]
     pub fn prepare_resident_exception_unwind(
         &self,
@@ -39012,7 +38451,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished unwind request after precommit failure.
-
     #[doc(hidden)]
     pub fn abort_resident_exception_unwind(
         &mut self,
@@ -39047,7 +38485,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one caught or heap-independent uncaught exception terminal.
-
     #[doc(hidden)]
     pub fn finish_resident_exception_unwind(
         &mut self,
@@ -39198,7 +38635,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one request and retain its allocation-free destination.
-
     #[doc(hidden)]
     pub fn prepare_resident_module_info_target(
         &self,
@@ -39212,7 +38648,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished request after a precommit failure.
-
     #[doc(hidden)]
     pub fn abort_resident_module_info(
         &mut self,
@@ -39226,7 +38661,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mint the infallible postcommit partition for one prepared result.
-
     #[doc(hidden)]
     pub fn resident_module_info_result_partition(
         &mut self,
@@ -39245,7 +38679,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve the sole resident request-source holder for introspection.
-
     #[doc(hidden)]
     pub fn begin_resident_introspect_source(
         &mut self,
@@ -39259,7 +38692,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether an imported introspection request role is retained for retry.
-
     #[doc(hidden)]
     #[must_use]
     pub fn has_resident_introspect_source(&self) -> bool {
@@ -39267,7 +38699,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mint the infallible publication partition after request import commits.
-
     #[doc(hidden)]
     pub fn resident_introspect_source_partition(
         &mut self,
@@ -39283,7 +38714,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend the imported request role through the resident term facade.
-
     #[doc(hidden)]
     pub fn with_resident_introspect_source<R>(
         &self,
@@ -39299,14 +38729,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire an imported request role after reply preparation or failed import.
-
     #[doc(hidden)]
     pub fn clear_resident_introspect_source(&mut self) {
         self.resident_introspect_source = None;
     }
 
     /// Parse one selected process-info request against its imported source.
-
     #[doc(hidden)]
     pub fn parse_selected_introspect_request(
         &self,
@@ -39470,7 +38898,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Capture the execution-state half of one selected process-info answer.
-
     #[doc(hidden)]
     pub fn selected_introspect_execution_snapshot(
         &self,
@@ -39663,7 +39090,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one request and retain its allocation-free destination.
-
     #[doc(hidden)]
     pub fn prepare_resident_operand_target(
         &self,
@@ -39677,7 +39103,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished request after any precommit failure.
-
     #[doc(hidden)]
     pub fn abort_resident_operand(
         &mut self,
@@ -39696,7 +39121,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mint the exact infallible postcommit partition for one prepared target.
-
     #[doc(hidden)]
     pub fn resident_operand_result_partition(
         &mut self,
@@ -39716,7 +39140,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one activated list projection before its heap transaction.
-
     #[doc(hidden)]
     pub fn prepare_list_deconstruction_target(
         &self,
@@ -39756,7 +39179,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished list projection after a precommit failure.
-
     #[doc(hidden)]
     pub fn abort_list_deconstruction(
         &self,
@@ -39768,7 +39190,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Commit one already installed and projected cons without a failure edge.
-
     #[doc(hidden)]
     pub fn finish_list_deconstruction(
         &mut self,
@@ -39780,7 +39201,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one activated tuple-child request before its heap transaction.
-
     #[doc(hidden)]
     pub fn prepare_tuple_element_projection_target(
         &self,
@@ -39808,7 +39228,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished tuple-child request after precommit failure.
-
     #[doc(hidden)]
     pub fn abort_tuple_element_projection(
         &self,
@@ -39820,7 +39239,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one already installed tuple child without a failure edge.
-
     #[doc(hidden)]
     pub fn finish_tuple_element_projection(
         &mut self,
@@ -39831,7 +39249,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one shallow tuple-update request before heap preparation.
-
     #[doc(hidden)]
     pub fn prepare_update_record_materialization_target(
         &self,
@@ -39859,7 +39276,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished tuple-update request.
-
     #[doc(hidden)]
     pub fn abort_update_record_materialization(
         &self,
@@ -39871,7 +39287,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one committed shallow tuple update with no failure edge.
-
     #[doc(hidden)]
     pub fn finish_update_record_materialization(
         &mut self,
@@ -39886,7 +39301,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The callback cannot retain the candidate reference. The process-owned
     /// terminal validates it against the inventoried mailbox payload directly;
     /// later writes to the original destination register are irrelevant.
-
     #[doc(hidden)]
     pub fn with_resident_receive_removal_source<R>(
         &self,
@@ -39907,7 +39321,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Finish one trace-settled selected receive exactly once.
-
     #[doc(hidden)]
     pub fn finish_resident_receive_removal(&mut self, request: ResidentReceiveRemovalRequest) {
         self.with_resident_receive_removal_source(&request, |_| ())
@@ -39925,14 +39338,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire the rootless receive barrier during contained process exit.
-
     #[doc(hidden)]
     pub fn abort_resident_receive_candidate(&mut self) {
         self.resident_receive_candidate = None;
     }
 
     /// Whether ordinary ingress must remain behind one active receive scan.
-
     #[doc(hidden)]
     #[must_use]
     pub fn has_active_resident_receive_candidate(&self) -> bool {
@@ -39940,7 +39351,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one SelectVal request before entering the complete root scope.
-
     #[doc(hidden)]
     pub fn prepare_resident_select_val_target(
         &self,
@@ -39954,7 +39364,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished SelectVal request after precommit failure.
-
     #[doc(hidden)]
     pub fn abort_resident_select_val(
         &mut self,
@@ -39973,7 +39382,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate one fresh-record request before entering the root scope.
-
     #[doc(hidden)]
     pub fn prepare_resident_put_record_target(
         &self,
@@ -39987,7 +39395,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exact unpublished fresh-record request.
-
     #[doc(hidden)]
     pub fn abort_resident_put_record(
         &mut self,
@@ -40001,7 +39408,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mint the sole postcommit result partition for a fresh record.
-
     #[doc(hidden)]
     pub fn resident_put_record_result_partition(
         &mut self,
@@ -40024,7 +39430,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Replace one committed semantic failure with its resident exception.
-
     #[doc(hidden)]
     pub fn finish_resident_put_record_exception(
         &mut self,
@@ -40056,7 +39461,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mint the sole postcommit publication partition for this SelectVal batch.
-
     #[doc(hidden)]
     pub fn resident_select_val_result_partition(
         &mut self,
@@ -40075,7 +39479,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Select the exact target through owner-joined lexical resident views.
-
     #[doc(hidden)]
     pub fn complete_resident_select_val(
         &mut self,
@@ -40154,7 +39557,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// before either the process holder or its nonwrapping wrapper generation
     /// advances. Rejection therefore leaves registers, the prior holder, and
     /// generation state unchanged.
-
     fn install_yielding_bif_from_x_prefix(
         &mut self,
         start: dreamvm_error::YieldingBifStart,
@@ -40215,7 +39617,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether a selected yielding wrapper is resident on this interpreter.
-
     #[doc(hidden)]
     #[must_use]
     pub fn has_resident_yielding_bif(&self) -> bool {
@@ -40224,7 +39625,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Move the continuation body out for one bounded resume while retaining
     /// its canonical root slab in the complete resident inventory.
-
     #[doc(hidden)]
     pub fn take_resident_yielding_continuation(
         &mut self,
@@ -40237,7 +39637,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Restore one continuation after a nonterminal bounded slice.
-
     #[doc(hidden)]
     pub fn restore_resident_yielding_continuation(
         &mut self,
@@ -40251,7 +39650,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retire the complete selected yielding wrapper after its return or
     /// exception has published.
-
     #[doc(hidden)]
     pub fn finish_resident_yielding_bif(&mut self) {
         let wrapper = self
@@ -40265,7 +39663,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Classify and advance one retained list cursor under the exact heap.
-
     #[doc(hidden)]
     pub fn pop_resident_yielding_list_root(
         &mut self,
@@ -40301,7 +39698,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Return the arity of one retained tuple under the exact heap.
-
     #[doc(hidden)]
     pub fn resident_yielding_tuple_arity(
         &mut self,
@@ -40321,7 +39717,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Return the byte length of one retained whole-byte binary view.
-
     #[doc(hidden)]
     pub fn resident_yielding_binary_len(
         &mut self,
@@ -40346,7 +39741,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// root build has installed the piece. Match-context cursors remain part
     /// of the view, so byte offsets start at the current cursor rather than
     /// at the underlying binary's first bit.
-
     #[doc(hidden)]
     pub fn resident_yielding_binary_part_source(
         &mut self,
@@ -40406,7 +39800,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Copy one exact retained binary window into bounded host scratch.
-
     #[doc(hidden)]
     pub fn copy_resident_yielding_binary_window(
         &mut self,
@@ -40428,7 +39821,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend one exact retained binary window to an object-safe visitor.
-
     #[doc(hidden)]
     pub fn visit_resident_yielding_binary_window(
         &mut self,
@@ -40454,7 +39846,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Lend two exact retained binary windows to one object-safe visitor.
-
     #[doc(hidden)]
     pub fn visit_resident_yielding_binary_window_pair(
         &mut self,
@@ -40491,7 +39882,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project one retained small integer into host scalar state.
-
     #[doc(hidden)]
     pub fn resident_yielding_small_integer(
         &mut self,
@@ -40510,7 +39900,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project one retained integer or float into host-owned scalar state.
-
     #[doc(hidden)]
     pub fn resident_yielding_number(
         &mut self,
@@ -40530,7 +39919,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Classify a retained integer without cloning its resident bigint.
-
     #[doc(hidden)]
     pub fn resident_yielding_integer_sign_magnitude(
         &mut self,
@@ -40551,7 +39939,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Copy one bounded integer magnitude window from a retained root.
-
     #[doc(hidden)]
     pub fn resident_yielding_integer_limb_window(
         &mut self,
@@ -40575,7 +39962,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project one retained yielding root as a canonical atom identity.
-
     #[doc(hidden)]
     pub fn resident_yielding_atom_identity(
         &mut self,
@@ -40595,7 +39981,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project the exact lexical family of one retained yielding root.
-
     #[doc(hidden)]
     pub fn resident_yielding_etf_term_class(
         &mut self,
@@ -40615,7 +40000,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project canonical ETF identity without exposing its resident slot.
-
     #[doc(hidden)]
     pub fn resident_yielding_etf_identity(
         &mut self,
@@ -40663,7 +40047,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project rootless callable ETF metadata.
-
     #[doc(hidden)]
     pub fn resident_yielding_etf_fun_header(
         &mut self,
@@ -40700,7 +40083,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain one callable environment child in the resident root slab.
-
     #[doc(hidden)]
     pub fn retain_resident_yielding_etf_fun_environment(
         &mut self,
@@ -40740,7 +40122,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project rootless definition-order native-record metadata.
-
     #[doc(hidden)]
     pub fn resident_yielding_etf_native_record_header(
         &mut self,
@@ -40785,7 +40166,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain one definition-order native-record value in the root slab.
-
     #[doc(hidden)]
     pub fn retain_resident_yielding_etf_native_record_value(
         &mut self,
@@ -40814,7 +40194,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project one binary or bitstring extent.
-
     #[doc(hidden)]
     pub fn resident_yielding_etf_bitstring_len(
         &mut self,
@@ -40834,7 +40213,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Observe OTP's iovec payload split without lending its resident lease.
-
     #[doc(hidden)]
     pub fn resident_yielding_etf_iovec_scattered_payload(
         &mut self,
@@ -40854,7 +40232,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain the exact immutable binary owner for a scattered iovec part.
-
     #[doc(hidden)]
     pub fn resident_yielding_etf_iovec_binary_source(
         &mut self,
@@ -40879,7 +40256,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Copy one bounded bit chunk from the visible bitstring window. Match
     /// contexts can begin after the backing source's first bit, so the caller's
     /// offset is relative to the current cursor.
-
     #[doc(hidden)]
     pub fn resident_yielding_etf_bitstring_chunk(
         &mut self,
@@ -40924,7 +40300,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain an inert nil root for ETF snapshot and traversal state.
-
     #[doc(hidden)]
     pub fn retain_resident_yielding_nil_root(
         &mut self,
@@ -40938,7 +40313,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Project one retained yielding root as an opaque native resource.
-
     #[doc(hidden)]
     pub fn resident_yielding_resource_ref(
         &mut self,
@@ -40963,7 +40337,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// boundary because its failure label is a process-local bytecode
     /// coordinate. Zstd's NIF leaves enter through ordinary `CallExt` sites,
     /// so they always carry `NO_FAIL` here.
-
     #[doc(hidden)]
     #[must_use]
     pub fn resident_yielding_trap_is_unguarded(&self) -> bool {
@@ -40971,7 +40344,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Park a regex worker without detaching the existing argument/root holder.
-
     #[doc(hidden)]
     pub fn park_resident_regex_trap(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
@@ -40998,7 +40370,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Install a completed worker's builder into the exact parked regex holder.
-
     #[doc(hidden)]
     pub fn restore_parked_regex_continuation(
         &mut self,
@@ -41020,7 +40391,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Validate restored completion before the scheduler republishes the caller.
-
     #[doc(hidden)]
     pub fn finish_parked_regex_resume(&mut self) -> bool {
         let Some(wrapper) = self.yielding_bif.as_mut() else {
@@ -41039,7 +40409,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire a failed parked yielding call before installing its failure.
-
     #[doc(hidden)]
     pub fn retire_failed_parked_yielding_bif(&mut self) {
         if self
@@ -41056,7 +40425,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// Every value, including prepared `true`, already occupies this holder's
     /// ordinary root slab. The added state contains scalar coordinates only.
-
     #[doc(hidden)]
     pub fn park_resident_display_string_trap(
         &mut self,
@@ -41105,7 +40473,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Select the two original BIF argument roots of one parked display write.
-
     #[doc(hidden)]
     pub fn resident_parked_display_string_arguments(
         &self,
@@ -41129,7 +40496,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish the pre-reserved display return and retire its original holder.
-
     #[doc(hidden)]
     pub fn publish_parked_display_string_return(&mut self) {
         let Some(ResidentYieldingParkedPurpose::DisplayString {
@@ -41155,7 +40521,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// has been built. A failed detach therefore conserves the exact source,
     /// while success makes later continuation retry independent of the
     /// process heap without exposing an execution word.
-
     #[doc(hidden)]
     pub fn take_resident_yielding_owned_roots(
         &mut self,
@@ -41199,7 +40564,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Compare two retained yielding roots under the requested BEAM relation.
-
     #[doc(hidden)]
     pub fn resident_yielding_roots_equal(
         &mut self,
@@ -41225,7 +40589,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Compare two retained roots under BEAM's exact total term order.
-
     #[doc(hidden)]
     pub fn resident_yielding_roots_total_cmp(
         &mut self,
@@ -41247,7 +40610,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Advance one bounded rooted semantic pair retained by the yielding BIF.
-
     #[doc(hidden)]
     pub fn start_or_resume_resident_yielding_semantic_pair(
         &mut self,
@@ -41352,7 +40714,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve one yielding semantic-pair descendant-root placeholder.
-
     #[doc(hidden)]
     pub fn prepare_resident_yielding_semantic_pair_root(
         &mut self,
@@ -41428,7 +40789,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Bind one fulfilled semantic-pair descendant root.
-
     #[doc(hidden)]
     pub fn finish_resident_yielding_semantic_pair_root(
         &mut self,
@@ -41466,7 +40826,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one unfulfilled semantic-pair descendant-root placeholder.
-
     #[doc(hidden)]
     pub fn cancel_resident_yielding_semantic_pair_root(
         &mut self,
@@ -41494,7 +40853,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire a newly admitted duplicate semantic-pair role from the tail.
-
     #[doc(hidden)]
     pub fn retire_resident_yielding_semantic_pair_duplicate_root(
         &mut self,
@@ -41523,7 +40881,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve the exact capacity requested by one unchanged comparison.
-
     #[doc(hidden)]
     pub fn reserve_resident_yielding_semantic_pair(
         &mut self,
@@ -41563,7 +40920,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one completed semantic comparison and every descendant root.
-
     #[doc(hidden)]
     pub fn finish_resident_yielding_semantic_pair(
         &mut self,
@@ -41581,7 +40937,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Read one OTP portable-hash range from an exact retained root.
-
     #[doc(hidden)]
     pub fn resident_yielding_portable_hash_range(
         &self,
@@ -41619,7 +40974,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Start or resume one bounded portable hash over an exact yielding root.
-
     #[doc(hidden)]
     pub fn start_or_resume_resident_yielding_portable_hash(
         &mut self,
@@ -41688,7 +41042,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve exactly the host capacity requested by the unchanged hash.
-
     #[doc(hidden)]
     pub fn reserve_resident_yielding_portable_hash(
         &mut self,
@@ -41715,7 +41068,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Prepare complete-inventory coordinates for one Hybrid child root.
-
     #[doc(hidden)]
     pub fn prepare_resident_yielding_portable_hash_root(
         &mut self,
@@ -41764,7 +41116,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Bind one portable-hash semantic root after inventory fulfillment.
-
     #[doc(hidden)]
     pub fn finish_resident_yielding_portable_hash_root(
         &mut self,
@@ -41792,7 +41143,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Cancel one unfulfilled portable-hash semantic-root admission.
-
     #[doc(hidden)]
     pub fn cancel_resident_yielding_portable_hash_root(
         &mut self,
@@ -41813,7 +41163,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one terminal portable-hash session and all of its roots.
-
     #[doc(hidden)]
     pub fn finish_resident_yielding_portable_hash(
         &mut self,
@@ -41831,7 +41180,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Transfer one retained map root into a dynamically opened snapshot.
-
     #[doc(hidden)]
     pub fn open_resident_yielding_map_snapshot(
         &mut self,
@@ -41860,7 +41208,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Advance the source-free schedule for one resident yielding snapshot.
-
     #[doc(hidden)]
     pub fn start_or_resume_resident_yielding_map_snapshot(
         &mut self,
@@ -41944,7 +41291,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Whether one live snapshot has a fully prepared unpublished entry.
-
     #[doc(hidden)]
     pub fn resident_yielding_map_snapshot_is_ready(
         &self,
@@ -41968,7 +41314,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Translate one snapshot-local semantic role into the `YieldingBif`
     /// category without exposing its resident word.
-
     #[doc(hidden)]
     pub fn resident_yielding_map_snapshot_semantic_category_ordinal(
         &self,
@@ -42006,7 +41351,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve one snapshot-owned semantic-root placeholder.
-
     #[doc(hidden)]
     pub fn prepare_resident_yielding_map_snapshot_semantic_root(
         &mut self,
@@ -42064,7 +41408,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Bind one fulfilled snapshot semantic root to its unchanged schedule.
-
     #[doc(hidden)]
     pub fn finish_resident_yielding_map_snapshot_semantic_root(
         &mut self,
@@ -42099,7 +41442,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one unfulfilled snapshot semantic-root placeholder.
-
     #[doc(hidden)]
     pub fn cancel_resident_yielding_map_snapshot_semantic_root(
         &mut self,
@@ -42126,7 +41468,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire a newly admitted duplicate snapshot role from the exact tail.
-
     #[doc(hidden)]
     pub fn retire_resident_yielding_map_snapshot_duplicate_root(
         &mut self,
@@ -42152,7 +41493,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Reserve the exact capacity requested by one snapshot schedule.
-
     #[doc(hidden)]
     pub fn reserve_resident_yielding_map_snapshot(
         &mut self,
@@ -42188,7 +41528,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Hash one retained yielding root under exact BEAM semantics.
-
     #[doc(hidden)]
     pub fn resident_yielding_root_hash(
         &mut self,
@@ -42208,7 +41547,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain one tuple element in a newly reserved slab slot.
-
     #[doc(hidden)]
     pub fn retain_resident_yielding_tuple_element(
         &mut self,
@@ -42240,7 +41578,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retain another slab slot containing one current resident value.
-
     #[doc(hidden)]
     pub fn retain_resident_yielding_root(
         &mut self,
@@ -42254,7 +41591,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Release one selected yielding root without allocation.
-
     #[doc(hidden)]
     pub fn release_resident_yielding_root(
         &mut self,
@@ -42271,7 +41607,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// Generations validate before any projection. The slab keeps every source
     /// live until the same stopped cons transaction publishes its result.
-
     #[doc(hidden)]
     pub fn pin_resident_yielding_roots(
         &self,
@@ -42306,7 +41641,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Physical root and snapshot slots examined by complete-root traversal.
-
     #[doc(hidden)]
     pub fn resident_yielding_root_storage_extent(
         &self,
@@ -42342,7 +41676,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// This is the sole bridge into the scheduler's verified category-major
     /// RootInventory. It validates every ID before returning any mapping and
     /// exact-boxes the transient ordinal cohort.
-
     #[doc(hidden)]
     pub fn resident_yielding_root_category_ordinals(
         &self,
@@ -42368,7 +41701,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Return the ordinary lexical BIF row and retained original arguments
     /// paired with this yielding continuation.
-
     #[doc(hidden)]
     pub fn resident_yielding_bif_origin(
         &self,
@@ -42382,7 +41714,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Select a scalar representation-key prefix before per-entry semantic
     /// root admission. A missing prefix leaves the ordinary step untouched.
-
     #[doc(hidden)]
     pub fn prepare_resident_yielding_map_snapshot_batch(
         &self,
@@ -42452,7 +41783,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Mint the infallible publication partition after one committed scalar
     /// prefix. No child roles or ready-entry state changed in this path.
-
     #[doc(hidden)]
     pub fn resident_yielding_map_snapshot_batch_result_partition(
         &mut self,
@@ -42501,7 +41831,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Validate one opaque map snapshot and its exact accumulator before the
     /// scheduler enters complete RootInventory.
-
     #[doc(hidden)]
     pub fn prepare_resident_yielding_map_snapshot_step(
         &self,
@@ -42566,7 +41895,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Revalidate one precommit snapshot token and mint the mandatory
     /// allocation-free publication partition after the heap commit.
-
     #[doc(hidden)]
     pub fn resident_yielding_map_snapshot_result_partition(
         &mut self,
@@ -42629,7 +41957,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire one exhausted map snapshot and its transferred map root.
-
     #[doc(hidden)]
     pub fn retire_resident_yielding_map_snapshot(
         &mut self,
@@ -42650,7 +41977,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Consume a validated canonical-map pair cohort after target publication.
-
     #[doc(hidden)]
     pub fn consume_resident_yielding_canonical_map_roots(
         &mut self,
@@ -42678,7 +42004,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// capacity without extending the root set. The eventual postcommit
     /// partition can therefore fill the owner-minted nil gap and result
     /// without allocation. Every other branch is read-only.
-
     #[doc(hidden)]
     pub fn prepare_resident_yielding_build_target(
         &mut self,
@@ -42824,7 +42149,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Mint the sole postcommit partition for one prepared yielding target.
-
     #[doc(hidden)]
     pub fn resident_yielding_build_result_partition(
         &mut self,
@@ -42838,7 +42162,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one already-resident root as the final yielding result.
-
     #[doc(hidden)]
     pub fn publish_resident_yielding_return_root(
         &mut self,
@@ -42856,35 +42179,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Charge one completed yielding slice exactly once.
-
     #[doc(hidden)]
     pub fn charge_resident_yielding_reductions(&mut self, reductions: u32) {
         self.charge_raw_reductions(reductions);
     }
 
     /// Charge selected system-task work against this running slot.
-
     #[doc(hidden)]
     pub fn charge_resident_system_task_reductions(&mut self, reductions: u32) {
         self.charge_raw_reductions(reductions);
     }
 
     /// Charge one bounded selected-send detach slice exactly once.
-
     #[doc(hidden)]
     pub fn charge_selected_send_detach_reductions(&mut self, reductions: u32) {
         self.charge_raw_reductions(reductions);
     }
 
     /// Charge exact bounded Rustler load-info work without opcode replay.
-
     #[doc(hidden)]
     pub fn charge_resident_nif_init_reductions(&mut self, reductions: u32) {
         self.charge_raw_reductions(reductions);
     }
 
     /// Resolve a yielding guard failure without allocating an exception.
-
     #[doc(hidden)]
     pub fn publish_resident_yielding_guard_failure(
         &mut self,
@@ -42909,7 +42227,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Retire a terminal or failed resident yielding holder.
-
     #[doc(hidden)]
     pub fn retire_resident_yielding_bif(&mut self) {
         self.finish_resident_yielding_bif();
@@ -42920,7 +42237,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Promote a completed direct yielding tail call to the canonical return
     /// continuation consumed by the next immediate dispatcher prologue.
-
     #[doc(hidden)]
     pub fn complete_direct_yielding_tail_return(&mut self) {
         if self.direct_tail_return_after_yielding {
@@ -42935,7 +42251,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// The callback cannot retain a resident word. All capacity is established
     /// before the prefix is exposed, so a successful guarded import can fill
     /// the still-private child without a later allocation or word escape.
-
     #[doc(hidden)]
     pub fn with_selected_fiber_eval_argument_slots<R>(
         &mut self,
@@ -42955,7 +42270,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// claimed. The stopped child-heap transaction fills this prefix only
     /// after its RegionSet swap commits, and the complete interpreter owner is
     /// installed into the resident before directory activation publishes.
-
     #[doc(hidden)]
     pub fn with_selected_spawn_argument_slots<R>(
         &mut self,
@@ -42972,7 +42286,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// The higher-ranked process scope owns the callback. No resident word can
     /// escape the still-private `whereis_name/1` child before publication.
-
     #[doc(hidden)]
     pub fn with_selected_fiber_resolver_argument_slot<R>(
         &mut self,
@@ -43882,7 +43195,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Exact initialized Y-frame extent retained by the current instruction.
-
     #[doc(hidden)]
     #[must_use]
     pub fn initialized_y_root_extent(&self) -> usize {
@@ -43890,7 +43202,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Publish one atomically installed exception into the empty resident slot.
-
     #[doc(hidden)]
     pub fn install_resident_exception(&mut self, exception: ResidentException) {
         assert!(
@@ -43911,7 +43222,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// same-IP retry cannot rediscover an abandoned recipe. An exception that
     /// was being unwound is replaced as part of the same terminal rather than
     /// leaving two competing exception authorities.
-
     #[doc(hidden)]
     pub fn finish_resident_transaction_failure(&mut self, exception: ResidentException) {
         self.pending_dynamic_apply_outer.clear();
@@ -43962,14 +43272,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     /// Charge a selected stateless BIF's pre-evaluated raw cost.
-
     #[doc(hidden)]
     pub fn charge_resident_stateless_bif_cost(&mut self, raw: u32) {
         self.charge_raw_reductions(raw);
     }
 
     /// Charge one bounded selected persistent-term scan slice.
-
     #[doc(hidden)]
     pub fn charge_persistent_term_work(&mut self, work: usize) {
         self.charge_raw_reductions(u32::try_from(work).unwrap_or(u32::MAX));
@@ -44291,7 +43599,6 @@ impl From<RegionSetFunMetadata> for SelectedFunDispatchMetadata {
 ///
 /// OTP's `erl_fun.c::erts_get_fun_mfa` follows the active fun entry address.
 /// Purge preparation withdraws that address before execution leases retire.
-
 fn selected_local_fun_info_name(
     metadata: &RegionSetFunMetadata,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
@@ -44693,7 +44000,6 @@ fn runtime_dispatch_requires_register_restore(step: &Result<DispatchStep, Interp
 /// deliberately absent: their schedulers still borrow the expanded X prefix
 /// until settlement. The original outer inputs instead remain in the
 /// process-owned dynamic-apply frames and are restored at the next slot entry.
-
 fn selected_dynamic_mfa_requires_register_restore(
     step: &Result<DispatchStep, InterpError>,
 ) -> bool {
@@ -44712,7 +44018,6 @@ fn selected_dynamic_mfa_requires_register_restore(
 /// These same-IP services still consume the expanded target X prefix as their
 /// source. Keep every enclosing dynamic apply frame in process-owned roots
 /// until the scheduler settles or aborts the source transaction.
-
 fn selected_dynamic_apply_retains_outer(step: &Result<DispatchStep, InterpError>) -> bool {
     matches!(
         step,
@@ -46079,7 +45384,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Build one undefined-call argument list through the resident lexical
     /// holder before an error-handler reroute mutates the module or call stack.
-
     fn replay_selected_error_handler_reroute_args(
         &mut self,
         destination: Register,
@@ -46247,7 +45551,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// The hook is what Elixir protocol consolidation and several mocking
     /// libraries build on, so a module defining it saw `undef` on DREAM where
     /// OTP dispatched.
-
     fn try_dispatch_module_undefined_handler(
         &mut self,
         target_module: &AtomIndex,
@@ -49667,7 +48970,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// OTP collapses return-to frames only for the same trace session.
-
     fn selected_tail_chain_has_return_to(call_stack: &[ReturnFrame], session_id: u64) -> bool {
         for frame in call_stack.iter().rev() {
             if frame.return_trace.as_ref().is_some_and(|mark| {
@@ -49688,7 +48990,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// A normal native result reached its exact caller CP. The frame retains
     /// all frozen event authority while X0 remains under the full inventory.
-
     fn selected_native_trace_completion_ready(&self, ip: usize) -> bool {
         let frame_mark = self
             .process
@@ -49716,7 +49017,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Retain the frame and sole return value until every session publishes.
     /// No caller stack, CP, module or X register changes on a pending service.
-
     fn selected_return_trace_preflight(&mut self) -> Result<(), InterpError> {
         let depth = self.process.call_stack.len();
         if let Some(holder) = self.process.selected_call_trace.as_ref() {
@@ -50102,7 +49402,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// is active AND this process has no trace flags -- the `fib`/`sieve`
     /// recursion spine pays nothing. OTP gets this free from its per-code
     /// breakpoint bit; DREAM gates on the VM-level counters.
-
     fn resolve_selected_call_input(
         workspace: &SelectedTraceMatchEvaluationWorkspace,
         path: SelectedTraceInputPathId,
@@ -50297,7 +49596,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Capture the caller CP and live dump once, before callee entry changes
     /// the stack. The selected call holder retains only canonical identities
     /// and bytes; allocation refusal precedes event publication.
-
     fn capture_selected_call_context(
         &self,
         tail_call: bool,
@@ -50381,7 +49679,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Capture logical continuation metadata before the trace body executes.
     /// The depth comes from the immutable program's OTP compilation option.
-
     fn capture_selected_call_frames(
         &self,
         tail_call: bool,
@@ -50488,7 +49785,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Finish every selected call route before the callee body becomes live.
-
     fn selected_call_trace_preflight(
         &mut self,
         callee_module: &ExecutionModuleDispatchBorrow,
@@ -50832,7 +50128,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// form. The retained holder keys replay to the caller's unchanged IP and
     /// MFA, so a scheduler retry cannot resume a different route or emit the
     /// same entry twice.
-
     fn selected_call_trace_preflight_mfa(
         &mut self,
         module: erly_symbols::Atom,
@@ -51117,7 +50412,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Resolve a native or dynamically selected MFA without interning into an
     /// ambient table, then run the same selected call-entry preflight used by
     /// labelled BEAM functions.
-
     fn selected_named_call_trace_preflight(
         &mut self,
         module: &str,
@@ -53415,7 +52709,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///     on-disk open, which spins up the device exactly as for a real file.
     ///     The temp files live with this VM's code path. A cloned code-path
     ///     handle shares them; an independent VM gets its own lazy temp root.
-
     fn try_intercept_embedded_file(
         &mut self,
         module_name: &str,
@@ -53716,7 +53009,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `None` here deliberately lets that resident transaction serve every
     /// registered callback while retaining the one interpreter-side effect
     /// required by `os_mon:init/1`.
-
     fn try_intercept_os_mon(
         &mut self,
         module_name: &str,
@@ -56026,7 +55318,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Decode a selected port-targeted `send/2,3` without allocating under the
     /// resident term lender. The message and options remain lexical argument
     /// ordinals until the scheduler detaches their exact owned sources.
-
     fn advance_selected_send_options(
         &mut self,
         site: SelectedSendSite,
@@ -56237,7 +55528,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Route selected port unlink and exit through lexical settlement without
     /// constructing a legacy `Term` or replaying the calling instruction.
-
     fn try_intercept_port_signal(
         &mut self,
         module_name: &str,
@@ -56294,7 +55584,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// process-owned origin half are all prepared together by the scheduler
     /// settlement frame. An unresolved registered name remains a valid port
     /// monitor request and selects OTP's immediate `noproc` DOWN there.
-
     fn try_intercept_monitor_port(
         &mut self,
         module_name: &str,
@@ -56352,7 +55641,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// ordinary process monitor implementation. The selected scheduler frame
     /// withdraws both port-monitor halves and performs an optional DOWN sweep
     /// before completing the prearmed boolean terminal.
-
     fn try_intercept_demonitor_port(
         &mut self,
         module_name: &str,
@@ -56448,7 +55736,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Admit selected classic-inet owner transfer without materializing either
     /// argument as an owning `Term`.
-
     fn try_intercept_inet_controlling_process(
         &mut self,
         module_name: &str,
@@ -56837,7 +56124,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Drive the selected ordinary ETS point seam up to its stopped action.
-
     fn try_intercept_selected_ets_point(
         &mut self,
         module_name: &str,
@@ -58022,7 +57308,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// replace X registers. The fallible host allocation precedes every
     /// source-detaching BIF request, so retaining the frame after such a
     /// request cannot fail.
-
     fn push_selected_dynamic_apply_outer(
         &mut self,
         roots: [ProcessWord; 3],
@@ -58098,7 +57383,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// cases it in `beam_emu.c` `call_ext*` to expand the arg list into
     /// registers and jump directly to the target. DREAM mirrors this via
     /// `module_table` cross-module dispatch.
-
     fn try_intercept_apply3(
         &mut self,
         module_name: &str,
@@ -58223,7 +57507,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// proceeds to unwind without replay. Source-detaching requests retain the
     /// expanded target registers until their scheduler holder accepts them,
     /// while process-owned `PendingApply` frames retain the outer inputs.
-
     fn try_intercept_apply2(
         &mut self,
         module_name: &str,
@@ -62578,7 +61861,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Start or replay one exact selected process send without moving either
     /// register before the scheduler has published every trace phase.
     /// Inspect the existing lexical argument roles only when diagnostics are enabled.
-
     fn trace_selected_send_roles(&self, site: &'static str) {
         if !dispatch_trace::send_enabled() {
             return;
@@ -62691,7 +61973,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// X[0] = target Pid, X[1] = message.
     /// Returns the message in X[0] per BEAM semantics.
     /// Opcode helper for [`Instruction::Send`].
-
     fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         if self.process.selected_send.is_some() {
@@ -63903,7 +63184,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Classify one call-fun source without letting its owner-relative word
     /// escape, then park the existing resident exception transaction when the
     /// opcode must raise before dispatch.
-
     fn selected_call_fun_exception(
         &mut self,
         fun_register: Register,
@@ -64036,7 +63316,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// events), which made `CallFun2` dispatches -- the opcode modern
     /// OTP/Elixir compilers emit for fun calls -- invisible in a
     /// `dreamvm_interp=trace` run.
-
     fn dispatch_selected_call_fun(
         &mut self,
         fun_register: Register,
@@ -66208,7 +65487,6 @@ trait ActivatedOperandAuthority {
 
 /// One selected nonescaping operand view from either the current process owner
 /// or the exact activated module generation.
-
 enum LexicalOperandRef<'term> {
     Resident(RegionSetTermRef<'term>),
     Activated(ActivatedModuleLiteralTermRef<'term>),
@@ -66216,7 +65494,6 @@ enum LexicalOperandRef<'term> {
 
 /// One selected semantic operand resolved from its original instruction
 /// coordinate for the current bounded continuation.
-
 enum LexicalSemanticOperand<'module> {
     Resident(ExecutionWord),
     Activated(ActivatedModuleOperandRef<'module>),
@@ -66639,7 +65916,6 @@ impl LexicalOperandRef<'_> {
 /// Classification and scalar child projection allocate nothing. Complex
 /// comparison runs only through the Task-cold operand-local semantic workspace,
 /// never by broadening this view into `Term`, `OffHeapTerm`, or a raw word.
-
 fn with_lexical_operand<P: SchedulingPolicy, R>(
     op: &Operand,
     process: &ProcessImpl<P>,
@@ -67813,7 +67089,6 @@ mod tests {
 
     /// Process-BIF wrapper policy marks only the exact Rustler-authored owner;
     /// a DREAM-native slot stays independent even in the intercepted module.
-
     #[test]
     fn wrapper_dispatch_table_remains_authoritative_without_a_code_server() {
         use dreamvm_process::{ProcessTable, SpawnOpts};
@@ -69491,7 +68766,6 @@ mod tests {
     /// An interpreter exception and a hibernate handoff cannot own the process
     /// at the same time. Treat that state as an implementation-invariant
     /// violation rather than silently omitting the exception from the sweep.
-
     struct TripleBifCostPolicy;
 
     impl SchedulingPolicy for TripleBifCostPolicy {
@@ -71048,7 +70322,6 @@ mod tests {
     /// Assert a float-fixture function returns the atom `true`.
 
     /// Assert a float-fixture function raises `error:badarith`.
-
     #[test]
     fn float_register_bank_grows_on_demand() {
         // A fresh process has an empty float-register bank; writing FR2 grows
@@ -71219,7 +70492,6 @@ mod tests {
     /// four, so the walk crosses at least three slot boundaries.
 
     /// Drive a constructed module across yields the way the scheduler would.
-
     fn length_bif(bif_table: &BifTable) -> BifRef {
         bif_table
             .lookup("erlang", "length", 1)
