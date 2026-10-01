@@ -13,6 +13,9 @@ pub(super) fn set<'call>(
         Ok(key) => key,
         Err(exception) => return selected_socket_raise(call, exception),
     };
+    if registry.get(&key).is_none() && registry.closed_info(&key).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
     let native = match selected_socket_option_number(args, 4) {
         Ok(Some(native)) => native,
         Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
@@ -142,6 +145,9 @@ pub(super) fn get<'call>(
         Ok(key) => key,
         Err(exception) => return selected_socket_raise(call, exception),
     };
+    if registry.get(&key).is_none() && registry.closed_info(&key).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
     let option = match selected_socket_option_number(args, 2) {
         Ok(Some(option)) => option,
         Ok(None) => return selected_socket_integer_range(call, args, 2),
