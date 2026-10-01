@@ -44486,24 +44486,6 @@ fn linked_resource_call_owner(
     (entry.native_impl == interception.native_impl).then_some(interception)
 }
 
-/// Require a Rustler-authored stateless slot and the linked native owner before
-/// lending exact loaded-resource authority.
-fn linked_static_resource_call_owner(
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    bif: BifRef,
-    module: &str,
-) -> Option<&'static dreamvm_code_server::nif_interception::ModuleNifInterception> {
-    let entry = bif_table.entry_view(bif)?;
-    if entry.module != module
-        || entry.cost_metadata.authoring_surface
-            != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
-    {
-        return None;
-    }
-    let interception = dreamvm_code_server::nif_interception::module_interception(module)?;
-    (entry.native_impl == interception.native_impl).then_some(interception)
-}
-
 /// Whether one exact process-BIF slot belongs to a native module whose BEAM
 /// wrapper must complete its load transaction before native dispatch.
 fn process_bif_target_requires_wrapper(
@@ -44512,26 +44494,6 @@ fn process_bif_target_requires_wrapper(
     module: &str,
 ) -> bool {
     let Some(entry) = process_bif_table.entry_view(idx) else {
-        return false;
-    };
-    if entry.module != module
-        || entry.cost_metadata.authoring_surface
-            != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
-    {
-        return false;
-    }
-    dreamvm_code_server::nif_interception::module_interception(module)
-        .is_some_and(|interception| entry.native_impl == interception.native_impl)
-}
-
-/// Whether one exact stateless BIF slot belongs to a module-keyed Rustler
-/// declaration whose load transaction must commit before dispatch.
-fn static_bif_target_requires_wrapper(
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    bif: BifRef,
-    module: &str,
-) -> bool {
-    let Some(entry) = bif_table.entry_view(bif) else {
         return false;
     };
     if entry.module != module
@@ -44581,31 +44543,6 @@ fn exact_loaded_resource_call_route(
     ))
 }
 
-/// Resolve exact-generation resource authority for a marked dirty Rustler
-/// companion invoked from one known loaded module generation.
-fn exact_static_loaded_resource_call_route(
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    bif: BifRef,
-    target: &ActivatedExecutionModule,
-    ctx: &ProcessBifCtx<'_>,
-) -> Option<LoadedResourceCallRoute> {
-    let interception =
-        linked_static_resource_call_owner(bif_table, bif, target.module().module_name().as_str())?;
-    let identity_domain = ctx.services.identity_domain().clone();
-    let resources = {
-        let code_server = ctx.code_server.as_ref()?;
-        let code_server = code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        code_server.module_nif_resources(target)?
-    };
-    Some(LoadedResourceCallRoute::new(
-        interception,
-        resources,
-        identity_domain,
-    ))
-}
-
 /// Resolve a cross-module call against the code server's current generation.
 ///
 /// The module-table snapshot is deliberately not authoritative here: it may
@@ -44633,42 +44570,6 @@ fn current_loaded_resource_call_route(
         resources,
         identity_domain,
     ))
-}
-
-/// Resolve a cross-module dirty Rustler call against the code server's current
-/// generation.
-fn current_static_loaded_resource_call_route(
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    bif: BifRef,
-    module: &str,
-    ctx: &ProcessBifCtx<'_>,
-) -> Option<LoadedResourceCallRoute> {
-    let interception = linked_static_resource_call_owner(bif_table, bif, module)?;
-    let module_atom = ctx.atom_table.by_name(interception.module)?;
-    let identity_domain = ctx.services.identity_domain().clone();
-    let resources = {
-        let code_server = ctx.code_server.as_ref()?;
-        let code_server = code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let target = code_server.current_module(module_atom.atom())?;
-        code_server.module_nif_resources(target)?
-    };
-    Some(LoadedResourceCallRoute::new(
-        interception,
-        resources,
-        identity_domain,
-    ))
-}
-
-fn with_loaded_resource_call_route<R>(
-    route: Option<LoadedResourceCallRoute>,
-    body: impl FnOnce() -> R,
-) -> R {
-    match route {
-        Some(route) => dreamvm_resources::with_loaded_resource_call(Some(route.capability), body),
-        None => dreamvm_resources::with_loaded_resource_call(None, body),
-    }
 }
 
 // ---------------------------------------------------------------------------
