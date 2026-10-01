@@ -20,6 +20,9 @@ main(_) ->
     p("migrated_bools", fun migrated_bools/0),
     p("migrated_ints", fun migrated_ints/0),
     p("unknown_names", fun unknown_names/0),
+    p("native_roundtrips", fun native_roundtrips/0),
+    p("native_numeric_route", fun native_numeric_route/0),
+    p("native_rejects", fun native_rejects/0),
     halt(0).
 
 udp() -> {ok, S} = socket:open(inet, dgram, udp), S.
@@ -182,6 +185,43 @@ unknown_names() ->
          || O <- [{socket, dream_bogus}, {udp, dream_bogus}, {dream_level, x}]],
     socket:close(S),
     R.
+
+native_roundtrips() ->
+    S = udp(),
+    Opt = {socket, reuseaddr},
+    A = socket:setopt_native(S, Opt, 1),
+    B = socket:getopt_native(S, Opt, integer),
+    C = socket:setopt_native(S, Opt, false),
+    D = socket:getopt_native(S, Opt, boolean),
+    Value = <<1:32/native-signed>>,
+    E = socket:setopt_native(S, Opt, Value),
+    F = native_binary_result(socket:getopt_native(S, Opt, 4), Value),
+    G = native_binary_result(socket:getopt_native(S, Opt, <<255:64>>), Value),
+    socket:close(S),
+    {A, B, C, D, E, F, G}.
+
+native_binary_result({ok, Binary}, Expected) -> {ok, Binary =:= Expected};
+native_binary_result(Other, _) -> Other.
+
+native_numeric_route() ->
+    case os:type() of
+        {unix, linux} ->
+            %% Linux SOL_SOCKET and SO_REUSEADDR from asm-generic/socket.h.
+            S = udp(),
+            A = socket:setopt_native(S, {socket, reuseaddr}, true),
+            B = socket:getopt_native(S, {1, 2}, integer),
+            socket:close(S),
+            {A, B};
+        _ -> {skip, unsupported_platform}
+    end.
+
+native_rejects() ->
+    S = udp(),
+    Opt = {socket, reuseaddr},
+    A = socket:setopt_native(S, Opt, [1]),
+    B = socket:getopt_native(S, Opt, bogus),
+    socket:close(S),
+    {A, B}.
 
 p(Tag, Fun) ->
     Result = try Fun() catch Class:Reason -> {caught, Class, Reason} end,

@@ -63,7 +63,26 @@ fn dream_socket_option_table_matches_otp() {
     let dream = run_dream_escript(&otp_root, &script, &[]);
     let otp_lines = result_lines(&otp);
     let dream_lines = result_lines(&dream);
-    assert_eq!(otp_lines.len(), 18, "OTP probe did not complete:\n{otp}");
+    assert_eq!(otp_lines.len(), 21, "OTP probe did not complete:\n{otp}");
+    assert!(
+        otp_lines.iter().any(|line| line
+            == "native_roundtrips|{ok,{ok,1},ok,{ok,false},ok,{ok,true},{ok,true}}"),
+        "OTP native value codecs did not roundtrip:\n{otp}"
+    );
+    let numeric_result = if cfg!(target_os = "linux") {
+        "native_numeric_route|{ok,{ok,1}}"
+    } else {
+        "native_numeric_route|{skip,unsupported_platform}"
+    };
+    assert!(
+        otp_lines.iter().any(|line| line == numeric_result),
+        "OTP native numeric route did not match the platform contract:\n{otp}"
+    );
+    assert!(
+        otp_lines.iter().any(|line| line
+            == "native_rejects|{{error,{invalid,value}},{error,{invalid,{value_spec,bogus}}}}"),
+        "OTP native rejection shapes changed:\n{otp}"
+    );
     assert_result_lines_match(
         &dream_lines,
         &otp_lines,
