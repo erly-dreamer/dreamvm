@@ -25951,6 +25951,48 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => abort(task, request, failure),
                 }
             }
+            Action::ExtractMatchBinding => {
+                let source = match task.interp.ets_match_binding_source(&request) {
+                    Ok(source) => source,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let owned = if let Some(source) = source {
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                    let published = self.with_running_root_inventory(
+                        task, x_extent, y_extent, plan,
+                        |lease, _inventory| source.publish_owned(lease),
+                    );
+                    match published {
+                        Ok(Ok(owned)) => Some(owned),
+                        Ok(Err(dreamvm_term::OwnedTermNodePublicationRejection::Storage)) => {
+                            return RunningResidentMaterialization::Retry(request);
+                        }
+                        Ok(Err(dreamvm_term::OwnedTermNodePublicationRejection::Projection)) => {
+                            return abort(task, request, Failure::Projection);
+                        }
+                        Err(_) => return RunningResidentMaterialization::Retry(request),
+                    }
+                } else {
+                    None
+                };
+                match task.interp.finish_ets_match_binding(&request, owned) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::AdvanceMatchResultPlan => {
+                match task.interp.advance_ets_match_result_plan(&request) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
             Action::AdvanceRawKeys => match task.interp.advance_ets_raw_keys(&request) {
                 Ok(()) => RunningResidentMaterialization::Installed,
                 Err(Failure::Allocation | Failure::RootInventory) => {

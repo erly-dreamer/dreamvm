@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_bif_traits::TraceMatchSpecTarget;
 use dreamvm_term::{
-    FragmentBigIntSign, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
+    FragmentBigIntSign, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermNodeSource,
     OwnedTermFunHeader, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
 };
@@ -344,6 +344,7 @@ pub struct SelectedTraceMatchProgram {
     ets_object: bool,
     ets_match_spec: bool,
     ets_events: Option<Vec<OwnedTermBoundedVisitEvent>>,
+    ets_node_owners: Vec<Option<OwnedTermNodeSource>>,
 }
 
 impl dreamvm_trace::registry::SelectedTraceMatchProgram for SelectedTraceMatchProgram {
@@ -466,6 +467,16 @@ impl SelectedTraceMatchProgram {
             },
             child.parent_child,
         ))
+    }
+
+    /// Retain a canonical detached object node without reconstructing payloads.
+    /// Nested Store maps retain one opaque publication source.
+    #[must_use]
+    pub fn owned_object_node(&self, node: SelectedTraceProgramNode) -> Option<OwnedTermNodeSource> {
+        if node.program != self.identity || !self.ets_object {
+            return None;
+        }
+        self.ets_node_owners.get(node.ordinal as usize)?.clone()
     }
 
     fn node(&self, id: SourceNodeId) -> Option<&SourceNode> {
@@ -839,7 +850,7 @@ pub enum SelectedTraceMatchCompileProgress {
     },
 }
 
-struct EventSlot(Option<OwnedTermBoundedVisitEvent>);
+struct EventSlot(Option<OwnedTermBoundedVisitEvent>, Option<OwnedTermNodeSource>, bool);
 
 impl OwnedTermBoundedVisitor for EventSlot {
     type Error = ();
@@ -851,6 +862,16 @@ impl OwnedTermBoundedVisitor for EventSlot {
         self.0 = Some(event);
         Ok(())
     }
+
+    fn retain_owned_nodes(&self) -> bool {
+        self.2
+    }
+
+    fn visit_owned_node(&mut self, node: OwnedTermNodeSource) -> Result<(), Self::Error> {
+        self.1 = Some(node);
+        Ok(())
+    }
+
 }
 
 /// Source-free capacity requested by a program-literal cursor.
@@ -971,7 +992,7 @@ impl SelectedTraceMatchProgram {
         }
         Ok(SelectedTraceProgramLiteralCursor {
             cursor: OwnedTermVisitCursor::new(self.source.clone()),
-            event: EventSlot(None),
+            event: EventSlot(None, None, false),
             target: node.ordinal,
             next_node: 0,
             open_containers: 0,
@@ -1997,6 +2018,7 @@ pub struct SelectedTraceMatchCompileWorkspace {
     ets_object: bool,
     ets_match_spec: bool,
     ets_events: Vec<OwnedTermBoundedVisitEvent>,
+    ets_node_owners: Vec<Option<OwnedTermNodeSource>>,
     cursor: Option<OwnedTermVisitCursor>,
     cursor_ready: bool,
     event: EventSlot,
@@ -2571,9 +2593,10 @@ impl SelectedTraceMatchCompileWorkspace {
             ets_object: false,
             ets_match_spec: false,
             ets_events: Vec::new(),
+            ets_node_owners: Vec::new(),
             cursor: Some(OwnedTermVisitCursor::new(source)),
             cursor_ready: false,
-            event: EventSlot(None),
+            event: EventSlot(None, None, false),
             builder: SourceIndexBuilder::new(),
             validation: Vec::new(),
             bound_variables: Vec::new(),
@@ -2622,6 +2645,7 @@ impl SelectedTraceMatchCompileWorkspace {
     pub fn new_ets_object(source: OwnedTerm) -> Self {
         let mut workspace = Self::new(source, TraceMatchSpecTarget::Call);
         workspace.ets_object = true;
+        workspace.event.2 = true;
         workspace
     }
 
@@ -2732,8 +2756,18 @@ impl SelectedTraceMatchCompileWorkspace {
                             return Err(self
                                 .fail(SelectedTraceMatchCompileRejection::Storage, work_charged));
                         }
+                        let old_node_count = self.builder.nodes.len();
+                        if self.ets_object && self.ets_node_owners.try_reserve(1).is_err() {
+                            self.event.0 = Some(event);
+                            return Err(self.fail(SelectedTraceMatchCompileRejection::Storage, work_charged));
+                        }
                         if let Err(rejection) = self.builder.process(&event) {
                             return Err(self.fail(rejection, work_charged + 1));
+                        }
+                        if self.ets_object && self.builder.nodes.len() != old_node_count {
+                            self.ets_node_owners.push(self.event.1.take());
+                        } else {
+                            self.event.1 = None;
                         }
                         if self.ets_pattern || self.ets_object {
                             self.ets_events.push(event);
@@ -2895,6 +2929,7 @@ impl SelectedTraceMatchCompileWorkspace {
                         ets_pattern: self.ets_pattern,
                         ets_object: self.ets_object,
                         ets_match_spec: self.ets_match_spec,
+                        ets_node_owners: core::mem::take(&mut self.ets_node_owners),
                         ets_events: (self.ets_pattern || self.ets_object)
                             .then(|| core::mem::take(&mut self.ets_events)),
                     });
@@ -4095,6 +4130,7 @@ pub struct SelectedEtsPatternMatchWorkspace {
     bindings: Vec<Option<SourceNodeId>>,
     started: bool,
     terminal: bool,
+    matched: bool,
 }
 
 fn ets_exact_event_equal(
@@ -4182,7 +4218,36 @@ impl SelectedEtsPatternMatchWorkspace {
             bindings: Vec::new(),
             started: false,
             terminal: false,
+            matched: false,
         })
+    }
+
+    /// Read one completed binding in numeric variable order. Absent slots
+    /// are omitted by `ets:match/2`; repeated occurrences retain one node.
+    /// The returned node is qualified by the immutable object program.
+    #[must_use]
+    pub fn binding_node(&self, variable: usize) -> Option<SelectedTraceProgramNode> {
+        if !self.terminal || !self.matched {
+            return None;
+        }
+        self.bindings.get(variable).copied().flatten().map(|node| {
+            SelectedTraceProgramNode {
+                program: self.object.identity,
+                ordinal: node.0,
+            }
+        })
+    }
+
+    /// Upper bound of the numeric binding slots, including absent variables.
+    #[must_use]
+    pub fn binding_slot_count(&self) -> usize {
+        self.bindings.len()
+    }
+
+    /// Retain the immutable object syntax owner while resolving binding roles.
+    #[must_use]
+    pub fn object_program(&self) -> Arc<SelectedTraceMatchProgram> {
+        Arc::clone(&self.object)
     }
 
     /// Reserve only host scratch before advancing another comparison step.
@@ -4251,6 +4316,7 @@ impl SelectedEtsPatternMatchWorkspace {
 
     fn finish(&mut self, work_charged: usize, matched: bool) -> SelectedEtsPatternMatchProgress {
         self.terminal = true;
+        self.matched = matched;
         self.tasks.clear();
         SelectedEtsPatternMatchProgress::Ready {
             work_charged,
@@ -4656,6 +4722,7 @@ mod tests {
             ets_object: false,
             ets_match_spec: false,
             ets_events: None,
+            ets_node_owners: Vec::new(),
         })
     }
 
@@ -4703,6 +4770,7 @@ mod tests {
             ets_object: !pattern,
             ets_match_spec: false,
             ets_events: Some(events),
+            ets_node_owners: Vec::new(),
         })
     }
 
@@ -4722,6 +4790,57 @@ mod tests {
                 SelectedEtsPatternMatchProgress::Ready { matched, .. } => return matched,
             }
         }
+    }
+
+    #[test]
+    fn completed_ets_bindings_keep_numeric_slots_and_object_owner() {
+        use OwnedTermBoundedVisitEvent as Event;
+        let pattern = synthetic_ets_program(
+            vec![
+                Event::BeginTuple { arity: 3 },
+                Event::Atom(Atom::known("$9")),
+                Event::Atom(Atom::known("$2")),
+                Event::Atom(Atom::known("$2")),
+                Event::End,
+            ],
+            true,
+        );
+        let object = synthetic_ets_program(
+            vec![
+                Event::BeginTuple { arity: 3 },
+                Event::Small(10),
+                Event::Small(20),
+                Event::Small(20),
+                Event::End,
+            ],
+            false,
+        );
+        let mut matcher = SelectedEtsPatternMatchWorkspace::new(pattern, object).unwrap();
+        assert!(matcher.binding_node(2).is_none());
+        loop {
+            match matcher.resume(1).unwrap() {
+                SelectedEtsPatternMatchProgress::NeedCapacity { required, .. } => {
+                    matcher.reserve_capacity(required).unwrap();
+                }
+                SelectedEtsPatternMatchProgress::Pending { .. } => {}
+                SelectedEtsPatternMatchProgress::Ready { matched, .. } => {
+                    assert!(matched);
+                    break;
+                }
+            }
+        }
+        assert_eq!(matcher.binding_slot_count(), 10);
+        assert!(matcher.binding_node(0).is_none());
+        assert!(matcher.binding_node(8).is_none());
+        let program = matcher.object_program();
+        assert!(matches!(
+            program.program_node_shape(matcher.binding_node(2).unwrap()),
+            Some(SelectedTraceProgramNodeShape::Small(20))
+        ));
+        assert!(matches!(
+            program.program_node_shape(matcher.binding_node(9).unwrap()),
+            Some(SelectedTraceProgramNodeShape::Small(10))
+        ));
     }
 
     fn compile_real(

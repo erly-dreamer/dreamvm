@@ -136,7 +136,7 @@ pub use fragment_storage::{
 };
 pub use owned_term_visit::{
     DeferredMagicReferenceSave, MAX_DEFERRED_MAGIC_REFERENCE_SAVES, OwnedTermBoundedVisitEvent,
-    OwnedTermBoundedVisitor, OwnedTermFunHeader, OwnedTermNativeRecordHeader, OwnedTermRolePath,
+    OwnedTermBoundedVisitor, OwnedTermNodeSource, OwnedTermNodePublicationRejection, OwnedTermFunHeader, OwnedTermNativeRecordHeader, OwnedTermRolePath,
     OwnedTermRolePathRejection, OwnedTermRoleSelection, OwnedTermRoleSelectionFailure,
     OwnedTermRoleSelectionRejection, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorFailure, OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,

@@ -30,8 +30,20 @@ removes only the helper-owned synthetic table when OTP's logger starts.
 
 ## Selected operations
 
+`match/2` shares the standalone pattern compiler, bounded matcher, read-access
+checks, and frozen table cursor with `match_object/2`. It returns successful
+bindings in numeric variable order, omits unused variable slots, and emits an
+empty binding list for each matching pattern without variables. Repeated
+variables use the same exact comparison as object matching. The object compiler
+retains canonical node sources, including opaque nested Store edges; a current
+scheduler lease publishes a Store node through the existing constant-size
+Fragment wrapper. Binding extraction preserves MagicRef payloads, binary
+backing, and closure environments. Nested result lists use the bounded postfix
+builder and the existing complete result import transaction.
+
 The selected `ResidentEtsOperation` path handles table creation, lookup,
-mutation, information, folds, `match_object`, and `internal_select_delete`.
+mutation, information, folds, `match/2`, `match_object`, and
+`internal_select_delete`.
 It keeps table objects in owned storage and routes exact comparison and arithmetic ordering through the
 resident term owner. `SelectedTraceMatchCompileWorkspace` and
 `SelectedTraceMatchEvaluationWorkspace` compile and evaluate the pinned OTP

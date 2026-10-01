@@ -232,6 +232,56 @@ pub enum OwnedTermBoundedVisitEvent {
     End,
 }
 
+/// Canonical owner of one node in a bounded detached graph observation.
+/// Persistent maps retain one opaque immutable Store edge until a scheduler
+/// lease publishes its constant-size Fragment wrapper.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct OwnedTermNodeSource(OwnedTermNodeSourceStorage);
+
+#[derive(Clone)]
+enum OwnedTermNodeSourceStorage {
+    Owned(OwnedTerm),
+    Store(Arc<PersistentMapStore>),
+}
+
+/// Why a retained detached node could not publish its canonical owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum OwnedTermNodePublicationRejection {
+    /// Host or Fragment storage could not be reserved.
+    Storage,
+    /// The exact Store edge failed VM, storage, or publication validation.
+    Projection,
+}
+
+impl OwnedTermNodeSource {
+    /// Publish one canonical node without traversing its descendants.
+    /// Store nodes use the existing audited opaque-map Fragment wrapper.
+    pub fn publish_owned(
+        &self,
+        lease: &super::SchedulerTermLease,
+    ) -> Result<OwnedTerm, OwnedTermNodePublicationRejection> {
+        let store = match &self.0 {
+            OwnedTermNodeSourceStorage::Owned(owned) => return Ok(owned.clone()),
+            OwnedTermNodeSourceStorage::Store(store) => store,
+        };
+        if !lease.belongs_to_vm(store.vm_domain()) {
+            return Err(OwnedTermNodePublicationRejection::Projection);
+        }
+        let edge = super::persistent_map_store::PersistentNestedStoreEdge::from_shared(Arc::clone(store));
+        let (fragment, _) = super::region_set::seal_nested_store_owned_fragment(lease, &edge)
+            .map_err(|rejection| match rejection {
+                super::RegionSetFragmentDetachRejection::AllocationFailure => OwnedTermNodePublicationRejection::Storage,
+                _ => OwnedTermNodePublicationRejection::Projection,
+            })?;
+        fragment.into_detached_root(0)
+            .map_err(|_| OwnedTermNodePublicationRejection::Projection)?
+            .into_owned()
+            .map_err(|_| OwnedTermNodePublicationRejection::Projection)
+    }
+}
+
 /// Destination-owned consumer of one bounded semantic event.
 #[doc(hidden)]
 pub trait OwnedTermBoundedVisitor {
@@ -240,6 +290,21 @@ pub trait OwnedTermBoundedVisitor {
 
     /// Consume one bounded event before the source advances.
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error>;
+
+    /// Whether this consumer retains canonical owners for syntax nodes.
+    /// The default avoids extra root handles for serialization consumers.
+    fn retain_owned_nodes(&self) -> bool {
+        false
+    }
+
+    /// Retain the canonical source of the next syntax node. Nested Store maps
+    /// retain one opaque immutable edge for later constant-size publication.
+    /// This hook never lends an execution word. A consumer replaces a pending
+    /// source when capacity refusal replays the same not-yet-emitted node.
+    fn visit_owned_node(&mut self, _node: OwnedTermNodeSource) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
 }
 
 /// Progress from one work-bounded owned-term projection continuation.
@@ -1007,6 +1072,12 @@ impl OwnedTermVisitCursor {
                     emit!(OwnedTermBoundedVisitEvent::EndBinary, work_charged);
                 }
                 BoundedVisitWork::Node(PortableNode::Inline(value)) => {
+                    if visitor.retain_owned_nodes() {
+                        let owned = OwnedTerm { storage: OwnedTermStorage::Inline(value.clone()) };
+                        if let Err(error) = visitor.visit_owned_node(OwnedTermNodeSource(OwnedTermNodeSourceStorage::Owned(owned))) {
+                            fail!(OwnedTermVisitCursorRejection::Visitor(error), work_charged);
+                        }
+                    }
                     let event = if let Some(small) = value.as_small() {
                         OwnedTermBoundedVisitEvent::Small(small)
                     } else if let Some(atom) = value.as_atom() {
@@ -1018,6 +1089,12 @@ impl OwnedTermVisitCursor {
                     emit!(event, work_charged);
                 }
                 BoundedVisitWork::Node(PortableNode::Store(store)) => {
+                    if visitor.retain_owned_nodes() {
+                        let owned = OwnedTermNodeSource(OwnedTermNodeSourceStorage::Store(Arc::clone(&store)));
+                        if let Err(error) = visitor.visit_owned_node(owned) {
+                            fail!(OwnedTermVisitCursorRejection::Visitor(error), work_charged);
+                        }
+                    }
                     let pair_count = store.len();
                     let additional = 1 + usize::from(pair_count != 0);
                     require_slots!(
@@ -1038,6 +1115,16 @@ impl OwnedTermVisitCursor {
                     );
                 }
                 BoundedVisitWork::Node(PortableNode::Fragment { owner, resolved }) => {
+                    if visitor.retain_owned_nodes() {
+                        let root = match owner.select_internal_root(resolved) {
+                            Ok(root) => root,
+                            Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                        };
+                        let owned = OwnedTerm { storage: OwnedTermStorage::FragmentRoot(root) };
+                        if let Err(error) = visitor.visit_owned_node(OwnedTermNodeSource(OwnedTermNodeSourceStorage::Owned(owned))) {
+                            fail!(OwnedTermVisitCursorRejection::Visitor(error), work_charged);
+                        }
+                    }
                     let (backing, _) = match owner.projection() {
                         Ok(projection) => projection,
                         Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),

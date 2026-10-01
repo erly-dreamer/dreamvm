@@ -100,7 +100,7 @@ pub use execution_word::{
     ModuleLiteralValueBatchPreparationRejection, ObjectHeader, ObjectKind, ObjectStorageControl,
     ObjectStorageWord, OtpUtfSizingRole, OwnedBinaryBytes, OwnedBitstringBytes,
     OwnedBitstringBytesRejection, OwnedTerm, OwnedTermAtomResolver, OwnedTermBoundedVisitEvent,
-    OwnedTermBoundedVisitor, OwnedTermCohort, OwnedTermCohortAtomResolver, OwnedTermCohortIter,
+    OwnedTermBoundedVisitor, OwnedTermNodeSource, OwnedTermNodePublicationRejection, OwnedTermCohort, OwnedTermCohortAtomResolver, OwnedTermCohortIter,
     OwnedTermCohortPreparationRejection, OwnedTermCohortRejection, OwnedTermFunHeader,
     OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection, OwnedTermIter,
     OwnedTermNativeRecordHeader, OwnedTermPublicationRejection,
