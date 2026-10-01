@@ -31,6 +31,8 @@ main(_) ->
     p("sendto_extra_key", fun sendto_extra_key/0),
     p("sendto_unknown_family", fun sendto_unknown_family/0),
     p("sendto_bad_addr", fun sendto_bad_addr/0),
+    p("sendto_udp_delivery", fun() -> sendto_delivery(inet) end),
+    p("sendto_native_delivery", fun sendto_native_delivery/0),
     p("sendmsg_no_family", fun sendmsg_no_family/0),
     p("sendmsg_extra_key", fun sendmsg_extra_key/0),
     p("sendmsg_local_extra_key", fun sendmsg_local_extra_key/0),
@@ -197,6 +199,36 @@ sendto_no_family() -> sendto(#{addr => loopback, port => 9}).
 sendto_extra_key() -> sendto(#{family => inet, addr => loopback, port => 9, bogus => 1}).
 sendto_unknown_family() -> sendto(#{family => wibble, addr => loopback}).
 sendto_bad_addr() -> sendto(#{family => inet, addr => not_an_addr, port => 9}).
+
+sendto_native_delivery() ->
+    case os:type() of
+        {unix, linux} -> sendto_delivery(native);
+        _ -> {skip, non_linux}
+    end.
+
+sendto_delivery(Family) ->
+    {ok, Receiver} = gen_udp:open(
+        0, [binary, {active, false}, {ip, {127,0,0,1}}]),
+    try
+        {ok, {_, Port}} = inet:sockname(Receiver),
+        Sender = udp(),
+        try
+            ok = socket:bind(Sender, #{family => inet, addr => loopback, port => 0}),
+            {ok, #{port := SenderPort}} = socket:sockname(Sender),
+            Address = case Family of
+                inet -> #{family => inet, addr => loopback, port => Port};
+                native -> #{family => 2,
+                            addr => [<<Port:16/big>>, <<127,0,0,1>>, <<0:64>>]}
+            end,
+            Sent = socket:sendto(Sender, [<<1,2>>, [3], <<4>>], Address, [], 1000),
+            Receipt = gen_udp:recv(Receiver, 0, 2000),
+            {Sent, Receipt =:= {ok, {{127,0,0,1}, SenderPort, <<1,2,3,4>>}}}
+        after
+            socket:close(Sender)
+        end
+    after
+        gen_udp:close(Receiver)
+    end.
 
 sendmsg_no_family() -> sendmsg(#{addr => loopback, port => 9}).
 sendmsg_extra_key() -> sendmsg(#{family => inet, addr => loopback, port => 9, bogus => 1}).
