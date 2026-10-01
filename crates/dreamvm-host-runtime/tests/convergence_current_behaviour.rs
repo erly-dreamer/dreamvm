@@ -38,7 +38,7 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Delivery;
 use dreamvm_nif::OwnedTerm;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::Pid as DreamPid;
 use erly_symbols::Atom;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -49,6 +49,20 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn semantic_debug(value: OwnedTerm) -> String {
+    format!("{:?}", dreamvm_etf::owned_to_etf(value).expect("project fixture value"))
+}
+
+fn eval_error_debug(error: dreamvm_fiber::EvalError) -> String {
+    match error {
+        dreamvm_fiber::EvalError::Raised { class, reason, stacktrace } => format!(
+            "Raised {{ class: {class:?}, reason: {}, stacktrace: {} }}",
+            semantic_debug(reason), semantic_debug(stacktrace),
+        ),
+        other => format!("{other:?}"),
+    }
 }
 
 fn install(sched: &mut Scheduler, fixture: &str) {
@@ -129,8 +143,8 @@ fn fiber_eval_does_not_retain_process_dictionary_across_applies() {
                     "convergence_apply_pdict",
                     "write",
                     vec![
-                        OwnedTerm::from_raw(&Term::atom(atom("shared"))),
-                        OwnedTerm::from_raw(&Term::atom(atom("written_by_the_first_apply"))),
+                        OwnedTerm::portable_atom(atom("shared")),
+                        OwnedTerm::portable_atom(atom("written_by_the_first_apply")),
                     ],
                     EVAL_TIMEOUT,
                 )
@@ -139,11 +153,11 @@ fn fiber_eval_does_not_retain_process_dictionary_across_applies() {
                 .eval_terms(
                     "convergence_apply_pdict",
                     "read",
-                    vec![OwnedTerm::from_raw(&Term::atom(atom("shared")))],
+                    vec![OwnedTerm::portable_atom(atom("shared"))],
                     EVAL_TIMEOUT,
                 )
                 .expect("apply read/1");
-            tx.send((format!("{write:?}"), format!("{read:?}")))
+            tx.send((semantic_debug(write), semantic_debug(read)))
                 .expect("test receiver remains alive");
             Ok(())
         }))
@@ -191,7 +205,7 @@ fn fiber_eval_target_sees_a_separate_mailbox_in_both_directions() {
             fiber
                 .send(
                     own_pid,
-                    OwnedTerm::from_raw(&Term::tuple2(Term::atom(atom("pre")), Term::int(1))),
+                    (atom("pre"), 1_i64),
                 )
                 .expect("queue {pre, 1} on the fiber itself");
 
@@ -201,7 +215,7 @@ fn fiber_eval_target_sees_a_separate_mailbox_in_both_directions() {
                 .eval_terms(
                     "convergence_apply_mailbox",
                     "take",
-                    vec![OwnedTerm::from_raw(&Term::atom(atom("pre")))],
+                    vec![OwnedTerm::portable_atom(atom("pre"))],
                     EVAL_TIMEOUT,
                 )
                 .expect("apply take/1");
@@ -209,7 +223,15 @@ fn fiber_eval_target_sees_a_separate_mailbox_in_both_directions() {
             // The message is still in the fiber's queue afterwards, which is
             // what proves the row above is about a mailbox SPLIT rather than
             // about the message never having arrived.
-            let still_queued = fiber.try_recv::<OwnedTerm>().is_some();
+            let still_queued = match fiber.try_recv::<(Atom, i64)>() {
+                Some(Delivery::Info((tag, value))) => {
+                    assert_eq!(tag, atom("pre"));
+                    assert_eq!(value, 1);
+                    true
+                }
+                None => false,
+                other => panic!("unexpected retained mailbox delivery: {other:?}"),
+            };
 
             // Direction 2: the target self-sends, then the fiber looks. The
             // queue is empty at this point, so anything found came from the
@@ -222,7 +244,7 @@ fn fiber_eval_target_sees_a_separate_mailbox_in_both_directions() {
                     EVAL_TIMEOUT,
                 )
                 .expect("apply post_send/0");
-            let after_self_send = fiber.try_recv::<OwnedTerm>().is_some();
+            let after_self_send = fiber.try_recv::<(Atom, i64)>().is_some();
 
             // And what the target thinks the queue length is.
             let queue_len: i64 = fiber
@@ -235,7 +257,7 @@ fn fiber_eval_target_sees_a_separate_mailbox_in_both_directions() {
                 .expect("apply queue_len/0");
 
             tx.send((
-                format!("{taken:?}"),
+                semantic_debug(taken),
                 still_queued,
                 after_self_send,
                 queue_len,
@@ -296,7 +318,7 @@ fn fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber() {
                     EVAL_TIMEOUT,
                 )
                 .err()
-                .map(|error| format!("{error:?}"))
+                .map(eval_error_debug)
                 .unwrap_or_else(|| "unexpectedly returned a value".to_owned());
 
             // The decisive part: the fiber is still running afterwards and can
@@ -390,15 +412,13 @@ fn the_four_labeled_controls_have_distinct_identity_signatures() {
             // Control 2: real served-process call. Runs BEAM in a THIRD
             // process, reached over a mailbox protocol, and reports that
             // server's identity.
-            let served: (OwnedTerm, DreamPid) = fiber
-                .eval_terms(
+            let served: (Atom, DreamPid) = fiber
+                .eval(
                     "convergence_mixed_target",
                     "stamp",
-                    vec![OwnedTerm::from_raw(&Term::atom(atom("payload")))],
+                    &[atom("payload")],
                     EVAL_TIMEOUT,
                 )
-                .expect("served-process control")
-                .decode()
                 .expect("the served control answers {Payload, ServerPid}");
 
             // Control 3: pure-BEAM local call. One process from the BEAM
@@ -513,7 +533,7 @@ fn an_application_shaped_native_loop_drives_yielding_and_receiving_targets() {
                         &[8_i64],
                         EVAL_TIMEOUT,
                     )
-                    .expect("apply collect/1");
+                    .unwrap_or_else(|error| panic!("apply collect/1: {}", eval_error_debug(error)));
                 // Preemptible work: long enough to be rescheduled at least
                 // once under any realistic reduction budget.
                 let work: i64 = fiber
@@ -541,12 +561,12 @@ fn an_application_shaped_native_loop_drives_yielding_and_receiving_targets() {
                 .eval_terms(
                     "convergence_mixed_target",
                     "recv_then_reply",
-                    vec![OwnedTerm::from_raw(&Term::int(50))],
+                    vec![OwnedTerm::portable_small(50).expect("fixture timeout is a small integer")],
                     EVAL_TIMEOUT,
                 )
                 .expect("apply recv_then_reply/1");
 
-            tx.send((collected, helper_pids, format!("{receiving:?}")))
+            tx.send((collected, helper_pids, semantic_debug(receiving)))
                 .expect("test receiver remains alive");
             Ok(())
         }))
