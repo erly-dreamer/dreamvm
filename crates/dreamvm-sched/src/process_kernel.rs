@@ -64367,6 +64367,20 @@ impl ProcessKernel {
         self.services.identity_domain()
     }
 
+    #[cfg(all(test, not(feature = "beam")))]
+    pub(crate) fn test_child_spawner_for(
+        &self,
+        parent: &DreamPid,
+    ) -> Option<crate::spawn_child::ResidentChildSpawner> {
+        let parent = self.resident_pid(parent)?;
+        let parent_key = LocalPidKey::validated(self.state.identity_domain(), &parent)?;
+        let directory = self.state.pid_directory_handle();
+        let generation = directory.directory_generation(&parent)?;
+        Some(crate::spawn_child::ResidentChildSpawner::new(
+            self.spawn_child_sender(), parent, parent_key, generation, directory,
+        ))
+    }
+
     /// Read one resident held by this owner.
     pub(crate) fn with_resident<R>(
         &self,
@@ -72829,14 +72843,15 @@ mod tests {
         assert!(!kernel.resident_is_alive(&target));
         assert!(kernel.drain_native_process_signals(&observer));
         let message = take_native_fixture_message(&mut kernel, &observer).expect("monitor receives DOWN");
-        let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(message).unwrap() else {
+        let message = dreamvm_etf::owned_to_etf(message).unwrap();
+        let erly_etf::Term::Tuple(fields) = &message else {
             panic!("monitor DOWN is a tuple");
         };
         assert_eq!(fields.len(), 5);
         assert_eq!(fields[0], erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")));
         assert_eq!(fields[4], erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(erly_symbols::Atom::known("signal_queue_overflow")),
-            erly_etf::Term::Integer(1),
+            erly_etf::Term::SmallInteger(1),
         ]));
     }
 

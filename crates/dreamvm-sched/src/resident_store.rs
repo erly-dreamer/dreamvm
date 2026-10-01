@@ -1168,7 +1168,7 @@ pub(crate) struct PreparedClosingLeaseDisposition {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(feature = "beam")]
+#[cfg(any(test, feature = "beam"))]
 struct DequeuePlan {
     address: ResidentAddress,
     rotations: usize,
@@ -1666,12 +1666,12 @@ impl PreparedResidentSeat<'_> {
 /// Sibling schedulers may sample this count for VM statistics, but only the
 /// Store home mutates lane links or the corresponding counter.
 #[derive(Clone)]
-#[cfg(feature = "beam")]
+#[cfg(any(test, feature = "beam"))]
 pub(crate) struct ResidentRunQueueObserver {
     depth: Arc<AtomicUsize>,
 }
 
-#[cfg(feature = "beam")]
+#[cfg(any(test, feature = "beam"))]
 impl ResidentRunQueueObserver {
     pub(crate) fn len(&self) -> usize {
         self.depth.load(Ordering::Acquire)
@@ -1780,7 +1780,7 @@ impl ResidentStore {
         self.queued_depth.load(Ordering::Acquire)
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn run_queue_observer(&self) -> ResidentRunQueueObserver {
         ResidentRunQueueObserver {
             depth: Arc::clone(&self.queued_depth),
@@ -3966,7 +3966,7 @@ impl ResidentStore {
         self.free_head = address.slot;
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn dequeue(&mut self) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
@@ -4210,7 +4210,7 @@ impl ResidentStore {
         }
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     fn prevalidate_dequeue(&self, lane: QueueLane) -> Result<DequeuePlan, ResidentSeatError> {
         let head = self.lanes[lane.index()].head;
         let Membership::Queued(head_gap) = self.arena[head.index()].membership else {
@@ -4503,7 +4503,7 @@ impl ResidentStore {
         Ok(())
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     fn apply_rotations(&mut self, rotations: usize) {
         for _ in 0..rotations {
             let slot_id = self.lanes[QueueLane::Normal.index()].head;
