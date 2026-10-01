@@ -70,19 +70,6 @@ pub(crate) fn der_oct_str(buf: &[u8]) -> Result<(&[u8], usize), DerErr> {
     Ok((&buf[start..start + len], start + len))
 }
 
-/// Read a context-tagged explicit TLV (e.g. `[0]` = 0xa0, `[1]` = 0xa1).
-pub(crate) fn der_ctx(buf: &[u8], expected: u8) -> Result<(&[u8], usize), DerErr> {
-    if buf.first() != Some(&expected) {
-        return Err(DerErr);
-    }
-    let (len, lb) = der_len(&buf[1..])?;
-    let start = 1 + lb;
-    if buf.len() < start + len {
-        return Err(DerErr);
-    }
-    Ok((&buf[start..start + len], start + len))
-}
-
 /// Read OID content bytes (raw value bytes, not including tag/length).
 pub(crate) fn der_oid_bytes(buf: &[u8]) -> Result<&[u8], DerErr> {
     if buf.first() != Some(&0x06) {

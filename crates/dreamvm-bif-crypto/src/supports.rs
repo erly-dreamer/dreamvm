@@ -70,7 +70,7 @@ fn hash_atoms() -> Vec<Atom> {
     // shake128/shake256: OTP 29.0.5 includes both in crypto:supports(hashs).
     // They are also accepted by crypto:hash/2 (returning 16 / 32-byte defaults)
     // and by crypto:hash_xof/3 (caller-specified length). Probed live; see
-    // hash.rs `digest_fixed` for the implementation.
+    // selected streaming hash and XOF providers for the implementation.
     static SLOTS: [OnceLock<Atom>; 19] = [
         OnceLock::new(),
         OnceLock::new(),

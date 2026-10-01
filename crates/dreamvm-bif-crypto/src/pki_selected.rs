@@ -862,18 +862,6 @@ fn extension_etf(value: &CertificateExtensionResult) -> EtfTerm {
 fn certificate_etf(value: &CertificateResult) -> EtfTerm {
     let profile = value.profile;
     let (certificate_tag, tbs_tag, tbs_signature_tag, outer_signature_tag) = match profile {
-        CertificateProfile::Plain => (
-            "Certificate",
-            "TBSCertificate",
-            "TBSCertificate_signature",
-            "Certificate_algorithmIdentifier",
-        ),
-        CertificateProfile::OtpBare => (
-            "OTPCertificate",
-            "OTPTBSCertificate",
-            "OTPTBSCertificate_signature",
-            "OTPCertificate_signatureAlgorithm",
-        ),
         CertificateProfile::OtpDeep => (
             "OTPCertificate",
             "OTPTBSCertificate",
@@ -918,6 +906,12 @@ fn certificate_etf(value: &CertificateResult) -> EtfTerm {
 /// Decode the deep OTP certificate value without building a VM term.
 ///
 /// The returned ETF tree is host owned and contains no resident VM root.
+///
+/// # Errors
+///
+/// Returns [`CertificateDecodeError`] if the DER certificate cannot be parsed
+/// or its required fields cannot be represented by the deep OTP certificate
+/// schema. No VM term is allocated or published.
 pub fn decode_otp_certificate_deep_etf(der: &[u8]) -> Result<EtfTerm, CertificateDecodeError> {
     decode_certificate_result(der, CertificateProfile::OtpDeep).map(|cert| certificate_etf(&cert))
 }

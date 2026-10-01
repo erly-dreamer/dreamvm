@@ -768,12 +768,11 @@ fn crypt(
     if signature_info.is_some() && ((!private && encrypt) || (private && !encrypt)) {
         return Err(nif_error(1387, "Can't EVP_PKEY_CTX_set_signature_md"));
     }
-    if (private && encrypt) || (!private && !encrypt) {
-        if matches!(padding, Padding::Oaep(_))
-            || (signature_info.is_some() && matches!(padding, Padding::None))
-        {
-            return Err(nif_error(1410, "Couldn't set rsa padding"));
-        }
+    if ((private && encrypt) || (!private && !encrypt))
+        && (matches!(padding, Padding::Oaep(_))
+            || (signature_info.is_some() && matches!(padding, Padding::None)))
+    {
+        return Err(nif_error(1410, "Couldn't set rsa padding"));
     }
     match (private, encrypt) {
         (false, true) => {

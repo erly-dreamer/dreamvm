@@ -89,7 +89,6 @@ mod exor;
 mod extensions;
 
 mod generate_key;
-mod hash;
 
 mod hash_equals;
 

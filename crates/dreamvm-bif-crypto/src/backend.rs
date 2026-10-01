@@ -26,11 +26,11 @@
 //!
 //! ## What it backs (feature on)
 //!
-//! - ECDSA + ECDH over brainpool (`brainpoolP256/320/384/512 r1|t1`) and binary
+//! - ECDSA over brainpool (`brainpoolP256/320/384/512 r1|t1`) and binary
 //!   (`sect*`/`c2*`) curves.
 //! - RSA X9.31 signatures.
-//! - Ed448 sign / verify / generate.
-//! - DSS/DSA sign / verify / generate.
+//! - Ed448 sign / verify.
+//! - DSS/DSA sign / verify.
 //! - SRP-3, SRP-6, and SRP-6a key generation and agreement.
 //!
 //! ## What it does not back
@@ -49,12 +49,10 @@
 /// owns the BEAM exception shape and argument attribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackendFailure {
+    #[cfg(feature = "c-openssl")]
     Badarg,
     Notsup,
 }
-
-/// `(public, private)` key material as raw byte encodings.
-type KeyPair = (Vec<u8>, Vec<u8>);
 
 fn notsup() -> BackendFailure {
     BackendFailure::Notsup
@@ -69,20 +67,6 @@ fn badarg() -> BackendFailure {
 /// advertising so the exotic algorithms appear only in a `c-openssl` build.
 pub(crate) fn c_openssl_enabled() -> bool {
     cfg!(feature = "c-openssl")
-}
-
-/// The EC curve atoms the C backend can sign/verify/agree over (empty without
-/// the feature). Kept in sync with `imp::curve_nid`; the alignment is asserted
-/// by a unit test in the feature build.
-pub(crate) fn backed_ec_curve_names() -> &'static [&'static str] {
-    #[cfg(feature = "c-openssl")]
-    {
-        imp::BACKED_EC_CURVES
-    }
-    #[cfg(not(feature = "c-openssl"))]
-    {
-        &[]
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -129,40 +113,6 @@ pub(crate) fn ecdsa_verify(
     }
 }
 
-/// ECDH keygen. `priv_be = Some(scalar)` re-derives; `None` generates fresh.
-/// Returns `(uncompressed_public_point, private_scalar)`.
-pub(crate) fn ecdh_generate(
-    curve: &str,
-    priv_be: Option<&[u8]>,
-) -> Result<Option<KeyPair>, BackendFailure> {
-    #[cfg(feature = "c-openssl")]
-    {
-        imp::ecdh_generate(curve, priv_be)
-    }
-    #[cfg(not(feature = "c-openssl"))]
-    {
-        let _ = (curve, priv_be);
-        Ok(None)
-    }
-}
-
-/// ECDH shared secret: `others_pub` = peer SEC1 point, `my_priv` = big-endian
-/// scalar. Returns the raw shared field element (OTP's `compute_key` output).
-pub(crate) fn ecdh_compute(
-    curve: &str,
-    others_pub: &[u8],
-    my_priv: &[u8],
-) -> Result<Option<Vec<u8>>, BackendFailure> {
-    #[cfg(feature = "c-openssl")]
-    {
-        imp::ecdh_compute(curve, others_pub, my_priv)
-    }
-    #[cfg(not(feature = "c-openssl"))]
-    {
-        let _ = (curve, others_pub, my_priv);
-        Ok(None)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // RSA X9.31 signatures.
@@ -233,20 +183,6 @@ pub(crate) fn ed448_verify(msg: &[u8], sig: &[u8], pub_be: &[u8]) -> Result<bool
     }
 }
 
-/// Ed448 keypair -> `(raw_public, raw_private)` (57 bytes each). `seed = None`
-/// generates fresh; `Some(seed)` re-derives the public from a 57-byte private.
-pub(crate) fn ed448_generate(seed: Option<&[u8]>) -> Result<KeyPair, BackendFailure> {
-    #[cfg(feature = "c-openssl")]
-    {
-        imp::ed448_generate(seed)
-    }
-    #[cfg(not(feature = "c-openssl"))]
-    {
-        let _ = seed;
-        Err(notsup())
-    }
-}
-
 // ---------------------------------------------------------------------------
 // DSS / DSA (the caller has already gated `algorithm == dss`).
 // Big-endian integer components (`p`, `q`, `g`, private `x`, public `y`).
@@ -298,19 +234,6 @@ pub(crate) fn dss_verify(
     #[cfg(not(feature = "c-openssl"))]
     {
         let _ = (digest, msg, prehashed, sig_der, p, q, g, y);
-        Err(notsup())
-    }
-}
-
-/// DSA keygen over domain params `[p, q, g]` -> `(public_y, private_x)`.
-pub(crate) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, BackendFailure> {
-    #[cfg(feature = "c-openssl")]
-    {
-        imp::dss_generate(p, q, g)
-    }
-    #[cfg(not(feature = "c-openssl"))]
-    {
-        let _ = (p, q, g);
         Err(notsup())
     }
 }
@@ -387,11 +310,10 @@ pub(crate) fn srp_host_secret(
 #[cfg(feature = "c-openssl")]
 mod imp {
     use super::BackendFailure;
-    use super::{KeyPair, badarg, notsup};
+    use super::{badarg, notsup};
     use openssl::bn::{BigNum, BigNumContext};
-    use openssl::derive::Deriver;
     use openssl::dsa::Dsa;
-    use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
+    use openssl::ec::{EcGroup, EcKey, EcPoint};
     use openssl::ecdsa::EcdsaSig;
     use openssl::hash::MessageDigest;
     use openssl::md::{Md, MdRef};
@@ -443,6 +365,7 @@ mod imp {
     /// (asserted by `tests::curve_table_alignment`). Covers every brainpool and
     /// binary curve OTP 29 advertises. SLH-DSA is absent because neither the
     /// `openssl` crate nor a stable pure-Rust crate binds it. See ADR 0026.
+    #[cfg(test)]
     pub(super) const BACKED_EC_CURVES: &[&str] = &[
         // Brainpool. P160/192/224 have no typed `Nid` in the crate; `curve_nid`
         // reaches them via `Nid::from_raw` (safe const fn) + the OpenSSL NIDs.
@@ -607,48 +530,6 @@ mod imp {
         Ok(Some(sig.verify(prehash, &eckey).unwrap_or(false)))
     }
 
-    pub(super) fn ecdh_generate(
-        curve: &str,
-        priv_be: Option<&[u8]>,
-    ) -> Result<Option<KeyPair>, BackendFailure> {
-        let Some(nid) = curve_nid(curve) else {
-            return Ok(None);
-        };
-        let group = EcGroup::from_curve_name(nid).map_err(|_| notsup())?;
-        let eckey = match priv_be {
-            Some(scalar) => private_eckey(&group, scalar)?,
-            None => EcKey::generate(&group).map_err(|_| badarg())?,
-        };
-        let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
-        let pub_bytes = eckey
-            .public_key()
-            .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
-            .map_err(|_| badarg())?;
-        let priv_bytes = eckey.private_key().to_vec();
-        Ok(Some((pub_bytes, priv_bytes)))
-    }
-
-    pub(super) fn ecdh_compute(
-        curve: &str,
-        others_pub: &[u8],
-        my_priv: &[u8],
-    ) -> Result<Option<Vec<u8>>, BackendFailure> {
-        let Some(nid) = curve_nid(curve) else {
-            return Ok(None);
-        };
-        let group = EcGroup::from_curve_name(nid).map_err(|_| notsup())?;
-        let my_eckey = private_eckey(&group, my_priv)?;
-        let my_pkey = PKey::from_ec_key(my_eckey).map_err(|_| badarg())?;
-
-        let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
-        let peer_point = EcPoint::from_bytes(&group, others_pub, &mut ctx).map_err(|_| badarg())?;
-        let peer_eckey = EcKey::from_public_key(&group, &peer_point).map_err(|_| badarg())?;
-        let peer_pkey = PKey::from_ec_key(peer_eckey).map_err(|_| badarg())?;
-
-        let mut deriver = Deriver::new(&my_pkey).map_err(|_| badarg())?;
-        deriver.set_peer(&peer_pkey).map_err(|_| badarg())?;
-        Ok(Some(deriver.derive_to_vec().map_err(|_| badarg())?))
-    }
 
     pub(super) fn rsa_x931_sign(
         digest: &str,
@@ -706,16 +587,6 @@ mod imp {
         let pkey = PKey::public_key_from_raw_bytes(pub_be, Id::ED448).map_err(|_| badarg())?;
         let mut verifier = Verifier::new_without_digest(&pkey).map_err(|_| notsup())?;
         Ok(verifier.verify_oneshot(sig, msg).unwrap_or(false))
-    }
-
-    pub(super) fn ed448_generate(seed: Option<&[u8]>) -> Result<KeyPair, BackendFailure> {
-        let pkey = match seed {
-            None => PKey::generate_ed448().map_err(|_| notsup())?,
-            Some(s) => PKey::private_key_from_raw_bytes(s, Id::ED448).map_err(|_| badarg())?,
-        };
-        let pub_bytes = pkey.raw_public_key().map_err(|_| badarg())?;
-        let priv_bytes = pkey.raw_private_key().map_err(|_| badarg())?;
-        Ok((pub_bytes, priv_bytes))
     }
 
     /// Derive the DSA public component `y = g^x mod p`.
@@ -779,15 +650,6 @@ mod imp {
             let mut verifier = Verifier::new(md, &pkey).map_err(|_| notsup())?;
             Ok(verifier.verify_oneshot(sig_der, msg).unwrap_or(false))
         }
-    }
-
-    pub(super) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, BackendFailure> {
-        let pbn = BigNum::from_slice(p).map_err(|_| badarg())?;
-        let qbn = BigNum::from_slice(q).map_err(|_| badarg())?;
-        let gbn = BigNum::from_slice(g).map_err(|_| badarg())?;
-        let params = Dsa::from_pqg(pbn, qbn, gbn).map_err(|_| badarg())?;
-        let key = params.generate_key().map_err(|_| badarg())?;
-        Ok((key.pub_key().to_vec(), key.priv_key().to_vec()))
     }
 
     fn srp_bn(bytes: &[u8]) -> Result<BigNum, openssl::error::ErrorStack> {

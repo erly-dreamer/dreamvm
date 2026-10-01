@@ -3,18 +3,19 @@
 //! The DER walker owns every certificate-specific semantic decision. Renderers
 //! translate this closed schema to one destination-scoped canonical build plan.
 
+#[cfg(test)]
 use erly_symbols::Atom;
 use num_bigint::BigInt;
 
+#[cfg(test)]
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CertificateProfile {
-    Plain,
-    OtpBare,
     OtpDeep,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CombinedCertificateResult {
     pub(crate) der: Vec<u8>,
@@ -216,6 +217,7 @@ pub(crate) struct AccessDescription {
     pub(crate) location: GeneralName,
 }
 
+#[cfg(test)]
 impl Asn1StringKind {
     fn atom_name(self) -> &'static str {
         match self {
@@ -231,6 +233,7 @@ impl Asn1StringKind {
     }
 }
 
+#[cfg(test)]
 impl KeyUsageFlag {
     fn atom_name(self) -> &'static str {
         match self {
@@ -247,38 +250,34 @@ impl KeyUsageFlag {
     }
 }
 
+#[cfg(test)]
 impl CertificateProfile {
     fn certificate_tag(self) -> &'static str {
         match self {
-            Self::Plain => "Certificate",
-            Self::OtpBare | Self::OtpDeep => "OTPCertificate",
+            Self::OtpDeep => "OTPCertificate",
         }
     }
 
     fn tbs_tag(self) -> &'static str {
         match self {
-            Self::Plain => "TBSCertificate",
-            Self::OtpBare | Self::OtpDeep => "OTPTBSCertificate",
+            Self::OtpDeep => "OTPTBSCertificate",
         }
     }
 
     fn tbs_signature_tag(self) -> &'static str {
         match self {
-            Self::Plain => "TBSCertificate_signature",
-            Self::OtpBare => "OTPTBSCertificate_signature",
             Self::OtpDeep => "SignatureAlgorithm",
         }
     }
 
     fn outer_signature_tag(self) -> &'static str {
         match self {
-            Self::Plain => "Certificate_algorithmIdentifier",
-            Self::OtpBare => "OTPCertificate_signatureAlgorithm",
             Self::OtpDeep => "SignatureAlgorithm",
         }
     }
 }
 
+#[cfg(test)]
 fn build_atom<'build>(
     builder: &mut TermBuilder<'build>,
     name: &'static str,
@@ -286,6 +285,7 @@ fn build_atom<'build>(
     builder.atom(Atom::known(name))
 }
 
+#[cfg(test)]
 fn build_binary<'build>(
     builder: &mut TermBuilder<'build>,
     bytes: Vec<u8>,
@@ -293,6 +293,7 @@ fn build_binary<'build>(
     builder.binary(OwnedBinaryBytes::from_vec(bytes))
 }
 
+#[cfg(test)]
 fn build_integer<'build>(
     builder: &mut TermBuilder<'build>,
     value: BigInt,
@@ -300,6 +301,7 @@ fn build_integer<'build>(
     builder.bigint(value)
 }
 
+#[cfg(test)]
 fn build_tuple<'build>(
     builder: &mut TermBuilder<'build>,
     fields: &[BuiltTerm<'build>],
@@ -307,6 +309,7 @@ fn build_tuple<'build>(
     builder.tuple(fields)
 }
 
+#[cfg(test)]
 fn build_record<'build>(
     builder: &mut TermBuilder<'build>,
     name: &'static str,
@@ -322,6 +325,7 @@ fn build_record<'build>(
     builder.tuple(&values)
 }
 
+#[cfg(test)]
 fn build_list<'build>(
     builder: &mut TermBuilder<'build>,
     values: &[BuiltTerm<'build>],
@@ -333,6 +337,7 @@ fn build_list<'build>(
     Ok(tail)
 }
 
+#[cfg(test)]
 fn build_charlist<'build>(
     builder: &mut TermBuilder<'build>,
     bytes: Vec<u8>,
@@ -345,6 +350,7 @@ fn build_charlist<'build>(
     Ok(tail)
 }
 
+#[cfg(test)]
 impl Oid {
     fn build<'build>(
         self,
@@ -360,6 +366,7 @@ impl Oid {
     }
 }
 
+#[cfg(test)]
 impl AlgorithmIdentifierResult {
     fn build<'build>(
         self,
@@ -378,6 +385,7 @@ impl AlgorithmIdentifierResult {
     }
 }
 
+#[cfg(test)]
 impl DistinguishedName {
     fn build<'build>(
         self,
@@ -408,6 +416,7 @@ impl DistinguishedName {
     }
 }
 
+#[cfg(test)]
 impl AttributeValue {
     fn build<'build>(
         self,
@@ -430,6 +439,7 @@ impl AttributeValue {
     }
 }
 
+#[cfg(test)]
 impl TimeValue {
     fn build<'build>(
         self,
@@ -447,6 +457,7 @@ impl TimeValue {
     }
 }
 
+#[cfg(test)]
 impl CertificateValidity {
     fn build<'build>(
         self,
@@ -458,6 +469,7 @@ impl CertificateValidity {
     }
 }
 
+#[cfg(test)]
 impl PublicKeyParameters {
     fn build<'build>(
         self,
@@ -475,6 +487,7 @@ impl PublicKeyParameters {
     }
 }
 
+#[cfg(test)]
 impl SubjectPublicKeyInfoResult {
     fn build<'build>(
         self,
@@ -513,6 +526,7 @@ impl SubjectPublicKeyInfoResult {
     }
 }
 
+#[cfg(test)]
 impl GeneralName {
     fn build<'build>(
         self,
@@ -531,6 +545,7 @@ impl GeneralName {
     }
 }
 
+#[cfg(test)]
 fn build_optional_binary<'build>(
     builder: &mut TermBuilder<'build>,
     value: Option<Vec<u8>>,
@@ -541,6 +556,7 @@ fn build_optional_binary<'build>(
     }
 }
 
+#[cfg(test)]
 fn build_optional_integer<'build>(
     builder: &mut TermBuilder<'build>,
     value: Option<BigInt>,
@@ -551,6 +567,7 @@ fn build_optional_integer<'build>(
     }
 }
 
+#[cfg(test)]
 impl CertificateExtensionValue {
     fn build<'build>(
         self,
@@ -655,6 +672,7 @@ impl CertificateExtensionValue {
     }
 }
 
+#[cfg(test)]
 fn build_general_names<'build>(
     builder: &mut TermBuilder<'build>,
     names: Vec<GeneralName>,
@@ -669,6 +687,7 @@ fn build_general_names<'build>(
     build_list(builder, &values)
 }
 
+#[cfg(test)]
 impl CertificateExtensionResult {
     fn build<'build>(
         self,
@@ -681,6 +700,7 @@ impl CertificateExtensionResult {
     }
 }
 
+#[cfg(test)]
 impl CertificateResult {
     fn build<'build>(
         self,
@@ -746,6 +766,7 @@ impl CertificateResult {
     }
 }
 
+#[cfg(test)]
 impl CombinedCertificateResult {
     pub(crate) fn build<'build>(
         self,

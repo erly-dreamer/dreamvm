@@ -111,6 +111,7 @@ fn build_failure(error: NativeCallInstallRejection) -> PkeyFailure {
 
 fn backend_failure(error: crate::backend::BackendFailure) -> PkeyFailure {
     match error {
+        #[cfg(feature = "c-openssl")]
         crate::backend::BackendFailure::Badarg => PkeyFailure::Badarg,
         crate::backend::BackendFailure::Notsup => PkeyFailure::Notsup,
     }

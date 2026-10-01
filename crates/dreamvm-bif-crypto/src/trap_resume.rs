@@ -85,7 +85,7 @@ pub(crate) fn probe_recipe<R: ResumeRecipe>(
 
     let mut destination = Destination::default();
     let mut context = ResumeContext::new(&mut destination);
-    Box::new(recipe)
+    let _disposition = Box::new(recipe)
         .resume(&mut context)
         .expect("recipe commits");
     let terminal = context.into_terminal();
