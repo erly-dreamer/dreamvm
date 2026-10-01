@@ -135,6 +135,12 @@ prove the algorithm and the `erly-etf` adapter do not recurse on the Rust call
 stack. The differential authority is OTP source and live OTP output; golden
 values are never adjusted to make an implementation pass.
 
+Streaming binary tests compare every final block remainder across byte-chunk
+boundaries with the whole-call block core. Pinned OTP vectors also cover empty
+binaries and short sendfile payloads. The final block reserves the low byte of
+its third accumulator for length; an empty binary keeps its initial constant
+without mixing a final block, as `make_hash2_helper` specifies.
+
 ## Dependency and feature posture
 
 Zero dependencies, no features, `std` only, and `#![forbid(unsafe_code)]`.

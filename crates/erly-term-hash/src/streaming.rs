@@ -892,7 +892,9 @@ impl Hash2Stream {
         if state.seen_bits != state.bit_len || state.accepted_full != state.full_len {
             return Err(stream_error("bitstring ended before its declared length"));
         }
-        state.finish_blocks();
+        if state.full_len != 0 || state.tail_bits != 0 {
+            state.finish_blocks();
+        }
         self.hash.hash = state.c;
         if state.tail_bits != 0 {
             let tail = state
@@ -1049,8 +1051,9 @@ impl Hash2BitString {
                 4..=7 => {
                     self.b = self.b.wrapping_add(u32::from(byte) << ((index - 4) * 8));
                 }
-                8..=11 => {
-                    self.c = self.c.wrapping_add(u32::from(byte) << ((index - 8) * 8));
+                8..=10 => {
+                    // OTP block_hash_final_bytes reserves c's low byte for length.
+                    self.c = self.c.wrapping_add(u32::from(byte) << ((index - 7) * 8));
                 }
                 _ => unreachable!(),
             }
@@ -1811,6 +1814,59 @@ mod tests {
             }
         }
         stream.finish().expect("complete")
+    }
+
+    fn streamed_binary_hash(bytes: &[u8], chunk_bytes: usize) -> u32 {
+        let mut events = vec![PortableHashEvent::BeginBitString {
+            bit_len: (bytes.len() as u64) * 8,
+        }];
+        for chunk in bytes.chunks(chunk_bytes) {
+            let mut bits = [0_u8; 8];
+            bits[..chunk.len()].copy_from_slice(chunk);
+            events.push(PortableHashEvent::BitStringChunk {
+                bits: u64::from_be_bytes(bits),
+                width: (chunk.len() * 8) as u8,
+            });
+        }
+        events.push(PortableHashEvent::EndBitString);
+        run(PortableHashAlgorithm::Hash2, &events, 1)
+    }
+
+    #[test]
+    fn streamed_binary_hash_matches_block_boundaries() {
+        let bytes = (1_u8..=36).collect::<Vec<_>>();
+        for len in 0..=bytes.len() {
+            let input = &bytes[..len];
+            let expected = if input.is_empty() {
+                HCONST_13
+            } else {
+                crate::block_hash(input, HCONST_13)
+            };
+            for chunk_bytes in 1..=8 {
+                assert_eq!(
+                    streamed_binary_hash(input, chunk_bytes),
+                    expected,
+                    "binary length {len}, chunk bytes {chunk_bytes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_binary_hash_matches_otp_29_sendfile_vectors() {
+        // Pinned OTP 29.0.5 erlang:phash2(Binary, 1 bsl 32). The short
+        // payloads exercise c's final bytes in erl_term_hashing.c.
+        let payload = b"sendfile-payload-0123456789ABCDEF";
+        let cases: &[(&[u8], u32)] = &[
+            (b"", 147_926_629),
+            (&payload[8..18], 4_254_480_966),
+            (payload, 1_132_147_335),
+        ];
+        for &(bytes, expected) in cases {
+            for chunk_bytes in 1..=8 {
+                assert_eq!(streamed_binary_hash(bytes, chunk_bytes), expected);
+            }
+        }
     }
 
     #[test]
