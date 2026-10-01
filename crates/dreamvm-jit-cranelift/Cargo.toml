@@ -59,17 +59,9 @@ required-features = ["code-lifetime-tournament"]
 # execution entry until their resident binding is replaced.
 default = []
 
-# The older owning-term generated execution entry uses raw frame pointers.
-# It requires an explicit legacy profile and cannot be combined with the
-# default selected term heap. Safe lowering does not require this feature.
+# Retained feature forwarding for object inspection consumers. The interpreter
+# feature supplies no generated execution entry; safe lowering is the default.
 unsafe-jit = ["dreamvm-interp/unsafe-jit"]
-
-# The older owning-term profile can exercise its arena-sensitive tests with
-# this explicit forwarding. It cannot be combined with the selected heap.
-
-# Preserve safe lowering and AOT object inspection while selecting the
-# interpreter-only V0 term-kernel vertical. Enabling `unsafe-jit` alongside
-# this feature converges on dreamvm-term's compile-time rejection.
 
 # Expose one pointer-free, tool-only observation of the real prepared-build,
 # object-emission, P1 load, P2 seal, and final-drop path. This feature carries

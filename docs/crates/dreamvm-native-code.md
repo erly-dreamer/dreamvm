@@ -153,12 +153,12 @@ native code.
   and digest before returning a validated registration value. No process-wide
   registry is installed by this crate. Early envelope and key-prefix
   classification keeps key-v1 and unsupported-product candidates
-  source-addressable without inspecting their remaining bytes. Exact-current
-  key-v2 claims must match the complete selected dimension tuple, receive
-  complete manifest, digest, and inventory validation, and satisfy the
-  concrete provider headers before becoming visible.
+  source-addressable without inspecting their remaining bytes. Recognized
+  historical key-v2 products return `LegacyProductUnavailable` before provider
+  or entry resolution. Complete manifest, digest, and inventory validation
+  remains available for passive inspection.
 
-## Active execution-product and artifact classification
+## Historical product and artifact classification
 
 ADR 0042 assigns this crate the backend-neutral vocabulary for the closed
 `NativeExecutionProduct` and artifact-key-v2. That vocabulary, its typed
@@ -169,12 +169,12 @@ production text reachability remain continuation work. The construction-only
 pairing retained by the backend and code server supplies provenance for the
 implemented generation-seal prerequisite without creating a service request.
 
-- `LegacyOwningAbi12` is the only executable product. Native ABI major 2 and
+- `LegacyOwningAbi12` is recognizable historical metadata. Native ABI major 2 and
   `ExecutionWordV1` are reservations without an exact minor, provider-layout,
   statepoint, serialized, or executable tuple.
-- Executable selection requires exact product equality before concrete
-  `AbiHeader` prefix validation. Same-major, newer-minor layout support cannot
-  cross a product boundary.
+- Runtime classification rejects the historical product before concrete
+  `AbiHeader` prefix validation. Passive prefix checks preserve historical
+  layout compatibility without granting execution authority.
 - Artifact-key-v2 carries the exact product once. Manifest-v1 embeds the
   complete key and remains the sole owner of one `ArtifactAbiRequirements`
   record; the key does not duplicate runtime/code/frame prefix requirements.
@@ -210,7 +210,7 @@ crate therefore acquires no scheduler, Cranelift, object-parser, mapping, or
 dispatch dependency.
 
 The declared ledger validates local definitions by checked offsets. The
-initial `LegacyOwningAbi12` loader accepts only exact same-artifact text
+private historical-product inspection loader accepts only exact same-artifact text
 targets and rejects external, cross-kind, data, section-target, and unknown
 relocations. Each admitted field records its source-relative offset and width;
 its checked field end must fit the source definition's `code_size`, the
@@ -272,20 +272,15 @@ that pointer-free copy, not this crate's private artifact authority.
 ### Deferred (with engineering reason)
 
 - Public concrete `RuntimeCtx`, `CodeCtx`, and `NativeFrame` fields remain
-  opaque. The JIT proves private ABI-headed layouts, invokes them through the
-  shared two-pointer entry, and binds the validated helper catalog through its
-  runtime context. Publishing that JIT-specific projection before an object
-  consumer proves the minimum common layout would freeze adapter details. The
-  current 1.2 ABI is a size-negotiated extension: an older prefix requirement
-  accepts a larger compatible context, while new code rejects an older or
-  truncated context. ADR 0042 names that exact executable product
-  `LegacyOwningAbi12`. Prefix support applies only after exact product equality
-  and does not authorize ABI major 2 or `ExecutionWordV1`.
-- Generated builds construct and retain this crate's inert descriptors under
-  dead stripping and validate them at executable startup. The Cranelift
-  adapter now reconciles their BIF inventory and binds the ordinary
-  independent subset only for an exact committed current generation. This
-  crate still owns no registry, publisher, or execution path.
+  opaque historical ABI vocabulary. Object inspection retains private layout
+  evidence and provider-prefix validation. The retired two-pointer entry and
+  helper binding path provide no runtime invocation authority. A replacement
+  generated product needs its own exact layout and binding contract; historical
+  ABI 1.2 metadata does not authorize ABI major 2 or `ExecutionWordV1`.
+- Object builds construct and retain this crate's inert descriptors under
+  dead stripping. Passive validation reconciles their BIF and material
+  inventories; runtime classification returns the typed historical-product
+  refusal. This crate owns no registry, publisher, or execution path.
 - The ADR 0044 declared ledger becomes lifetime authority only when the
   private JIT consumer joins it to the P1 by-value map owner. A stand-alone
   `TextArtifactDescriptor` grants no executable or lifetime authority. A
@@ -307,7 +302,7 @@ that pointer-free copy, not this crate's private artifact authority.
 - Helper identifiers have pinned transparent representations; all 70 current
   semantic operations have explicit discriminants and audit order, and table
   validation rejects incompatible versions, short tables, wrong ordinals or
-  signatures, and null addresses before generated code can run.
+  signatures, and null addresses during passive artifact inspection.
 - The helper ABI has one canonical fingerprint over its version, dense
   ordinals, and signature identifiers. Function addresses and Rust symbol
   names never participate.

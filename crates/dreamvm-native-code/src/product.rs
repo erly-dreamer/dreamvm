@@ -2,15 +2,14 @@
 
 use crate::AbiVersion;
 
-/// Exact generated/runtime semantic product selected for native execution.
+/// Historical native product identity for artifact inspection and rejection.
 ///
-/// Product equality is stronger than ABI prefix compatibility. A concrete
-/// provider layout may be checked only after both sides select this same
-/// product. Native ABI major 2 and the `ExecutionWordV1` family remain names
-/// reserved by ADR 0042; neither is representable by this enum.
+/// The runtime recognizes this identity and rejects it before resolving a
+/// provider or linked entry. Passive artifact validators retain its original
+/// ABI metadata. No replacement executable product is represented here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeExecutionProduct {
-    /// Current owning-term execution path with the native ABI 1.2 contract.
+    /// Retired owning-term product with historical native ABI 1.2 metadata.
     LegacyOwningAbi12,
 }
 
@@ -43,7 +42,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_owning_is_the_only_executable_product() {
+    fn historical_product_retains_its_artifact_identity() {
         let product = NativeExecutionProduct::LegacyOwningAbi12;
         match product {
             NativeExecutionProduct::LegacyOwningAbi12 => {}
