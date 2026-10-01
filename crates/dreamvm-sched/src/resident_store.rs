@@ -5988,6 +5988,12 @@ impl<'store> RunLease<'store> {
         true
     }
 
+    /// Keep an exact selected startup close armed for physical halt cleanup.
+    pub(crate) fn startup_terminal_is_selected(&self) -> bool {
+        self.body().startup_cleanup.as_ref()
+            .is_some_and(ExactChildCleanup::terminal_is_selected)
+    }
+
     /// Retire a startup owner which has already lost to runtime readiness.
     ///
     /// No exit reason is consumed because the ready runtime has no pending

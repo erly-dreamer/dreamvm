@@ -50933,7 +50933,10 @@ impl ProcessKernel {
 
         {
             let startup_selected =
-                if prepared.startup_selected || lease.retire_completed_startup_terminal() {
+                if prepared.startup_selected
+                    || lease.retire_completed_startup_terminal()
+                    || lease.startup_terminal_is_selected()
+                {
                     true
                 } else {
                     let reason = dreamvm_process::SelectedStartupCloseReason::from_owned(
@@ -50941,6 +50944,7 @@ impl ProcessKernel {
                     );
                     lease.select_owned_startup_terminal(reason)
                         || lease.retire_completed_startup_terminal()
+                        || lease.startup_terminal_is_selected()
                 };
             if !startup_selected {
                 lease.finish_parked();

@@ -2841,6 +2841,24 @@ impl ExactChildCleanup {
         self.ticket.is_completed()
     }
 
+    /// Observe an already selected close belonging to this exact ticket.
+    ///
+    /// Shutdown keeps the resident cleanup baton until physical close. It
+    /// does not replace the reason which won the startup close race.
+    pub(crate) fn terminal_is_selected(&self) -> bool {
+        let binding = self.ticket.runtime_binding.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match binding.slot.as_ref().and_then(std::sync::Weak::upgrade) {
+            Some(slot) => {
+                let slot = slot.state.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                matches!(&slot.terminal, StartupTerminalState::Closing(selected)
+                    if Arc::ptr_eq(&selected.ticket, &self.ticket))
+            }
+            None => matches!(binding.terminal, SelectedStartupBindingTerminal::Closing(_)),
+        }
+    }
+
     pub(crate) fn complete(self) {
         self.ticket.complete();
     }
