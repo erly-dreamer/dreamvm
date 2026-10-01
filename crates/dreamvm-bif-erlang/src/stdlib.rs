@@ -1415,6 +1415,13 @@ pub fn bif_map_get_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_map_query_badmap_fallback(call, args)
+}
+
+fn selected_map_query_badmap_fallback<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let terminal = args.with_term_ref(1, |map| match map.class() {
         Ok(LexicalTermClass::Map { .. }) => call.raise(ExceptionSpec::RustPanic),
         Ok(_) => call.raise_badmap(map),
@@ -1453,7 +1460,7 @@ pub fn bif_maps_find_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    bif_map_get_selected(call, args)
+    selected_map_query_badmap_fallback(call, args)
 }
 
 fn selected_map_get_install_failure<'call>(
