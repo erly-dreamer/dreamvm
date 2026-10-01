@@ -117,7 +117,7 @@ fn record_selected_counters_retirement() {
 #[doc(hidden)]
 pub fn test_take_selected_counters_observation() -> ([u64; 6], [u64; 6], u64, u64) {
     SELECTED_COUNTERS_TEST_OBSERVATION.with(|observation| {
-        std::mem::replace(&mut *observation.borrow_mut(), ([0; 6], [0; 6], 0, 0))
+        std::mem::take(&mut *observation.borrow_mut())
     })
 }
 
@@ -1190,10 +1190,7 @@ mod selected_test_support {
     }
 
     pub(super) fn fixed_ok_admission_precedes_every_selected_counter_mutation() {
-        let bodies: [(
-            for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>) -> NativeOutcome<'call>,
-            i64,
-        ); 3] = [
+        let bodies: [(dreamvm_bif_traits::BifFn, i64); 3] = [
             (bif_counters_add_selected_inner, 7),
             (bif_counters_sub_selected_inner, -7),
             (bif_counters_put_selected_inner, 7),

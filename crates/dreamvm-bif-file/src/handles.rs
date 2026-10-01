@@ -910,54 +910,6 @@ fn selected_seek(
     }
 }
 
-#[cfg(test)]
-mod selected_worker_tests {
-    use super::*;
-    use crate::trap::{FileReply, FileTrapTerminal};
-    use std::io::{Seek, SeekFrom, Write};
-
-    #[test]
-    fn cancelled_truncate_preserves_file_and_cached_reads() {
-        let mut file = tempfile::tempfile().expect("scratch descriptor");
-        file.write_all(b"abcdef").expect("seed file");
-        file.seek(SeekFrom::Start(4)).expect("seed position");
-        let handle = PrimFileHandle::new(file, true, Some(RegionSetNumber::Small(2)), None)
-            .expect("detached test handle");
-        handle
-            .read_state
-            .lock()
-            .unwrap()
-            .buffer
-            .extend_from_slice(b"cd");
-        let guard = handle.file_ref().lock().unwrap();
-        let token = dreamvm_resources::CancelToken::new();
-        let cancellation = dreamvm_resources::CancelOnDrop::new(token.clone());
-        let worker_handle = Arc::clone(&handle);
-        let (ready, waiting) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            ready.send(()).unwrap();
-            selected_handle_io(SelectedHandleRequest::Truncate(worker_handle), token)
-        });
-        waiting.recv().expect("worker started");
-        drop(cancellation);
-        drop(guard);
-        let FileTrapTerminal::Return(FileReply::Tuple(fields)) = worker.join().unwrap() else {
-            panic!("cancelled worker must return a closed reply");
-        };
-        assert!(
-            matches!(&fields[..], [FileReply::Atom(error), FileReply::Atom(reason)]
-            if error.as_str() == "error" && reason.as_str() == "closed")
-        );
-        let mut guard = handle.file_ref().lock().unwrap();
-        let file = guard
-            .as_mut()
-            .expect("cancellation does not close a live owner");
-        assert_eq!(file.metadata().unwrap().len(), 6);
-        assert_eq!(file.stream_position().unwrap(), 4);
-        assert_eq!(handle.read_state.lock().unwrap().buffer, b"cd");
-    }
-}
-
 // The resource lock precedes argument validation, as in file_handle_wrapper.
 fn selected_range_io(
     handle: &PrimFileHandle,
@@ -1186,5 +1138,53 @@ fn selected_apple_allocate(
     match rustix::fs::ftruncate(file, end as u64) {
         Ok(()) => FileReply::ok(),
         Err(error) => native_error(error),
+    }
+}
+
+#[cfg(test)]
+mod selected_worker_tests {
+    use super::*;
+    use crate::trap::{FileReply, FileTrapTerminal};
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn cancelled_truncate_preserves_file_and_cached_reads() {
+        let mut file = tempfile::tempfile().expect("scratch descriptor");
+        file.write_all(b"abcdef").expect("seed file");
+        file.seek(SeekFrom::Start(4)).expect("seed position");
+        let handle = PrimFileHandle::new(file, true, Some(RegionSetNumber::Small(2)), None)
+            .expect("detached test handle");
+        handle
+            .read_state
+            .lock()
+            .unwrap()
+            .buffer
+            .extend_from_slice(b"cd");
+        let guard = handle.file_ref().lock().unwrap();
+        let token = dreamvm_resources::CancelToken::new();
+        let cancellation = dreamvm_resources::CancelOnDrop::new(token.clone());
+        let worker_handle = Arc::clone(&handle);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            selected_handle_io(SelectedHandleRequest::Truncate(worker_handle), token)
+        });
+        waiting.recv().expect("worker started");
+        drop(cancellation);
+        drop(guard);
+        let FileTrapTerminal::Return(FileReply::Tuple(fields)) = worker.join().unwrap() else {
+            panic!("cancelled worker must return a closed reply");
+        };
+        assert!(
+            matches!(&fields[..], [FileReply::Atom(error), FileReply::Atom(reason)]
+            if error.as_str() == "error" && reason.as_str() == "closed")
+        );
+        let mut guard = handle.file_ref().lock().unwrap();
+        let file = guard
+            .as_mut()
+            .expect("cancellation does not close a live owner");
+        assert_eq!(file.metadata().unwrap().len(), 6);
+        assert_eq!(file.stream_position().unwrap(), 4);
+        assert_eq!(handle.read_state.lock().unwrap().buffer, b"cd");
     }
 }

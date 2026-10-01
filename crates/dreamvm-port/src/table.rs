@@ -5275,7 +5275,6 @@ mod tests {
     fn close_for_owner_normal(
         table: &mut PortTable,
         owner: &DreamPid,
-        handle: &tokio::runtime::Handle,
     ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
         {
             let committed = table
@@ -5478,13 +5477,15 @@ mod tests {
             assert_eq!(front_owner, &owner);
             assert!(matches!(message, PortMessage::RamReply(_)));
         }
-        let mut guard = table
-            .guard_port_deliveries()
-            .expect("uncommitted front remains staged");
-        let delivery = guard.commit_front().expect("commit exact front");
-        assert_eq!(delivery.parts().0, &port);
-        assert!(guard.is_empty());
-        drop(guard);
+        let delivery = {
+            let mut guard = table
+                .guard_port_deliveries()
+                .expect("uncommitted front remains staged");
+            let delivery = guard.commit_front().expect("commit exact front");
+            assert_eq!(delivery.parts().0, &port);
+            assert!(guard.is_empty());
+            delivery
+        };
         drop(delivery);
         assert!(!table.has_pending_messages());
 
@@ -5929,17 +5930,18 @@ mod tests {
             "a disappeared port cannot replay its close"
         );
 
-        let mut deliveries = table.guard_port_deliveries().expect("delivery guard");
-        let delivery = deliveries
-            .commit_front()
-            .expect("one close acknowledgement");
-        let (delivery_port, delivery_owner, _, owner_linked, message) = delivery.into_parts();
-        assert_eq!(delivery_port, port);
-        assert_eq!(delivery_owner, owner);
-        assert!(!owner_linked);
-        assert!(matches!(message, PortMessage::Closed));
-        assert!(deliveries.is_empty());
-        drop(deliveries);
+        {
+            let mut deliveries = table.guard_port_deliveries().expect("delivery guard");
+            let delivery = deliveries
+                .commit_front()
+                .expect("one close acknowledgement");
+            let (delivery_port, delivery_owner, _, owner_linked, message) = delivery.into_parts();
+            assert_eq!(delivery_port, port);
+            assert_eq!(delivery_owner, owner);
+            assert!(!owner_linked);
+            assert!(matches!(message, PortMessage::Closed));
+            assert!(deliveries.is_empty());
+        }
 
         let mut downs = table.guard_monitor_downs();
         let down = downs.commit_front().expect("one exact monitor DOWN");
@@ -6246,15 +6248,16 @@ mod tests {
             guard.mark_front_recipient_delivered();
             assert!(!guard.front_complete());
         }
-        let mut guard = table.guard_busy_suspends();
-        assert!(guard.front_recipients_frozen());
-        assert_eq!(guard.next_front_recipient(), Some(&monitor_b));
-        assert_eq!(guard.commit_front(), None);
-        guard.mark_front_recipient_delivered();
-        assert!(guard.front_complete());
-        assert_eq!(guard.commit_front(), Some((sender, port.clone())));
-        assert!(guard.is_empty());
-        drop(guard);
+        {
+            let mut guard = table.guard_busy_suspends();
+            assert!(guard.front_recipients_frozen());
+            assert_eq!(guard.next_front_recipient(), Some(&monitor_b));
+            assert_eq!(guard.commit_front(), None);
+            guard.mark_front_recipient_delivered();
+            assert!(guard.front_complete());
+            assert_eq!(guard.commit_front(), Some((sender, port.clone())));
+            assert!(guard.is_empty());
+        }
 
         table
             .close_port(&port, &handle)
@@ -7965,7 +7968,7 @@ mod tests {
 
         assert_eq!(table.len(), 3);
 
-        let closed = close_for_owner_normal(&mut table, &owner_a, &handle).expect("local owner");
+        let closed = close_for_owner_normal(&mut table, &owner_a).expect("local owner");
         assert_eq!(closed.len(), 2, "owner_a has 2 ports");
         assert_eq!(table.len(), 1, "owner_b port remains");
     }
@@ -8020,7 +8023,7 @@ mod tests {
         );
 
         // Closing for owner_b should now find the port; owner_a should find none.
-        let closed_a = close_for_owner_normal(&mut table, &owner_a, &handle).expect("local owner");
+        let closed_a = close_for_owner_normal(&mut table, &owner_a).expect("local owner");
         assert!(closed_a.is_empty(), "owner_a no longer owns any ports");
     }
 

@@ -528,12 +528,13 @@ mod selected_test_support {
             build_attempts: 0,
             exception: None,
         };
-        let mut call = NativeCall::from_backend(&brand, &mut backend);
-        let returned = matches!(
-            bif_add_selected_inner(&mut call, args),
-            NativeOutcome::Return(_)
-        );
-        drop(call);
+        let returned = {
+            let mut call = NativeCall::from_backend(&brand, &mut backend);
+            matches!(
+                bif_add_selected_inner(&mut call, args),
+                NativeOutcome::Return(_)
+            )
+        };
         (returned, backend)
     }
 

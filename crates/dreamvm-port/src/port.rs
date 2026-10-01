@@ -4011,10 +4011,11 @@ mod tests {
             Arc::new(Notify::new()),
         );
         let source = OwnedTerm::portable_atom(erly_symbols::Atom::known("exact_message"));
-        let write = match {
+        let write = {
             let _guard = handle.enter();
             port.write_owned_return(vec![1, 2, 3], SelectedPortWriteReturn::Owned(source))
-        } {
+        };
+        let write = match write {
             Ok(write) => write,
             Err(_) => panic!("off-slot sink write rejected"),
         };
