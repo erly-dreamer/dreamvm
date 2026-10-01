@@ -20127,6 +20127,26 @@ impl<'owner> LiveB5Source<'owner> {
             .ok_or_else(|| B5ProjectionRejection::AllocationExtentMismatch.into())
     }
 
+    fn remaining_record_reserve_after(
+        &self,
+        additional_kinds: &[DescriptorRecordKind],
+    ) -> Result<usize, B5RelocationRejection> {
+        let end = self
+            .allocation
+            .size()
+            .checked_sub(self.unused_record_reserve()?)
+            .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
+        let mut consumed = Layout::from_size_align(end, self.allocation.align())
+            .map_err(|_| B5BuildRejection::InvalidAllocationLayout)?;
+        for kind in additional_kinds {
+            consumed = consumed
+                .extend(kind.layout())
+                .map_err(|_| B5BuildRejection::InvalidAllocationLayout)?
+                .0;
+        }
+        Ok(self.allocation.size().saturating_sub(consumed.size()))
+    }
+
     fn record_pointer(
         &self,
         index: usize,
@@ -22121,11 +22141,9 @@ impl RegionSetOwner {
             return Ok(commit);
         }
 
-        if let Some(commit) = self.try_install_prepared_term_tail(
-            &existing_roots,
-            &plan,
-            binary_vheap_base,
-        )? {
+        if let Some(commit) =
+            self.try_install_prepared_term_tail(&existing_roots, &plan, binary_vheap_base)?
+        {
             return Ok(commit);
         }
 
@@ -34384,33 +34402,10 @@ impl RegionSetOwner {
         if record_kinds.len() != cold_len {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
-        // Keep the unused typed-record tail already allocated by the owner.
-        // New records consume that reserve before a replacement adds bytes.
-        // This preserves existing physical capacity without selecting growth.
-        let source_record_end = if source.descriptor.cold_len == 0 {
-            source.direct.through_cold_slots.size()
-        } else {
-            let last = source
-                .record_pointer(source.descriptor.cold_len - 1)
-                .map_err(map_term_build_relocation_rejection)?
-                .1;
-            last.offset
-                .checked_add(last.kind.layout().size())
-                .ok_or(RegionSetTermBuildRejection::Capacity)?
-        };
-        let mut consumed_layout =
-            Layout::from_size_align(source_record_end, source.allocation.align())
-                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        for kind in &record_kinds[source.descriptor.cold_len..] {
-            consumed_layout = consumed_layout
-                .extend(kind.layout())
-                .map_err(|_| RegionSetTermBuildRejection::Capacity)?
-                .0;
-        }
+        // New records consume the source's existing typed-record reserve.
         let record_reserve = source
-            .allocation
-            .size()
-            .saturating_sub(consumed_layout.size());
+            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
+            .map_err(map_term_build_relocation_rejection)?;
         let record_reserve = B5LayoutPlan::resident_record_reserve(descriptor, record_reserve)
             .map_err(map_term_build_build_rejection)?;
         let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
@@ -35512,8 +35507,17 @@ impl RegionSetOwner {
                 .expect("planned descriptor is present")
                 .kind()
         }));
-        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
-            .map_err(map_fragment_build_rejection)?;
+        // Preserve existing resident record capacity without selecting new
+        // backing for vacant directory slots. Added records consume it first.
+        let reserve = source
+            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
+            .map_err(map_fragment_relocation_rejection)?;
+        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
+            Some(descriptor),
+            &record_kinds,
+            reserve,
+        )
+        .map_err(map_fragment_build_rejection)?;
         let faults = copy_faults.relocation();
         let (mut draft, direct) =
             begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
@@ -35889,8 +35893,17 @@ impl RegionSetOwner {
         if record_kinds.len() != descriptor.cold_len {
             return Err(FragmentHeapCopyRejection::Destination);
         }
-        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor), &record_kinds)
-            .map_err(map_fragment_build_rejection)?;
+        // Preserve existing resident record capacity without selecting new
+        // backing for vacant directory slots. Added records consume it first.
+        let reserve = source
+            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
+            .map_err(map_fragment_relocation_rejection)?;
+        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
+            Some(descriptor),
+            &record_kinds,
+            reserve,
+        )
+        .map_err(map_fragment_build_rejection)?;
         import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
         let output_root_count = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => exported_root_count,
@@ -72481,6 +72494,80 @@ mod tests {
             young_binary_words: bytes.len() / BEAM_WORD_BYTES,
             old_binary_words: 0,
         };
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let (resource, _close_calls, _drops) = resource_fixture(None);
+        let first = fragments.sealed_resource(resource.clone(), 1);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, first)
+            .unwrap();
+        let before_import_reserve = LiveB5Source::open(&owner)
+            .unwrap()
+            .unused_record_reserve()
+            .unwrap();
+        let single = owner
+            .install_fragment_copy_inner(
+                &domain.lease,
+                Box::new([binary, tuple]),
+                transit,
+                base,
+                Some(1),
+                None,
+                FragmentHeapCopyFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("single resident import: {:?}", failure.rejection));
+        owner = single.owner;
+        assert_eq!(owner.requested_bytes().unwrap(), resident_bytes);
+        let after_single_reserve = LiveB5Source::open(&owner)
+            .unwrap()
+            .unused_record_reserve()
+            .unwrap();
+        assert_eq!(
+            before_import_reserve - after_single_reserve,
+            size_of::<ResidentResourceDescriptor>()
+        );
+        assert_eq!(
+            single.replacement_young_binary_words,
+            base.young_binary_words
+        );
+        let mut roots = single.existing_roots.into_vec();
+        roots.extend(single.exported_roots);
+        let mut transits = Vec::new();
+        for _ in 0..2 {
+            let fragment = fragments.sealed_resource(resource.clone(), 1);
+            transits.push(
+                owner
+                    .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                    .unwrap(),
+            );
+        }
+        drop(resource);
+        let batch = owner
+            .install_multi_fragment_copy_inner(
+                &domain.lease,
+                roots.into_boxed_slice(),
+                transits,
+                2,
+                base,
+                &OwnedTermImportBatchFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("batch resident import: {:?}", failure.rejection));
+        owner = batch.owner;
+        assert_eq!(owner.requested_bytes().unwrap(), resident_bytes);
+        assert_eq!(
+            after_single_reserve
+                - LiveB5Source::open(&owner)
+                    .unwrap()
+                    .unused_record_reserve()
+                    .unwrap(),
+            2 * size_of::<ResidentResourceDescriptor>()
+        );
+        assert_eq!(
+            batch.replacement_young_binary_words,
+            base.young_binary_words
+        );
+        let mut roots = batch.existing_roots.into_vec();
+        roots.extend(batch.exported_roots);
+        let roots = roots.into_boxed_slice();
         // A different result family uses the complete replacement transaction.
         // Its existing unused record bytes must survive that replacement.
         let float = PreparedTermBuildPlan::build(0, |builder, _roots| {
@@ -72490,11 +72577,11 @@ mod tests {
         .unwrap()
         .prepare_same_vm_process_term_build(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-            TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([])).unwrap(),
+            TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([])).unwrap(),
         )
         .unwrap();
         let fallback = owner
-            .install_prepared_term_build(&domain.lease, Box::new([binary, tuple]), base, float)
+            .install_prepared_term_build(&domain.lease, roots, base, float)
             .unwrap();
         let roots = fallback.rewritten_existing_roots.unwrap();
         let before = owner_projection_state(&owner);
@@ -72535,7 +72622,8 @@ mod tests {
                 |atom| -> Result<AtomIndex, core::convert::Infallible> {
                     Ok(atom_registry::intern_atom(&atom))
                 },
-                TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([])).unwrap(),
+                TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([]))
+                    .unwrap(),
             )
             .unwrap()
         };

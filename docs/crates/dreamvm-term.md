@@ -46,6 +46,9 @@ record. This leaves the chosen word and slot capacities unchanged. Native
 allocation and scheduler precharge include those bytes; logical BEAM heap and
 binary limits do not. Fresh and detached owners retain their exact layout,
 and hibernate keeps only its initialized records.
+Resident single and batch imports preserve the unused record tail already
+allocated by their source, after consuming added records against it. They do
+not create backing for vacant directory slots or change detached layouts.
 
 Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
