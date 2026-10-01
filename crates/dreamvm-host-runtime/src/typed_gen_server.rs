@@ -1833,6 +1833,7 @@ mod context_tests {
             TypedReplyRouter {
                 runtime: Handle::current(),
                 host_op_tx: RuntimeHostEffects::trusted(host_op_tx),
+                terminal_effects: None,
                 pid_gen: Arc::new(PidGenerator::new()),
                 atom_table: Arc::new(AtomTable::new(1_024)),
                 service_pid: Some(pid),

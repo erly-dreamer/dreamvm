@@ -5415,7 +5415,7 @@ mod detached_reply_tests {
 
     #[tokio::test]
     async fn foreign_owned_send_rejects_before_ingress() {
-        let (node, _ingress, mut inbox, _domain, _scope, target, _runtime) = fixture();
+        let (node, _ingress, mut inbox, _domain, _scope, _target, _runtime) = fixture();
         let (_foreign_node, _sender, _inbox, _foreign_domain, _scope, _target, foreign) = fixture();
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let value = builder.small(42)?;
@@ -5424,11 +5424,11 @@ mod detached_reply_tests {
         }).unwrap();
         let source = materialize(&foreign, plan);
         assert!(matches!(
-            node.send_owned(target.clone(), source.clone()).await,
+            node.send_owned(Atom::known("receiver"), source.clone()).await,
             Err(SendError::Transfer)
         ));
         assert!(matches!(
-            node.send_owned_blocking(target, source),
+            node.send_owned_blocking(Atom::known("receiver"), source),
             Err(SendError::Transfer)
         ));
         assert!(matches!(inbox.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
