@@ -1,5 +1,8 @@
 -module(fiber_via_registry).
--export([whereis_name/1]).
+-export([whereis_name/1, name/1]).
+
+name(Pid) when is_pid(Pid) ->
+    {Pid, resolver_probe}.
 
 whereis_name({Pid, resolver_probe}) when is_pid(Pid) ->
     Pid;

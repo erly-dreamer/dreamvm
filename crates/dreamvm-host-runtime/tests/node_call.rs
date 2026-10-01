@@ -23,9 +23,13 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
+use dreamvm_nif::{
+    Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
+    SelectedEncodeContext, SelectedEncodeSource, SelectedSemanticTermDocumentCapacityRequest,
+    SelectedSemanticTermDocumentProgress, SelectedSemanticTermDocumentSession,
+};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::AtomIndex;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 use tokio::runtime::Runtime;
@@ -36,17 +40,66 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
+fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, String> {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .map_err(|_| "reserve exact reply cursor".to_owned())?,
+            OwnedDecodeProgress::Ready { value, .. } => return Ok(value),
+            OwnedDecodeProgress::Failed { rejection, .. } => return Err(format!("{rejection:?}")),
+            _ => return Err("unsupported owned decode capacity".to_owned()),
+        };
+    }
+}
+
 fn registered_raw_service<G: GenServer>(name: Atom) -> ServiceSpec {
     ServiceSpec::gen_server::<G>(EtfTerm::Nil).registered(name)
 }
 
 /// A `{via, Module, Name}` destination for the committed resolver fixture.
-fn via_dest(module: &str, target: &dreamvm_term::Pid) -> NodeDest {
-    let name_term = OwnedTerm::from_raw(&Term::tuple(vec![
-        Term::pid(target.clone()),
-        Term::atom_indexed(AtomIndex::pack(atom("resolver_probe"), 0, 0)),
-    ]));
-    NodeDest::via(atom(module), name_term)
+fn via_dest(node: &Node, module: &str, target: &dreamvm_term::Pid) -> NodeDest {
+    let name = node
+        .eval_selected_sources_blocking(
+            module,
+            "name",
+            vec![SelectedEncodeSource::from_owned(target.clone())],
+            std::time::Duration::from_secs(5),
+        )
+        .expect("the BEAM registry fixture constructs its exact tuple name");
+    let mut session = SelectedSemanticTermDocumentSession::new(name);
+    loop {
+        session = match session.resume() {
+            SelectedSemanticTermDocumentProgress::Pending { session, .. } => session,
+            SelectedSemanticTermDocumentProgress::NeedCapacity {
+                session,
+                request: SelectedSemanticTermDocumentCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve exact resolver-name cursor")),
+            SelectedSemanticTermDocumentProgress::Ready {
+                source, document, ..
+            } => {
+                source
+                    .retire()
+                    .expect("retire projected resolver-name source");
+                return NodeDest::via(atom(module), document);
+            }
+            SelectedSemanticTermDocumentProgress::Failed { rejection, .. } => {
+                panic!("project exact resolver name: {rejection:?}");
+            }
+            SelectedSemanticTermDocumentProgress::NeedCapacity { request, .. } => {
+                panic!("unexpected resolver-name capacity request: {request:?}");
+            }
+        };
+    }
 }
 
 fn int_of(t: &EtfTerm) -> i64 {
@@ -94,8 +147,8 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
         };
         match ingress.try_send(op) {
             Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            Err(error) if error.is_full() => break,
+            Err(_) => {
                 panic!("scheduler ingress closed before the test started")
             }
         }
@@ -246,9 +299,12 @@ struct CountedSumReq {
 }
 
 impl Encode for CountedSumReq {
-    fn encode(&self, builder: &mut TermBuilder) {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         self.encodes.fetch_add(1, Ordering::SeqCst);
-        (atom("sum_req"), self.a, self.b).encode(builder);
+        (atom("sum_req"), self.a, self.b).encode_selected(context)
     }
 }
 
@@ -308,7 +364,9 @@ fn call_blocking_to_an_absent_name_returns_noproc_promptly() {
         panic!("absent server must report ServerDown(noproc), got {result:?}");
     };
     assert_eq!(
-        reason.decode::<Atom>().expect("atom reason").as_str(),
+        decode_owned::<Atom>(reason.clone())
+            .expect("atom reason")
+            .as_str(),
         "noproc"
     );
     assert!(
@@ -370,7 +428,7 @@ async fn multi_call_scatters_and_gathers_partial_results() {
     assert!(matches!(
         outcomes[0].result(),
         Err(CallError::ServerDown(reason))
-            if reason.decode::<Atom>().is_ok_and(|reason| reason.as_str() == "noproc")
+            if decode_owned::<Atom>(reason.clone()).is_ok_and(|reason| reason.as_str() == "noproc")
     ));
     assert_eq!(
         outcomes[1].destination().as_local_name().map(Atom::as_str),
@@ -460,7 +518,7 @@ fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
     assert!(matches!(
         outcomes[0].result(),
         Err(CallError::ServerDown(reason))
-            if reason.decode::<Atom>().is_ok_and(|reason| reason.as_str() == "noproc")
+            if decode_owned::<Atom>(reason.clone()).is_ok_and(|reason| reason.as_str() == "noproc")
     ));
     assert_eq!(
         outcomes[1].destination().as_local_name().map(Atom::as_str),
@@ -653,9 +711,9 @@ fn node_spawn_preserves_the_gen_server_init_reason() {
         .node()
         .spawn_service_blocking(registered_raw_service::<FailsInit>(atom("fails_init")));
 
-    let expected = OwnedTerm::encode(&(atom("bad_config"), atom("missing_port")));
+    let expected = (atom("bad_config"), atom("missing_port"));
     assert!(
-        matches!(result, Err(SpawnError::InitFailed { ref reason }) if *reason == expected),
+        matches!(result, Err(SpawnError::InitFailed { ref reason }) if decode_owned::<(Atom, Atom)>(reason.clone()).is_ok_and(|actual| actual == expected)),
         "the Node boundary must retain the exact BEAM init reason; got {result:?}"
     );
 }
@@ -682,10 +740,10 @@ async fn raw_stop_reply_survives_a_terminate_panic() {
     );
 
     assert_eq!(reply.expect("the stop reply is still delivered"), 42);
-    let (tag, message) = reason
-        .expect("the registered monitor observes service exit")
-        .decode::<(Atom, String)>()
-        .expect("native panic reason");
+    let (tag, message) = decode_owned::<(Atom, String)>(
+        reason.expect("the registered monitor observes service exit"),
+    )
+    .expect("native panic reason");
     assert_eq!(tag.as_str(), "rust_panic");
     assert_eq!(message, "termination callback failed");
 }
@@ -785,7 +843,7 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
     let reply: i64 = vm
         .node()
         .call(
-            via_dest("fiber_via_registry", &target),
+            via_dest(vm.node(), "fiber_via_registry", &target),
             SumReq { a: 40, b: 2 },
             std::time::Duration::from_secs(5),
         )
@@ -794,7 +852,7 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
     assert_eq!(reply, 42);
 
     let blocking_node = vm.node().clone();
-    let blocking_dest = via_dest("fiber_via_registry", &target);
+    let blocking_dest = via_dest(vm.node(), "fiber_via_registry", &target);
     let blocking_reply: i64 = tokio::task::spawn_blocking(move || {
         blocking_node.call_blocking(
             blocking_dest,
