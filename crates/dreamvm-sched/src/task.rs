@@ -1680,6 +1680,10 @@ pub(crate) enum PendingResidentSendDestination {
     ChannelAlias {
         reservation: dreamvm_process::SelectedChannelAliasReservation,
     },
+    DeferredCallerAlias {
+        alias: dreamvm_term::Ref,
+        generation: dreamvm_process::DirectoryGeneration,
+    },
     Remote {
         admission: dreamvm_process::PreparedOwnedDistSendAdmission,
     },
@@ -1723,6 +1727,8 @@ impl PendingResidentSendDestination {
                 reservation,
                 payload,
             },
+            Self::DeferredCallerAlias { alias, generation } =>
+                PendingResidentSendPayload::DeferredCallerAlias { alias, generation, payload },
             Self::Remote { admission } => PendingResidentSendPayload::Remote { admission, payload },
             Self::Port { .. } => {
                 unreachable!("a port send binds its projected data and return roles together")
@@ -2657,6 +2663,11 @@ pub(crate) enum PendingResidentSendPayload {
     },
     ChannelAlias {
         reservation: dreamvm_process::SelectedChannelAliasReservation,
+        payload: dreamvm_process::ResidentOwnedSendPayload,
+    },
+    DeferredCallerAlias {
+        alias: dreamvm_term::Ref,
+        generation: dreamvm_process::DirectoryGeneration,
         payload: dreamvm_process::ResidentOwnedSendPayload,
     },
     Remote {

@@ -18700,7 +18700,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
-            channel @ PendingResidentSendPayload::ChannelAlias { .. }
+            channel @ PendingResidentSendPayload::DeferredCallerAlias { .. }
+            | channel @ PendingResidentSendPayload::ChannelAlias { .. }
             | channel @ PendingResidentSendPayload::Remote { .. }
             | channel @ PendingResidentSendPayload::Port { .. } => payload = channel,
             ready @ PendingResidentSendPayload::Ready(_) => payload = ready,
@@ -19176,7 +19177,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
-            retained @ PendingResidentSendPayload::ChannelAlias { .. }
+            retained @ PendingResidentSendPayload::DeferredCallerAlias { .. }
+            | retained @ PendingResidentSendPayload::ChannelAlias { .. }
             | retained @ PendingResidentSendPayload::Remote { .. }
             | retained @ PendingResidentSendPayload::Port { .. }
             | retained @ PendingResidentSendPayload::Ready(_) => payload = retained,
@@ -19257,6 +19259,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let sender = reservation.commit();
                     if let Some(sender) = sender {
                         sender.send_owned(message);
+                    }
+                }));
+                if let Err(incident) = result {
+                    return fatal(Failure::Publication, true, Some(incident));
+                }
+            }
+            PendingResidentSendPayload::DeferredCallerAlias { alias, generation, payload } => {
+                let directory = context.state.pid_directory_handle();
+                let completion = match &mut context.residents {
+                    ResidentAccess::Unleased(residents) => {
+                        claim_deferred_selected_owner_exit(residents, sender)
+                            .ok().flatten().and_then(|mut claim| {
+                                let prepared = claim.prepared.as_mut().expect("callback retains its close");
+                                if prepared.prepared.directory != generation
+                                    || !prepared.owner_exit.matches_resident_close(&directory, sender, generation) {
+                                    return None;
+                                }
+                                prepared.owner_exit.take_closed_caller_alias(&alias)
+                            })
+                    }
+                    ResidentAccess::Current(_) => None,
+                };
+                let (message, token) = payload.into_owned_parts();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(token);
+                    if let Some(completion) = completion {
+                        completion.send_owned(message);
+                    } else {
+                        drop(message);
                     }
                 }));
                 if let Err(incident) = result {
@@ -20303,7 +20334,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .commit_owned_dist_send(admission, payload);
             }
             PendingResidentSendPayload::Dropped => {}
-            PendingResidentSendPayload::LocalMessage { .. }
+            PendingResidentSendPayload::DeferredCallerAlias { .. }
+            | PendingResidentSendPayload::LocalMessage { .. }
             | PendingResidentSendPayload::AliasSignal { .. }
             | PendingResidentSendPayload::Port { .. } => {
                 unreachable!("the selected local payload prepares before publication")
@@ -57167,6 +57199,18 @@ impl ProcessKernel {
         if ordinary.try_reserve_exact(routes.len()).is_err() {
             return RustHostResidentSendPreflightOutcome::Retry(target);
         }
+        // A parked close owns the channel sender after alias registry removal.
+        // Retain only correlation here; the final commit takes the sole sender.
+        let deferred_alias = if purpose == crate::host_attachment::RustHostEffectPurpose::TerminalCallback {
+            if let crate::task::PendingResidentSendTarget::Alias(alias) = &target {
+                claim_deferred_selected_owner_exit(&mut self.residents, pid)
+                    .ok().flatten().and_then(|claim| {
+                        let prepared = claim.prepared.as_ref().expect("callback retains its close");
+                        prepared.owner_exit.has_closed_caller_alias(alias)
+                            .then(|| (alias.clone(), prepared.prepared.directory))
+                    })
+            } else { None }
+        } else { None };
         let prepared = match prepare_selected_send_destination_in(
             &mut self.state,
             &sender,
@@ -57176,9 +57220,14 @@ impl ProcessKernel {
             Ok(prepared) => prepared,
             Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target),
         };
+        let destination = match deferred_alias {
+            Some((alias, generation)) if matches!(&prepared.destination, crate::task::PendingResidentSendDestination::Dead) =>
+                crate::task::PendingResidentSendDestination::DeferredCallerAlias { alias, generation },
+            _ => prepared.destination,
+        };
         RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
             completion: PendingResidentSendCompletion::RustHost,
-            destination: prepared.destination,
+            destination,
             trace_target: prepared.trace_target,
             seq_trace_receiver: prepared.seq_trace_receiver,
             operation: prepared.operation,
