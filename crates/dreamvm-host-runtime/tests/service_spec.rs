@@ -201,6 +201,10 @@ fn assert_init_reason(error: SpawnError, expected: &InitReason) {
 fn raw_immediate_reply_atom_cap_exits_with_system_limit() {
     const CAP: u32 = 5_000;
     let scheduler = Scheduler::new(AtomTable::new(CAP), BifTable::new());
+    scheduler
+        .atom_table()
+        .intern("generation")
+        .expect("admit the request tag before exhausting reply atom capacity");
     let mut suffix = 0u32;
     while scheduler.atom_table().len() < CAP - 1 {
         scheduler
