@@ -803,7 +803,7 @@ impl Drop for ResidentDropProbe {
     }
 }
 
-#[cfg(feature = "test-observability")]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 fn selected_exit_trace_observation(
     event: dreamvm_term::RegionSetTermRef<'_>,
 ) -> Option<crate::SelectedExitTraceObservation> {
@@ -877,7 +877,7 @@ impl ResidentBody {
         dreamvm_process::ProcessHeapObservation::from_gc(self.heap.observation())
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     fn selected_exit_trace_observations(&mut self) -> Vec<crate::SelectedExitTraceObservation> {
         let mut message_words = Vec::new();
         let roots = self.process.inbox.visit_roots_mut(|role, word| {
@@ -1699,7 +1699,7 @@ pub(crate) struct ResidentStore {
     pending_service: PendingResidentIndex,
 
     pending_action: PendingResidentIndex,
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     wake_observation: crate::authority_observation::WakeMembershipCounters,
     #[cfg(feature = "test-observability")]
     resident_observation: dreamvm_process::authority_observation::ResidentLookupCounters,
@@ -1743,7 +1743,7 @@ impl ResidentStore {
             pending_service: PendingResidentIndex::default(),
 
             pending_action: PendingResidentIndex::default(),
-            #[cfg(feature = "test-observability")]
+            #[cfg(all(feature = "beam", feature = "test-observability"))]
             wake_observation: crate::authority_observation::WakeMembershipCounters::default(),
             #[cfg(feature = "test-observability")]
             resident_observation:
@@ -1846,14 +1846,14 @@ impl ResidentStore {
         }
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) const fn wake_observation(
         &self,
     ) -> crate::authority_observation::WakeMembershipSnapshot {
         self.wake_observation.snapshot()
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn take_wake_observation(
         &mut self,
     ) -> crate::authority_observation::WakeMembershipSnapshot {
@@ -3010,7 +3010,7 @@ impl ResidentStore {
         Ok(Some(self.resident_body(address).heap_observation()))
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn selected_exit_trace_observations(
         &mut self,
         pid: &Pid,
@@ -5191,7 +5191,7 @@ impl<'store> RunLease<'store> {
             pending_service,
 
             pending_action,
-            #[cfg(feature = "test-observability")]
+            #[cfg(all(feature = "beam", feature = "test-observability"))]
             wake_observation,
             #[cfg(feature = "test-observability")]
             resident_observation,
@@ -5226,7 +5226,7 @@ impl<'store> RunLease<'store> {
         let _: &PendingResidentIndex = pending_service;
 
         let _: &PendingResidentIndex = pending_action;
-        #[cfg(feature = "test-observability")]
+        #[cfg(all(feature = "beam", feature = "test-observability"))]
         let _: &crate::authority_observation::WakeMembershipCounters = wake_observation;
         #[cfg(feature = "test-observability")]
         let _: &dreamvm_process::authority_observation::ResidentLookupCounters =

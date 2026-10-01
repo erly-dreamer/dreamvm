@@ -3818,7 +3818,7 @@ pub fn resident_runtime_slot() -> (ResidentRuntimeInstaller, ResidentRuntimeRece
 
 /// Exercise one bound selected close against an open gate whose raw receiver
 /// is disconnected, returning only value observations of the terminal.
-#[cfg(feature = "test-observability")]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 #[doc(hidden)]
 #[must_use]
 pub fn test_bound_selected_close_raw_disconnect(

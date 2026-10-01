@@ -137,7 +137,7 @@ pub use process_kernel::{
 
 #[doc(hidden)]
 pub use spawn_child::StartupCloseInterrupted;
-#[cfg(feature = "test-observability")]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 #[doc(hidden)]
 pub use spawn_child::test_bound_selected_close_raw_disconnect;
 pub use spawn_child::{

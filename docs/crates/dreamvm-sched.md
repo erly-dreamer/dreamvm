@@ -3239,6 +3239,12 @@ builder observers needed by the stopped runtime packet. Inline continuation
 observations are absent while exact Store selection remains conservatively
 disabled.
 
+Observation preserves the selected engine capability. It enables native process
+observation without enabling `beam`; BEAM dependency observers are forwarded
+only when those optional dependencies are already enabled. Host-runtime default
+tests therefore retain mailbox observation, while native-only tests keep the
+native `ProcessKernel` driver and result type.
+
 The same feature creates one VM-local explicit code-service aggregate and
 shares it with every scheduler service end. Its closed rows distinguish the
 operation, concurrent query or serialized path, requested and prepared module

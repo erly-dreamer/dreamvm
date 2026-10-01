@@ -62682,14 +62682,14 @@ impl ProcessKernel {
         self.residents.run_queue_observer()
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) const fn resident_wake_observation(
         &self,
     ) -> crate::authority_observation::WakeMembershipSnapshot {
         self.residents.wake_observation()
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn take_resident_wake_observation(
         &mut self,
     ) -> crate::authority_observation::WakeMembershipSnapshot {
@@ -62716,21 +62716,21 @@ impl ProcessKernel {
 
     /// Observe whether one BEAM task retains the continuation paired with its
     /// pending direct process-BIF future.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_has_parked_direct_process_bif_trap(&self, pid: &DreamPid) -> bool {
         self.with_beam_task(pid, |task| task.interp.has_parked_direct_process_bif_trap())
             .unwrap_or(false)
     }
 
     /// Observe only whether one BEAM task retains a resident yielding BIF.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_has_resident_yielding_bif(&self, pid: &DreamPid) -> bool {
         self.with_beam_task(pid, |task| task.interp.has_resident_yielding_bif())
             .unwrap_or(false)
     }
 
     /// Observe a callback-complete counters terminal without exporting it.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_selected_once_terminal_observation(
         &mut self,
         pid: &DreamPid,
@@ -62749,7 +62749,7 @@ impl ProcessKernel {
     }
 
     /// Observe the rooted offender retained by a map-size badmap retry.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_selected_map_size_badmap_observation(
         &self,
         pid: &DreamPid,
@@ -62773,7 +62773,7 @@ impl ProcessKernel {
 
     /// Take the number of selected resident-build retirement reports emitted
     /// on this scheduler test thread.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_take_selected_resident_build_retirement_reports() -> usize {
         TEST_SELECTED_RESIDENT_BUILD_RETIREMENT_REPORTS.with(|reports| reports.replace(0))
     }
@@ -62781,7 +62781,7 @@ impl ProcessKernel {
     /// Exercise only the recovering pending-seat transaction for selected
     /// integration evidence. This does not arm an interpreter continuation;
     /// paired run-loop behavior is proved by real process-BIF fixtures.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_install_pending_direct_process_bif_trap(
         &mut self,
         pid: &DreamPid,
@@ -64684,7 +64684,7 @@ impl ProcessKernel {
         self.residents.with_resident(pid, read).ok().flatten()
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn selected_exit_trace_observations(
         &mut self,
         pid: &DreamPid,
