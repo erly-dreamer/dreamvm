@@ -7646,7 +7646,7 @@ mod tests {
     }
 
     fn selected_test_key(reference: &dreamvm_term::Ref) -> RefKey {
-        reference.words().try_into().expect("exact three-word socket reference")
+        reference.ids().try_into().expect("exact three-word socket reference")
     }
 
     fn selected_connected_stream(registry: &Arc<PrimSocketRegistry>,
@@ -8154,15 +8154,13 @@ mod tests {
     #[test]
     fn exact_visible_external_ref_is_not_a_local_socket_handle() {
         let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
-        let (local, key) = mint_ref_in(&registry);
-        let ReprView::Ref(reference) = local.view() else {
-            panic!("socket handle must be a reference");
-        };
-        let external = Term::reference(dreamvm_term::Ref::external(reference.to_erly()));
+        let (local, key) = selected_test_ref(&registry);
+        let external = dreamvm_term::Ref::external(local.to_erly());
 
-        assert_eq!(external, local, "the BEAM-visible reference is exact");
-        assert_eq!(ref_key_in(&registry, &local), Some(key));
-        assert_eq!(ref_key_in(&registry, &external), None);
+        assert_eq!(external.to_erly(), local.to_erly(), "the BEAM-visible reference is exact");
+        assert_eq!(selected_socket_select_ref_key(&local, &registry), Ok(key));
+        assert!(matches!(selected_socket_select_ref_key(&external, &registry),
+            Err(ExceptionSpec::Badarg)));
     }
 
     #[test]
@@ -8173,18 +8171,14 @@ mod tests {
         set_current_prim_socket_registry(Arc::clone(&registry));
         let term_for = |counter| {
             let words = dreamvm_term::ref_counter_words(counter);
-            Term::reference(
-                registry
-                    .identity_domain
-                    .mint_ref(words)
-                    .expect("valid socket ref"),
-            )
+            registry.identity_domain.mint_ref(words).expect("valid socket ref")
         };
 
         let low = term_for(0);
         let high = term_for(1_u64 << 32);
-        assert_ne!(ref_key(&low), ref_key(&high));
-        assert_eq!(ref_key(&high), Some([0, 0, 1]));
+        assert_ne!(selected_socket_select_ref_key(&low, &registry),
+            selected_socket_select_ref_key(&high, &registry));
+        assert_eq!(selected_socket_select_ref_key(&high, &registry), Ok([0, 0, 1]));
         clear_current_prim_socket_registry();
     }
 
@@ -8198,23 +8192,23 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         let owner1 = test_pid(&registry, 70);
         let owner2 = test_pid(&registry, 71);
-        let (handle1, _) = mint_ref();
-        let (handle2, _) = mint_ref();
-        let (socket, _) = mint_ref();
+        let (handle1, key1) = selected_test_ref(&registry);
+        let (handle2, key2) = selected_test_ref(&registry);
+        let (socket, _) = selected_test_ref(&registry);
         let queue = Mutex::new(OperationQueue::default());
         let pending = Mutex::new(HashMap::new());
 
         assert!(matches!(
-            admit_operation(&queue, &pending, &handle1, owner1.clone()),
+            admit_operation_ref(&queue, &pending, key1, handle1, owner1.clone()),
             QueueAdmission::Active(_)
         ));
-        let second = match admit_operation(&queue, &pending, &handle2, owner2.clone()) {
+        let second = match admit_operation_ref(&queue, &pending, key2, handle2, owner2.clone()) {
             QueueAdmission::Waiting(registration) => registration,
             _ => panic!("second requestor must join the FIFO"),
         };
         queue_select_notification(
             &second,
-            socket_ref_identity(&socket).expect("test socket is a ref"),
+            socket,
             SelectNotification::Select,
         );
         assert!(
