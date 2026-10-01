@@ -528,6 +528,9 @@ static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_te
 
 static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.beam");
 
+// Numeric binding order, repeated variables, wildcards, and nested map values.
+static ETS_MATCH_BINDINGS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_match_bindings_test.beam");
+
 // ---------------------------------------------------------------------------
 // Magic-reference conformance (ADR 0013, section 3)
 // Exercises is_reference/1 on the unnamed-table tid and on a compiled
@@ -2306,6 +2309,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "map_enum_tuplekey" => MAP_ENUM_TUPLEKEY_BEAM,
         // ETS basic round trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
+        "ets_match_bindings_test" => ETS_MATCH_BINDINGS_TEST_BEAM,
         // Magic-reference conformance (ADR 0013, section 3).
         "ets_magic_ref_test" => ETS_MAGIC_REF_TEST_BEAM,
         "resource_reference_test" => RESOURCE_REFERENCE_TEST_BEAM,
@@ -2885,6 +2889,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_foldl_receive_park_test",
         "ets_foldl_tail_call_resume_test",
         "ets_magic_ref_test",
+        "ets_match_bindings_test",
         "eunit_framework_driver",
         "exc_sweep",
         "exceptions",
