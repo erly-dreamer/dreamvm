@@ -1510,7 +1510,6 @@ pub enum HibernateContinuation {
 
 impl HibernateContinuation {
     /// Instruction at which the process resumes after wake.
-    #[must_use]
     pub fn resume_ip(self) -> usize {
         match self {
             Self::ResumeCaller { resume_ip } | Self::ResumeMfa { resume_ip, .. } => resume_ip,
@@ -1518,7 +1517,6 @@ impl HibernateContinuation {
     }
 
     /// Exact live X-register prefix required by this continuation.
-    #[must_use]
     pub fn live_x(self) -> usize {
         match self {
             Self::ResumeCaller { .. } => 1,
@@ -1795,7 +1793,6 @@ impl core::fmt::Debug for OwnedUncaughtException {
 
 impl OwnedUncaughtException {
     /// Join the exact detached public exception roles selected by unwind.
-    #[must_use]
     pub fn new(
         class: dreamvm_error::Class,
         flags: ExceptionFlags,
@@ -1811,7 +1808,6 @@ impl OwnedUncaughtException {
     }
 
     /// Exception class observed at the process boundary.
-    #[must_use]
     pub fn class(&self) -> dreamvm_error::Class {
         self.class
     }
@@ -1839,10 +1835,6 @@ impl OwnedUncaughtException {
 }
 
 /// Errors produced by the interpreter.
-#[expect(
-    clippy::manual_non_exhaustive,
-    reason = "the final unit variant is a real scheduler terminal, and public enums remain exhaustive before 1.0"
-)]
 #[derive(Debug, Error)]
 pub enum InterpError {
     /// The instruction pointer moved out of bounds.
@@ -5153,7 +5145,6 @@ enum ResidentExceptionUnwindTarget {
         target_call_depth: usize,
         target_y_depth: usize,
         target_stack_words: usize,
-        abandoned_apply_fun: usize,
     },
     Uncaught,
 }
@@ -20676,9 +20667,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         source: ResidentEtsDetachSource,
         cohort: dreamvm_term::OwnedTermCohort,
     ) -> Result<(), ResidentEtsFailure> {
-        if let Err(failure) = self.validate_ets_request(request) {
-            return Err(failure);
-        }
+        self.validate_ets_request(request)?;
         if cohort.len() != 1 {
             return Err(ResidentEtsFailure::StaleRequest);
         }
@@ -38186,40 +38175,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             let target_call_depth = frame.stack_depth as usize;
 
-            let abandoned_apply_fun = 0;
-
-            let pending_apply_fun_empty = true;
-            if abandoned_apply_fun > 0 && pending_apply_fun_empty {
-                (ResidentExceptionUnwindTarget::Uncaught, 0, false, None)
-            } else {
-                let handler_owner = self
-                    .module_catch_stack
-                    .last()
-                    .filter(|handler| !handler.same_owner(current_owner))
-                    .map(ExecutionModuleCatchOwner::execution_owner);
-                let handler_module = handler_owner
-                    .as_ref()
-                    .map(ExecutionModuleOwner::module)
-                    .unwrap_or(current);
-                let handler_ip = resolve_label(handler_module, Label(frame.label))
-                    .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
-                let builds_catch_value =
-                    resident_catch_handler_builds_value(&handler_module.instructions, handler_ip)
-                        .ok_or(ResidentExceptionUnwindFailure::BuildPlan)?;
-                (
-                    ResidentExceptionUnwindTarget::Caught {
-                        handler_ip,
-                        handler_owner,
-                        target_call_depth,
-                        target_y_depth: frame.y_stack_depth as usize,
-                        target_stack_words: frame.stack_words as usize,
-                        abandoned_apply_fun,
-                    },
+            let handler_owner = self
+                .module_catch_stack
+                .last()
+                .filter(|handler| !handler.same_owner(current_owner))
+                .map(ExecutionModuleCatchOwner::execution_owner);
+            let handler_module = handler_owner
+                .as_ref()
+                .map(ExecutionModuleOwner::module)
+                .unwrap_or(current);
+            let handler_ip = resolve_label(handler_module, Label(frame.label))
+                .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
+            let builds_catch_value =
+                resident_catch_handler_builds_value(&handler_module.instructions, handler_ip)
+                    .ok_or(ResidentExceptionUnwindFailure::BuildPlan)?;
+            (
+                ResidentExceptionUnwindTarget::Caught {
+                    handler_ip,
+                    handler_owner,
                     target_call_depth,
-                    builds_catch_value,
-                    Some(handler_ip),
-                )
-            }
+                    target_y_depth: frame.y_stack_depth as usize,
+                    target_stack_words: frame.stack_words as usize,
+                },
+                target_call_depth,
+                builds_catch_value,
+                Some(handler_ip),
+            )
         } else {
             (ResidentExceptionUnwindTarget::Uncaught, 0, false, None)
         };
@@ -38629,7 +38610,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 target_call_depth,
                 target_y_depth,
                 target_stack_words,
-                abandoned_apply_fun: _,
             } => {
                 let exception_from =
                     caught_exception_value.map(|value| ResidentCaughtExceptionFromTerminal {
@@ -66354,7 +66334,6 @@ mod tests {
                 target_call_depth: 0,
                 target_y_depth,
                 target_stack_words: target_y_depth,
-                abandoned_apply_fun: 0,
             },
             exception_trace_start: 0,
             exception_trace_mark_count: 0,
