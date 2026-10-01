@@ -9229,6 +9229,14 @@ mod tests {
         scheduler: &Scheduler,
         value: i64,
     ) -> dreamvm_resources::OwnedMessageEnvelope {
+        selected_dist_test_message_with_priority(scheduler, value, false)
+    }
+
+    fn selected_dist_test_message_with_priority(
+        scheduler: &Scheduler,
+        value: i64,
+        priority: bool,
+    ) -> dreamvm_resources::OwnedMessageEnvelope {
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
             let value = builder.small(value)?;
             builder.select_result(value)
@@ -9244,7 +9252,7 @@ mod tests {
         dreamvm_resources::OwnedMessageEnvelope::new(
             payload,
             dreamvm_resources::StagedToken::Reset,
-            false,
+            priority,
             dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("undefined")),
         )
     }
@@ -9958,64 +9966,85 @@ mod tests {
         assert_eq!(sibling.test_with_resident_ops(|residents| residents.resolve_alias(&alias_ref)), Some(owner));
     }
 
+    fn selected_test_off_vm_call_source(value: i64) -> dreamvm_node_substrate::OffVmCallSource {
+        struct Request(i64);
+        impl dreamvm_node_substrate::SelectedOffVmCallRecipe for Request {
+            fn try_seal(self: Box<Self>) -> Result<
+                (Vec<dreamvm_term::OwnedTerm>, dreamvm_term::PreparedTermBuildPlan),
+                dreamvm_node_substrate::SelectedOffVmCallRecipeSealFailure,
+            > {
+                let value = self.0;
+                match dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let request = builder.small(value)?;
+                    builder.select_result(request)
+                }) {
+                    Ok(plan) => Ok((Vec::new(), plan)),
+                    Err(_) => Err(dreamvm_node_substrate::SelectedOffVmCallRecipeSealFailure::Retry(self)),
+                }
+            }
+        }
+        dreamvm_node_substrate::OffVmCallSource::new(Request(value))
+    }
+
     #[test]
     fn alias_send_completes_established_remote_call_once_and_queues_cleanup() {
         use std::sync::{Arc, Mutex};
 
-        use dreamvm_process::{
-            CompletionSender, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelDemonitor,
-            PendingOffVmRemoteChannelMonitor,
-        };
+        use dreamvm_process::{CompletionSender, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelDemonitor};
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
         let alias = make_local_ref(&sched, 83);
-        let local = "nonode@nohost".parse::<erly_symbols::Atom>().expect("atom");
         let peer = "remote@host".parse::<erly_symbols::Atom>().expect("atom");
         let target = ErlPid::new(peer, 8, 0, 0);
-        let call = PendingOffVmRemoteChannelMonitor {
-            ref_: alias.clone(),
-            wire_watcher: DreamPid::external(ErlPid::new(local, 0, 83, 0)),
-            target: OffVmRemoteChannelTarget::Pid(DreamPid::external(target.clone())),
-            action: OffVmRemoteAction::Call(off(Term::from(1i64))),
-        };
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
-        sched.test_insert_channel_alias(
+        sched.eval_handle().try_request_call(
             alias.clone(),
-            CompletionSender::new_monitored(move |outcome| {
-                outcomes_w.lock().expect("outcome lock").push(outcome)
+            CompletionSender::new_monitored_owned(move |outcome| {
+                outcomes_w.lock().expect("outcome lock").push(
+                    outcome.map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                        .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                )
             }),
-        );
-        sched.dist_outbox().establish_off_vm_channel_monitor(&call);
-        let reply = Term::from(42i64);
-        let late = Term::from(99i64);
+            dreamvm_node_substrate::SendDest::RemotePid(DreamPid::external(target.clone())),
+            selected_test_off_vm_call_source(1),
+        ).expect("the selected off-VM call enters bounded ingress");
+        let _ = sched.run_one();
+        let mut monitors = sched.dist_outbox().take_off_vm_channel_monitors();
+        assert_eq!(monitors.len(), 1);
+        let call = monitors.pop().unwrap();
+        assert_eq!(call.ref_, alias);
+        assert_eq!(call.target, OffVmRemoteChannelTarget::Pid(DreamPid::external(target.clone())));
+        assert!(sched.has_channel_alias(&alias));
+        assert!(sched.dist_outbox().establish_off_vm_channel_monitor(&call));
+        let OffVmRemoteAction::Call { payload, admission } = call.action else {
+            panic!("the admitted call retains its selected request send");
+        };
+        sched.dist_outbox().commit_off_vm_channel_call(admission, payload);
 
         // A reply and the target's monitor exit may arrive in one peer poll.
         // The reply wins by wire order; the later exit finds a spent alias.
-        sched.apply_dist_events(vec![
-            DistEvent::AliasSend {
+        let reply = selected_dist_test_message_with_priority(&sched, 42, true);
+        sched.dist_inbox_sender().push(DistEvent::AliasSend {
                 alias: local_fixture_ref(&sched, &alias),
-                msg: off(reply.clone()),
-                priority: true,
-                trace_token: None,
-            },
-            DistEvent::MonitorPExit {
+                message: reply,
+            });
+        sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
                 recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
                 ref_: local_fixture_ref(&sched, &alias),
                 from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::external(target)),
-                reason: off(Term::atom(erly_symbols::Atom::known("normal"))),
-            },
-            DistEvent::AliasSend {
+                reason: dreamvm_resources::SelectedEtfExitReason::Normal,
+            });
+        let late = selected_dist_test_message_with_priority(&sched, 99, true);
+        sched.dist_inbox_sender().push(DistEvent::AliasSend {
                 alias: local_fixture_ref(&sched, &alias),
-                msg: off(late),
-                priority: true,
-                trace_token: None,
-            },
-        ]);
+                message: late,
+            });
+        let _ = sched.run_one();
 
         assert_eq!(
             *outcomes.lock().expect("outcome lock"),
-            vec![Ok(off(reply))],
+            vec![Ok(erly_etf::Term::Integer(42))],
             "the first reply must complete the caller and later events must drop"
         );
         assert_eq!(
@@ -10584,32 +10613,38 @@ mod tests {
             .eval_handle()
             .try_request_call(
                 ref_.clone(),
-                CompletionSender::new_monitored(move |outcome| {
-                    outcomes_w.lock().expect("outcome lock").push(outcome)
+                CompletionSender::new_monitored_owned(move |outcome| {
+                    outcomes_w.lock().expect("outcome lock").push(
+                        outcome.map(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                            .map_err(|value| dreamvm_etf::owned_to_etf(value).unwrap())
+                    )
                 }),
                 dreamvm_node_substrate::SendDest::RemotePid(DreamPid::external(ErlPid::new(
                     peer, 9, 0, 0,
                 ))),
-                off(Term::from(90i64)),
+                selected_test_off_vm_call_source(90),
             )
             .expect("off-VM call enters the scheduler");
         let _ = sched.run_one();
 
-        sched.apply_dist_events(vec![DistEvent::NodeDown {
+        assert!(sched.has_channel_alias(&ref_), "the admitted call awaits connection establishment");
+        assert!(outcomes.lock().expect("outcome lock").is_empty());
+        sched.dist_inbox_sender().push(DistEvent::NodeDown {
             node: erly_symbols::NodeName::parse("remote@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
             notify_node_observers: true,
             link_pairs: vec![],
             local_monitors: vec![],
-        }]);
+        });
+        let _ = sched.run_one();
 
-        let noconnection =
-            Term::atom_indexed(sched.env.atom_table().intern("noconnection").expect("atom"));
+        let noconnection = erly_etf::Term::Atom(erly_symbols::Atom::known("noconnection"));
         assert_eq!(
             *outcomes.lock().expect("outcome lock"),
-            vec![Err(off(noconnection))]
+            vec![Err(noconnection)]
         );
+        assert!(!sched.has_channel_alias(&ref_));
         assert!(
             sched
                 .dist_outbox()
