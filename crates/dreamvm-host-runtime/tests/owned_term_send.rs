@@ -145,7 +145,10 @@ impl Drop for RetainedBytes {
     }
 }
 
-fn retained_binary(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> OwnedTerm {
+fn retained_binary_source(
+    bytes: Vec<u8>,
+    drops: Arc<AtomicUsize>,
+) -> Arc<dreamvm_bif_traits::NifCallTermDocument> {
     let owner = Arc::new(RetainedBytes {
         bytes,
         drops,
@@ -162,14 +165,11 @@ fn retained_binary(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> OwnedTerm {
             .expect("test native resource allocation")
             .bytes
     });
-    let vm = runtime();
-    let owned = retain_encoded(
-        vm.node(),
-        Arc::new(dreamvm_bif_traits::NifCallTermDocument::NativeResourceBinary(lease)),
-    );
-    drop(owner);
-    drop(vm);
-    owned
+    Arc::new(dreamvm_bif_traits::NifCallTermDocument::NativeResourceBinary(lease))
+}
+
+fn retained_binary(node: &Node, bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> OwnedTerm {
+    retain_encoded(node, retained_binary_source(bytes, drops))
 }
 
 struct ResourceProbe {
@@ -277,7 +277,7 @@ fn same_vm_send_retains_native_binary_allocation_and_magic_payload() {
     drop(resource);
 
     let binary_drops = Arc::new(AtomicUsize::new(0));
-    let binary_message = retained_binary(vec![0xBC; 4_096], Arc::clone(&binary_drops));
+    let binary_message = retained_binary(&node, vec![0xBC; 4_096], Arc::clone(&binary_drops));
 
     let magic_drops = Arc::new(AtomicUsize::new(0));
     let reference = node.make_ref().expect("mint magic identity");
@@ -340,12 +340,9 @@ async fn cross_vm_send_admits_portable_values_and_rejects_local_authority() {
     let (receiver_b, rx) = receiver(&node_b, 1);
 
     node_b
-        .send_owned(
-            &receiver_b,
-            retain_encoded(&node_a, ("portable".to_owned(), 7_u64)),
-        )
+        .send(&receiver_b, ("portable".to_owned(), 7_u64))
         .await
-        .expect("portable retained term crosses VMs");
+        .expect("portable semantic value enters the receiving VM");
     assert_eq!(
         decode_owned::<(String, u64)>(recv_messages(rx, 1).pop().unwrap()),
         ("portable".to_owned(), 7)
@@ -414,8 +411,29 @@ async fn distributed_source_identity_externalizes_once_and_external_stays_extern
 #[cfg(feature = "beam")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_drops_the_consumed_owner_once() {
-    let sched = scheduler(None);
+    let mut sched = scheduler(None);
     let ingress = sched.host_op_bounded_sender();
+    let saturated = runtime_assembly::node_from_runtime_parts(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        sched.arc_atom_table(),
+        ThreadTierPool::new(1),
+    );
+    let cancelled_drops = Arc::new(AtomicUsize::new(0));
+    let observer = sched.test_admit_resident(dreamvm_process::SpawnOpts::default());
+    saturated
+        .send_blocking(
+            observer.clone(),
+            retained_binary_source(vec![1; 128], Arc::clone(&cancelled_drops)),
+        )
+        .expect("encode cancellation owner in the tested VM");
+    let _ = sched.run_one();
+    let cancelled = sched
+        .test_take_mailbox_message(&observer)
+        .expect("prepared cancellation mailbox remains available")
+        .expect("cancellation payload enters its destination owner");
+    sched.terminate_process(&observer, dreamvm_process::ExitReason::Normal);
     loop {
         match ingress.try_send(dreamvm_node_substrate::HostOp::Unregister {
             name: atom("saturate"),
@@ -427,15 +445,6 @@ async fn cancellation_drops_the_consumed_owner_once() {
             }
         }
     }
-    let saturated = runtime_assembly::node_from_runtime_parts(
-        sched.eval_handle(),
-        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
-        sched.spawn_child_sender(),
-        sched.arc_atom_table(),
-        ThreadTierPool::new(1),
-    );
-    let cancelled_drops = Arc::new(AtomicUsize::new(0));
-    let cancelled = retained_binary(vec![1; 128], Arc::clone(&cancelled_drops));
     assert!(
         tokio::time::timeout(
             Duration::from_millis(20),
@@ -451,9 +460,9 @@ async fn cancellation_drops_the_consumed_owner_once() {
 async fn stopped_vm_drops_the_consumed_owner_once() {
     let vm = runtime();
     let stopped_node = vm.node().clone();
-    drop(vm);
     let stopped_drops = Arc::new(AtomicUsize::new(0));
-    let stopped = retained_binary(vec![2; 128], Arc::clone(&stopped_drops));
+    let stopped = retained_binary(&stopped_node, vec![2; 128], Arc::clone(&stopped_drops));
+    drop(vm);
     assert!(matches!(
         stopped_node.send_owned(atom("nowhere"), stopped).await,
         Err(SendError::VmStopped)
