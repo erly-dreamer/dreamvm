@@ -194,7 +194,6 @@ declare_resident_semantic_callbacks! {
         fn process_snapshots() -> Vec<crate::ProcessSnapshot>;
         fn process_summary(pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary>;
         fn memory_stats() -> dreamvm_bif_traits::MemoryStats;
-        fn pid_directory_handle() -> Arc<crate::PidDirectory>;
         fn live_set_handle() -> crate::SharedLiveSet;
         fn spawn_defaults() -> crate::SpawnDefaults;
         fn process_heap_observation(pid: &Pid) -> Option<ProcessHeapObservation>;
@@ -210,7 +209,6 @@ declare_resident_semantic_callbacks! {
         ) -> (usize, bool, bool, bool);
         fn target_is_home_local(target: &Pid) -> bool;
         fn timer_is_sibling_owned(arming_home: usize) -> bool;
-        fn route_control_to_home(home: usize, signal: CrossSchedSignal) -> bool;
         fn has_due_timer() -> bool;
         fn has_pending_trap_candidates() -> bool;
 
@@ -800,10 +798,6 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::memory_stats(self)
     }
 
-    fn pid_directory_handle(&self) -> Arc<crate::PidDirectory> {
-        ProcessTable::pid_directory_handle(self)
-    }
-
     fn live_set_handle(&self) -> crate::SharedLiveSet {
         ProcessTable::live_set_handle(self)
     }
@@ -865,10 +859,6 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn timer_is_sibling_owned(&self, arming_home: usize) -> bool {
         ProcessTable::cross_sched_home(self).is_some_and(|current| current != arming_home)
-    }
-
-    fn route_control_to_home(&self, home: usize, signal: CrossSchedSignal) -> bool {
-        ProcessTable::route_control_to_home(self, home, signal)
     }
 
     fn has_due_timer(&self) -> bool {

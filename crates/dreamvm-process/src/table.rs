@@ -13152,20 +13152,6 @@ impl ProcessTable {
         posted
     }
 
-    /// Route scheduler control directly to a specific scheduler's inbox by home
-    /// index.
-    ///
-    /// Unlike [`Self::try_route_cross_sched`], which resolves the destination
-    /// from a signal's target pid, scheduler-local controls such as
-    /// selected timer access names the owning home directly. Returns `false` when no
-    /// outbox is installed or the home is out of range.
-    ///
-    /// Pokes the destination's `wake_home` waker after enqueuing through the same
-    /// always-installed wakeup edge [`Self::try_route_cross_sched`] uses.
-    pub(crate) fn route_control_to_home(&self, home: usize, signal: CrossSchedSignal) -> bool {
-        self.state.route_control_to_home(home, signal)
-    }
-
     /// Install a newly minted runtime-helper process at an existing pid.
     ///
     /// This acquires a fresh VM-wide admission slot and publishes the process

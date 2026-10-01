@@ -3533,7 +3533,6 @@ impl ResidentCallbackContext<'_, '_> {
                 process_snapshots: Self::process_snapshots,
                 process_summary: Self::process_summary,
                 memory_stats: Self::memory_stats,
-                pid_directory_handle: Self::pid_directory_handle,
                 live_set_handle: Self::live_set_handle,
                 spawn_defaults: Self::spawn_defaults,
                 process_heap_observation: Self::process_heap_observation,
@@ -3544,7 +3543,6 @@ impl ResidentCallbackContext<'_, '_> {
                 set_default_max_heap: Self::set_default_max_heap,
                 target_is_home_local: Self::target_is_home_local,
                 timer_is_sibling_owned: Self::timer_is_sibling_owned,
-                route_control_to_home: Self::route_control_to_home,
                 has_due_timer: Self::has_due_timer,
                 has_pending_trap_candidates: Self::has_pending_trap_candidates,
 
@@ -4377,10 +4375,6 @@ impl ResidentCallbackContext<'_, '_> {
         snapshots
     }
 
-    fn pid_directory_handle(&self) -> Arc<dreamvm_process::PidDirectory> {
-        self.state.pid_directory_handle()
-    }
-
     fn live_set_handle(&self) -> dreamvm_process::SharedLiveSet {
         self.state.live_set_handle()
     }
@@ -4478,10 +4472,6 @@ impl ResidentCallbackContext<'_, '_> {
         self.state
             .cross_sched_home()
             .is_some_and(|current| current != arming_home)
-    }
-
-    fn route_control_to_home(&self, home: usize, signal: CrossSchedSignal) -> bool {
-        self.state.route_control_to_home(home, signal)
     }
 
     fn has_due_timer(&self) -> bool {
