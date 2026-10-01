@@ -75,7 +75,11 @@ fn dream_socket_sockaddr_validation_and_ctype_match_otp() {
     let dream = run_dream_escript(&otp_root, &script, &[]);
     let otp_lines = result_lines(&otp);
     let dream_lines = result_lines(&dream);
-    assert_eq!(otp_lines.len(), 39, "OTP probe did not complete:\n{otp}");
+    assert_eq!(otp_lines.len(), 41, "OTP probe did not complete:\n{otp}");
+    for row in ["sendmsg_udp_delivery|{ok,true}", "sendmsg_control_delivery|{ok,true}"] {
+        assert!(otp_lines.iter().any(|line| line == row),
+            "OTP sendmsg delivery probe changed:\n{otp}");
+    }
     assert!(otp_lines.iter().any(|line| line == "sendto_udp_delivery|{ok,true}"),
         "OTP UDP delivery probe changed:\n{otp}");
     let native = if cfg!(target_os = "linux") {

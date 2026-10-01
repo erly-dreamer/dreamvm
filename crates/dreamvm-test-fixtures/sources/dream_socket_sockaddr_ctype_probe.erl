@@ -39,6 +39,11 @@ main(_) ->
     p("sendmsg_unknown_family", fun sendmsg_unknown_family/0),
     p("sendmsg_bad_addr", fun sendmsg_bad_addr/0),
     p("sendmsg_not_a_map", fun sendmsg_not_a_map/0),
+    p("sendmsg_udp_delivery", fun() -> sendmsg_delivery([]) end),
+    p("sendmsg_control_delivery", fun() ->
+        sendmsg_delivery([#{level => ip, type => tos,
+                           data => [<<40:32/native-signed>>, []]}])
+    end),
     p("sendmmsg_no_family", fun sendmmsg_no_family/0),
     p("sendmmsg_extra_key", fun sendmmsg_extra_key/0),
     halt(0).
@@ -236,6 +241,32 @@ sendmsg_local_extra_key() -> sendmsg(#{family => local, path => <<"/tmp/nope">>,
 sendmsg_unknown_family() -> sendmsg(#{family => wibble, addr => loopback}).
 sendmsg_bad_addr() -> sendmsg(#{family => inet, addr => not_an_addr, port => 9}).
 sendmsg_not_a_map() -> sendmsg({1, 2, 3}).
+
+sendmsg_delivery(Controls) ->
+    {ok, Receiver} = gen_udp:open(
+        0, [binary, {active, false}, {ip, {127,0,0,1}}, {recvtos, true}]),
+    try
+        {ok, {_, Port}} = inet:sockname(Receiver),
+        Sender = udp(),
+        try
+            ok = socket:bind(Sender, #{family => inet, addr => loopback, port => 0}),
+            {ok, #{port := SenderPort}} = socket:sockname(Sender),
+            Message = #{addr => #{family => inet, addr => loopback, port => Port},
+                        iov => [<<5,6>>, <<7,8>>], ctrl => Controls},
+            Sent = socket:sendmsg(Sender, Message, [], 1000),
+            Receipt = case gen_udp:recv(Receiver, 0, 2000) of
+                {ok, {{127,0,0,1}, SenderPort, Ancillary, <<5,6,7,8>>}} ->
+                    ExpectedTos = case Controls of [] -> 0; _ -> 40 end,
+                    lists:member({tos, ExpectedTos}, Ancillary);
+                _ -> false
+            end,
+            {Sent, Receipt}
+        after
+            socket:close(Sender)
+        end
+    after
+        gen_udp:close(Receiver)
+    end.
 
 sendmmsg_no_family() -> sendmmsg(#{addr => loopback, port => 9}).
 sendmmsg_extra_key() -> sendmmsg(#{family => inet, addr => loopback, port => 9, bogus => 1}).
