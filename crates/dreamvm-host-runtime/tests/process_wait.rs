@@ -9,9 +9,30 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, WaitError};
+use dreamvm_nif::{
+    Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
+};
 #[cfg(not(feature = "beam"))]
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve owned source cursor")),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode the exact owned exit reason"),
+        };
+    }
+}
 
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
@@ -64,17 +85,11 @@ fn async_wait_returns_exact_normal_and_structured_reasons() {
             abnormal.send(atom("go")),
         );
         assert_eq!(
-            normal_reason
-                .expect("normal monitor completion")
-                .decode::<Atom>()
-                .expect("atom reason")
-                .as_str(),
+            decode_owned::<Atom>(normal_reason.expect("normal monitor completion")).as_str(),
             "normal"
         );
-        let structured = abnormal_reason
-            .expect("abnormal monitor completion")
-            .decode::<(Atom, String)>()
-            .expect("shutdown tuple");
+        let structured =
+            decode_owned::<(Atom, String)>(abnormal_reason.expect("abnormal monitor completion"));
         assert_eq!(structured.0.as_str(), "shutdown");
         assert_eq!(structured.1, "finished");
     });
@@ -98,11 +113,7 @@ fn already_dead_is_noproc_and_multiple_waiters_all_complete() {
         let (one, two, _) = tokio::join!(first.wait(), second.wait(), process.send(atom("go")));
         for reason in [one, two] {
             assert_eq!(
-                reason
-                    .expect("registered waiter")
-                    .decode::<Atom>()
-                    .expect("atom reason")
-                    .as_str(),
+                decode_owned::<Atom>(reason.expect("registered waiter")).as_str(),
                 "normal"
             );
         }
@@ -123,23 +134,13 @@ fn already_dead_is_noproc_and_multiple_waiters_all_complete() {
         );
 
         assert_eq!(
-            process
-                .wait()
-                .await
-                .expect("already-dead completion")
-                .decode::<Atom>()
-                .expect("atom reason")
-                .as_str(),
+            decode_owned::<Atom>(process.wait().await.expect("already-dead completion")).as_str(),
             "noproc"
         );
         let (replacement_reason, _) =
             tokio::join!(replacement.wait(), replacement.send(atom("go")));
         assert_eq!(
-            replacement_reason
-                .expect("replacement completion")
-                .decode::<Atom>()
-                .expect("atom reason")
-                .as_str(),
+            decode_owned::<Atom>(replacement_reason.expect("replacement completion")).as_str(),
             "normal"
         );
     });
@@ -175,7 +176,7 @@ fn registration_exit_race_never_hangs() {
                 .expect("wait cannot hang")
             };
             let reason = reason.expect("monitor completion");
-            let reason = reason.decode::<Atom>().expect("atom reason");
+            let reason = decode_owned::<Atom>(reason);
             assert!(matches!(reason.as_str(), "normal" | "noproc"));
         });
     }
@@ -198,12 +199,7 @@ fn blocking_wait_returns_reason_and_obeys_runtime_context_guard() {
         release.send_blocking(atom("go")).expect("release process");
     });
     assert_eq!(
-        process
-            .wait_blocking()
-            .expect("blocking wait")
-            .decode::<Atom>()
-            .expect("atom reason")
-            .as_str(),
+        decode_owned::<Atom>(process.wait_blocking().expect("blocking wait")).as_str(),
         "normal"
     );
     thread.join().expect("release thread");
@@ -223,12 +219,12 @@ fn blocking_wait_returns_reason_and_obeys_runtime_context_guard() {
         .build()
         .expect("multi-thread runtime");
     assert_eq!(
-        multi_thread
-            .block_on(async { process.wait_blocking() })
-            .expect("blocking wait hands off a multi-thread worker")
-            .decode::<Atom>()
-            .expect("atom reason")
-            .as_str(),
+        decode_owned::<Atom>(
+            multi_thread
+                .block_on(async { process.wait_blocking() })
+                .expect("blocking wait hands off a multi-thread worker")
+        )
+        .as_str(),
         "noproc"
     );
 }
@@ -263,12 +259,12 @@ fn blocking_wait_timeout_is_bounded_and_does_not_stop_the_process() {
         release.send_blocking(atom("go")).expect("release process");
     });
     assert_eq!(
-        process
-            .wait_timeout_blocking(Duration::from_secs(2))
-            .expect("later wait observes process exit")
-            .decode::<Atom>()
-            .expect("atom reason")
-            .as_str(),
+        decode_owned::<Atom>(
+            process
+                .wait_timeout_blocking(Duration::from_secs(2))
+                .expect("later wait observes process exit")
+        )
+        .as_str(),
         "normal"
     );
     thread.join().expect("release thread");
@@ -305,11 +301,7 @@ fn async_wait_timeout_is_bounded_and_does_not_stop_the_process() {
             process.send(atom("go")),
         );
         assert_eq!(
-            reason
-                .expect("later wait observes process exit")
-                .decode::<Atom>()
-                .expect("atom reason")
-                .as_str(),
+            decode_owned::<Atom>(reason.expect("later wait observes process exit")).as_str(),
             "normal"
         );
     });
