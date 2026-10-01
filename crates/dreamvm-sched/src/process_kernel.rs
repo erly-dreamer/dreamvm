@@ -71853,12 +71853,16 @@ mod tests {
             _ => panic!("the live host accepts its own stable route"),
         };
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            // Canonical staging admits the full conservative comparison work:
+            // 32 scalar keys, five merge levels, then adjacent duplicate checks.
+            let comparisons = 32 * 5 + 31;
+            let semantic_work = comparisons * 32 * 32 + 32 + 32 * 6;
             let pairs = (0..32)
                 .map(|key| Ok((builder.small(key)?, builder.small(key + 100)?)))
                 .collect::<Result<Vec<_>, RegionSetTermBuildRejection>>()?;
             let map = builder.canonical_map(
                 &pairs,
-                dreamvm_term::CanonicalMapBuildBudget::new(32, 32 * 32, 4096, 65536),
+                dreamvm_term::CanonicalMapBuildBudget::new(32, comparisons, semantic_work, 65536),
             )?;
             let key = builder.small(32)?;
             let value = builder.small(999)?;
