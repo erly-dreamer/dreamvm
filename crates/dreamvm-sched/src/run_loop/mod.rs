@@ -9540,16 +9540,20 @@ mod suspended_signal_service_tests {
         );
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
 
-        let queued = sched.test_with_resident_ops(|residents| {
-            residents.queue_system_task(
-                &target,
-                requester.clone(),
-                Term::from(42_i64),
-                SystemTaskKind::GarbageCollect {
-                    mode: GcRequest::Major,
-                },
-            )
-        });
+        let route = sched.kernel.state().prepare_resident_delivery_route(&target)
+            .expect("the current target route reserves")
+            .expect("the suspended target remains live");
+        let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
+            .expect("the request identifier role reserves");
+        roles.push(dreamvm_term::OwnedTerm::portable_small(42).unwrap());
+        let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
+            .expect("the exact request role is sealed");
+        let delivery = route.prepare_system_task(roles, requester.clone(),
+            SystemTaskKind::GarbageCollect { mode: GcRequest::Major }, None)
+            .expect("the current producer binds the task to its target");
+        let queued = sched.kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }).expect("the task publishes without a retirement incident");
         assert!(queued, "a live suspended target accepts the system task");
         let reds_before = reductions_of(&sched, &target);
 
@@ -9566,15 +9570,15 @@ mod suspended_signal_service_tests {
                 );
             })
             .expect("target is live");
-        let expected_reply = Term::tuple(vec![
-            Term::atom(Atom::known("garbage_collect")),
-            Term::from(42_i64),
-            Term::atom(Atom::known("true")),
+        let expected_reply = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(Atom::known("garbage_collect")),
+            erly_etf::Term::Integer(42),
+            erly_etf::Term::Atom(Atom::known("true")),
         ]);
-        let replies = sched
-            .test_with_resident(&requester, |requester| requester.inbox.peek_all())
-            .expect("requester is live");
-        assert_eq!(replies, vec![expected_reply.clone()]);
+        let reply = sched.test_take_mailbox_message(&requester).unwrap()
+            .expect("the requester receives the GC result");
+        assert_eq!(dreamvm_etf::owned_to_etf(reply).unwrap(), expected_reply);
+        assert!(sched.test_take_mailbox_message(&requester).unwrap().is_none());
         assert!(
             reductions_of(&sched, &target) > reds_before,
             "the collection's reduction cost is charged to the parked process"
@@ -9582,10 +9586,7 @@ mod suspended_signal_service_tests {
 
         // A second pass over the same resident must find nothing to serve.
         sched.service_suspended_process_signals(&target);
-        let replies = sched
-            .test_with_resident(&requester, |requester| requester.inbox.peek_all())
-            .expect("requester is live");
-        assert_eq!(replies, vec![expected_reply], "no double service");
+        assert!(sched.test_take_mailbox_message(&requester).unwrap().is_none(), "no double service");
     }
 
     /// An untrappable exit reaching a suspended parked process tears it down
