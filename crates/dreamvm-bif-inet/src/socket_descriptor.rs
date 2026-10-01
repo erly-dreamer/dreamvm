@@ -8,6 +8,90 @@
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::AsRawFd;
+
+/// Owns the kernel event queue, never the watched caller descriptor.
+pub(super) struct Readiness(OwnedFd);
+
+impl AsRawFd for Readiness {
+    fn as_raw_fd(&self) -> RawFd { self.0.as_raw_fd() }
+}
+
+impl Readiness {
+    pub(super) fn new(descriptor: Nonowning, write: bool) -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: epoll_create1 has no pointer argument and returns a fresh
+            // owned queue descriptor. Only that descriptor becomes OwnedFd.
+            let queue = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            if queue < 0 { return Err(io::Error::last_os_error()); }
+            // SAFETY: queue is newly allocated and has no other Rust owner.
+            let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+            let mut event = libc::epoll_event {
+                events: (if write { libc::EPOLLOUT } else { libc::EPOLLIN }) as u32,
+                u64: 0,
+            };
+            // SAFETY: event is initialized and readable for the syscall.
+            // epoll_ctl validates the caller ordinal without taking ownership.
+            checked(unsafe { libc::epoll_ctl(queue.as_raw_fd(), libc::EPOLL_CTL_ADD,
+                descriptor.0, &mut event) })?;
+            Ok(Self(queue))
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
+            target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+        {
+            // SAFETY: kqueue takes no pointers and returns a fresh queue fd.
+            let queue = unsafe { libc::kqueue() };
+            if queue < 0 { return Err(io::Error::last_os_error()); }
+            // SAFETY: the successful kqueue allocated this unique descriptor.
+            let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+            // SAFETY: all-zero kevent fields represent integer zero/null; the
+            // fields used by EV_ADD are initialized below.
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            event.ident = descriptor.0 as _;
+            event.filter = if write { libc::EVFILT_WRITE } else { libc::EVFILT_READ };
+            event.flags = libc::EV_ADD | libc::EV_ENABLE;
+            // SAFETY: event is initialized; no output buffer is supplied.
+            checked(unsafe { libc::kevent(queue.as_raw_fd(), &event, 1,
+                std::ptr::null_mut(), 0, std::ptr::null()) })?;
+            Ok(Self(queue))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos",
+            target_os = "ios", target_os = "freebsd", target_os = "openbsd",
+            target_os = "netbsd", target_os = "dragonfly")))]
+        {
+            let _ = (descriptor, write);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Consume an event without waiting. AsyncFd watches only the owned queue.
+    pub(super) fn ready(&self) -> io::Result<bool> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut event = libc::epoll_event { events: 0, u64: 0 };
+            // SAFETY: event is a writable single-element output buffer;
+            // timeout zero never blocks a runtime thread.
+            let count = unsafe { libc::epoll_wait(self.as_raw_fd(), &mut event, 1, 0) };
+            if count < 0 { Err(io::Error::last_os_error()) } else { Ok(count != 0) }
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
+            target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+        {
+            // SAFETY: kevent's integer/pointer fields admit zero initialization.
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let timeout = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: one writable event, no changelist, and initialized timeout.
+            let count = unsafe { libc::kevent(self.as_raw_fd(), std::ptr::null(), 0,
+                &mut event, 1, &timeout) };
+            if count < 0 { Err(io::Error::last_os_error()) } else { Ok(count != 0) }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos",
+            target_os = "ios", target_os = "freebsd", target_os = "openbsd",
+            target_os = "netbsd", target_os = "dragonfly")))]
+        { Err(io::ErrorKind::Unsupported.into()) }
+    }
+}
 
 /// An ordinal supplied by Erlang. This is neither a Rust borrow nor an owner;
 /// every operation asks the kernel to validate it again.
@@ -15,6 +99,16 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 pub(super) struct Nonowning(pub(super) RawFd);
 
 impl Nonowning {
+    pub(super) fn accept(self) -> io::Result<OwnedFd> {
+        // SAFETY: null address arguments request no peer address output. The
+        // kernel validates the listener and returns a fresh accepted descriptor.
+        let descriptor = unsafe { libc::accept(self.0, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if descriptor < 0 { return Err(io::Error::last_os_error()); }
+        // SAFETY: accept returned a newly allocated, uniquely owned fd.
+        let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        Nonowning(descriptor.as_raw_fd()).nonblocking()?;
+        Ok(descriptor)
+    }
     pub(super) fn nonblocking(self) -> io::Result<()> {
         // SAFETY: fcntl validates an integer ordinal and touches no Rust memory.
         let flags = unsafe { libc::fcntl(self.0, libc::F_GETFL) };

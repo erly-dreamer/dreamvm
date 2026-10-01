@@ -1737,11 +1737,59 @@ fn stop_all_select(
     }
 }
 
+fn arm_ordinal_ready(
+    socket_ref: dreamvm_term::Ref,
+    registration: Arc<SelectRegistration>,
+    descriptor: socket_descriptor::Nonowning,
+    write: bool,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return; };
+    let readiness = socket_descriptor::Readiness::new(descriptor, write)
+        .and_then(tokio::io::unix::AsyncFd::new);
+    let readiness = match readiness {
+        Ok(readiness) => readiness,
+        Err(error) => {
+            queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
+            return;
+        }
+    };
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let notification = loop {
+            let mut guard = match readiness.readable().await {
+                Ok(guard) => guard,
+                Err(error) => break select_abort_reason(&error),
+            };
+            match readiness.get_ref().ready() {
+                Ok(true) => break SelectNotification::Select,
+                Ok(false) => guard.clear_ready(),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => break select_abort_reason(&error),
+            }
+        };
+        queue_select_notification(&registration_task, socket_ref, notification);
+    });
+    install_select_abort(&registration, task.abort_handle());
+}
+
+#[derive(Clone)]
+enum SelectedListener {
+    Owned(Arc<ModernListener>),
+    Nonowning(socket_descriptor::Nonowning, SockDomain),
+}
+
 fn arm_queued_accept_ready_ref(
     socket_ref: dreamvm_term::Ref,
     registration: Arc<SelectRegistration>,
-    listener: Arc<ModernListener>,
+    listener: SelectedListener,
 ) {
+    let listener = match listener {
+        SelectedListener::Owned(listener) => listener,
+        SelectedListener::Nonowning(descriptor, _) => {
+            arm_ordinal_ready(socket_ref, registration, descriptor, false);
+            return;
+        }
+    };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -3600,7 +3648,10 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
     let listener = {
         let state = slot.state.lock().expect("socket slot poisoned");
         match &*state {
-            SockState::Listener(listener) => Arc::clone(listener),
+            SockState::Listener(listener) => SelectedListener::Owned(Arc::clone(listener)),
+            SockState::Nonowning { descriptor, .. }
+                if slot.listening.load(Ordering::Acquire) =>
+                    SelectedListener::Nonowning(*descriptor, slot.domain),
             SockState::Closed => return selected_open_result(call, args, "error", "closed"),
             _ if slot.typ.is_message_oriented() => {
                 return selected_open_result(call, args, "error", "enotsup");
@@ -3677,7 +3728,25 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
         .lock()
         .expect("socket counters poisoned")
         .acc_tries += 1;
-    let attempt = try_accept_now(&listener);
+    let attempt = match &listener {
+        SelectedListener::Owned(listener) => try_accept_now(listener),
+        SelectedListener::Nonowning(descriptor, domain) => {
+            let attempt = descriptor.accept().and_then(|descriptor| {
+                let socket = socket2::Socket::from(descriptor);
+                match domain {
+                    SockDomain::Inet | SockDomain::Inet6 =>
+                        TcpStream::from_std(socket.into()).map(ModernStream::Tcp),
+                    SockDomain::Local =>
+                        UnixStream::from_std(socket.into()).map(ModernStream::Unix),
+                }
+            });
+            match attempt {
+                Ok(stream) => AcceptNow::Ready(stream),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => AcceptNow::WouldBlock,
+                Err(error) => AcceptNow::Error(error),
+            }
+        }
+    };
     match attempt {
         AcceptNow::Ready(stream) => {
             slot.counters
