@@ -15681,7 +15681,6 @@ mod tests {
     use std::fs::{FileTimes, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
     use dreamvm_ir::{PortableModuleAtomImage, lower};
