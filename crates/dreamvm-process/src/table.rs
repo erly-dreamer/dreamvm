@@ -563,7 +563,6 @@ pub struct PendingOwnedDistSend {
 }
 
 /// Why one selected monitored channel alias could not become visible.
-
 #[doc(hidden)]
 pub enum SelectedMonitoredChannelAliasAdmissionFailure {
     /// Registry storage rejected before mutation.
@@ -608,7 +607,6 @@ impl PendingOwnedDistSend {
 }
 
 /// Allocation-complete queue admission for one selected distribution send.
-
 #[doc(hidden)]
 #[derive(Debug)]
 #[must_use = "a selected distribution admission must commit or retire"]
@@ -622,7 +620,6 @@ pub struct PreparedOwnedDistSendAdmission {
 ///
 /// The canonical identities travel unchanged to the peer encoder. Admission
 /// reserves the current outbox slot before the issuing call returns `true`.
-
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct PendingDistGroupLeader {
@@ -656,7 +653,6 @@ impl PendingDistGroupLeader {
 }
 
 /// Allocation-complete queue admission for one selected remote `exit/2`.
-
 #[doc(hidden)]
 #[must_use = "a selected distribution exit admission must commit or retire"]
 pub struct PreparedOwnedDistExitAdmission {
@@ -778,25 +774,21 @@ pub struct PendingDistMonitor {
 }
 
 /// Allocation-complete selected admission for one remote process monitor.
-
 #[doc(hidden)]
 #[must_use = "a selected monitor admission must commit or retire"]
 pub struct PreparedSelectedDistMonitorAdmission(PendingDistMonitor);
 
 /// Allocation-complete selected admission for one remote process demonitor.
-
 #[doc(hidden)]
 #[must_use = "a selected demonitor admission must commit or retire"]
 pub struct PreparedSelectedDistDemonitorAdmission(PreparedOwnedBatch<PendingDistDemonitor>);
 
 /// Allocation-complete selected admission for one remote process link.
-
 #[doc(hidden)]
 #[must_use = "a selected link admission must commit or retire"]
 pub struct PreparedSelectedDistLinkAdmission(PendingDistLink);
 
 /// Allocation-complete selected admission for one remote process unlink.
-
 #[doc(hidden)]
 #[must_use = "a selected unlink admission must commit or retire"]
 pub struct PreparedSelectedDistUnlinkAdmission(PendingDistUnlink);
@@ -1432,13 +1424,11 @@ impl PendingDistSpawnReply {
 /// Preparation occurs before any child or relationship becomes visible. The
 /// seat remains private until [`ProcessState::commit_selected_dist_spawn_reply`]
 /// joins it to the node-facing FIFO without allocating.
-
 #[doc(hidden)]
 #[must_use = "a selected spawn-reply seat must be filled or explicitly dropped"]
 pub struct SelectedDistSpawnReplyAdmission(PreparedOwnedBatch<PendingDistSpawnReply>);
 
 /// One filled selected spawn reply ready for allocation-free FIFO commit.
-
 #[doc(hidden)]
 #[must_use = "a prepared selected spawn reply must be committed or explicitly dropped"]
 pub struct PreparedSelectedDistSpawnReply(PreparedOwnedBatch<PendingDistSpawnReply>);
@@ -1723,7 +1713,6 @@ impl DistSpawnCleanupState {
 /// The VM-shared cleanup entry is removed only after every required scheduler
 /// queue has admitted its exact action. Dropping the claim before commit owns
 /// and retires the cleanup sources without recreating the registry entry.
-
 #[doc(hidden)]
 #[must_use = "a claimed late spawn reply must publish or retire"]
 pub struct PreparedSelectedDistSpawnLateReply {
@@ -1732,7 +1721,6 @@ pub struct PreparedSelectedDistSpawnLateReply {
 }
 
 /// Capacity held across selected owner-exit mutation for late-spawn cleanup.
-
 struct PreparedSelectedDistSpawnCleanupReservation {
     registry: Arc<DistSpawnCleanupRegistry>,
     remaining: usize,
@@ -2095,7 +2083,6 @@ pub enum FastSend {
 /// [`ProcessTable::deliver_send`] for BEAM send semantics or the public native
 /// process messaging APIs.
 #[doc(hidden)]
-
 /// The live-process map, keyed by a packed local-pid `u64` instead of the full
 /// `erly_symbols::Pid`.
 ///
@@ -2725,7 +2712,6 @@ impl SelectedOwnerExitReasonKind {
 }
 
 /// Exact selected source roles for one owner-exit detach transaction.
-
 #[doc(hidden)]
 pub struct SelectedOwnerExitDetachRequest {
     roots: Vec<ExecutionWord>,
@@ -2742,7 +2728,6 @@ impl SelectedOwnerExitDetachRequest {
 }
 
 /// Immutable results of one selected owner-exit detach transaction.
-
 #[doc(hidden)]
 pub struct SelectedOwnerExitDetachedTerms {
     reason_fanout: Option<OwnedTermFanout>,
@@ -2862,7 +2847,6 @@ struct SelectedOwnerExitPublicationRoute {
 }
 
 /// Allocation-complete stable destination and wake for one selected delivery.
-
 #[doc(hidden)]
 enum PreparedResidentDeliveryTarget {
     Routed(SelectedOwnerExitPublicationRoute),
@@ -2870,7 +2854,6 @@ enum PreparedResidentDeliveryTarget {
 }
 
 /// Allocation-complete stable destination for one selected delivery.
-
 #[doc(hidden)]
 pub struct PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget);
 
@@ -2880,7 +2863,6 @@ pub struct PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget);
 /// the scheduler builds the canonical reason owner. Dropping an unpublished
 /// preparation restores the completion route without changing relationship
 /// bookkeeping.
-
 #[doc(hidden)]
 #[must_use = "a prepared channel monitor exit must commit or restore"]
 pub struct PreparedSelectedChannelMonitorDown {
@@ -2890,13 +2872,11 @@ pub struct PreparedSelectedChannelMonitorDown {
 
 /// Allocation-complete selected response for one inbound relationship that
 /// cannot reach a live local process.
-
 #[doc(hidden)]
 #[must_use = "a prepared relationship response must publish or retire"]
 pub struct PreparedDistRelationshipNoproc(PreparedOwnedBatch<PendingDistRelationshipNoproc>);
 
 /// Allocation-complete selected binding for one inbound registered-name monitor.
-
 #[doc(hidden)]
 #[must_use = "an unpublished name-monitor binding must commit or roll back"]
 pub struct PreparedDistNameMonitorBind {
@@ -2907,7 +2887,6 @@ pub struct PreparedDistNameMonitorBind {
 }
 
 /// Exact selected name-monitor binding preparation failure.
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreparedDistNameMonitorBindFailure {
@@ -2936,7 +2915,6 @@ impl Drop for PreparedDistNameMonitorBind {
 }
 
 /// Selected port-exit preparation outcome which never consumes its source.
-
 #[doc(hidden)]
 #[must_use = "a port-exit reason must publish or retire under containment"]
 pub enum PreparedResidentPortExit {
@@ -2949,7 +2927,6 @@ pub enum PreparedResidentPortExit {
 }
 
 /// Allocation-complete selected port exit and its lexical self-drain duty.
-
 #[doc(hidden)]
 #[must_use = "a prepared port exit must commit or retire"]
 pub struct PreparedResidentPortExitDelivery {
@@ -2982,7 +2959,6 @@ impl PreparedResidentPortExitCommit {
 }
 
 /// Heap-independent selected exit-trace destination sampled before retry.
-
 #[doc(hidden)]
 pub struct SelectedExitTraceRequest {
     destination: SelectedExitTraceDestination,
@@ -3003,7 +2979,6 @@ enum SelectedPreparedExitRoute {
 }
 
 /// One ordered selected process-exit route with its own detached reason.
-
 #[doc(hidden)]
 #[must_use = "a prepared exit trace must publish or retire"]
 pub enum SelectedPreparedExitTrace {
@@ -3174,7 +3149,6 @@ impl PreparedResidentDeliveryBatch {
 }
 
 /// One selected arrival publication with its allocation-complete destination.
-
 #[doc(hidden)]
 #[must_use = "a prepared resident delivery must commit or retire"]
 pub struct PreparedResidentSignalDelivery {
@@ -3271,7 +3245,6 @@ impl std::fmt::Debug for PreparedResidentSignalDelivery {
 }
 
 /// Failure to seal one destination-neutral system-task reply batch.
-
 #[doc(hidden)]
 pub struct PreparedResidentSystemTaskReplyFailure(
     crate::inbox::ResidentSystemTaskReplyRecipeFailure,
@@ -3286,7 +3259,6 @@ impl PreparedResidentSystemTaskReplyFailure {
 }
 
 /// Failure to seal one destination-neutral selected call-trace batch.
-
 #[doc(hidden)]
 pub struct PreparedResidentCallTraceFailure(crate::inbox::ResidentCallTraceRecipeFailure);
 
@@ -3299,7 +3271,6 @@ impl PreparedResidentCallTraceFailure {
 }
 
 /// Failure to seal one destination-neutral selected send-trace batch.
-
 #[doc(hidden)]
 pub struct PreparedResidentSendTraceFailure(crate::inbox::ResidentSendTraceRecipeFailure);
 
@@ -3312,7 +3283,6 @@ impl PreparedResidentSendTraceFailure {
 }
 
 /// Failure to seal one destination-neutral selected seq SEND batch.
-
 #[doc(hidden)]
 pub struct PreparedResidentSeqTraceSendFailure(crate::inbox::ResidentSeqTraceSendRecipeFailure);
 
@@ -3325,7 +3295,6 @@ impl PreparedResidentSeqTraceSendFailure {
 }
 
 /// Failure to seal one destination-neutral selected exit-trace batch.
-
 #[doc(hidden)]
 pub struct PreparedResidentExitTraceFailure(crate::inbox::ResidentExitTraceRecipeFailure);
 
@@ -3338,7 +3307,6 @@ impl PreparedResidentExitTraceFailure {
 }
 
 /// Failure to seal one destination-neutral receive-trace batch.
-
 #[doc(hidden)]
 pub struct PreparedResidentSeqTraceReceiveFailure(
     crate::inbox::ResidentSeqTraceReceiveRecipeFailure,
@@ -3418,7 +3386,6 @@ impl PreparedResidentDeliveryRoute {
     }
 
     /// Bind one allocation-complete link with its canonical session snapshot.
-
     #[doc(hidden)]
     pub fn prepare_selected_traced_link(
         self,
@@ -4041,7 +4008,6 @@ enum SelectedOwnerExitSuspendRelease {
 }
 
 /// Why an exact selected publication route could not be admitted.
-
 #[doc(hidden)]
 pub enum SelectedOwnerExitRoutePrepareError {
     /// The prepublication route batch could not reserve its storage.
@@ -4071,7 +4037,6 @@ enum SelectedOwnerExitWake {
 /// revalidate it before committing the request to its pre-reserved resident
 /// action index. This carrier owns no process root and is intentionally
 /// move-only.
-
 #[doc(hidden)]
 #[must_use = "a prepared resident reconciliation must be committed or dropped"]
 pub struct PreparedResidentPostleaseReconcile {
@@ -4080,7 +4045,6 @@ pub struct PreparedResidentPostleaseReconcile {
 }
 
 /// Identity-only semantic work carried into one exact resident transaction.
-
 #[doc(hidden)]
 pub enum ResidentPostleaseReconcileCause {
     /// Remove one exact exiting resident's suspend hold.
@@ -4407,7 +4371,6 @@ fn replace_selected_owner_exit_reason_owners(
 }
 
 /// Move-only selected owner-exit effects after one successful source fanout.
-
 #[doc(hidden)]
 pub struct PreparedSelectedOwnerExit {
     pid: Pid,
@@ -4461,7 +4424,6 @@ struct PreparedSelectedOwnerExitLifecycle {
 }
 
 /// Recoverable failure before a deferred terminal adopts a new reason.
-
 #[doc(hidden)]
 pub enum SelectedOwnerExitReasonReplacementFailure {
     /// Exact one-role destination census storage was unavailable.
@@ -4672,14 +4634,12 @@ impl ResidentStateClose {
     }
 
     /// Number of exact selected completion reasons the close must own.
-
     #[doc(hidden)]
     pub fn off_vm_caller_count(&self) -> usize {
         self.off_vm_callers.len()
     }
 
     /// Notify every selected off-VM caller with its move-only reason owner.
-
     #[doc(hidden)]
     pub fn notify_off_vm_callers_owned(
         &mut self,
@@ -4754,7 +4714,6 @@ fn selected_link_exit_recipe(
 /// The caller supplies the source-heap fanout authority. Any typed rejection
 /// returns while the process status, sequence clock, directory, aliases,
 /// registered name, and every relationship half remain unchanged.
-
 #[doc(hidden)]
 pub fn prepare_selected_owner_exit<DetachError>(
     owner: &mut impl ResidentOwner,
@@ -5872,7 +5831,6 @@ pub fn prepare_selected_owner_exit<DetachError>(
 /// before this mutation begins. The scheduler must retain that close in an
 /// unwind guard while calling this function, so a relationship or status
 /// invariant can only redirect the already-owned transaction to containment.
-
 #[doc(hidden)]
 pub fn commit_prepared_selected_owner_exit_lifecycle(
     owner: &mut impl ResidentOwner,
@@ -6027,7 +5985,6 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
 /// borrowing [`PreparedSelectedOwnerExit::external_reason`]. This terminal
 /// then retires process-owned relationship halves, stages every destination
 /// recipe through its exact arrival route, and consumes the close authority.
-
 #[doc(hidden)]
 fn retire_caught_incident_contained(payload: Box<dyn std::any::Any + Send>) {
     if let Err(replacement) =
@@ -6251,7 +6208,6 @@ pub fn commit_selected_owner_exit(
 /// Both the ordinary and structurally contained terminals must release these
 /// global and peer-local halves. Both ordinary and contained closes then stage
 /// the complete prepared relationship retirement so peer halves cannot leak.
-
 fn cleanup_prepared_selected_owner_exit_metadata(
     owner: &mut impl ResidentOwner,
     pid: &Pid,
@@ -6367,7 +6323,6 @@ fn cleanup_prepared_selected_owner_exit_metadata(
 /// and monitor halves, while scheduler-only supplemental policy remains
 /// suppressed. The same physical close authority then makes the resident
 /// `Dead` exactly once.
-
 #[doc(hidden)]
 pub fn contain_prepared_selected_owner_exit(
     owner: &mut impl ResidentOwner,
@@ -6398,7 +6353,6 @@ impl ProcessState {
     }
 
     /// Resolve one live selected destination and prebuild its exact wake.
-
     #[doc(hidden)]
     pub fn prepare_resident_delivery_route(
         &self,
@@ -6430,7 +6384,6 @@ impl ProcessState {
     }
 
     /// Prepare a print event route while retaining storage and route-contract failures.
-
     #[doc(hidden)]
     pub fn prepare_selected_seq_trace_print_route(
         &self,
@@ -6467,7 +6420,6 @@ impl ProcessState {
     /// response can therefore cross inside its request without retaining the
     /// preparation owner's local-commit assumption. A routes-disabled
     /// single-owner runtime keeps the direct owner-local holder.
-
     #[doc(hidden)]
     pub fn prepare_transferable_resident_delivery_route(
         &self,
@@ -6614,7 +6566,6 @@ impl ProcessState {
     /// The shared registry stays read-locked through the exact reservation and
     /// fill, so node-down can prepare its complete ref-keyed cleanup before the
     /// first relationship effect.
-
     #[doc(hidden)]
     pub fn snapshot_selected_inbound_name_monitors_for_peer(
         &self,
@@ -6638,7 +6589,6 @@ impl ProcessState {
     }
 
     /// Retire one exact pending spawn-monitor backstop after its DOWN commits.
-
     #[doc(hidden)]
     pub fn commit_selected_nodedown_spawn_monitor(
         &mut self,
@@ -6657,7 +6607,6 @@ impl ProcessState {
     }
 
     /// Retire one exact pending ordinary monitor after its DOWN commits.
-
     #[doc(hidden)]
     pub fn commit_selected_nodedown_pending_monitor(
         &mut self,
@@ -6681,7 +6630,6 @@ impl ProcessState {
     /// reason in the borrowed port-close source, without a compatibility
     /// `Term` bridge. The retained self-drain bit records only scheduling duty;
     /// it owns no body, argument, or process root.
-
     #[doc(hidden)]
     pub fn prepare_resident_port_exit(
         &self,
@@ -6819,7 +6767,6 @@ impl ProcessState {
 /// authority or the routes-disabled owner-local authority selected at
 /// preflight. A destination which became unavailable retires the uncommitted
 /// carrier without replaying owner-exit preparation.
-
 fn commit_prepared_selected_owner_exit_publication(
     owner: &mut impl ResidentOwner,
     route: Option<PreparedResidentDeliveryRoute>,
@@ -6842,7 +6789,6 @@ fn commit_prepared_selected_owner_exit_publication(
 }
 
 /// Commit one stable selected delivery and its wake as one admission unit.
-
 #[doc(hidden)]
 pub fn commit_prepared_resident_signal_delivery(
     owner: &mut impl ResidentOwner,
@@ -7027,7 +6973,6 @@ where
 /// The caller must arm the current resident's self-signal drain when the
 /// returned commit says so. Keeping that owner-local action outside this
 /// stable-route terminal avoids giving the process table scheduler authority.
-
 #[doc(hidden)]
 pub fn commit_prepared_resident_port_exit(
     owner: &mut impl ResidentOwner,
@@ -7538,7 +7483,6 @@ impl ProcessState {
     /// first owned reason leaves the shared registry. The returned slots can
     /// therefore retire one source per scheduler pass without replaying the
     /// node-down front.
-
     #[doc(hidden)]
     pub fn take_selected_dist_spawn_cleanups_for_node(
         &self,
@@ -7591,7 +7535,6 @@ impl ProcessState {
     /// rejection returns before directory, alias, or name mutation. Once the
     /// closure succeeds, the scheduler's previously validated exact directory
     /// generation makes the close claim an invariant, not a recoverable miss.
-
     #[doc(hidden)]
     pub fn prepare_selected_resident_close<Prepared, PrepareError>(
         &mut self,
@@ -7643,7 +7586,6 @@ impl ProcessState {
     /// Reserve one sibling-owned NIF send after the resident store proved an
     /// exact physical miss.
     #[doc(hidden)]
-
     /// Commit the sibling half of one prepared NIF send and post its paired
     /// exact-route wake.
     #[doc(hidden)]
@@ -7681,7 +7623,6 @@ impl ProcessState {
     }
 
     /// Construct scheduler state inside one already-owned VM and term domain.
-
     #[doc(hidden)]
     pub fn new_with_runtime_limits_in_term_domain(
         atom_table: Arc<AtomTable>,
@@ -7710,7 +7651,6 @@ impl ProcessState {
 
     /// Construct sibling scheduler state under one established PID directory.
     #[doc(hidden)]
-
     /// Construct sibling scheduler state under one exact term-domain lease.
 
     #[doc(hidden)]
@@ -7812,7 +7752,6 @@ impl ProcessState {
 
     /// Borrow the exact scheduler term-domain lease for process construction
     /// and stopped heap operations.
-
     #[doc(hidden)]
     pub fn term_domain_lease(&self) -> &SchedulerTermLease {
         &self.term_domain_lease
@@ -8021,7 +7960,6 @@ impl ProcessState {
     }
 
     /// Retain one selected cleanup record without erasing its owned reason.
-
     #[doc(hidden)]
     fn commit_selected_dist_spawn_cleanup(
         &self,
@@ -8071,7 +8009,6 @@ impl ProcessState {
     }
 
     /// Reserve late-reply cleanup storage before selected owner-exit mutation.
-
     #[doc(hidden)]
     fn try_reserve_selected_dist_spawn_cleanup(
         &self,
@@ -8242,7 +8179,6 @@ impl ProcessState {
     /// before the scheduler seats the mailbox. Publication remains armed and
     /// private until the scheduler's concrete ResidentStore transaction.
     #[doc(hidden)]
-
     /// Bind one migration admission seat to a fresh runtime reservation.
 
     #[doc(hidden)]
@@ -8359,7 +8295,6 @@ impl ProcessState {
     }
 
     #[doc(hidden)]
-
     /// Reserve one selected distribution queue slot before trace publication.
 
     #[doc(hidden)]
@@ -8380,7 +8315,6 @@ impl ProcessState {
 
     /// Reserve one selected remote gen-call send with exact cancellation
     /// identity before its monitor or payload becomes visible.
-
     #[doc(hidden)]
     pub fn prepare_owned_dist_gen_call_send(
         &mut self,
@@ -8400,7 +8334,6 @@ impl ProcessState {
 
     /// Reserve one selected off-VM remote call send before its channel alias
     /// or distribution monitor becomes visible.
-
     #[doc(hidden)]
     pub fn prepare_owned_dist_off_vm_call_send(
         &mut self,
@@ -8419,7 +8352,6 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected distribution send.
-
     #[doc(hidden)]
     pub fn commit_owned_dist_send(
         &mut self,
@@ -8440,7 +8372,6 @@ impl ProcessState {
     }
 
     /// Reserve a rootless group-leader control before its scalar terminal.
-
     #[doc(hidden)]
     pub fn prepare_dist_group_leader(
         &mut self,
@@ -8463,21 +8394,18 @@ impl ProcessState {
     }
 
     /// Publish one admitted identity-only control without allocation.
-
     #[doc(hidden)]
     pub fn commit_dist_group_leader(&mut self, operation: PendingDistGroupLeader) {
         self.pending_dist_group_leaders.push(operation);
     }
 
     /// Claim the pending group-leader controls in their original order.
-
     #[doc(hidden)]
     pub fn take_pending_dist_group_leaders(&mut self) -> Vec<PendingDistGroupLeader> {
         std::mem::take(&mut self.pending_dist_group_leaders)
     }
 
     /// Reserve one exact selected remote-exit queue slot before source build.
-
     #[doc(hidden)]
     pub fn prepare_owned_dist_exit(
         &mut self,
@@ -8496,7 +8424,6 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote exit.
-
     #[doc(hidden)]
     pub fn commit_owned_dist_exit(
         &mut self,
@@ -8522,7 +8449,6 @@ impl ProcessState {
 
     /// Reserve one selected remote-monitor queue slot before publishing the
     /// observer-side monitor origin.
-
     #[doc(hidden)]
     pub fn prepare_selected_dist_monitor(
         &mut self,
@@ -8535,7 +8461,6 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote monitor.
-
     #[doc(hidden)]
     pub fn commit_selected_dist_monitor(
         &mut self,
@@ -8546,7 +8471,6 @@ impl ProcessState {
 
     /// Prepare one selected remote demonitor before removing the observer's
     /// exact outgoing-monitor record.
-
     #[doc(hidden)]
     pub fn prepare_selected_dist_demonitor(
         &mut self,
@@ -8563,7 +8487,6 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote demonitor.
-
     #[doc(hidden)]
     pub fn commit_selected_dist_demonitor(
         &mut self,
@@ -8574,7 +8497,6 @@ impl ProcessState {
 
     /// Reserve one selected remote-link queue slot before publishing the
     /// process-owned link half.
-
     #[doc(hidden)]
     pub fn prepare_selected_dist_link(
         &mut self,
@@ -8587,7 +8509,6 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote link.
-
     #[doc(hidden)]
     pub fn commit_selected_dist_link(&mut self, admission: PreparedSelectedDistLinkAdmission) {
         self.pending_dist_links.push(admission.0);
@@ -8595,7 +8516,6 @@ impl ProcessState {
 
     /// Reserve one selected remote-unlink queue slot before publishing its
     /// process-owned correlation identifier.
-
     #[doc(hidden)]
     pub fn prepare_selected_dist_unlink(
         &mut self,
@@ -8608,7 +8528,6 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote unlink.
-
     #[doc(hidden)]
     pub fn commit_selected_dist_unlink(&mut self, admission: PreparedSelectedDistUnlinkAdmission) {
         self.pending_dist_unlinks.push(admission.0);
@@ -8632,7 +8551,6 @@ impl ProcessState {
     }
 
     /// Withdraw one exact selected spawn request after its peer disconnects.
-
     #[doc(hidden)]
     pub fn take_selected_pending_dist_spawn_request(
         &mut self,
@@ -8679,7 +8597,6 @@ impl ProcessState {
     }
 
     /// Commit one allocation-complete owner-exit demonitor batch.
-
     fn commit_selected_owner_exit_dist_demonitors(
         &mut self,
         pending: PreparedOwnedBatch<PendingDistDemonitor>,
@@ -8688,7 +8605,6 @@ impl ProcessState {
     }
 
     /// Commit one allocation-complete owner-exit link-retirement batch.
-
     fn commit_selected_owner_exit_dist_link_exits(
         &mut self,
         pending: PreparedOwnedBatch<PendingDistLinkExit>,
@@ -8697,7 +8613,6 @@ impl ProcessState {
     }
 
     /// Commit one allocation-complete queued relationship response batch.
-
     fn commit_selected_owner_exit_dist_relationship_noprocs(
         &mut self,
         pending: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
@@ -8722,7 +8637,6 @@ impl ProcessState {
     }
 
     /// Reserve the complete private storage for one selected spawn reply.
-
     #[doc(hidden)]
     pub fn prepare_selected_dist_spawn_reply(&self) -> Result<SelectedDistSpawnReplyAdmission, ()> {
         PreparedOwnedBatch::try_with_capacity(1)
@@ -8731,7 +8645,6 @@ impl ProcessState {
     }
 
     /// Commit one filled selected reply to the durable node-facing FIFO.
-
     #[doc(hidden)]
     pub fn commit_selected_dist_spawn_reply(&mut self, prepared: PreparedSelectedDistSpawnReply) {
         self.pending_dist_spawn_req_replies
@@ -8771,7 +8684,6 @@ impl ProcessState {
 
     /// Observe outbound sends awaiting distribution transport.
     #[doc(hidden)]
-
     /// Observe selected distribution routes without borrowing their roots.
 
     #[doc(hidden)]
@@ -8787,7 +8699,6 @@ impl ProcessState {
 
     /// Observe demonitor requests awaiting distribution transport.
     #[doc(hidden)]
-
     /// Observe link requests awaiting distribution transport.
     #[doc(hidden)]
     pub fn pending_dist_links(&self) -> &[PendingDistLink] {
@@ -8808,7 +8719,6 @@ impl ProcessState {
 
     /// Drain outbound sends awaiting distribution transport.
     #[doc(hidden)]
-
     /// Drain selected owned sends awaiting distribution transport.
 
     #[doc(hidden)]
@@ -8991,7 +8901,6 @@ impl ProcessState {
     }
 
     /// Claim the selected spawn-reply FIFO as an allocation-free owned drain.
-
     pub fn take_pending_dist_spawn_req_replies(
         &mut self,
     ) -> OwnedBatchDrain<PendingDistSpawnReply> {
@@ -9039,7 +8948,6 @@ impl ProcessState {
 
     /// Read the newest parked exit trace token for one exact local process.
     #[doc(hidden)]
-
     /// Remove duplicate remote demonitor work owned by one exiting watcher.
     #[doc(hidden)]
     pub fn discard_pending_dist_demonitors_for(&mut self, watcher: Option<&Pid>) {
@@ -9109,7 +9017,6 @@ impl ProcessState {
     /// request envelope. Both exact queue positions are found before either
     /// is removed. Once the monitor has left this scheduler, the caller must
     /// retain the request and publish the pre-reserved demonitor instead.
-
     #[doc(hidden)]
     pub fn cancel_pending_owned_dist_gen_call(
         &mut self,
@@ -9167,7 +9074,6 @@ impl ProcessState {
     /// `dreamvm_native:get_state` deliberately uses separate references for
     /// the process monitor and the reply alias. Both queue positions are found
     /// before either is removed, so refusal leaves the exact pair intact.
-
     #[doc(hidden)]
     pub fn cancel_pending_owned_mailbox_await(
         &mut self,
@@ -9203,7 +9109,6 @@ impl ProcessState {
     /// The channel reference is the request's rootless cancellation identity.
     /// Removing the alias therefore retires the exact request owner before the
     /// node driver can detach it into a connection FIFO.
-
     #[doc(hidden)]
     pub fn cancel_pending_owned_dist_off_vm_call(
         &mut self,
@@ -9357,7 +9262,6 @@ impl ProcessState {
 
     /// Fallibly install one selected channel alias without allocating after
     /// mutation.
-
     #[doc(hidden)]
     pub fn try_insert_channel_alias(
         &mut self,
@@ -9399,7 +9303,6 @@ impl ProcessState {
 
     /// Fallibly install one selected monitored channel alias while target
     /// liveness remains serialized by the node-global alias lock.
-
     #[doc(hidden)]
     pub fn try_insert_monitored_channel_alias(
         &mut self,
@@ -9472,7 +9375,6 @@ impl ProcessState {
     ///
     /// The returned owner is only a destination candidate. The scheduler must
     /// still reserve its exact resident route before building the exit reason.
-
     #[doc(hidden)]
     pub fn resolve_selected_inbound_alias_exit(
         &self,
@@ -9493,7 +9395,6 @@ impl ProcessState {
     /// `Ok(None)` distinguishes an absent alias or a process alias. A
     /// temporary `Err(())` means another selected send currently owns the
     /// channel reservation, so later replies cannot overtake it.
-
     #[doc(hidden)]
     pub fn reserve_selected_channel_alias(
         &self,
@@ -9503,7 +9404,6 @@ impl ProcessState {
     }
 
     /// Reserve one fresh process alias without making it visible to sends.
-
     #[doc(hidden)]
     pub fn reserve_selected_process_alias(
         &self,
@@ -9517,7 +9417,6 @@ impl ProcessState {
     }
 
     /// Retire a reply alias only after the first ordered alias message installs.
-
     #[doc(hidden)]
     pub fn consume_selected_reply_alias(&self, alias: &DreamRef, owner: &Pid) {
         self.alias_table
@@ -9531,7 +9430,6 @@ impl ProcessState {
     /// `Ok(None)` means cancellation, a previous completion, or a process
     /// alias already owns the reference. `Err(())` preserves FIFO ordering when
     /// another selected publication owns the channel reservation.
-
     #[doc(hidden)]
     pub fn prepare_selected_channel_monitor_down(
         &self,
@@ -9552,7 +9450,6 @@ impl ProcessState {
     /// and established local bookkeeping without emitting `DOP_DEMONITOR_P`.
     /// It performs no allocation and returns the one-shot callback for
     /// post-state invocation by the scheduler.
-
     #[doc(hidden)]
     pub fn commit_selected_channel_monitor_down(
         &mut self,
@@ -9611,7 +9508,6 @@ impl ProcessState {
 
     /// Complete one selected monitored channel with an owned server-down
     /// reason, consuming any unpublished request with the same reference.
-
     #[doc(hidden)]
     pub fn complete_channel_alias_server_down_owned(
         &mut self,
@@ -9669,7 +9565,6 @@ impl ProcessState {
     }
 
     /// Queue one off-VM remote channel monitor for distribution transport.
-
     #[doc(hidden)]
     pub fn prepare_off_vm_remote_channel_monitor(&mut self) -> Result<(), ()> {
         self.pending_off_vm_remote_channel_monitors
@@ -10154,21 +10049,18 @@ impl ProcessState {
     }
 
     /// Mint one selected timer reference before its payload build begins.
-
     #[doc(hidden)]
     pub fn reserve_selected_timer_ref(&self) -> DreamRef {
         self.timers.reserve_selected_ref()
     }
 
     /// Reserve the exact host storage for one selected timer insertion.
-
     #[doc(hidden)]
     pub fn reserve_selected_timer_insertion(&mut self) -> Result<(), ()> {
         self.timers.reserve_selected_insertion()
     }
 
     /// Commit one fully built selected timer without further allocation.
-
     #[doc(hidden)]
     pub fn commit_selected_timer(
         &mut self,
@@ -10187,7 +10079,6 @@ impl ProcessState {
     /// This operation owns only detached timer-wheel state. The concrete
     /// scheduler applies each fired record through its exact resident store.
     #[doc(hidden)]
-
     /// Remove the exact next due selected timer without overtaking a later
     /// deadline or equal-deadline insertion.
 
@@ -10275,7 +10166,6 @@ impl ProcessState {
     /// term that is neither a local pid nor an atom, so the caller can raise
     /// `badarg`.
     #[doc(hidden)]
-
     /// Arm a native one-shot timer at an ABSOLUTE monotonic-millisecond
     /// `deadline`, the substrate op behind the `{abs, true}` option of
     /// `erlang:start_timer/4` and `erlang:send_after/4`.
@@ -10394,7 +10284,6 @@ impl ProcessState {
     /// `Ok(None)` means another terminal already consumed the cleanup. `Err`
     /// leaves the registry entry unchanged so the exact distribution FIFO
     /// event can retry without losing a confirmed relationship teardown.
-
     #[doc(hidden)]
     pub fn prepare_selected_dist_spawn_late_reply(
         &mut self,
@@ -10487,7 +10376,6 @@ impl ProcessState {
     /// preparation: no sender is observably parked until
     /// [`Self::commit_selected_dist_port_park`] inserts its exact pid. The
     /// event therefore remains retryable if either reservation fails.
-
     pub(crate) fn try_reserve_selected_dist_port_park(
         &mut self,
         dist_port: &DreamPort,
@@ -10503,7 +10391,6 @@ impl ProcessState {
     }
 
     /// Commit one sender to a pre-reserved busy-dist reverse index.
-
     pub(crate) fn commit_selected_dist_port_park(&mut self, sender: Pid, dist_port: &DreamPort) {
         self.dist_port_suspends
             .get_mut(dist_port)
@@ -10512,7 +10399,6 @@ impl ProcessState {
     }
 
     /// Snapshot one scheduler shard's parked senders before resume effects.
-
     pub(crate) fn try_snapshot_selected_dist_port_parked(
         &self,
         dist_port: &DreamPort,
@@ -10528,7 +10414,6 @@ impl ProcessState {
 
     /// Retire one sender from a busy-dist reverse index after its forward hold
     /// has been removed.
-
     #[doc(hidden)]
     pub fn commit_selected_dist_port_resume(&mut self, sender: &Pid, dist_port: &DreamPort) {
         let empty = self
@@ -10980,7 +10865,6 @@ impl RuntimeResidentCandidate {
 
     /// Configure one inbound distributed-spawn child while its PID remains
     /// private to the admission transaction.
-
     #[doc(hidden)]
     pub fn prepare_selected_dist_spawn_child(
         &mut self,
@@ -11009,7 +10893,6 @@ impl RuntimeResidentCandidate {
     /// Only child-owned storage changes here. The caller backlink and return
     /// terminal remain unpublished until the scheduler has a prepared resident
     /// seat and an exact caller destination.
-
     #[doc(hidden)]
     pub fn prepare_selected_local_spawn_child(
         &mut self,
@@ -11054,7 +10937,6 @@ impl RuntimeResidentCandidate {
     /// mutation has retained link capacity but changes no parent semantics
     /// until the scheduler has installed the concrete resident seat.
     #[doc(hidden)]
-
     /// Consume the real process only when paired with its exact publication.
     ///
     /// A workspace source guard restricts this layer-boundary operation to the
@@ -11158,7 +11040,6 @@ pub struct RuntimeAdmissionMismatch;
 /// its complete process root census is empty. It admits that exact empty
 /// inventory during the one argument-import transaction and exposes no word
 /// or heap authority of its own.
-
 #[doc(hidden)]
 pub struct SelectedFiberEvalFreshRootAuthority {
     _private: (),
@@ -11181,7 +11062,6 @@ impl SelectedFiberEvalFreshRootAuthority {
 /// its complete process root census is empty. It admits that exact empty
 /// inventory during the one entry-argument import transaction and exposes no
 /// word or heap authority of its own.
-
 #[doc(hidden)]
 pub struct SelectedDirectEntryFreshRootAuthority {
     _private: (),
@@ -11203,7 +11083,6 @@ impl SelectedDirectEntryFreshRootAuthority {
 /// The token exists only inside the exact process-table HRTB scope while the
 /// candidate remains `Created`. It admits the empty inventory for the sole
 /// `whereis_name/1` argument import and exposes no heap authority itself.
-
 #[doc(hidden)]
 pub struct SelectedFiberResolverFreshRootAuthority {
     _private: (),
@@ -11260,7 +11139,6 @@ impl ReservedProcess {
     /// escaping the still-private admission. This is the construction seam
     /// used to initialize resident execution holders before the process and
     /// task publish together.
-
     #[doc(hidden)]
     pub fn with_initial_term_scope<R>(
         &mut self,
@@ -11275,7 +11153,6 @@ impl ReservedProcess {
     /// higher-ranked callback may install the immediate one-shot token into
     /// the task it returns, but no heap scope or raw resident word can escape
     /// independently of that execution owner.
-
     #[doc(hidden)]
     pub fn with_selected_fiber_bootstrap_term_scope<R>(
         &mut self,
@@ -11294,7 +11171,6 @@ impl ReservedProcess {
     /// This purpose terminal refuses any process whose resident status or root
     /// census changed before argument installation. The higher-ranked callback
     /// keeps the heap scope and empty-root proof inside private admission.
-
     #[doc(hidden)]
     pub fn with_selected_fiber_eval_term_scope<R>(
         &mut self,
@@ -11318,7 +11194,6 @@ impl ReservedProcess {
     /// This purpose terminal refuses any process whose resident status or root
     /// census changed before argument installation. The higher-ranked callback
     /// keeps the heap scope and empty-root proof inside private admission.
-
     #[doc(hidden)]
     pub fn with_selected_direct_entry_term_scope<R>(
         &mut self,
@@ -11341,7 +11216,6 @@ impl ReservedProcess {
     }
 
     /// Run one selected Fiber resolver import under an exact empty inventory.
-
     #[doc(hidden)]
     pub fn with_selected_fiber_resolver_term_scope<R>(
         &mut self,
@@ -11774,7 +11648,6 @@ impl ProcessState {
     /// Stage one process-alias signal after the resident store proved that the
     /// exact owner is not local to this scheduler.
     #[doc(hidden)]
-
     /// Route one signal only after the scheduler-local resident store proved an
     /// exact physical miss.
     ///
@@ -11830,7 +11703,6 @@ impl ProcessState {
     /// Stage one legacy ready-link to the exact parent generation observed when
     /// a native child request was issued.
     #[doc(hidden)]
-
     /// Stage one ready-link to the exact parent generation observed when a
     /// native child request was issued.
     ///
@@ -12447,7 +12319,6 @@ impl ProcessTable {
     /// must push to the scheduler it is running on. It also keeps two VMs in one
     /// test process from spawning into each other.
     #[doc(hidden)]
-
     /// Drain transient apply runners abandoned by fibers that exited.
     pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
         let pending = self.pending_fiber_apply_cancels.drain().collect();
@@ -12983,7 +12854,6 @@ impl ProcessTable {
     /// [`Self::deliver_send`] for BEAM send semantics or the public native
     /// process messaging APIs.
     #[doc(hidden)]
-
     /// Reserve a send from a process-independent native callback.
     ///
     /// OTP resource destructors run in a no-process NIF environment. Their
@@ -13275,7 +13145,6 @@ impl ProcessTable {
     /// This acquires a fresh VM-wide admission slot and publishes the process
     /// only after admission succeeds.
     #[doc(hidden)]
-
     /// Install one migration process seat at an existing pid.
     #[doc(hidden)]
 
@@ -13298,7 +13167,6 @@ impl ProcessTable {
     /// Install a runtime-helper process whose VM slot was reserved before its
     /// pid became observable.
     #[doc(hidden)]
-
     /// Install one migration process seat under an existing reservation.
     #[doc(hidden)]
 
@@ -13847,7 +13715,6 @@ impl ProcessTable {
     }
 
     /// Prepare and consume the exact next selected introspection signal.
-
     #[doc(hidden)]
     pub fn admit_next_selected_introspect(
         &mut self,
@@ -13950,7 +13817,6 @@ impl ProcessTable {
     /// Ordinary BEAM and native-process sends continue to use
     /// [`Self::deliver_send`], which requires a resident executing sender.
     #[doc(hidden)]
-
     /// Deliver an inbound distribution message through a local process or
     /// off-VM channel alias.
     ///
@@ -14471,7 +14337,6 @@ impl ProcessTable {
 
     /// Fallibly install one selected channel alias without allocating after
     /// mutation.
-
     #[doc(hidden)]
     pub fn try_insert_channel_alias(
         &mut self,
@@ -14525,7 +14390,6 @@ impl ProcessTable {
 
     /// Fallibly install one selected monitored channel alias while target
     /// liveness remains serialized by the node-global alias lock.
-
     #[doc(hidden)]
     pub fn try_insert_monitored_channel_alias(
         &mut self,

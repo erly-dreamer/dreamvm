@@ -90,7 +90,6 @@ pub struct SelectedInboxMessageBookmark {
 /// Classification and every allocation complete before the caller mutates the
 /// process heap. The later commit only moves retained entries into the exact
 /// reserved deques and updates scalar accounting.
-
 #[doc(hidden)]
 pub struct PreparedResidentMessageFlush {
     priority_remove: Box<[bool]>,
@@ -1180,7 +1179,6 @@ pub struct ResidentSignalPublicationRecipe {
 /// requester's scheduler installs the complete `{Tag, Id, Result}` tuple in
 /// that requester's process heap. The recipe carries no resident word and can
 /// be restored intact while holder inventory or root scratch is unavailable.
-
 #[doc(hidden)]
 #[must_use = "a system-task reply recipe must prepare, stage, or retire"]
 #[derive(Debug)]
@@ -1190,7 +1188,6 @@ enum ResidentSystemTaskReplyResult {
 }
 
 /// Canonical retained role for system-task or asynchronous suspension replies.
-
 #[doc(hidden)]
 #[must_use = "a caller reply recipe must prepare, stage, or retire"]
 pub struct ResidentSystemTaskReplyRecipe {
@@ -1205,7 +1202,6 @@ pub struct ResidentSystemTaskReplyRecipe {
 /// and result roles. The tracer builds `{trace, Tracee, call, {M, F, ArgsOrArity}}`
 /// with the optional match-spec result after reserving the exact inbox route.
 /// Source process words and execution coordinates never cross that boundary.
-
 #[doc(hidden)]
 #[must_use = "a call-trace recipe must prepare, stage, or retire"]
 pub struct ResidentCallTraceRecipe {
@@ -1315,7 +1311,6 @@ enum ResidentCallTraceShape {
 /// exact tracer scheduler installs `{trace, Tracee, exception_from, MFA,
 /// {Class, Value}}` in the destination heap. The recipe carries no source
 /// process word or executable authority.
-
 #[doc(hidden)]
 #[must_use = "an exception-from recipe must prepare, stage, or retire"]
 pub struct ResidentExceptionFromTraceRecipe {
@@ -1372,7 +1367,6 @@ pub enum ResidentSendTraceOperation {
 }
 
 /// Destination-built ordinary selected send trace.
-
 #[doc(hidden)]
 #[must_use = "a send-trace recipe must prepare, stage, or retire"]
 pub struct ResidentSendTraceRecipe {
@@ -1395,7 +1389,6 @@ impl ResidentSendTraceRecipe {
 /// The port encoder receives canonical identities and scalar observations,
 /// while arbitrary message, target, and exception values remain named owned
 /// sources. No process word or destination heap authority crosses this seam.
-
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
@@ -1473,7 +1466,6 @@ pub enum ResidentTracePortParts {
 }
 
 /// The exact authored target named in a selected send trace.
-
 #[doc(hidden)]
 #[must_use = "an authored trace target must encode or retire"]
 pub enum ResidentTracePortTarget {
@@ -1491,7 +1483,6 @@ enum ResidentSendTraceRecipeTarget {
 }
 
 /// Destination-built selected sequential SEND event.
-
 #[doc(hidden)]
 #[must_use = "a sequential-trace send recipe must prepare, stage, or retire"]
 pub struct ResidentSeqTraceSendRecipe {
@@ -1511,7 +1502,6 @@ pub struct ResidentSeqTraceSendRecipe {
 /// the tracer scheduler installs `{trace, Tracee, exit, Reason}` (or its
 /// timestamped `trace_ts` form) in the tracer's process heap. The recipe never
 /// carries a raw source-heap word.
-
 #[doc(hidden)]
 #[must_use = "an exit-trace recipe must prepare, stage, or retire"]
 pub struct ResidentExitTraceRecipe {
@@ -1532,7 +1522,6 @@ enum ResidentSeqTraceEventTarget {
 /// until the tracer installs the canonical event. Receive events carry their
 /// destination PID; print events carry nil. Retries preserve the timestamp,
 /// serial metadata, and exact VM reset stamp without a resident word.
-
 #[doc(hidden)]
 #[must_use = "a sequential-trace event recipe must prepare, stage, or retire"]
 pub struct ResidentSeqTraceReceiveRecipe {
@@ -2021,7 +2010,6 @@ impl ResidentSeqTraceSendRecipe {
 }
 
 /// Failure to seal one selected ordinary send-trace recipe.
-
 #[doc(hidden)]
 pub struct ResidentSendTraceRecipeFailure {
     recipe: ResidentSendTraceRecipe,
@@ -2041,7 +2029,6 @@ enum ResidentSendTracePublicationPreparationFailure {
 }
 
 /// Failure to seal one selected sequential SEND recipe.
-
 #[doc(hidden)]
 pub struct ResidentSeqTraceSendRecipeFailure {
     recipe: ResidentSeqTraceSendRecipe,
@@ -2074,7 +2061,6 @@ impl std::fmt::Debug for ResidentSeqTraceReceiveRecipe {
 }
 
 /// Failure to seal one selected sequential-trace receive recipe.
-
 #[doc(hidden)]
 pub struct ResidentSeqTraceReceiveRecipeFailure {
     recipe: ResidentSeqTraceReceiveRecipe,
@@ -2294,7 +2280,6 @@ impl std::fmt::Debug for ResidentCallTraceRecipe {
 }
 
 /// Failure to seal one selected call-trace recipe.
-
 #[doc(hidden)]
 pub struct ResidentCallTraceRecipeFailure {
     recipe: ResidentCallTraceRecipe,
@@ -2922,7 +2907,6 @@ impl std::fmt::Debug for ResidentExitTraceRecipe {
 }
 
 /// Failure to prebuild one selected process-exit trace recipe.
-
 #[doc(hidden)]
 pub struct ResidentExitTraceRecipeFailure {
     reason: OwnedTerm,
@@ -3065,7 +3049,6 @@ impl std::fmt::Debug for ResidentSystemTaskReplyRecipe {
 }
 
 /// Failure to prebuild one selected system-task reply recipe.
-
 #[doc(hidden)]
 pub struct ResidentSystemTaskReplyRecipeFailure {
     request_id: OwnedTerm,
@@ -4629,7 +4612,6 @@ pub enum InboxMessageInsertionReservationRejection {
 /// while the destination heap builds one bounded slice. Yielding drops this
 /// token without changing the queue. Completion consumes it after the built
 /// message tuple has been projected into private scheduler scratch.
-
 #[doc(hidden)]
 #[must_use = "a deferred-message reservation must publish or cancel"]
 pub struct DeferredMessagePublicationReservation {
@@ -4641,7 +4623,6 @@ pub struct DeferredMessagePublicationReservation {
 }
 
 /// Allocation-complete conversion of one selected signal-fold placeholder.
-
 #[doc(hidden)]
 #[must_use = "a signal-fold reservation must publish or cancel"]
 pub struct ResidentSignalFoldPublicationReservation {
@@ -4904,7 +4885,6 @@ pub struct PrevalidatedResidentSignalPublication {
 }
 
 /// Credit-validated destination build for one system-task reply message.
-
 #[doc(hidden)]
 #[must_use = "a prevalidated system-task reply must install or retire"]
 pub struct PrevalidatedResidentSystemTaskReplyPublication {
@@ -4918,7 +4898,6 @@ pub struct PrevalidatedResidentSystemTaskReplyPublication {
 }
 
 /// Credit-validated destination build for one selected call trace.
-
 #[doc(hidden)]
 #[must_use = "a prevalidated call trace must install or retire"]
 pub struct PrevalidatedResidentCallTracePublication {
@@ -4933,7 +4912,6 @@ pub struct PrevalidatedResidentCallTracePublication {
 }
 
 /// Credit-validated destination build for one selected ordinary send trace.
-
 #[doc(hidden)]
 #[must_use = "a prevalidated send trace must install or retire"]
 pub struct PrevalidatedResidentSendTracePublication {
@@ -4949,7 +4927,6 @@ pub struct PrevalidatedResidentSendTracePublication {
 }
 
 /// Credit-validated destination build for one selected sequential SEND event.
-
 #[doc(hidden)]
 #[must_use = "a prevalidated sequential SEND event must install or retire"]
 pub struct PrevalidatedResidentSeqTraceSendPublication {
@@ -4992,7 +4969,6 @@ impl std::fmt::Debug for PrevalidatedResidentSeqTraceSendPublication {
 }
 
 /// Credit-validated destination build for one selected process-exit trace.
-
 #[doc(hidden)]
 #[must_use = "a prevalidated exit trace must install or retire"]
 pub struct PrevalidatedResidentExitTracePublication {
@@ -5006,7 +4982,6 @@ pub struct PrevalidatedResidentExitTracePublication {
 }
 
 /// Credit-validated destination build for one sequential-trace receive event.
-
 #[doc(hidden)]
 #[must_use = "a prevalidated receive trace must install or retire"]
 pub struct PrevalidatedResidentSeqTraceReceivePublication {
@@ -5281,7 +5256,6 @@ impl SchedulerResidentInboxPostcommitPublication {
 /// install. Only then does it bind the opaque postcommit carrier back to the
 /// exact process inbox. Consuming this session performs the no-error queue
 /// publication while the mutable inbox authority remains unforgeable.
-
 #[doc(hidden)]
 #[must_use = "a prepared postcommit inbox publication must publish before the scheduler terminal returns"]
 pub struct PreparedSchedulerResidentInboxPostcommitPublication<'inbox> {
@@ -5340,7 +5314,6 @@ pub enum PrevalidatedResidentStagedPublication {
 }
 
 /// Failure before one selected staged front enters source transit.
-
 #[doc(hidden)]
 pub enum ResidentStagedPublicationPreparationFailure {
     /// Temporary recipe storage rejection retained the exact entry.
@@ -5350,7 +5323,6 @@ pub enum ResidentStagedPublicationPreparationFailure {
 }
 
 /// Why a native holder could not consume one selected staged front.
-
 #[doc(hidden)]
 pub enum ResidentRootlessStagedPublicationPreparationFailure {
     /// A rooted message or recipe remains ordered until a rooted holder runs.
@@ -7052,7 +7024,6 @@ pub enum StagedEntry {
 }
 
 /// One selected request retired before resident-inbox installation.
-
 #[doc(hidden)]
 pub struct RetiredSelectedSystemTaskRequest {
     failure: Option<crate::PreparedResidentSignalDelivery>,
@@ -7060,7 +7031,6 @@ pub struct RetiredSelectedSystemTaskRequest {
 }
 
 /// One selected liveness request retired before target-inbox installation.
-
 #[doc(hidden)]
 pub struct RetiredSelectedProcessLivenessRequest {
     reply: crate::PreparedResidentSignalDelivery,
@@ -7068,7 +7038,6 @@ pub struct RetiredSelectedProcessLivenessRequest {
 }
 
 /// One selected introspection request retired before target-inbox installation.
-
 #[doc(hidden)]
 pub struct RetiredSelectedIntrospectRequest {
     reply: crate::PreparedResidentSignalDelivery,
@@ -7080,7 +7049,6 @@ pub struct RetiredSelectedIntrospectRequest {
 /// This move-only carrier may be destroyed only after the target lease and any
 /// producer lock have been restored. Its terminal contains a hostile resource
 /// destructor without retracting the already selected reply.
-
 #[doc(hidden)]
 pub struct SelectedIntrospectSourceRetirement {
     items: dreamvm_resources::IntrospectItems,
@@ -7242,7 +7210,6 @@ impl SelectedQueuedExitSystemTask {
 
 impl StagedEntry {
     /// Whether this selected stable entry is one direct untrappable kill.
-
     fn is_high_priority_signal(&self) -> bool {
         match self {
             Self::Signal(signal) | Self::ResidentSystemTaskRequest { signal, .. } => {
@@ -7259,7 +7226,6 @@ impl StagedEntry {
     }
 
     /// Rejoin a retryable request recipe with its durable false reply.
-
     #[doc(hidden)]
     pub fn restore_selected_system_task_request(
         entry: StagedEntry,
@@ -7275,7 +7241,6 @@ impl StagedEntry {
     }
 
     /// Retire an admitted request and recover its false-reply authority.
-
     #[doc(hidden)]
     pub fn retire_selected_system_task_request(
         self,
@@ -7296,7 +7261,6 @@ impl StagedEntry {
     }
 
     /// Recover both preadmitted replies when a suspension target route closes.
-
     #[doc(hidden)]
     pub fn retire_selected_process_suspension_request(
         self,
@@ -7325,7 +7289,6 @@ impl StagedEntry {
     }
 
     /// Retire an admitted liveness request and recover its false reply.
-
     #[doc(hidden)]
     pub fn retire_selected_process_liveness_request(
         self,
@@ -7359,7 +7322,6 @@ impl StagedEntry {
     }
 
     /// Retire an admitted introspection request and recover its default reply.
-
     #[doc(hidden)]
     pub fn retire_selected_introspect_request(
         self,
@@ -7681,7 +7643,6 @@ impl StagedSignal {
     /// Reconstitute one temporarily blocked owner-side recipe at producer
     /// front. Only the scheduler's guarded consumer may call this after a
     /// retryable destination rejection.
-
     #[doc(hidden)]
     pub fn from_resident_recipe_for_scheduler(recipe: ResidentSignalPublicationRecipe) -> Self {
         Self::from_resident_recipe(recipe)
@@ -7689,7 +7650,6 @@ impl StagedSignal {
 
     /// Recover either the opaque resident recipe or one structurally term-free
     /// signal. The selected staging enum contains no raw term-bearing arm.
-
     #[doc(hidden)]
     pub fn into_resident_signal(self) -> ResidentStagedSignal {
         match self.0 {
@@ -7798,7 +7758,6 @@ impl StagedSignal {
     ///
     /// Panics if a term-bearing signal reaches this identity-only door. Those
     /// signals require a typed detached cohort and destination installation.
-
     fn from_identity_signal(signal: Signal) -> Self {
         Self(match signal {
             Signal::Monitor {
@@ -8011,7 +7970,6 @@ impl std::ops::DerefMut for ArrivalIngressState {
 }
 
 /// Move-only authority to publish the sole notice for one nonquiet ingress.
-
 #[doc(hidden)]
 pub struct ArrivalWakeClaim {
     ingress: Arc<ArrivalIngress>,
@@ -8020,7 +7978,6 @@ pub struct ArrivalWakeClaim {
 
 /// Move-only owner authority carried by the resident from notice admission
 /// through the exact `RunLease` which drains the corresponding FIFO batch.
-
 #[doc(hidden)]
 pub struct RoutedArrivalOwnerClaim {
     ingress: Arc<ArrivalIngress>,
@@ -8036,7 +7993,6 @@ pub struct RoutedArrivalOwnerClaim {
 /// routes-disabled single-scheduler VM keeps the already prepared batch
 /// directly in the resident instead, so local delivery installs neither a
 /// shared route nor an `Arc<Mutex<_>>` producer.
-
 #[doc(hidden)]
 enum ArrivalOwnerClaimKind {
     Routed(RoutedArrivalOwnerClaim),
@@ -8056,7 +8012,6 @@ pub struct ArrivalOwnerClaim {
 /// The Store reserves the seat's capacity when it seats the resident. This
 /// token carries no allocation reservation of its own; it proves which route
 /// may consume that seating-time capacity after arrival is durable.
-
 #[doc(hidden)]
 pub struct PreparedArrivalOwnerAction {
     route: crate::ResolvedPidRoute,
@@ -8240,7 +8195,6 @@ impl From<RoutedArrivalOwnerClaim> for ArrivalOwnerClaim {
 }
 
 /// Typed remote notice for one exact arrival-cell wake generation.
-
 #[doc(hidden)]
 pub struct ArrivalWakeNotice {
     route: crate::ResolvedPidRoute,
@@ -8473,7 +8427,6 @@ impl Drop for ArrivalWakeNotice {
 /// Directory Closing. Deferred exit-reason replacement may still rewrite the
 /// typed recipe in place; publication only moves this prepared entry into the
 /// producer queue.
-
 #[doc(hidden)]
 pub struct PreparedResidentSignalBatch {
     entry: Option<StagedEntry>,
@@ -8481,7 +8434,6 @@ pub struct PreparedResidentSignalBatch {
 }
 
 /// One allocation-complete resident user-message entry awaiting its producer.
-
 #[doc(hidden)]
 pub struct PreparedResidentMessageBatch {
     entry: Option<StagedEntry>,
@@ -8501,7 +8453,6 @@ pub enum PreparedResidentPortExitReason<'reason> {
 }
 
 /// One allocation-complete system-task reply entry awaiting arrival admission.
-
 #[doc(hidden)]
 pub struct PreparedResidentSystemTaskReplyBatch {
     entry: Option<StagedEntry>,
@@ -8509,7 +8460,6 @@ pub struct PreparedResidentSystemTaskReplyBatch {
 }
 
 /// One allocation-complete call-trace entry awaiting arrival admission.
-
 #[doc(hidden)]
 pub struct PreparedResidentCallTraceBatch {
     entry: Option<StagedEntry>,
@@ -8517,7 +8467,6 @@ pub struct PreparedResidentCallTraceBatch {
 }
 
 /// One allocation-complete ordinary send-trace entry awaiting arrival admission.
-
 #[doc(hidden)]
 pub struct PreparedResidentSendTraceBatch {
     entry: Option<StagedEntry>,
@@ -8525,7 +8474,6 @@ pub struct PreparedResidentSendTraceBatch {
 }
 
 /// One allocation-complete sequential SEND entry awaiting arrival admission.
-
 #[doc(hidden)]
 pub struct PreparedResidentSeqTraceSendBatch {
     entry: Option<StagedEntry>,
@@ -8533,7 +8481,6 @@ pub struct PreparedResidentSeqTraceSendBatch {
 }
 
 /// One allocation-complete exit-trace entry awaiting arrival admission.
-
 #[doc(hidden)]
 pub struct PreparedResidentExitTraceBatch {
     entry: Option<StagedEntry>,
@@ -8541,7 +8488,6 @@ pub struct PreparedResidentExitTraceBatch {
 }
 
 /// One allocation-complete sequential-trace receive entry awaiting arrival admission.
-
 #[doc(hidden)]
 pub struct PreparedResidentSeqTraceReceiveBatch {
     entry: Option<StagedEntry>,
@@ -8550,7 +8496,6 @@ pub struct PreparedResidentSeqTraceReceiveBatch {
 
 /// One allocation-complete routes-disabled arrival retained directly by its
 /// resident owner.
-
 #[doc(hidden)]
 pub struct PreparedOwnerLocalArrivalBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
@@ -8561,7 +8506,6 @@ pub struct PreparedOwnerLocalArrivalBatch {
 }
 
 /// Exact result of one routes-disabled resident arrival attempt.
-
 #[doc(hidden)]
 pub enum OwnerLocalArrivalCommit {
     Accepted,
@@ -9078,7 +9022,6 @@ impl PreparedResidentSignalBatch {
 /// returned wake claim into the already-prepared notice. Dropping an
 /// uncommitted admission releases the producer lock before destroying the
 /// detached signal batch.
-
 pub(crate) struct PreparedResidentSignalCommit<'producer> {
     producer: &'producer Arc<ArrivalIngress>,
     staged: Option<std::sync::MutexGuard<'producer, ArrivalIngressState>>,
@@ -9157,7 +9100,6 @@ impl Drop for PreparedResidentSignalCommit<'_> {
 }
 
 /// One producer admission held after its paired reply notice is prepared.
-
 pub(crate) struct PreparedResidentSystemTaskReplyCommit<'producer> {
     producer: &'producer Arc<ArrivalIngress>,
     staged: Option<std::sync::MutexGuard<'producer, ArrivalIngressState>>,
@@ -9228,14 +9170,12 @@ impl StagedSignal {
 /// overtake either. Successful entries are retired from the guard one at a
 /// time. An unreturnable source failure explicitly retires the suffix before
 /// the destination enters its fatal terminal.
-
 #[doc(hidden)]
 pub struct GuardedResidentStagedDrain {
     owner: Option<ArrivalOwnerClaim>,
 }
 
 /// One unwind-safe staged front claim.
-
 #[doc(hidden)]
 pub struct GuardedResidentStagedFront<'drain> {
     drain: &'drain mut GuardedResidentStagedDrain,
@@ -9246,7 +9186,6 @@ pub struct GuardedResidentStagedFront<'drain> {
 }
 
 /// Prepared rootless publication which restores its claimed source on unwind.
-
 #[doc(hidden)]
 pub struct GuardedResidentRootlessStagedPublication<'drain> {
     front: Option<GuardedResidentStagedFront<'drain>>,
@@ -9256,7 +9195,6 @@ pub struct GuardedResidentRootlessStagedPublication<'drain> {
 }
 
 /// Result of reserving one guarded rootless producer front.
-
 #[doc(hidden)]
 pub enum ResidentRootlessStagedFrontPreparation<'drain> {
     /// The source and destination reservation remain joined until publication.
@@ -9268,7 +9206,6 @@ pub enum ResidentRootlessStagedFrontPreparation<'drain> {
 }
 
 /// Armed rooted publication which restores its exact producer front on drop.
-
 #[doc(hidden)]
 pub struct GuardedResidentStagedPublication<'drain> {
     front: Option<GuardedResidentStagedFront<'drain>>,
@@ -9276,7 +9213,6 @@ pub struct GuardedResidentStagedPublication<'drain> {
 }
 
 /// Result of prevalidating one rooted arrival front.
-
 #[doc(hidden)]
 pub enum ResidentStagedFrontPreparation<'drain> {
     Prepared(GuardedResidentStagedPublication<'drain>),
@@ -9938,7 +9874,6 @@ impl ArrivalIngress {
     }
 
     /// Whether one admitted arrival entry awaits owner consumption.
-
     #[doc(hidden)]
     pub fn has_staged(&self) -> bool {
         let state = self
@@ -9953,7 +9888,6 @@ impl ArrivalIngress {
     /// This scalar observation neither claims nor projects an entry. The
     /// owning scheduler uses it only to decide whether the guarded stable
     /// drain must run before a same-IP semantic Service barrier.
-
     #[doc(hidden)]
     pub fn has_staged_high_priority_signal(&self) -> bool {
         self.staged
@@ -9969,7 +9903,6 @@ impl ArrivalIngress {
     /// the owner run the ordinary guarded drain before resuming a same-IP
     /// semantic service, matching OTP's signal-order-preserving system-task
     /// scheduling boundary.
-
     #[doc(hidden)]
     pub fn has_staged_resident_system_task_request(&self) -> bool {
         self.staged
@@ -10004,7 +9937,6 @@ impl ArrivalIngress {
     /// Rejection returns ownership out of the staging lock before destruction.
     /// The caller may therefore pair this with a prepared wake without a lock
     /// re-entry or payload destructor running in the producer critical section.
-
     pub(crate) fn begin_prepared_resident_signal_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentSignalBatch,
@@ -10039,7 +9971,6 @@ impl ArrivalIngress {
     }
 
     /// Admit one allocation-complete system-task reply with its paired wake.
-
     pub(crate) fn begin_prepared_system_task_reply_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentSystemTaskReplyBatch,
@@ -10068,7 +9999,6 @@ impl ArrivalIngress {
     }
 
     /// Admit one allocation-complete resident user message with its wake.
-
     pub(crate) fn begin_prepared_resident_message_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentMessageBatch,
@@ -10097,7 +10027,6 @@ impl ArrivalIngress {
     }
 
     /// Admit one allocation-complete call trace with its paired wake.
-
     pub(crate) fn begin_prepared_call_trace_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentCallTraceBatch,
@@ -10126,7 +10055,6 @@ impl ArrivalIngress {
     }
 
     /// Admit one allocation-complete ordinary send trace with its paired wake.
-
     pub(crate) fn begin_prepared_send_trace_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentSendTraceBatch,
@@ -10155,7 +10083,6 @@ impl ArrivalIngress {
     }
 
     /// Admit one allocation-complete sequential SEND with its paired wake.
-
     pub(crate) fn begin_prepared_seq_trace_send_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentSeqTraceSendBatch,
@@ -10184,7 +10111,6 @@ impl ArrivalIngress {
     }
 
     /// Admit one allocation-complete exit trace with its paired wake.
-
     pub(crate) fn begin_prepared_exit_trace_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentExitTraceBatch,
@@ -10213,7 +10139,6 @@ impl ArrivalIngress {
     }
 
     /// Admit one allocation-complete receive trace with its paired wake.
-
     pub(crate) fn begin_prepared_seq_trace_receive_commit(
         self: &Arc<Self>,
         prepared: PreparedResidentSeqTraceReceiveBatch,
@@ -10247,7 +10172,6 @@ impl ArrivalIngress {
     /// publication. This is intentionally narrower than a generic dequeue:
     /// only the scheduler owner may combine it with a complete resident root
     /// transaction.
-
     #[doc(hidden)]
     pub fn begin_guarded_resident_drain(
         owner: impl Into<ArrivalOwnerClaim>,
@@ -10369,7 +10293,6 @@ impl Inbox {
     ///
     /// The epoch was minted by this inbox and never wraps. A deque removal or
     /// later insertion cannot redirect the bookmark to another message.
-
     #[doc(hidden)]
     pub fn with_selected_bookmarked_message<R>(
         &self,
@@ -10395,7 +10318,6 @@ impl Inbox {
     }
 
     /// Reserve one cold-state builder placeholder before its source is moved.
-
     #[doc(hidden)]
     pub fn try_reserve_deferred_message_signal(&mut self) -> Result<(), ()> {
         self.signal_count.checked_add(1).ok_or(())?;
@@ -10403,7 +10325,6 @@ impl Inbox {
     }
 
     /// Read the next deferred-message placeholder without removing it.
-
     #[doc(hidden)]
     pub fn next_deferred_message_signal(&self) -> Option<(usize, u64)> {
         if !self.high_prio.is_empty() || self.signal_count == 0 {
@@ -10423,7 +10344,6 @@ impl Inbox {
 
     /// Reserve the final one- or two-message replacement while the exact
     /// placeholder remains installed.
-
     #[doc(hidden)]
     pub fn reserve_deferred_message_publication(
         &mut self,
@@ -10485,7 +10405,6 @@ impl Inbox {
     }
 
     /// Cancel one unchanged deferred-message completion reservation.
-
     #[doc(hidden)]
     pub fn cancel_deferred_message_publication(
         &mut self,
@@ -10504,7 +10423,6 @@ impl Inbox {
     }
 
     /// Replace the retained placeholder with already-built resident messages.
-
     #[doc(hidden)]
     pub fn publish_deferred_messages(
         &mut self,
@@ -10556,7 +10474,6 @@ impl Inbox {
     }
 
     /// Reserve the exact message conversion of one resident signal marker.
-
     pub(crate) fn reserve_resident_signal_fold_publication(
         &mut self,
         generation: core::num::NonZeroU64,
@@ -10646,7 +10563,6 @@ impl Inbox {
     }
 
     /// Release an unchanged selected signal-fold publication reservation.
-
     pub(crate) fn cancel_resident_signal_fold_publication(
         &mut self,
         reservation: ResidentSignalFoldPublicationReservation,
@@ -10664,7 +10580,6 @@ impl Inbox {
     }
 
     /// Replace one exact signal-fold marker with its built resident message.
-
     pub(crate) fn publish_resident_signal_fold(
         &mut self,
         reservation: ResidentSignalFoldPublicationReservation,
@@ -10727,7 +10642,6 @@ impl Inbox {
     }
 
     /// Remove one exact signal-fold marker after a non-converting terminal.
-
     pub(crate) fn discard_resident_signal_fold_placeholder(
         &mut self,
         generation: core::num::NonZeroU64,
@@ -10792,7 +10706,6 @@ impl Inbox {
 
     /// Return the private resident entry's layout without exposing its word
     /// fields or message variant.
-
     #[must_use]
     #[doc(hidden)]
     pub const fn resident_entry_layout() -> (usize, usize) {
@@ -10838,7 +10751,6 @@ impl Inbox {
     ///
     /// Returns an allocation rejection or a typed packed-counter overflow
     /// before the candidate or any detached source is consumed.
-
     #[doc(hidden)]
     pub fn reserve_message_insertion(
         &mut self,
@@ -10860,7 +10772,6 @@ impl Inbox {
     /// Returns before changing the inbox when the cold identity carrier, deque
     /// slot, publication reservation, or packed root counter cannot be
     /// prepared.
-
     #[doc(hidden)]
     pub fn reserve_monitor_down_message_insertion(
         &mut self,
@@ -10918,7 +10829,6 @@ impl Inbox {
     }
 
     /// Cancel one still-current scheduler-built mailbox reservation.
-
     #[doc(hidden)]
     pub fn cancel_message_insertion(
         &mut self,
@@ -10942,7 +10852,6 @@ impl Inbox {
     }
 
     /// Publish already installed scheduler message roots without allocation.
-
     #[doc(hidden)]
     pub fn publish_reserved_messages(
         &mut self,
@@ -11449,7 +11358,6 @@ impl Inbox {
     /// recipe without exposing either. Scheduler integration must prepare its
     /// existing owned-term cohort installer under the complete RootInventory
     /// before this process layer can add an install and publish terminal.
-
     #[doc(hidden)]
     pub(crate) fn prepare_resident_signal_publication(
         &mut self,
@@ -11786,7 +11694,6 @@ impl Inbox {
 
 impl Inbox {
     /// Validate one message credit before any root or source enters transit.
-
     fn validate_resident_message_publication(
         &self,
         publication: &PreparedResidentInboxPublication,
@@ -11807,7 +11714,6 @@ impl Inbox {
     }
 
     /// Validate one message credit before any root or source enters transit.
-
     #[doc(hidden)]
     pub(crate) fn prevalidate_resident_message_publication(
         &self,
@@ -11835,7 +11741,6 @@ impl Inbox {
     }
 
     /// Validate one signal credit before any root or source enters transit.
-
     fn validate_resident_signal_credit(
         &self,
         credit: &ResidentSignalPublicationCredit,
@@ -11852,7 +11757,6 @@ impl Inbox {
     }
 
     /// Validate one signal credit before any root or source enters transit.
-
     fn validate_resident_signal_publication(
         &self,
         publication: &PreparedResidentSignalPublication,
@@ -11861,7 +11765,6 @@ impl Inbox {
     }
 
     /// Validate one signal credit before any root or source enters transit.
-
     #[doc(hidden)]
     pub(crate) fn prevalidate_resident_signal_publication(
         &self,
@@ -11884,7 +11787,6 @@ impl Inbox {
     }
 
     /// Bind one installed carrier to the exact inbox that owns its reservation.
-
     #[doc(hidden)]
     pub(crate) fn prepare_scheduler_resident_inbox_postcommit(
         &mut self,
@@ -11897,7 +11799,6 @@ impl Inbox {
     }
 
     /// Consume the owner-qualified postcommit token into exact queue state.
-
     fn publish_scheduler_resident_inbox_postcommit(
         &mut self,
         publication: SchedulerResidentInboxPostcommitPublication,
@@ -11977,7 +11878,6 @@ impl Inbox {
     // -- producer / ingest (cross-scheduler delivery, ADR 0022) -------------
 
     /// Preallocate and copy the rootless relationship suffix visible to exit.
-
     pub(crate) fn prepare_selected_exit_relationships(
         &self,
     ) -> Result<Vec<SelectedQueuedExitRelationship>, std::collections::TryReserveError> {
@@ -11995,7 +11895,6 @@ impl Inbox {
     }
 
     /// Preallocate and copy queued system-task metadata visible to exit.
-
     pub(crate) fn prepare_selected_exit_system_tasks(
         &self,
     ) -> Result<Vec<SelectedQueuedExitSystemTask>, std::collections::TryReserveError> {
@@ -12013,7 +11912,6 @@ impl Inbox {
     }
 
     /// Preserve the mixed queued request order across typed exit carriers.
-
     pub(crate) fn prepare_selected_exit_reply_order(
         &self,
     ) -> Result<Vec<SelectedQueuedExitReplyOrder>, std::collections::TryReserveError> {
@@ -12059,7 +11957,6 @@ impl Inbox {
     }
 
     /// Count queued ordered-liveness requests before owner exit mutates state.
-
     pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
         self.signal_iter()
             .map(|signal| match signal {
@@ -12078,7 +11975,6 @@ impl Inbox {
 
     /// Count queued ordered introspection requests before owner exit mutates
     /// state. Each request already retains one default-`undefined` caller reply.
-
     pub(crate) fn prepare_selected_exit_introspect_count(&self) -> usize {
         self.signal_iter()
             .filter(|signal| matches!(signal, Signal::IntrospectRequest { .. }))
@@ -12086,7 +11982,6 @@ impl Inbox {
     }
 
     /// Remove the exact preflighted relationship suffix without allocating.
-
     pub(crate) fn commit_selected_exit_relationships(
         &mut self,
         expected: &[SelectedQueuedExitRelationship],
@@ -12130,7 +12025,6 @@ impl Inbox {
     }
 
     /// Remove the exact preflighted queued system tasks without allocating.
-
     pub(crate) fn commit_selected_exit_system_tasks(
         &mut self,
         expected: &[SelectedQueuedExitSystemTask],
@@ -12174,7 +12068,6 @@ impl Inbox {
     }
 
     /// Remove the exact preflighted liveness requests into prepared replies.
-
     pub(crate) fn commit_selected_exit_process_liveness(
         &mut self,
         expected: usize,
@@ -12239,7 +12132,6 @@ impl Inbox {
 
     /// Remove the exact preflighted introspection requests into their
     /// default-`undefined` stable caller replies.
-
     pub(crate) fn commit_selected_exit_introspect(
         &mut self,
         expected: usize,
@@ -12314,7 +12206,6 @@ impl Inbox {
 
     /// Reset queued sequential-trace tokens while retaining message and
     /// monitor-down ownership. Removed live labels leave the root inventory.
-
     pub fn clear_message_tokens(&mut self) {
         let mut removed_roots = 0;
         for entry in self
@@ -12346,7 +12237,6 @@ impl Inbox {
     }
 
     /// Retire only tokens invalidated by the exact VM generation service.
-
     pub(crate) fn clear_stale_seq_trace_tokens(&mut self) {
         let mut removed_roots = 0;
         for entry in self
@@ -12387,7 +12277,6 @@ impl Inbox {
     }
 
     /// Exact resident payload and live-label counts without exposing entries.
-
     pub(crate) fn resident_root_counts(&self) -> (usize, usize) {
         let payloads = self.message_counts.message_len();
         let roots = self.message_counts.gc_root_count();
@@ -12402,7 +12291,6 @@ impl Inbox {
     /// Signals are cold relative to messages, so the immutable inventory walk
     /// follows the accepted signal set instead of retaining a second mutable
     /// category ledger beside the signal queue.
-
     pub(crate) fn resident_signal_root_counts(&self, mut count: impl FnMut(InboxRootKind)) {
         for signal in self.signal_iter() {
             signal.execution_root_count(|kind| count(inbox_signal_root_kind(kind)));
@@ -12454,7 +12342,6 @@ impl Inbox {
     }
 
     /// Start an independent selected native-mailbox scan.
-
     #[doc(hidden)]
     pub(crate) fn resident_mailbox_await_cursor(
         &self,
@@ -12470,7 +12357,6 @@ impl Inbox {
     ///
     /// Priority messages always precede ordinary messages. Neither BEAM save
     /// pointer participates in selection or changes as a side effect.
-
     pub(crate) fn next_resident_mailbox_await_candidate(
         &self,
         cursor: &mut ResidentMailboxAwaitCursor,
@@ -12522,7 +12408,6 @@ impl Inbox {
     }
 
     /// Advance only the independent native-mailbox scan cursor.
-
     pub(crate) fn advance_resident_mailbox_await_candidate(
         &self,
         cursor: &mut ResidentMailboxAwaitCursor,
@@ -12538,7 +12423,6 @@ impl Inbox {
 
     /// Lend one independently selected native-mailbox candidate without moving
     /// either payload or sequential-trace label.
-
     pub(crate) fn with_resident_mailbox_await_candidate_words<R>(
         &self,
         candidate: &ResidentMailboxAwaitCandidate,
@@ -12553,7 +12437,6 @@ impl Inbox {
 
     /// Move one matched payload into its process-owned await slot and leave a
     /// nil placeholder at the exact mailbox coordinate.
-
     pub(crate) fn claim_resident_mailbox_await_candidate(
         &mut self,
         candidate: &ResidentMailboxAwaitCandidate,
@@ -12576,7 +12459,6 @@ impl Inbox {
     /// Remove one matched native-fiber ref candidate after its payload and
     /// live trace label have become owned. Claim and commit are adjacent, so
     /// no allocation or scheduler yield can expose the temporary nil root.
-
     pub(crate) fn commit_resident_native_ref_candidate(
         &mut self,
         candidate: ResidentMailboxAwaitCandidate,
@@ -12587,7 +12469,6 @@ impl Inbox {
 
     /// Commit one exact native-mailbox removal without resetting bytecode
     /// receive state.
-
     pub(crate) fn commit_resident_mailbox_await_candidate(
         &mut self,
         candidate: ResidentMailboxAwaitCandidate,
@@ -12651,7 +12532,6 @@ impl Inbox {
     /// makes that register the second declared resident root while the returned
     /// scalar candidate is active. No payload or label is returned to the
     /// caller, and this operation never changes either selective cursor.
-
     #[doc(hidden)]
     pub fn install_current_resident_receive_candidate(
         &self,
@@ -12749,7 +12629,6 @@ impl Inbox {
     /// The complete scheduler root inventory immediately consumes the scalar
     /// coordinate through `ProcessTermContext`; no mailbox word or label may
     /// cross the process boundary.
-
     pub(crate) fn next_resident_receive_candidate(
         &self,
     ) -> Result<Option<ResidentReceiveCandidate>, ResidentReceiveCandidateRejection> {
@@ -12772,7 +12651,6 @@ impl Inbox {
     }
 
     /// Advance past one exact selected receive candidate without allocating.
-
     #[doc(hidden)]
     pub fn advance_resident_receive_candidate(
         &mut self,
@@ -12794,7 +12672,6 @@ impl Inbox {
     /// cannot redirect removal. The callback may form one same-backing owned
     /// cohort, but it cannot retain a borrow of the inbox or mutate the
     /// candidate.
-
     #[doc(hidden)]
     pub(crate) fn with_resident_receive_candidate_words<R>(
         &self,
@@ -12814,7 +12691,6 @@ impl Inbox {
     /// The mailbox entry remains part of the complete process inventory
     /// throughout this higher-ranked call, and only the scalar coordinate
     /// survives it.
-
     pub(crate) fn with_resident_fiber_receive_candidate_words<R>(
         &self,
         candidate: &ResidentReceiveCandidate,
@@ -12834,7 +12710,6 @@ impl Inbox {
     /// validation failure is a framework invariant rather than a retryable
     /// state. Removal, cursor reset, packed accounting, and generation advance
     /// are allocation-free.
-
     #[doc(hidden)]
     pub fn commit_resident_receive_candidate(
         &mut self,
@@ -12933,7 +12808,6 @@ impl Inbox {
     ///
     /// Panics if the packed root count has drifted from the complete entry
     /// traversal.
-
     #[doc(hidden)]
     pub fn visit_roots_mut<'roots>(
         &'roots mut self,
@@ -13008,7 +12882,6 @@ impl Inbox {
 
     /// Whether a delivered selected monitor `DOWN` remains in either mailbox
     /// lane for this exact reference.
-
     pub(crate) fn has_delivered_monitor_down(&self, monitor_ref: &Ref) -> bool {
         self.priority_messages
             .iter()
@@ -13029,7 +12902,6 @@ impl Inbox {
     /// receive cursors and updates the packed message/root counts, priority
     /// population, signal floor, and removal generation without allocating.
     /// A wrong ref returns `false` without changing any inbox byte.
-
     pub(crate) fn remove_delivered_monitor_down(&mut self, monitor_ref: &Ref) -> bool {
         if let Some(index) = self.priority_messages.iter().position(|entry| {
             matches!(
@@ -13075,7 +12947,6 @@ impl Inbox {
     /// without inspection. Every decision and retained-entry seat is reserved
     /// before this method returns, so a later heap transaction can commit the
     /// exact rewrite without allocation or semantic projection.
-
     #[doc(hidden)]
     pub fn prepare_resident_message_flush<E>(
         &self,
@@ -13141,7 +13012,6 @@ impl Inbox {
     /// No allocation, term read, or failure remains. Kept messages and every
     /// signal preserve their relative lane order, while all receive cursors
     /// restart at the queue head exactly as OTP's zero-time flush receive does.
-
     #[doc(hidden)]
     pub fn commit_resident_message_flush(
         &mut self,
@@ -13319,14 +13189,12 @@ impl Inbox {
     }
 
     /// Whether a direct-kill lane entry must preempt ordinary owner service.
-
     #[doc(hidden)]
     pub fn has_high_priority_signal(&self) -> bool {
         !self.high_prio.is_empty()
     }
 
     /// Whether the arrival-ordered signal lane retains selected system work.
-
     #[doc(hidden)]
     pub fn has_system_task_signal(&self) -> bool {
         self.signal_iter().any(|signal| {
@@ -13397,7 +13265,6 @@ impl Inbox {
     /// the boxed request still occupies its exact arrival slot, then reserves
     /// every pending-holder destination before calling
     /// [`Self::take_next_selected_introspect_request`].
-
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_introspect_request(&self) -> bool {
@@ -13421,7 +13288,6 @@ impl Inbox {
     /// No allocation or user destructor occurs between removal and return.
     /// The vacated signal slot is settled before the move-only request leaves
     /// the inbox, preserving the receive save pointer and message cutoff.
-
     #[doc(hidden)]
     pub fn take_next_selected_introspect_request(&mut self) -> Option<crate::PendingIntrospect> {
         if !self.next_signal_is_selected_introspect_request() {
@@ -13447,7 +13313,6 @@ impl Inbox {
     }
 
     /// Whether the next drainable signal is one internal selected system task.
-
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
@@ -13471,7 +13336,6 @@ impl Inbox {
     /// The signal remains in its exact arrival slot while the process reserves
     /// cold target-side monitor state. A direct kill keeps precedence and
     /// therefore makes this probe return `None`.
-
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_monitor_has_registered_name(&self) -> Option<bool> {
@@ -13494,7 +13358,6 @@ impl Inbox {
     }
 
     /// Snapshot the next link identity and inherited sessions without consuming it.
-
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_link_source(
@@ -13533,7 +13396,6 @@ impl Inbox {
     }
 
     /// Snapshot an unlink's exact acknowledgement identity before mutation.
-
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_unlink_source(&self) -> Option<(dreamvm_term::Pid, u64)> {
@@ -13557,7 +13419,6 @@ impl Inbox {
     ///
     /// The signal stays in place. A direct kill remains ahead of this lane and
     /// therefore prevents admission until the owner has applied it.
-
     #[must_use]
     pub(crate) fn next_signal_is_resident_fold_candidate(&self) -> bool {
         if !self.high_prio.is_empty() || self.signal_count == 0 {
@@ -13580,7 +13441,6 @@ impl Inbox {
     }
 
     /// Return the generation of the next ordinary signal-fold placeholder.
-
     pub(crate) fn next_resident_signal_fold_placeholder(&self) -> Option<core::num::NonZeroU64> {
         if !self.high_prio.is_empty() || self.signal_count == 0 {
             return None;
@@ -13603,7 +13463,6 @@ impl Inbox {
     /// The rootless marker replaces the signal inside the existing box, so
     /// this transfer allocates nothing and leaves all queue counters and
     /// physical positions unchanged.
-
     pub(crate) fn install_resident_signal_fold_placeholder(
         &mut self,
         generation: core::num::NonZeroU64,
@@ -13627,7 +13486,6 @@ impl Inbox {
     }
 
     /// Restore one cancelled signal fold at its exact arrival position.
-
     pub(crate) fn restore_resident_signal_fold_placeholder(
         &mut self,
         generation: core::num::NonZeroU64,
@@ -13659,7 +13517,6 @@ impl Inbox {
     }
 
     /// Consume the preclassified internal task after holder reservation.
-
     #[doc(hidden)]
     pub fn take_next_selected_internal_system_task(
         &mut self,
@@ -13842,7 +13699,6 @@ impl Inbox {
     /// Scheduler callers use this only after the selected arrival-owner claim
     /// has been folded by its resident `Action`. The scan therefore observes
     /// the same FIFO that the parked signal fold will consume.
-
     pub fn has_pending_process_liveness_barrier(&self) -> bool {
         self.signal_count != 0
             && self.signal_iter().any(|signal| {

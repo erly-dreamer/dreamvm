@@ -699,7 +699,6 @@ impl ResolvedPidRoute {
     }
 
     /// Lazily install or retrieve the selected ingress for this still-current route.
-
     pub fn open_arrival_ingress(&self) -> Result<Arc<crate::ArrivalIngress>, PidMigrationError> {
         self.route.open_arrival_ingress().map_err(Into::into)
     }
@@ -1455,7 +1454,6 @@ impl PendingSpawnActivation<'_> {
     /// The token already holds the exact PID shard for publication. Reading
     /// that shard again would deadlock the owner thread during child heap
     /// import, so the Store checks this pinned cell directly instead.
-
     #[doc(hidden)]
     pub fn validates_pending_route(
         &self,

@@ -611,7 +611,6 @@ impl Signal {
     }
 
     /// Retain exact admitted session changes in the ordered link carrier.
-
     #[must_use]
     #[doc(hidden)]
     pub fn link_with_trace(

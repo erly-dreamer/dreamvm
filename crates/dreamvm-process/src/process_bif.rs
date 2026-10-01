@@ -1514,7 +1514,6 @@ impl<'resident> ProcessBifContext<'resident> {
     }
 
     /// Bind the interpreter's rootless loader state to this exact lexical call.
-
     #[must_use]
     pub fn with_loader_file_source(mut self, source: SelectedLoaderFileSource) -> Self {
         self.loader_file_source = Some(source);
@@ -1522,7 +1521,6 @@ impl<'resident> ProcessBifContext<'resident> {
     }
 
     /// Transfer the frozen loader state to its yielding BIF continuation.
-
     pub fn take_loader_file_source(&mut self) -> Option<SelectedLoaderFileSource> {
         self.loader_file_source.take()
     }

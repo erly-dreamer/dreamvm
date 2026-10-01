@@ -375,7 +375,6 @@ impl<C> ResidentCallbacks<C> {
     }
 
     /// Install the sole selected current-resident native mailbox terminal.
-
     #[doc(hidden)]
     #[must_use]
     pub const fn with_native_mailbox_take(
@@ -2293,7 +2292,6 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
 /// dynamic mutable borrow. Higher-ranked callbacks prevent a term view from
 /// escaping that borrow, so argument reads and semantic heap mutation cannot
 /// overlap even though neither consumer owns the scope.
-
 #[doc(hidden)]
 pub struct ProcessTermContext<'scope> {
     heap: RefCell<&'scope mut dyn CurrentProcessHeapBackend>,
@@ -2301,7 +2299,6 @@ pub struct ProcessTermContext<'scope> {
 }
 
 /// Purpose-bound writable append failure through the resident term lender.
-
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ResidentWritableAppendFailure {
@@ -2314,7 +2311,6 @@ pub enum ResidentWritableAppendFailure {
 }
 
 /// Rootless result of validating one selected `erlang:hibernate/3` request.
-
 #[doc(hidden)]
 pub enum ResidentHibernate3ArgumentShape {
     /// Canonical resume identity and the proper argument-list length.
@@ -2330,7 +2326,6 @@ pub enum ResidentHibernate3ArgumentShape {
 }
 
 /// Exact owner failure while reading or projecting hibernate arguments.
-
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ResidentHibernate3ArgumentFailure {
@@ -3639,7 +3634,6 @@ pub struct ResidentNativeMailboxDetachRequest {
 }
 
 /// Bounded payload and label detach retained while the inbox entry stays put.
-
 #[doc(hidden)]
 pub struct ResidentNativeMailboxDetachSession {
     detach: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
@@ -3770,7 +3764,6 @@ pub enum ResidentFiberReceivePreparationFailure {
 /// The wrapper freezes the exact fiber wake timer observed before publication.
 /// Commit consumes both the mailbox proof and this scalar timer identity
 /// without another fallible admission.
-
 #[doc(hidden)]
 pub struct PreparedResidentFiberReceiveRemoval {
     removal: PreparedResidentReceiveRemoval,
@@ -3778,7 +3771,6 @@ pub struct PreparedResidentFiberReceiveRemoval {
 }
 
 /// One bounded selected BEAM-fiber candidate step.
-
 #[doc(hidden)]
 pub enum ResidentFiberReceivePreparation {
     /// No message remains at either selected receive cursor.
@@ -3870,14 +3862,12 @@ pub enum ResidentInetControlMailboxPreparationFailure {
 }
 
 /// Allocation-complete removal proof for one forwarded inet mailbox message.
-
 #[doc(hidden)]
 pub struct PreparedResidentInetControlForward {
     removal: PreparedResidentReceiveRemoval,
 }
 
 /// One bounded selected controlling-process mailbox step.
-
 #[doc(hidden)]
 pub enum ResidentInetControlMailboxPreparation {
     /// No message remains at either selected receive cursor.
@@ -3934,7 +3924,6 @@ impl ResidentSendSourcePreparationFailure {
 }
 
 /// One bounded step of selected send source detachment.
-
 #[doc(hidden)]
 pub enum ResidentSendSourceDetachProgress {
     /// One charged semantic unit completed without publication.
@@ -4009,7 +3998,6 @@ impl ResidentSendSeqTraceEffect {
 }
 
 /// Move-only ordinary-send source transaction retained across scheduler turns.
-
 #[doc(hidden)]
 pub struct ResidentSendSourceDetachSession {
     detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
@@ -4162,7 +4150,6 @@ impl ResidentSendSources {
 /// The active interpreter candidate remains the sole rootless selector. After
 /// trace publication settles, consuming this proof makes the exact mailbox
 /// removal, token transition, cursor reset, and timer disarm infallible.
-
 #[doc(hidden)]
 pub struct PreparedResidentReceiveRemoval {
     generation: core::num::NonZeroU64,
@@ -5563,7 +5550,6 @@ impl ProcessTermContext<'_> {
 ///
 /// The wrapper exposes no lexical reads, raw words, heap mutation, or storage
 /// owner. Its higher-ranked callback lifetime prevents retention.
-
 #[doc(hidden)]
 pub struct ResidentNativeMailboxTermScope<'scope>(&'scope dyn ProcessTermLender);
 
@@ -5982,7 +5968,6 @@ impl<'a> ResidentOps<'a> {
     /// This is the higher-ranked counterpart of
     /// [`Self::bind_callbacks_with_current_heap`] for off-slot services. The
     /// callback cannot retain either resident or heap authority.
-
     #[doc(hidden)]
     pub fn with_callbacks_with_current_heap<C, R>(
         context: &mut C,
@@ -6027,7 +6012,6 @@ impl<'a> ResidentOps<'a> {
     /// The controller remains borrowed from the scheduler's active slot and
     /// supplies only scalar observation and named policy updates. The resident
     /// backend continues to own nonheap process state and every peer lookup.
-
     #[doc(hidden)]
     #[must_use]
     pub fn bind_callbacks_with_current_heap<'context, 'callbacks, C>(
@@ -6087,7 +6071,6 @@ impl<'a> ResidentOps<'a> {
     ///
     /// The returned transaction exposes no word or slot. Its only fill
     /// terminal consumes a prepared GC installer for this same process.
-
     #[doc(hidden)]
     pub fn prepare_exact_current_resident_message(
         &mut self,
@@ -6113,7 +6096,6 @@ impl<'a> ResidentOps<'a> {
     ///
     /// This reads only purpose-specific scalar metadata. It never opens the
     /// process term heap or exposes the resident message word.
-
     #[doc(hidden)]
     pub fn has_exact_current_delivered_monitor_down(&self, monitor_ref: &DreamRef) -> bool {
         let pid = self
@@ -6129,7 +6111,6 @@ impl<'a> ResidentOps<'a> {
     /// The terminal is allocation-free and operates only on the inbox's
     /// private scalar DOWN identity. A wrong ref leaves every mailbox cursor,
     /// message count, and resident root count unchanged.
-
     #[doc(hidden)]
     pub fn remove_exact_current_delivered_monitor_down(&mut self, monitor_ref: &DreamRef) -> bool {
         let pid = self
@@ -6169,7 +6150,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Detach one exact-current user message after atomically advancing its
     /// source sequence-trace token.
-
     #[doc(hidden)]
     pub fn detach_exact_current_user_message(
         &mut self,
@@ -6189,7 +6169,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Detach one exact-current system message while preserving the receiver's
     /// installed sequence-trace token.
-
     #[doc(hidden)]
     pub fn detach_exact_current_preserving_message(
         &mut self,
@@ -6209,7 +6188,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Detach one exact-current tokenless message which resets the receiver's
     /// installed sequence-trace token.
-
     #[doc(hidden)]
     pub fn detach_exact_current_resetting_message(
         &mut self,
@@ -6230,7 +6208,6 @@ impl<'a> ResidentOps<'a> {
     /// Reserve one exact current-process signal publication and mint its inert
     /// role slots. The scheduler must next supply the complete RootInventory
     /// cohort install; this process facade exposes no mutable slot.
-
     #[doc(hidden)]
     pub fn prepare_exact_current_resident_signal(
         &mut self,
@@ -6257,7 +6234,6 @@ impl<'a> ResidentOps<'a> {
     /// exact current heap controller. Constructed and heapless callback
     /// facades must not call it. The callback cannot retain the view or any
     /// nested child projection.
-
     #[doc(hidden)]
     pub fn with_exact_current_term_ref<R>(
         &mut self,
@@ -6284,7 +6260,6 @@ impl<'a> ResidentOps<'a> {
     /// This purpose-named scalar mint exists only for the private interpreter
     /// register transition. It is valid only on the exact-current scheduler
     /// facade and does not expose heap or RegionSet authority.
-
     #[doc(hidden)]
     pub fn with_exact_current_hibernate_ok<R>(
         &mut self,
@@ -6311,7 +6286,6 @@ impl<'a> ResidentOps<'a> {
     /// [`Self::with_exact_current_term_ref`]. It is the only pair authority
     /// for later owner-internal equality and ordering and exposes neither raw
     /// word nor owner.
-
     #[doc(hidden)]
     pub fn with_exact_current_term_ref_pair<R>(
         &mut self,
@@ -6432,7 +6406,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Snapshot canonical registered atoms under the sole registry read lock.
-
     #[doc(hidden)]
     pub fn selected_registered_atoms(
         &self,
@@ -6494,7 +6467,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Attempt the no-observability resident-local send fast path.
     #[doc(hidden)]
-
     /// Reserve a Rustler-compatible NIF send.
     #[doc(hidden)]
 
@@ -6638,7 +6610,6 @@ impl<'a> ResidentOps<'a> {
     /// result means no later sender can publish relationship or message work
     /// behind the exit snapshot.
     #[doc(hidden)]
-
     /// Take the next process signal, preferring an untrappable priority exit.
     pub fn take_next_signal(&mut self, pid: &Pid) -> Option<(Option<usize>, Signal)> {
         self.write_process(pid, |process| {
@@ -6659,7 +6630,6 @@ impl<'a> ResidentOps<'a> {
     /// its resident roots. Stable producer ingress is folded by the scheduler
     /// before dispatch; an in-slot self signal uses this check to leave
     /// bytecode at the same instruction for the ProcessKernel service.
-
     #[doc(hidden)]
     #[must_use]
     pub fn exact_current_has_pending_signal(&self, pid: &Pid) -> bool {
@@ -6674,7 +6644,6 @@ impl<'a> ResidentOps<'a> {
     /// The result is scalar and read-only. The mailbox payload, token, lane,
     /// and save position remain private to the resident owner; LoopRec is the
     /// sole operation that may install an exact candidate into a Task root.
-
     #[doc(hidden)]
     #[must_use]
     pub fn exact_current_has_unscanned_message(&self, pid: &Pid) -> bool {
@@ -6686,7 +6655,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Apply an exit signal without exposing the resident or its link trees.
     #[allow(clippy::too_many_arguments)]
-
     /// Whether an outgoing process monitor still owns this reference.
     #[must_use]
     pub fn has_outgoing_monitor(&self, pid: &Pid, monitor_ref: &DreamRef) -> bool {
@@ -6739,7 +6707,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Peek the message at a resident's selective-receive save position.
     #[must_use]
-
     /// Install the exact current selected receive candidate into one already
     /// reserved interpreter root slot.
     ///
@@ -6765,7 +6732,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Advance past one exact selected receive candidate without allocation.
-
     #[doc(hidden)]
     pub fn advance_exact_current_receive_candidate(
         &mut self,
@@ -6784,7 +6750,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Commit one trace-settled selected receive without allocation.
-
     #[doc(hidden)]
     pub fn commit_exact_current_receive_removal(
         &mut self,
@@ -6802,7 +6767,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Commit one trace-settled selected BEAM-fiber receive without allocating.
-
     #[doc(hidden)]
     pub fn commit_exact_current_fiber_receive_removal(
         &mut self,
@@ -6825,7 +6789,6 @@ impl<'a> ResidentOps<'a> {
     /// This removes the nil placeholder, applies the retained sequential-trace
     /// token, clears the process holder, and returns only rootless cleanup
     /// identities. It performs no allocation.
-
     #[doc(hidden)]
     pub fn commit_exact_current_selected_mailbox_await(
         &mut self,
@@ -6850,7 +6813,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Commit one selected inet mailbox forwarding removal without changing
     /// the old owner's unrelated receive timer.
-
     #[doc(hidden)]
     pub fn commit_exact_current_inet_control_forward(
         &mut self,
@@ -6875,7 +6837,6 @@ impl<'a> ResidentOps<'a> {
     /// fields unchanged. The resident label moves directly from the removed
     /// entry into the receiver's active token; only an owned copy paired with
     /// rootless scalar metadata can cross this call.
-
     #[doc(hidden)]
     pub fn take_native_mailbox_message_owned(
         &mut self,
@@ -6989,7 +6950,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Prepare both pending holders before taking the boxed request signal.
-
     #[doc(hidden)]
     pub fn admit_next_selected_introspect(
         &mut self,
@@ -6999,7 +6959,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Reserve and move one internal CPC only while its boxed signal is intact.
-
     #[doc(hidden)]
     pub fn admit_next_selected_internal_system_task(
         &mut self,
@@ -7062,7 +7021,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Publish one ordered process-liveness reply through caller ingress.
-
     #[doc(hidden)]
     pub fn publish_process_liveness_reply(
         &mut self,
@@ -7073,7 +7031,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Publish the exact preadmitted group-leader status reply.
-
     #[doc(hidden)]
     pub fn publish_group_leader_reply(
         &mut self,
@@ -7084,7 +7041,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Publish one canonical internal code check and retain its caller wait.
-
     #[doc(hidden)]
     pub fn request_internal_system_code_check(
         &mut self,
@@ -7097,7 +7053,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Publish one allocation-complete batch of selected hard-purge kills.
-
     #[doc(hidden)]
     pub fn publish_hard_purge_kills(&mut self, residents: &[Pid]) -> Result<bool, ()> {
         self.backend.publish_hard_purge_kills(residents)
@@ -7254,7 +7209,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Read an owned copy of a process's sequential-trace token.
     #[must_use]
-
     /// Retire only stale token state and queued carriers under the target owner.
 
     #[doc(hidden)]
@@ -7325,7 +7279,6 @@ impl<'a> ResidentOps<'a> {
     /// this PCB field is only the aggregate event/JIT gate. The previous word
     /// is returned so a refused enclosing settlement can restore it through
     /// the same process-owner method before releasing its publication guard.
-
     pub fn set_selected_trace_aggregate(&mut self, pid: &Pid, flags: u32) -> Option<u32> {
         self.write_process(pid, |process| {
             let process = process?;
@@ -7340,7 +7293,6 @@ impl<'a> ResidentOps<'a> {
     /// publication callback. The callback must be infallible and perform no
     /// allocation; its result has already been built and admitted by the
     /// scheduler before this visit starts.
-
     pub fn with_selected_tracee_aggregate<R>(
         &mut self,
         pid: &Pid,
@@ -7537,7 +7489,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Publish a preadmitted scalar snapshot through the caller's ordered ingress.
-
     pub fn publish_native_info_reply(
         &mut self,
         reply: crate::PreparedResidentSignalDelivery,
@@ -7661,14 +7612,12 @@ impl<'a> ResidentOps<'a> {
 
     /// Whether this scheduler has exact resident owner actions to settle.
     #[must_use]
-
     pub fn has_pending_resident_actions(&self) -> bool {
         self.backend.has_pending_resident_actions()
     }
 
     /// Lend this scheduler's exact term-domain lease for one resident
     /// operation without storing or returning it.
-
     #[doc(hidden)]
     pub fn with_term_domain_lease<R>(&mut self, run: impl FnOnce(&SchedulerTermLease) -> R) -> R {
         let mut run = Some(run);
@@ -8376,7 +8325,6 @@ impl<'a> ResidentOps<'a> {
     /// signal is visible. The scheduler-owned lexical port frame calls this
     /// immediately after that commit; no arbitrary pid or signal body crosses
     /// this narrow owner-local capability.
-
     #[doc(hidden)]
     pub fn arm_exact_current_port_self_signal_drain(&mut self) {
         assert!(
@@ -8524,7 +8472,6 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Accept one resident-rooted scheduler system task.
-
     #[doc(hidden)]
     pub fn accept_system_task(
         &mut self,

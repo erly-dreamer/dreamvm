@@ -98,7 +98,6 @@ impl CompletionSender {
     }
 
     /// Wrap a selected one-shot destination-owned completion route.
-
     pub fn new_owned(send: impl FnOnce(OwnedTerm) + Send + Sync + 'static) -> Self {
         Self {
             send: SelectedCompletionRoute::Message(Box::new(move |result| {
@@ -111,7 +110,6 @@ impl CompletionSender {
     }
 
     /// Wrap one selected purpose-specific eval completion route.
-
     pub fn new_eval(send: impl FnOnce(SelectedEvalCompletion) + Send + Sync + 'static) -> Self {
         Self {
             send: SelectedCompletionRoute::Eval(Box::new(send)),
@@ -120,7 +118,6 @@ impl CompletionSender {
     }
 
     /// Wrap a selected monitored completion route with exact owned outcomes.
-
     pub fn new_monitored_owned(
         send: impl FnOnce(Result<OwnedTerm, OwnedTerm>) + Send + Sync + 'static,
     ) -> Self {
@@ -131,7 +128,6 @@ impl CompletionSender {
     }
 
     /// Hand one selected owned reply to the destination route.
-
     pub fn send_owned(self, term: OwnedTerm) {
         match self.send {
             SelectedCompletionRoute::Message(send) => send(Ok(term)),
@@ -142,7 +138,6 @@ impl CompletionSender {
     }
 
     /// Publish one selected typed eval terminal.
-
     pub fn complete_eval(self, completion: SelectedEvalCompletion) {
         match self.send {
             SelectedCompletionRoute::Eval(send) => send(completion),
@@ -160,7 +155,6 @@ impl CompletionSender {
     }
 
     /// Complete a selected monitored route with one exact owned reason.
-
     pub fn server_down_owned(self, reason: OwnedTerm) {
         match self.send {
             SelectedCompletionRoute::Message(send) => send(Err(reason)),
@@ -435,7 +429,6 @@ impl AliasRegistry {
     }
 
     /// Fallibly admit one selected channel alias before external visibility.
-
     pub(crate) fn try_insert_channel(
         &mut self,
         alias: Ref,
@@ -491,7 +484,6 @@ impl AliasRegistry {
     /// monitor index becomes visible. The caller holds the registry write lock,
     /// so no sibling scheduler can consume those seats between admission and
     /// the infallible inserts.
-
     pub(crate) fn try_insert_monitored_channel(
         &mut self,
         alias: Ref,
@@ -579,7 +571,6 @@ impl AliasRegistry {
     /// channel alias is not a BEAM process target and therefore resolves as
     /// absent. The wire priority bit is effective only for an active priority
     /// alias, matching the receiver-side EEP-76 gate.
-
     pub fn selected_inbound_exit_target(
         &self,
         alias: &Ref,
@@ -692,7 +683,6 @@ impl AliasRegistry {
     }
 
     /// Reserve one fresh selected process alias without making it routable.
-
     fn reserve_process(
         &mut self,
         shared: SharedAliasRegistry,
@@ -811,7 +801,6 @@ impl AliasRegistry {
     /// The caller invokes the returned senders after releasing the registry
     /// lock. User-owned wakeups therefore never run while the node-global alias
     /// table is locked.
-
     pub(crate) fn channel_monitor_count(&self, target: &Pid) -> usize {
         self.channel_monitor_count_unchecked(target)
     }
@@ -919,7 +908,6 @@ impl AliasRegistry {
 /// lets cancellation or monitored process exit retire the route while a send
 /// prepares trace publications, and prevents a later send from overtaking the
 /// claimant. Dropping an unpublished claim restores the live channel.
-
 #[doc(hidden)]
 #[must_use = "a selected channel alias reservation must commit or restore"]
 pub struct SelectedChannelAliasReservation {
@@ -949,7 +937,6 @@ pub enum SelectedProcessAliasReservationRejection {
 /// The placeholder owns the future process owner inside the shared registry,
 /// so process exit can remove it before admission commits. A successful commit
 /// changes only the existing value in place and therefore cannot allocate.
-
 #[doc(hidden)]
 #[must_use = "a selected process alias reservation must commit or cancel"]
 pub struct SelectedProcessAliasReservation {
@@ -1102,7 +1089,6 @@ impl Drop for SelectedChannelAliasReservation {
 ///
 /// `Ok(None)` means the alias is absent or is a process alias. `Err(())`
 /// means another send owns the route or the nonwrapping generation exhausted.
-
 #[doc(hidden)]
 pub fn reserve_selected_channel_alias(
     registry: &SharedAliasRegistry,
@@ -1115,7 +1101,6 @@ pub fn reserve_selected_channel_alias(
 }
 
 /// Reserve one fresh local process alias without exposing it to sends.
-
 #[doc(hidden)]
 pub fn reserve_selected_process_alias(
     registry: &SharedAliasRegistry,
@@ -1129,7 +1114,6 @@ pub fn reserve_selected_process_alias(
 }
 
 /// Reserve all seats for a process alias with validated delivery options.
-
 #[doc(hidden)]
 pub fn reserve_selected_process_alias_options(
     registry: &SharedAliasRegistry,

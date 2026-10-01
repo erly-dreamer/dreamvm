@@ -47,7 +47,6 @@ use dreamvm_resources::PreparedOwnedBatch;
 #[doc(hidden)]
 pub trait ResidentOwner {
     /// Owner-private allocation reservation for one exact resident action.
-
     type PreparedPostleaseReconcile;
 
     /// The resident-independent half of this owner.
@@ -89,7 +88,6 @@ pub trait ResidentOwner {
     fn queue_fiber_apply_cancel(&mut self, runner: Pid);
 
     /// Commit allocation-complete abandoned fiber runners.
-
     fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>);
 
     /// Reserve the owner-private action storage for one exact-route request.
@@ -97,14 +95,12 @@ pub trait ResidentOwner {
     /// Failure returns the intact observational request. Success proves the
     /// subsequent commit is allocation-free and infallible, so a producer can
     /// reserve here before mutating resident state or publishing ingress.
-
     fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,
     ) -> Result<Self::PreparedPostleaseReconcile, PreparedResidentPostleaseReconcile>;
 
     /// Commit one allocation-complete exact resident action.
-
     fn commit_postlease_reconcile(&mut self, prepared: Self::PreparedPostleaseReconcile);
 
     /// Install one exact selected ingress owner claim and its resident Action.
@@ -112,7 +108,6 @@ pub trait ResidentOwner {
     /// Arrival is already durable when this runs. The claim carries the exact
     /// route proof backed by the Store's seating-time Action capacity, so the
     /// destination install is allocation-free and infallible.
-
     fn commit_arrival_owner_claim(&mut self, claim: crate::RoutedArrivalOwnerClaim);
 
     /// Install or extend the sole routes-disabled local arrival holder and
@@ -121,7 +116,6 @@ pub trait ResidentOwner {
     /// The batch is allocation-complete before the target resident is
     /// withdrawn. Implementations must either commit it under the exact owner
     /// lease or retire it without publishing a partial arrival.
-
     fn commit_owner_local_arrival(
         &mut self,
         target: &Pid,
@@ -131,7 +125,6 @@ pub trait ResidentOwner {
     /// Observe and double-contain a notification callback panic after an exact
     /// routed record is already durable. The record remains published and is
     /// found by the destination scheduler's bounded poll fallback.
-
     fn contain_postcommit_routed_wake_incident(&mut self, incident: Box<dyn std::any::Any + Send>) {
         if let Err(later) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
@@ -250,7 +243,6 @@ pub trait ResidentOwner {
 
     /// Park one selected sender only after both halves of the port-keyed
     /// relationship have allocation-complete storage.
-
     fn settle_selected_dist_port_suspend(
         &mut self,
         sender: &Pid,
@@ -303,7 +295,6 @@ pub trait ResidentOwner {
 
     /// Retain the exact scheduler-local sender cohort before a selected
     /// resume-all cursor performs its first effect.
-
     fn try_snapshot_selected_dist_port_parked(
         &self,
         dist_port: &DreamPort,
@@ -317,7 +308,6 @@ pub trait ResidentOwner {
     /// The caller advances its durable cursor only after this returns `Ok`.
     /// Allocation failure therefore leaves both forward and reverse holds
     /// intact and the original distribution event at the FIFO head.
-
     fn settle_selected_dist_port_resume_sender(
         &mut self,
         sender: &Pid,

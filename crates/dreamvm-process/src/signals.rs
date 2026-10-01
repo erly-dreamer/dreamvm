@@ -111,7 +111,6 @@ impl ExitReason {
     /// The opaque build and its owner scope are produced by the same stopped
     /// child transaction. Only the resulting reason can escape this method;
     /// the resident word remains private to the process signal authority.
-
     #[doc(hidden)]
     pub fn from_selected_process_build(
         scope: &dreamvm_gc::ProcessTermScope<'_>,
@@ -123,7 +122,6 @@ impl ExitReason {
     }
 
     /// Visit the resident root retained by one arbitrary selected reason.
-
     pub(crate) fn selected_root_mut(&mut self) -> Option<&mut dreamvm_term::ExecutionWord> {
         match self {
             Self::Abnormal(reason) => Some(reason.word_mut()),
@@ -136,7 +134,6 @@ impl ExitReason {
     /// The owner exit walk carries this identity until a recipient needs a
     /// BEAM term. Arbitrary abnormal reasons remain resident roots and return
     /// `None`.
-
     #[doc(hidden)]
     pub fn selected_scalar_atom(&self) -> Option<erly_symbols::Atom> {
         match self {

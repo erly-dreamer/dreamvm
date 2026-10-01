@@ -314,7 +314,6 @@ pub use process_bif::{
 };
 
 /// Emit one selected process-BIF item when the resident boundary is active.
-
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __dreamvm_selected_process_bif {
@@ -389,7 +388,6 @@ pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 /// DREAM-native code should use [`ProcessTable::deliver_send`] for BEAM send
 /// semantics or the public native-process messaging APIs.
 #[doc(hidden)]
-
 /// The two complete removal walks, written once against [`ResidentOwner`].
 ///
 /// Both physical owners of a scheduler's residents run these exact bodies, so

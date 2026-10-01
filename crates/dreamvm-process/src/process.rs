@@ -113,7 +113,6 @@ impl SelectedMailboxAwaitCommon {
 }
 
 /// Exact removal proof retained after a selected native mailbox match.
-
 struct PreparedResidentMailboxAwaitRemoval {
     candidate: ResidentMailboxAwaitCandidate,
     live_token: bool,
@@ -181,7 +180,6 @@ impl SelectedMailboxAwaitSource {
 /// Only the matched form owns a process word. The recipe and frozen terminal
 /// request remain rootless, move-only owners. Once terminal selection starts,
 /// the recipe can never be invoked again.
-
 enum SelectedMailboxAwaitState {
     Scanning {
         common: SelectedMailboxAwaitCommon,
@@ -304,7 +302,6 @@ impl SelectedMailboxAwaitState {
 }
 
 /// Rootless identities released by any selected mailbox-await terminal.
-
 #[doc(hidden)]
 pub struct SelectedMailboxAwaitCleanup {
     pub reply_alias: DreamRef,
@@ -329,7 +326,6 @@ pub struct SelectedMailboxAwaitCleanupSnapshot {
 }
 
 /// Allocation-complete process-state admission for one selected await.
-
 #[doc(hidden)]
 #[must_use = "a selected mailbox-await admission must install or retire"]
 pub struct SelectedMailboxAwaitAdmission {
@@ -348,7 +344,6 @@ pub enum SelectedMailboxAwaitAdmissionFailureReason {
 }
 
 /// Prepublication failure that retains the exact once-only resume recipe.
-
 #[doc(hidden)]
 pub struct SelectedMailboxAwaitAdmissionFailure {
     reason: SelectedMailboxAwaitAdmissionFailureReason,
@@ -789,7 +784,6 @@ impl PendingIntrospect {
     /// retiring `source` and attempting `reply`. This ordering makes a hostile
     /// resource destructor a contained postcommit incident, while the common
     /// terminal still attempts the already selected reply exactly once.
-
     #[doc(hidden)]
     pub fn select_result(
         self,
@@ -808,7 +802,6 @@ impl PendingIntrospect {
     }
 
     /// Select immutable trace state and retain the same reply retirement order.
-
     #[doc(hidden)]
     pub fn select_trace_info(
         self,
@@ -830,7 +823,6 @@ impl PendingIntrospect {
     }
 
     /// Split an unserved request's prepared default reply from its source.
-
     #[doc(hidden)]
     pub fn retire_default(
         self,
@@ -1317,7 +1309,6 @@ pub struct SelectedProcessInfoSeqTraceSnapshot {
 }
 
 /// One-shot publication partition for a taskless introspection source.
-
 #[doc(hidden)]
 pub struct SelectedTasklessIntrospectSourcePartition<'slot> {
     slot: &'slot mut ExecutionWord,
@@ -2090,7 +2081,6 @@ impl PreparedResidentIoReplyWaiterAdmission {
 }
 
 /// Source-resident classification and detached body for one I/O reply.
-
 #[doc(hidden)]
 pub struct ResidentIoReply {
     reply: DetachedTerm,
@@ -2113,7 +2103,6 @@ impl ResidentIoReply {
 /// The legacy cell retains the established heap-independent reply while the
 /// waiting trap is parked.
 #[doc(hidden)]
-
 /// One synchronous I/O reply rendezvous cell.
 ///
 /// The shared cell may outlive the resident call which registered it, but its
@@ -2126,7 +2115,6 @@ pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;
 
 /// One cross-scheduler introspection reply rendezvous cell.
 #[doc(hidden)]
-
 /// One selected sibling-control reply rendezvous cell.
 ///
 /// Selected process introspection uses its purpose-specific caller-ingress
@@ -2820,7 +2808,6 @@ impl SpawnIntent {
     }
 
     /// Retain one prepared child argument cohort until exact child admission.
-
     #[doc(hidden)]
     #[must_use]
     pub fn resident_mfa(
@@ -2836,7 +2823,6 @@ impl SpawnIntent {
     }
 
     /// Retain one prepared bad-arity fun until exact child admission.
-
     #[doc(hidden)]
     #[must_use]
     pub fn resident_bad_arity_fun(closure: OwnedTerm) -> Self {
@@ -2844,7 +2830,6 @@ impl SpawnIntent {
     }
 
     /// Retain one prepared bad-fun tuple until exact child admission.
-
     #[doc(hidden)]
     #[must_use]
     pub fn resident_bad_fun_tuple(tuple: OwnedTerm) -> Self {
@@ -2967,7 +2952,6 @@ pub struct PortMonitorOut {
 /// The guard keeps the exact process mutable until the port-table target half
 /// has also reserved its storage. Committing then installs the already-minted
 /// reference without growing the process-owned authority map.
-
 #[doc(hidden)]
 #[must_use = "a prepared port-monitor origin must commit before release"]
 pub struct PreparedPortMonitorOrigin<'process> {
@@ -3594,7 +3578,6 @@ pub enum SelectedSuspendRejection {
 }
 
 /// Unique admitted increment of one target-owned suspension count.
-
 #[doc(hidden)]
 pub struct PreparedSelectedSuspendHold {
     suspender: Pid,
@@ -3604,7 +3587,6 @@ pub struct PreparedSelectedSuspendHold {
 }
 
 /// Admitted caller-owned count change for one selected suspend request.
-
 #[doc(hidden)]
 pub struct PreparedSelectedSuspendOrigin {
     target: Pid,
@@ -3627,7 +3609,6 @@ pub enum ResidentSignalFoldReason {
 
 /// One bounded message plan whose local roots are exactly the signal-fold
 /// category in holder traversal order.
-
 #[doc(hidden)]
 pub struct ResidentSignalFoldMessagePlan {
     plan: PreparedTermBuildPlan,
@@ -3643,7 +3624,6 @@ impl ResidentSignalFoldMessagePlan {
 
 /// Original signal retained while its exact inbox slot contains a rootless
 /// generation marker.
-
 struct ResidentSignalFoldHolder {
     request: ResidentSignalFoldRequest,
     signal: Signal,
@@ -4212,7 +4192,6 @@ impl ProcessRareState {
 /// A one-element boxed array has the same one-pointer resident footprint as
 /// `Box<ProcessRareState>`, while its exact-capacity `Vec` precursor makes
 /// allocation rejection observable before a source transaction commits.
-
 pub(crate) struct ProcessRareStateBox(Box<[ProcessRareState; 1]>);
 
 impl ProcessRareStateBox {
@@ -4534,7 +4513,6 @@ pub struct Process {
 /// active execution can lend disjoint term and lifecycle capabilities. This
 /// move-only value exists only between construction and a standalone table or
 /// scheduler resident transaction.
-
 #[doc(hidden)]
 pub struct ProcessAdmission {
     pub(crate) process: Process,
@@ -4569,7 +4547,6 @@ impl ProcessAdmission {
 /// only after exhaustively classifying the process record and the cold-state
 /// record, so the scheduler cannot fabricate an empty process segment.
 #[doc(hidden)]
-
 /// Process-owned execution-word root roles outside interpreter registers.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4730,7 +4707,6 @@ impl ProcessExecutionRootCounts {
 /// continuation integration, staged-signal installation, and exit settlement
 /// remain explicit upper-layer seams before RootInventory may treat this
 /// census as complete.
-
 #[doc(hidden)]
 pub struct ProcessSelectedExecutionRootCensus {
     inbox: crate::InboxFragmentRootAuthority,
@@ -4766,14 +4742,12 @@ impl CodePin {
 }
 
 /// One selected sequence-trace exit hop prepared without source mutation.
-
 pub(crate) struct PreparedResidentSeqTraceExit {
     token: ResidentSeqTraceToken,
     clock: u64,
 }
 
 /// One selected send token prepared without advancing process state.
-
 #[doc(hidden)]
 #[must_use = "a prepared token must commit or retire before its caller resumes"]
 pub struct PreparedResidentSeqTraceSend {
@@ -4806,7 +4780,6 @@ impl PreparedResidentSeqTraceExit {
 
 impl Process {
     /// Install the sole selected owner claim for this resident generation.
-
     #[doc(hidden)]
     pub fn install_arrival_owner_claim(&mut self, claim: crate::RoutedArrivalOwnerClaim) -> bool {
         if self.arrival_owner.is_some() {
@@ -4821,7 +4794,6 @@ impl Process {
     /// The caller has already reserved its Action seat and withdrawn this
     /// exact resident. The prepared batch therefore joins the holder without
     /// allocation; an existing local claim coalesces the Action.
-
     #[doc(hidden)]
     pub fn commit_owner_local_arrival(
         &mut self,
@@ -4845,14 +4817,12 @@ impl Process {
     }
 
     /// Take the exact arrival claim into the current `RunLease` transaction.
-
     #[doc(hidden)]
     pub fn take_arrival_owner_claim(&mut self) -> Option<crate::ArrivalOwnerClaim> {
         self.arrival_owner.take()
     }
 
     /// Restore an unchanged claim after a retryable destination step.
-
     #[doc(hidden)]
     pub fn restore_arrival_owner_claim(&mut self, claim: crate::ArrivalOwnerClaim) {
         assert!(self.arrival_owner.replace(claim).is_none());
@@ -4902,7 +4872,6 @@ impl Process {
     }
 
     /// Capture the process-control half of one selected process-info answer.
-
     #[doc(hidden)]
     pub fn selected_process_info_snapshot(
         &self,
@@ -4912,7 +4881,6 @@ impl Process {
     }
 
     /// Capture process-control state using the request-position lifecycle.
-
     #[doc(hidden)]
     pub fn selected_process_info_snapshot_at(
         &self,
@@ -4993,7 +4961,6 @@ impl Process {
     /// interpreter pins. Traversal follows the process's authoritative holder
     /// visitor, so signal payloads and per-message trace labels cannot leak
     /// into the OTP `messages` result.
-
     #[doc(hidden)]
     pub fn selected_process_info_pins(
         &mut self,
@@ -5067,7 +5034,6 @@ impl Process {
     }
 
     /// Install the pre-counted nil placeholder for one taskless request role.
-
     #[doc(hidden)]
     pub fn begin_selected_taskless_introspect_source(
         &mut self,
@@ -5082,7 +5048,6 @@ impl Process {
     }
 
     /// Whether the taskless request-role holder is already populated.
-
     #[must_use]
     #[doc(hidden)]
     pub fn has_selected_taskless_introspect_source(&self) -> bool {
@@ -5091,7 +5056,6 @@ impl Process {
     }
 
     /// Mint the sole postcommit partition for the taskless source holder.
-
     #[doc(hidden)]
     pub fn selected_taskless_introspect_source_partition(
         &mut self,
@@ -5105,7 +5069,6 @@ impl Process {
     }
 
     /// Lend the imported taskless request role for one lexical read.
-
     #[doc(hidden)]
     pub fn with_selected_taskless_introspect_source<R>(
         &self,
@@ -5120,7 +5083,6 @@ impl Process {
     }
 
     /// Retire the taskless imported source after reply preparation or exit.
-
     #[doc(hidden)]
     pub fn clear_selected_taskless_introspect_source(&mut self) {
         if let Some(rare) = self.rare_opt_mut() {
@@ -5154,7 +5116,6 @@ impl Process {
     /// The scheduler immediately follows this with its holder-specific guarded
     /// drain. Keeping the operation purpose-bound prevents a caller from
     /// treating admission closure as a generic inbox lifecycle transition.
-
     #[doc(hidden)]
     pub fn seal_running_resident_inbox_admission(&mut self) {
         if let Some(claim) = self.arrival_owner.as_mut() {
@@ -5163,7 +5124,6 @@ impl Process {
     }
 
     /// Preflight rootless queued relationship cleanup before exit census.
-
     #[doc(hidden)]
     pub(crate) fn prepare_selected_exit_relationships(
         &self,
@@ -5173,7 +5133,6 @@ impl Process {
     }
 
     /// Preflight queued selected system tasks before exit detaches their IDs.
-
     pub(crate) fn prepare_selected_exit_system_tasks(
         &self,
     ) -> Result<Vec<crate::inbox::SelectedQueuedExitSystemTask>, std::collections::TryReserveError>
@@ -5182,7 +5141,6 @@ impl Process {
     }
 
     /// Preflight mixed queued request publication in target arrival order.
-
     pub(crate) fn prepare_selected_exit_reply_order(
         &self,
     ) -> Result<Vec<crate::inbox::SelectedQueuedExitReplyOrder>, std::collections::TryReserveError>
@@ -5191,13 +5149,11 @@ impl Process {
     }
 
     /// Preflight the exact queued ordered-liveness request count.
-
     pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
         self.inbox.prepare_selected_exit_process_liveness_count()
     }
 
     /// Preflight queued and already-folded selected introspection requests.
-
     pub(crate) fn prepare_selected_exit_introspect_counts(&self) -> (usize, usize) {
         let queued = self.inbox.prepare_selected_exit_introspect_count();
         let pending = self
@@ -5207,7 +5163,6 @@ impl Process {
     }
 
     /// Commit the exact preflighted queued relationship suffix.
-
     #[doc(hidden)]
     pub(crate) fn commit_selected_exit_relationships(
         &mut self,
@@ -5217,7 +5172,6 @@ impl Process {
     }
 
     /// Commit the exact queued system-task suffix selected by exit preflight.
-
     pub(crate) fn commit_selected_exit_system_tasks(
         &mut self,
         prepared: &[crate::inbox::SelectedQueuedExitSystemTask],
@@ -5226,7 +5180,6 @@ impl Process {
     }
 
     /// Move the exact queued liveness requests into default-false replies.
-
     pub(crate) fn commit_selected_exit_process_liveness(
         &mut self,
         queued: usize,
@@ -5259,7 +5212,6 @@ impl Process {
 
     /// Move queued and already-folded selected introspection requests into
     /// their default-`undefined` stable caller replies.
-
     pub(crate) fn commit_selected_exit_introspect(
         &mut self,
         queued: usize,
@@ -5282,7 +5234,6 @@ impl Process {
     }
 
     /// Reserve and validate one selected arrival front.
-
     #[doc(hidden)]
     pub fn prepare_running_resident_inbox<'drain>(
         &mut self,
@@ -5308,7 +5259,6 @@ impl Process {
     /// The returned credit borrows no process field, so the scheduler may next
     /// construct the complete root inventory and install the candidate's
     /// payload and optional live label in the exact process heap.
-
     #[doc(hidden)]
     pub fn prepare_resident_message_publication(
         &mut self,
@@ -5320,7 +5270,6 @@ impl Process {
     }
 
     /// Reserve one exact resident signal publication and its inert role slots.
-
     #[doc(hidden)]
     pub fn prepare_resident_signal_publication(
         &mut self,
@@ -5332,7 +5281,6 @@ impl Process {
     }
 
     /// Bind the sole scheduler-owned postcommit token to this exact inbox.
-
     #[doc(hidden)]
     pub fn prepare_scheduler_resident_inbox_postcommit(
         &mut self,
@@ -5344,7 +5292,6 @@ impl Process {
 
     /// Seal cross-scheduler ingress and take every entry admitted first.
     #[doc(hidden)]
-
     /// Atomically preflight exit-signal capture, close ingress, and take the
     /// exact staged batch which won admission first.
     #[doc(hidden)]
@@ -5381,7 +5328,6 @@ impl Process {
     /// This is not yet the scheduler's complete RootInventory plan. See
     /// [`ProcessSelectedExecutionRootCensus`] for the explicit deferred holder
     /// families.
-
     #[must_use]
     #[doc(hidden)]
     pub fn execution_root_counts(&self) -> ProcessExecutionRootCounts {
@@ -5453,7 +5399,6 @@ impl Process {
     }
 
     /// Aggregate capacity derived from [`Self::execution_root_counts`].
-
     #[must_use]
     #[doc(hidden)]
     pub fn execution_root_capacity_hint(&self) -> usize {
@@ -5469,7 +5414,6 @@ impl Process {
     /// send boundary. An alias reaches that boundary even when receiver-side
     /// validation later drops it; a dead direct PID and a missing local name
     /// do not.
-
     #[doc(hidden)]
     pub fn has_selected_seq_trace_token(&self) -> bool {
         self.flags
@@ -5505,7 +5449,6 @@ impl Process {
 
     /// Pin the current token label and copy its scalar metadata under this heap.
     /// Source qualification and pin projection retain distinct typed rejections.
-
     #[doc(hidden)]
     pub fn selected_seq_trace_snapshot(
         &self,
@@ -5535,7 +5478,6 @@ impl Process {
     }
 
     /// Admit the cold counter holder and prepare a fresh exact-VM token snapshot.
-
     #[doc(hidden)]
     pub fn prepare_selected_seq_trace_default(
         &mut self,
@@ -5561,7 +5503,6 @@ impl Process {
     }
 
     /// Publish a built label after its exact prior-value terminal is installed.
-
     #[doc(hidden)]
     pub fn commit_selected_seq_trace_token(
         &mut self,
@@ -5597,14 +5538,12 @@ impl Process {
     }
 
     /// Clear only the active token, preserving the stamped process counters.
-
     #[doc(hidden)]
     pub fn clear_selected_seq_trace_token(&mut self) {
         self.flags.seq_trace_token = None;
     }
 
     /// Snapshot one selected send token without committing its clock.
-
     pub(crate) fn prepare_resident_seq_trace_for_bounded_send(
         &self,
     ) -> Option<PreparedResidentSeqTraceSend> {
@@ -5625,7 +5564,6 @@ impl Process {
     }
 
     /// Commit a bounded send token after every immutable source role exists.
-
     pub(crate) fn commit_resident_seq_trace_for_bounded_send(
         &mut self,
         prepared: PreparedResidentSeqTraceSend,
@@ -5642,14 +5580,12 @@ impl Process {
     }
 
     /// Prepare print serial state without advancing the caller's counters.
-
     #[doc(hidden)]
     pub fn prepare_selected_seq_trace_print(&self) -> Option<PreparedResidentSeqTraceSend> {
         self.prepare_resident_seq_trace_for_bounded_send()
     }
 
     /// Detach authored message and prepared label through one validated source cohort.
-
     #[doc(hidden)]
     pub fn detach_selected_seq_trace_print_roles(
         &self,
@@ -5663,7 +5599,6 @@ impl Process {
     }
 
     /// Commit the admitted print serial through the canonical send-token state.
-
     #[doc(hidden)]
     pub fn commit_selected_seq_trace_print(&mut self, prepared: PreparedResidentSeqTraceSend) {
         self.commit_resident_seq_trace_for_bounded_send(prepared);
@@ -5674,7 +5609,6 @@ impl Process {
     /// The cold box is installed before any move-only source enters the
     /// process. A later source-preparation refusal therefore returns that
     /// source to its upper holder without needing to roll back allocation.
-
     #[doc(hidden)]
     pub fn prepare_resident_send_source_detach_slot(
         &mut self,
@@ -5700,7 +5634,6 @@ impl Process {
     }
 
     /// Install one prepared bounded send detach into its reserved generation.
-
     #[doc(hidden)]
     pub fn install_resident_send_source_detach(
         &mut self,
@@ -5724,7 +5657,6 @@ impl Process {
     }
 
     /// Whether the exact process-owned bounded send detach remains installed.
-
     #[must_use]
     #[doc(hidden)]
     pub fn resident_send_source_detach_installed(
@@ -5739,7 +5671,6 @@ impl Process {
     }
 
     /// Borrow the exact process-owned bounded send detach for one operation.
-
     #[doc(hidden)]
     pub fn with_resident_send_source_detach_mut<R>(
         &mut self,
@@ -5758,7 +5689,6 @@ impl Process {
     }
 
     /// Take the exact process-owned bounded send detach for one terminal.
-
     #[doc(hidden)]
     pub fn take_resident_send_source_detach(
         &mut self,
@@ -5780,7 +5710,6 @@ impl Process {
     }
 
     /// Cancel and retire the exact process-owned bounded send detach.
-
     #[doc(hidden)]
     pub fn cancel_resident_send_source_detach(
         &mut self,
@@ -5790,7 +5719,6 @@ impl Process {
     }
 
     /// Reserve one distinct bounded native-mailbox detach generation.
-
     #[doc(hidden)]
     pub fn prepare_resident_native_mailbox_detach_slot(
         &mut self,
@@ -5819,7 +5747,6 @@ impl Process {
     }
 
     /// Install one bounded current-message detach into its minted generation.
-
     #[doc(hidden)]
     pub fn install_resident_native_mailbox_detach(
         &mut self,
@@ -5843,7 +5770,6 @@ impl Process {
     }
 
     /// Return the exact installed current-message detach generation.
-
     #[must_use]
     #[doc(hidden)]
     pub fn resident_native_mailbox_detach_request(
@@ -5855,7 +5781,6 @@ impl Process {
     }
 
     /// Borrow one exact current-message detach for a bounded lower operation.
-
     #[doc(hidden)]
     pub fn with_resident_native_mailbox_detach_mut<R>(
         &mut self,
@@ -5874,7 +5799,6 @@ impl Process {
     }
 
     /// Take the exact ready current-message detach for its one terminal.
-
     #[doc(hidden)]
     pub fn take_resident_native_mailbox_detach(
         &mut self,
@@ -5900,7 +5824,6 @@ impl Process {
     }
 
     /// Cancel one exact current-message detach without touching its candidate.
-
     #[doc(hidden)]
     pub fn cancel_resident_native_mailbox_detach(
         &mut self,
@@ -5911,7 +5834,6 @@ impl Process {
 
     /// Select one independent native-fiber ref-scan candidate without moving
     /// any mailbox entry or changing the BEAM receive save pointers.
-
     pub(crate) fn next_selected_native_ref_candidate(
         &mut self,
     ) -> Result<Option<ResidentMailboxAwaitCandidate>, crate::ResidentNativeMailboxTakeFailure>
@@ -5943,7 +5865,6 @@ impl Process {
     }
 
     /// Advance only the native-fiber ref cursor after an unrelated message.
-
     pub(crate) fn advance_selected_native_ref_candidate(
         &mut self,
         candidate: &ResidentMailboxAwaitCandidate,
@@ -5959,7 +5880,6 @@ impl Process {
     }
 
     /// Retire the rootless native-fiber scan position at match or timeout.
-
     #[doc(hidden)]
     pub fn clear_selected_native_ref_scan(&mut self) {
         if let Some(rare) = self.rare.as_deref_mut() {
@@ -5969,7 +5889,6 @@ impl Process {
 
     /// Move the next term-bearing ordinary signal into the process-owned fold
     /// holder while leaving a rootless marker at its exact arrival position.
-
     #[doc(hidden)]
     pub fn admit_next_resident_signal_fold(&mut self) -> ResidentSignalFoldAdmission {
         if let Some(request) = self
@@ -6015,7 +5934,6 @@ impl Process {
     }
 
     /// Return the exact installed selected signal-fold generation.
-
     #[must_use]
     #[doc(hidden)]
     pub fn resident_signal_fold_request(&self) -> Option<ResidentSignalFoldRequest> {
@@ -6025,7 +5943,6 @@ impl Process {
     }
 
     /// Borrow the original signal retained by one exact fold generation.
-
     #[doc(hidden)]
     pub fn with_resident_signal_fold<R>(
         &self,
@@ -6041,7 +5958,6 @@ impl Process {
     }
 
     /// Project the identity-only decision data of one retained signal.
-
     #[doc(hidden)]
     pub fn resident_signal_fold_snapshot(
         &self,
@@ -6102,7 +6018,6 @@ impl Process {
     }
 
     /// Prepare the canonical mailbox tuple for one converting signal.
-
     #[doc(hidden)]
     pub fn prepare_resident_signal_fold_message(
         &self,
@@ -6241,7 +6156,6 @@ impl Process {
     }
 
     /// Cancel one exact signal fold and restore the original signal in place.
-
     #[doc(hidden)]
     pub fn cancel_resident_signal_fold(&mut self, request: ResidentSignalFoldRequest) -> bool {
         let Some(rare) = self.rare.as_deref_mut() else {
@@ -6265,7 +6179,6 @@ impl Process {
     }
 
     /// Reserve one exact message terminal for the retained signal fold.
-
     #[doc(hidden)]
     pub fn reserve_resident_signal_fold_publication(
         &mut self,
@@ -6298,7 +6211,6 @@ impl Process {
     }
 
     /// Cancel one unchanged message terminal reservation.
-
     #[doc(hidden)]
     pub fn cancel_resident_signal_fold_publication(
         &mut self,
@@ -6310,7 +6222,6 @@ impl Process {
     }
 
     /// Publish one built signal-fold message and retire the original signal.
-
     #[doc(hidden)]
     pub fn publish_resident_signal_fold(
         &mut self,
@@ -6348,7 +6259,6 @@ impl Process {
     }
 
     /// Remove one non-converting signal-fold marker and return its source.
-
     #[doc(hidden)]
     pub fn take_discarded_resident_signal_fold(
         &mut self,
@@ -6376,7 +6286,6 @@ impl Process {
     }
 
     /// Prepare one selected exit trace token without advancing process state.
-
     pub(crate) fn prepare_resident_seq_trace_for_exit(
         &self,
     ) -> Option<PreparedResidentSeqTraceExit> {
@@ -6396,7 +6305,6 @@ impl Process {
     }
 
     /// Commit the prepared selected exit token after reason fanout succeeds.
-
     pub(crate) fn commit_resident_seq_trace_for_exit(
         &mut self,
         prepared: PreparedResidentSeqTraceExit,
@@ -6422,7 +6330,6 @@ impl Process {
     ///
     /// Panics if the immutable count and mutable traversal disagree, which is
     /// an internal holder-classification invariant violation.
-
     #[doc(hidden)]
     pub fn visit_execution_roots_mut<'roots>(
         &'roots mut self,
@@ -6522,21 +6429,18 @@ impl Process {
     ///
     /// The claim validates the empty slot before it withdraws either half and
     /// remains the sole owner until this infallible rollback tail runs.
-
     #[doc(hidden)]
     pub fn restore_claimed_owner_exit_reason(&mut self, reason: ExitReason) {
         self.pending_owner_exit_reason = Some(reason);
     }
 
     /// Whether the purpose-bound pending owner-exit root slot is occupied.
-
     #[doc(hidden)]
     pub fn has_pending_owner_exit_reason(&self) -> bool {
         self.pending_owner_exit_reason.is_some()
     }
 
     /// Recover the exact selected owner-exit reason for one bounded retry.
-
     #[doc(hidden)]
     pub fn take_pending_owner_exit_reason(&mut self) -> ExitReason {
         self.pending_owner_exit_reason
@@ -6545,7 +6449,6 @@ impl Process {
     }
 
     /// Retire invalidated local token state without erasing a fresh token.
-
     #[doc(hidden)]
     pub fn retire_stale_seq_trace_state(&mut self) {
         if self
@@ -6643,7 +6546,6 @@ impl Process {
     /// process heap and place the resulting [`DetachedTerm`] in this cell. The
     /// process layer cannot manufacture that resident result without the
     /// scheduler's exact heap scope.
-
     #[doc(hidden)]
     pub(crate) fn take_io_reply_waiter_for_resident_down(
         &mut self,
@@ -6654,7 +6556,6 @@ impl Process {
     }
 
     /// Allocate a new process under the owning scheduler's term domain.
-
     #[doc(hidden)]
     pub fn new_in_term_domain(
         identity_domain: VmIdentityDomain,
@@ -6673,7 +6574,6 @@ impl Process {
 
     /// Allocate a process using VM defaults and the owning scheduler's term
     /// domain.
-
     #[doc(hidden)]
     pub fn new_with_defaults_in_term_domain(
         identity_domain: VmIdentityDomain,
@@ -6839,7 +6739,6 @@ impl Process {
     ///
     /// Publication then moves a frozen route snapshot into this slot without
     /// allocating. A rejected reservation leaves the inbound source intact.
-
     #[doc(hidden)]
     pub fn prepare_selected_receive_trace_holder(
         &mut self,
@@ -6851,7 +6750,6 @@ impl Process {
     }
 
     /// Publish the exact receiver trace holder after inbox visibility.
-
     #[doc(hidden)]
     pub fn install_selected_receive_trace_holder(&mut self, holder: SelectedPendingReceiveTrace) {
         let rare = self
@@ -6864,7 +6762,6 @@ impl Process {
     }
 
     /// Observe whether an earlier visible arrival still owns trace work.
-
     #[doc(hidden)]
     pub fn has_selected_receive_trace_holder(&self) -> bool {
         self.rare_opt()
@@ -6872,7 +6769,6 @@ impl Process {
     }
 
     /// Borrow the source-free route and progress state of the visible event.
-
     #[doc(hidden)]
     pub fn selected_receive_trace_holder(&self) -> Option<&SelectedPendingReceiveTrace> {
         self.rare_opt()?.selected_receive_trace.as_ref()
@@ -6883,7 +6779,6 @@ impl Process {
     /// The bookmark is checked against the inbox entry before its word enters
     /// the lexical term view. Neither the word nor the view can outlive this
     /// callback; the mailbox continues to root the message across retries.
-
     #[doc(hidden)]
     pub fn with_selected_receive_trace_message<R>(
         &self,
@@ -6910,7 +6805,6 @@ impl Process {
     /// The inbox retains its bookmarked root on every refusal. The scheduler
     /// can retry this operation before it admits another arrival or lets the
     /// receiver execute, without replaying the message publication.
-
     #[doc(hidden)]
     pub fn detach_selected_receive_trace_message(
         &self,
@@ -6932,14 +6826,12 @@ impl Process {
     }
 
     /// Take the process-owned holder for one bounded scheduler service step.
-
     #[doc(hidden)]
     pub fn take_selected_receive_trace_holder(&mut self) -> Option<SelectedPendingReceiveTrace> {
         self.rare_opt_mut()?.selected_receive_trace.take()
     }
 
     /// Restore the same event when destination admission or evaluation yields.
-
     #[doc(hidden)]
     pub fn restore_selected_receive_trace_holder(&mut self, holder: SelectedPendingReceiveTrace) {
         self.install_selected_receive_trace_holder(holder);
@@ -6947,7 +6839,6 @@ impl Process {
 
     /// Preallocate and freeze one selected native mailbox-await state without
     /// changing this process.
-
     #[doc(hidden)]
     pub fn prepare_selected_mailbox_await(
         &self,
@@ -7018,7 +6909,6 @@ impl Process {
     }
 
     /// Install one allocation-complete selected mailbox-await admission.
-
     #[doc(hidden)]
     pub fn commit_selected_mailbox_await(
         &mut self,
@@ -7049,7 +6939,6 @@ impl Process {
     }
 
     /// Return the exact selected mailbox-await identity and stable phase.
-
     #[must_use]
     #[doc(hidden)]
     pub fn selected_mailbox_await_status(
@@ -7063,7 +6952,6 @@ impl Process {
     /// Clone the two watched reference identities and timeout state for one
     /// exact scanning generation. The process remains their sole lifecycle
     /// owner; this snapshot carries no cleanup or mailbox authority.
-
     #[must_use]
     #[doc(hidden)]
     pub fn selected_mailbox_await_scan_snapshot(
@@ -7088,7 +6976,6 @@ impl Process {
     ///
     /// The snapshot cannot remove an alias, monitor, timer, or mailbox entry.
     /// Final commit still consumes the process-owned authoritative identities.
-
     #[must_use]
     #[doc(hidden)]
     pub fn selected_mailbox_await_cleanup_snapshot(
@@ -7106,7 +6993,6 @@ impl Process {
 
     /// Mark one exact selected mailbox-await timeout. Stale wheel entries are
     /// harmless and cannot affect a later generation.
-
     #[doc(hidden)]
     pub fn mark_selected_mailbox_await_timed_out(
         &mut self,
@@ -7290,7 +7176,6 @@ impl Process {
     /// Consume the exact recipe once and arm the process for terminal
     /// selection. Message projection and destination installation occur only
     /// after this transition, so retry cannot re-enter the recipe.
-
     #[doc(hidden)]
     pub fn take_selected_mailbox_await_recipe(
         &mut self,
@@ -7336,7 +7221,6 @@ impl Process {
     }
 
     /// Retain one already selected terminal after a destination refusal.
-
     #[doc(hidden)]
     pub fn restore_selected_mailbox_await_request(
         &mut self,
@@ -7368,7 +7252,6 @@ impl Process {
 
     /// Withdraw one frozen terminal for a destination retry. The process keeps
     /// its exact message source and cleanup identities armed.
-
     #[doc(hidden)]
     pub fn take_selected_mailbox_await_request(
         &mut self,
@@ -7442,7 +7325,6 @@ impl Process {
     }
 
     /// Cancel and withdraw one exact selected mailbox-await lifecycle.
-
     #[doc(hidden)]
     pub fn take_selected_mailbox_await_cleanup(
         &mut self,
@@ -7462,7 +7344,6 @@ impl Process {
 
     /// Reserve one selected distributed-spawn reply-state entry without a
     /// panic-on-allocation cold-state fallback.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_dist_spawn_reply_state(&mut self) -> Result<(), ()> {
         if self.rare.is_none() {
@@ -7483,7 +7364,6 @@ impl Process {
     /// Allocation happens before the process-flag return terminal. The later
     /// commit can therefore replace the prepared ring without a fallible cold
     /// box allocation after the new flag becomes visible.
-
     #[doc(hidden)]
     pub fn try_prepare_selected_save_calls(&mut self) -> Result<(), ()> {
         if self.rare.is_none() {
@@ -7495,7 +7375,6 @@ impl Process {
     }
 
     /// Reserve one custom selected monitor tag before publishing its origin.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_monitor_tag(&mut self) -> Result<(), ()> {
         if self.rare.is_none() {
@@ -7536,7 +7415,6 @@ impl Process {
     /// materializing the cold state. Storage rejection leaves the process and
     /// reference unchanged. The returned guard keeps sole mutable process
     /// authority so its commit cannot race another insertion.
-
     #[doc(hidden)]
     pub fn prepare_port_monitor_origin(
         &mut self,
@@ -7557,7 +7435,6 @@ impl Process {
     /// This view lets the lexical demonitor frame prepare the target-table and
     /// mailbox work before it withdraws the exact process-owned origin. It
     /// never projects a process-local term or a resident word.
-
     #[doc(hidden)]
     #[must_use]
     pub fn selected_port_monitor_origin(&self, monitor_ref: &DreamRef) -> Option<PortMonitorOut> {
@@ -7568,7 +7445,6 @@ impl Process {
     ///
     /// The caller prepares every target removal and optional DOWN sweep before
     /// this allocation-free commit. A foreign or absent reference is a no-op.
-
     #[doc(hidden)]
     pub fn take_selected_port_monitor_origin(
         &mut self,
@@ -7656,7 +7532,6 @@ impl Process {
 
     /// Install one selected deferred builder only after its exact placeholder
     /// and cold-map seats are available.
-
     #[doc(hidden)]
     pub fn try_push_selected_deferred_message_builder(
         &mut self,
@@ -7682,7 +7557,6 @@ impl Process {
 
     /// Prepare one immutable selected slice and report this builder's root
     /// offset inside the complete deferred-message category.
-
     #[doc(hidden)]
     pub fn prepare_selected_deferred_message_builder(
         &self,
@@ -7706,7 +7580,6 @@ impl Process {
     }
 
     /// Publish one committed yielded slice into its private partial-root slot.
-
     #[doc(hidden)]
     pub fn commit_selected_deferred_message_yield(
         &mut self,
@@ -7728,7 +7601,6 @@ impl Process {
 
     /// Complete one selected deferred publication after the inbox atomically
     /// replaced its retained placeholder.
-
     #[doc(hidden)]
     pub fn finish_selected_deferred_message_builder(&mut self, id: u64, reductions: u32) {
         let removed = self
@@ -7817,7 +7689,6 @@ impl Process {
     }
 
     /// Whether the oldest request interrupted executable target work.
-
     #[must_use]
     #[doc(hidden)]
     pub fn pending_selected_introspect_requires_resume(&self) -> bool {
@@ -7833,7 +7704,6 @@ impl Process {
     }
 
     /// Exact lifecycle holder observed when the oldest request was admitted.
-
     #[must_use]
     #[doc(hidden)]
     pub fn pending_selected_introspect_observed_status(&self) -> Option<ProcessStatus> {
@@ -7843,7 +7713,6 @@ impl Process {
     }
 
     /// Whether the next drainable ordinary signal is process introspection.
-
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_introspect_request(&self) -> bool {
@@ -7851,7 +7720,6 @@ impl Process {
     }
 
     /// Whether the next drainable signal is an internal canonical system task.
-
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
@@ -7859,7 +7727,6 @@ impl Process {
     }
 
     /// Describe the target storage needed by the next selected monitor signal.
-
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_monitor_has_registered_name(&self) -> Option<bool> {
@@ -7869,7 +7736,6 @@ impl Process {
 
     /// Read the exact selected link and in-flight unlink state without
     /// materializing cold process storage.
-
     #[must_use]
     #[doc(hidden)]
     pub fn selected_process_link_state(&self, target: &Pid) -> (bool, bool) {
@@ -7885,7 +7751,6 @@ impl Process {
     ///
     /// The cold box or spare map capacity may remain after a later retry, but
     /// no link identity becomes visible until the purpose commit runs.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_process_link(
         &mut self,
@@ -7907,7 +7772,6 @@ impl Process {
     }
 
     /// Publish one selected link half from previously reserved storage.
-
     #[doc(hidden)]
     pub fn commit_selected_process_link(&mut self, target: Pid) {
         let rare = self.rare_mut();
@@ -7917,7 +7781,6 @@ impl Process {
 
     /// Reserve an ordinary link and its optional caller-owned priority overlay.
     /// Capacity changes alone do not establish or change a relationship.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_process_link_options(
         &mut self,
@@ -7932,7 +7795,6 @@ impl Process {
 
     /// Publish a reserved link, cancelling any earlier unlink correlation.
     /// Plain linking removes an earlier priority overlay, as OTP does.
-
     #[doc(hidden)]
     pub fn commit_selected_process_link_options(&mut self, target: Pid, priority: bool) {
         self.commit_selected_process_link(target.clone());
@@ -7944,7 +7806,6 @@ impl Process {
     }
 
     /// Admit only the seats a lexical link can add for its exact peer.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_process_link_change(
         &mut self,
@@ -7968,7 +7829,6 @@ impl Process {
     ///
     /// This rollback is allocation-free and clears every relationship marker
     /// attached to the same peer identity.
-
     #[doc(hidden)]
     pub fn take_selected_process_link(&mut self, target: &Pid) -> bool {
         let Some(rare) = self.rare_opt_mut() else {
@@ -7980,7 +7840,6 @@ impl Process {
     }
 
     /// Reserve the correlation slot for one selected asynchronous unlink.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_process_unlink(
         &mut self,
@@ -8002,7 +7861,6 @@ impl Process {
     }
 
     /// Publish the exact unlink identifier after its destination is prepared.
-
     #[doc(hidden)]
     pub fn commit_selected_process_unlink(&mut self, target: Pid, id: u64) {
         let rare = self.rare_mut();
@@ -8015,7 +7873,6 @@ impl Process {
     }
 
     /// Roll back one unpublished selected unlink identifier.
-
     #[doc(hidden)]
     pub fn take_selected_process_unlink(&mut self, target: &Pid, id: u64) -> bool {
         let Some(rare) = self.rare_opt_mut() else {
@@ -8033,7 +7890,6 @@ impl Process {
     /// Allocation failure leaves monitor semantics unchanged. The cold box or
     /// spare map capacity may remain installed after a later transaction
     /// retry, but no reference becomes visible until the monitor commits.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_process_monitor_origin(
         &mut self,
@@ -8053,7 +7909,6 @@ impl Process {
     /// The scheduler calls this only after the target monitor signal has won
     /// its exact resident route admission. No allocation or target lookup is
     /// permitted at this publication point.
-
     #[doc(hidden)]
     pub fn commit_selected_process_monitor_origin(&mut self, monitor_ref: DreamRef, target: Pid) {
         let displaced = self
@@ -8068,7 +7923,6 @@ impl Process {
 
     /// Commit the already-reserved origin half of one selected remote-name
     /// monitor without fabricating a process pid for the registered object.
-
     #[doc(hidden)]
     pub fn commit_selected_process_name_monitor_origin(
         &mut self,
@@ -8093,7 +7947,6 @@ impl Process {
     /// Commit a name monitor resolved to a local process at creation time.
     /// Its visible DOWN object remains `{Name, Node}`, while demonitor must
     /// address the process selected before a later name reassignment.
-
     #[doc(hidden)]
     pub fn commit_selected_local_name_monitor_origin(
         &mut self,
@@ -8120,7 +7973,6 @@ impl Process {
     ///
     /// A missing reference is the ordinary dead-target and duplicate-cleanup
     /// result. This terminal never materializes cold state or allocates.
-
     #[doc(hidden)]
     pub fn take_selected_process_monitor_origin(
         &mut self,
@@ -8136,7 +7988,6 @@ impl Process {
     /// it removes the exact origin and its scalar overlays, then optionally
     /// scrubs both delivered and not-yet-folded `DOWN` forms without exposing a
     /// mailbox word.
-
     #[doc(hidden)]
     pub fn commit_selected_process_demonitor_origin(
         &mut self,
@@ -8160,7 +8011,6 @@ impl Process {
     ///
     /// A registered-name monitor reserves both maps before its signal leaves
     /// the mailbox. The later target commit is allocation-free.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_process_monitor_target(
         &mut self,
@@ -8182,7 +8032,6 @@ impl Process {
 
     /// Reserve the complete child-side relationship storage for one inbound
     /// distributed spawn before the child becomes visible.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_dist_spawn_relationships(
         &mut self,
@@ -8213,7 +8062,6 @@ impl Process {
     /// A local child is not published until its parent backlink and the
     /// scheduler's pending execution seat are also prepared. Priority link
     /// state is an overlay on the ordinary link and needs its own capacity.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_local_spawn_relationships(
         &mut self,
@@ -8231,7 +8079,6 @@ impl Process {
     /// Reserve every parent-owned relationship seat before a local child is
     /// installed. Spare capacity may remain on rejection; semantics do not
     /// change until the caller's exact publication tail commits.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_local_spawn_parent(
         &mut self,
@@ -8277,7 +8124,6 @@ impl Process {
     /// Publish the pre-reserved caller halves of one private local spawn.
     /// The caller's resident lease excludes concurrent mutation until the
     /// matching child directory row has committed or this state rolls back.
-
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn commit_selected_local_spawn_parent(
@@ -8311,7 +8157,6 @@ impl Process {
     /// Roll back caller relationships if the still-private child cannot
     /// publish. All keys are fresh to this admission, so removal allocates no
     /// storage and cannot erase a prior relationship.
-
     #[doc(hidden)]
     pub fn rollback_selected_local_spawn_parent(
         &mut self,
@@ -8333,7 +8178,6 @@ impl Process {
     }
 
     /// Commit the pre-reserved child halves of one inbound distributed spawn.
-
     #[doc(hidden)]
     pub fn commit_selected_dist_spawn_relationships(
         &mut self,
@@ -8361,7 +8205,6 @@ impl Process {
 
     /// Remove only the child-side relationships whose spawn reply never
     /// became wire-visible.
-
     #[doc(hidden)]
     pub fn rollback_selected_dist_spawn_relationships(
         &mut self,
@@ -8382,7 +8225,6 @@ impl Process {
     }
 
     /// Reserve one internal CPC holder while its boxed signal remains installed.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_internal_system_task(
         &mut self,
@@ -8393,7 +8235,6 @@ impl Process {
     }
 
     /// Move the preclassified internal CPC into its pre-reserved holder.
-
     #[doc(hidden)]
     pub fn commit_next_selected_internal_system_task(&mut self) -> bool {
         let Some((kind, reply)) = self.inbox.take_next_selected_internal_system_task() else {
@@ -8408,7 +8249,6 @@ impl Process {
     }
 
     /// Arm the rootless request-position status before fallible admission.
-
     #[doc(hidden)]
     pub fn prepare_selected_introspect_admission_status(&mut self) {
         let status = self.status.clone();
@@ -8419,7 +8259,6 @@ impl Process {
     }
 
     /// Reserve one pending introspection slot while its boxed signal remains.
-
     #[doc(hidden)]
     pub fn try_reserve_selected_pending_introspect(
         &mut self,
@@ -8428,7 +8267,6 @@ impl Process {
     }
 
     /// Move the preclassified request into its pre-reserved pending slot.
-
     #[doc(hidden)]
     pub fn commit_next_selected_introspect_request(&mut self) -> bool {
         let observed_status = self
@@ -8475,7 +8313,6 @@ impl Process {
     /// the request before releasing it. This narrow move avoids the ordinary
     /// callback backend, whose self-task nomination requires a current BEAM
     /// dispatcher slot.
-
     #[doc(hidden)]
     pub fn accept_selected_taskless_system_task(
         &mut self,
@@ -8509,7 +8346,6 @@ impl Process {
     }
 
     /// Whether one selected system task remains accepted but incomplete.
-
     #[doc(hidden)]
     pub fn has_pending_selected_system_tasks(&self) -> bool {
         self.rare_opt().is_some_and(|rare| {
@@ -8521,7 +8357,6 @@ impl Process {
     }
 
     /// Whether selected introspection ingress awaits off-slot owner folding.
-
     #[must_use]
     #[doc(hidden)]
     pub fn has_pending_selected_introspect_signal(&self) -> bool {
@@ -8540,7 +8375,6 @@ impl Process {
     }
 
     /// Snapshot accepted selected collection replies without removing roots.
-
     #[doc(hidden)]
     pub fn prepare_selected_pending_system_gc(
         &self,
@@ -8562,7 +8396,6 @@ impl Process {
 
     /// Remove the exact selected collection replies after every publication
     /// carrier has been prepared.
-
     #[doc(hidden)]
     pub fn commit_selected_pending_system_gc(&mut self, prepared: &[SelectedPendingSystemTask]) {
         let pending = self
@@ -8601,7 +8434,6 @@ impl Process {
     }
 
     /// Queue one rootless internal code check for owner-local service.
-
     #[doc(hidden)]
     pub fn push_pending_internal_system_code_check(
         &mut self,
@@ -8616,7 +8448,6 @@ impl Process {
     }
 
     /// Whether the selected purge coordinator has one unfinished code check.
-
     #[must_use]
     #[doc(hidden)]
     pub fn has_pending_internal_system_code_checks(&self) -> bool {
@@ -8625,7 +8456,6 @@ impl Process {
     }
 
     /// Drain rootless internal code checks at the exact target serve point.
-
     #[doc(hidden)]
     pub fn drain_pending_internal_system_code_checks(
         &mut self,
@@ -8636,7 +8466,6 @@ impl Process {
     }
 
     /// Snapshot canonical internal code-check modules before consuming replies.
-
     #[doc(hidden)]
     pub fn prepare_internal_system_code_check_modules(
         &self,
@@ -8656,7 +8485,6 @@ impl Process {
     }
 
     /// Snapshot accepted selected code-check replies without removing roots.
-
     #[doc(hidden)]
     pub fn prepare_selected_pending_system_code_checks(
         &self,
@@ -8678,7 +8506,6 @@ impl Process {
 
     /// Remove the exact selected code checks after every publication carrier
     /// has been prepared.
-
     #[doc(hidden)]
     pub fn commit_selected_pending_system_code_checks(
         &mut self,
@@ -8738,7 +8565,6 @@ impl Process {
     }
 
     /// Read the caller-owned nested count without consulting another owner.
-
     #[doc(hidden)]
     pub fn selected_suspend_origin_count(&self, target: &Pid) -> u32 {
         self.rare_opt()
@@ -8748,7 +8574,6 @@ impl Process {
     }
 
     /// Admit one origin increment and its exact exit-release routing marker.
-
     #[doc(hidden)]
     pub fn prepare_selected_suspend_origin(
         &mut self,
@@ -8795,7 +8620,6 @@ impl Process {
     }
 
     /// Publish an admitted caller count before its target request becomes visible.
-
     #[doc(hidden)]
     pub fn commit_selected_suspend_origin(&mut self, origin: PreparedSelectedSuspendOrigin) {
         assert_eq!(
@@ -8810,7 +8634,6 @@ impl Process {
     }
 
     /// Mark a first hold active only after its exact owner reply reaches this caller.
-
     #[doc(hidden)]
     pub fn activate_selected_suspend_origin(&mut self, target: &Pid) {
         if self.selected_suspend_origin_count(target) != 0 {
@@ -8819,7 +8642,6 @@ impl Process {
     }
 
     /// Release one caller count after resume or a refused target increment.
-
     #[doc(hidden)]
     pub fn release_selected_suspend_origin(&mut self, target: &Pid) {
         let Some(rare) = self.rare_opt_mut() else {
@@ -8838,7 +8660,6 @@ impl Process {
     }
 
     /// Retire every caller count when the canonical target is gone.
-
     #[doc(hidden)]
     pub fn retire_selected_suspend_origin(&mut self, target: &Pid) {
         if let Some(rare) = self.rare_opt_mut() {
@@ -8852,7 +8673,6 @@ impl Process {
     ///
     /// The receipt retains only canonical identity and scalar counts. Allocation
     /// failure and counter exhaustion both leave the relationship unchanged.
-
     #[doc(hidden)]
     pub fn prepare_selected_suspend_hold(
         &mut self,
@@ -8893,7 +8713,6 @@ impl Process {
     }
 
     /// Publish one admitted hold under the same target owner.
-
     #[doc(hidden)]
     pub fn commit_selected_suspend_hold(&mut self, hold: PreparedSelectedSuspendHold) -> u32 {
         let current = self
@@ -8984,14 +8803,12 @@ impl Process {
     }
 
     /// Whether selected scheduler service must accept queued system work.
-
     #[doc(hidden)]
     pub fn has_pending_system_task_signal(&self) -> bool {
         self.inbox.has_system_task_signal()
     }
 
     /// Whether a direct kill must preempt selected parked owner service.
-
     #[doc(hidden)]
     pub fn has_high_priority_signal(&self) -> bool {
         self.inbox.has_high_priority_signal()
@@ -9073,7 +8890,6 @@ impl Process {
     /// the resident body before touching a peer. This prevents a nested
     /// resident operation from reentering an active body visitor.
     #[doc(hidden)]
-
     /// Try to consume one complete classified batch into an I/O reply waiter.
     ///
     /// The waiter is removed first. Only that successful one-shot admission
