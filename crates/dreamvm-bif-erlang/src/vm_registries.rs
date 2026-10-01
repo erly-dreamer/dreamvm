@@ -1661,13 +1661,14 @@ mod selected_system_flag_tests {
                 |prior| {
                     if first {
                         first = false;
-                        flags
+                        let (_, displaced) = flags
                             .commit_cpu_topology_after(
                                 OwnedTerm::portable_atom(erly_symbols::Atom::known("replacement")),
                                 |_| Ok::<_, ()>(()),
                                 Ok,
                             )
                             .map_err(|(error, _)| error)?;
+                        assert_eq!(displaced.as_portable_atom().unwrap().as_str(), "undefined");
                     }
                     Ok::<_, ()>(prior.as_portable_atom().expect("prior atom").clone())
                 },

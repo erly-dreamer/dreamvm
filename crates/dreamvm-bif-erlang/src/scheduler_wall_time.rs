@@ -188,11 +188,3 @@ pub fn total_us_since_enable(vm: &VmRegistries) -> u64 {
         None => 0,
     }
 }
-
-/// ONE shared test guard for every test that touches the process-wide
-/// `wall_time_enabled` flag. The current-VM fallback is a shared `OnceLock`, so
-/// flag-touching tests across modules (here, `stdlib`, `erts_internal`) MUST
-/// serialise on the SAME mutex -- separate per-module guards let them run in
-/// parallel and race each other's prior-state reads.
-#[cfg(test)]
-pub(crate) static SWT_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());

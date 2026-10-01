@@ -564,17 +564,6 @@ pub(crate) fn is_alive_override() -> bool {
     vm.is_alive.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Set the per-VM `is_alive` override.
-///
-/// Replaces direct stores into the prior `static IS_ALIVE_OVERRIDE`. Test
-/// code uses this in place of `IS_ALIVE_OVERRIDE.store(...)`.
-#[cfg(test)]
-pub(crate) fn set_is_alive_override(alive: bool) {
-    let vm = current_or_fallback();
-    vm.is_alive
-        .store(alive, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Signal that the VM has a live node name, making `is_alive/0` return `true`.
 ///
 /// Called by `dreamvm-cli::daemon_cmd` when `config.node` is `Some(_)`.
