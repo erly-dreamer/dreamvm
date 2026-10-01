@@ -38,13 +38,11 @@
 //!   explicit asynchronous handles are select handles; completion handles are
 //!   the Windows IOCP form and are not produced by this host.
 //!
-//! Host-side non-waiting ops (`bind`, `listen`, `shutdown`, `getopt`, endpoint
-//! queries, metadata, and capability queries) stay synchronous. An `open`,
-//! `accept`, `close`, or false-to-true `use_registry` transition yields one
-//! scheduler turn when it emits a registry lifecycle message. That ordering
-//! barrier makes the add/delete visible to the registry before the caller can
-//! issue a following enumeration or monitor request, matching the native NIF's
-//! send-before-return contract; it performs no blocking host work.
+//! Host-side non-waiting ops (`bind`, `listen`, `shutdown`, scalar `getopt`,
+//! endpoint queries, and capability queries) stay synchronous. Arbitrary
+//! metadata uses the selected rooted build boundary. Lifecycle transitions
+//! queue their registry message before returning an admitted result, matching
+//! the native NIF's send-before-return contract without blocking host work.
 //!
 //! This is a partial host. Closed-handle metadata, most socket options,
 //! message-vector and ancillary I/O, local-domain datagram sockets, and several
@@ -79,6 +77,8 @@ mod socket_descriptor;
 mod socket_sendfile_selected;
 #[path = "socket_meta_selected.rs"]
 mod socket_meta_selected;
+#[path = "socket_options_selected.rs"]
+mod socket_options_selected;
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalBoundedMapField, NativeBuild,
@@ -5981,109 +5981,7 @@ pub fn bif_ps_nif_setopt_5_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let Some(registry) = current_prim_socket_registry() else {
-        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
-    };
-    let key = match selected_socket_key(args, &registry) {
-        Ok(key) => key,
-        Err(exception) => return selected_socket_raise(call, exception),
-    };
-    let Some(slot) = registry.get(&key) else {
-        return if registry.closed_info(&key).is_some() {
-            selected_open_result(call, args, "error", "closed")
-        } else {
-            selected_socket_raise(call, ExceptionSpec::Badarg)
-        };
-    };
-    let native = match selected_socket_option_number(args, 4) {
-        Ok(Some(native)) => native,
-        Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
-        Err(exception) => return selected_socket_raise(call, exception),
-    };
-    let option = match selected_socket_option_number(args, 2) {
-        Ok(Some(option)) => option,
-        Ok(None) => return selected_socket_integer_range(call, args, 2),
-        Err(exception) => return selected_socket_raise(call, exception),
-    };
-    let level = match selected_option_level(args) {
-        Ok(level) => level,
-        Err(exception) => return selected_socket_raise(call, exception),
-    };
-    match level {
-        SelectedOptionLevel::Native(level) => return if native == 0 {
-            selected_plain_set(call, args, &slot, level, option)
-        } else { selected_native_set(call, args, &slot, level, option) },
-        SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),
-        SelectedOptionLevel::Otp if native == 0 => {}
-        SelectedOptionLevel::Otp => return selected_socket_raise(call, ExceptionSpec::Badarg),
-    }
-    if option == 1009 {
-        let Some(caller) = async_bif::owning_pid_attribution() else {
-            return selected_socket_raise(call, ExceptionSpec::NoRuntime);
-        };
-        if caller.local_parts(&registry.identity_domain).is_none() {
-            return selected_socket_raise(call, ExceptionSpec::NoRuntime);
-        }
-        return socket_meta_selected::start_set(slot, caller);
-    }
-    if option == 1003 {
-        return selected_set_controller(call, args, &registry, key, &slot);
-    }
-    if option == 1011 {
-        let state = slot.state.lock().expect("socket slot poisoned");
-        if matches!(&*state, SockState::Closed) {
-            return selected_open_result(call, args, "error", "closed");
-        }
-        let value = match selected_socket_atom_arg(args, 3) {
-            Ok(Some(value)) if value.as_str() == "true" => true,
-            Ok(Some(value)) if value.as_str() == "false" => false,
-            Ok(_) => return selected_open_result(call, args, "invalid", "value"),
-            Err(exception) => return selected_socket_raise(call, exception),
-        };
-        let outcome = call
-            .return_atom(args, Atom::known("ok"))
-            .unwrap_or_else(|failure| {
-                selected_socket_raise(call, selected_socket_install_failure(failure))
-            });
-        if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-            slot.otp
-                .lock()
-                .expect("socket otp options poisoned")
-                .select_read = value;
-        }
-        return outcome;
-    }
-    if option != 1004 {
-        return selected_open_result(call, args, "invalid", "socket_option");
-    }
-    let state = slot.state.lock().expect("socket slot poisoned");
-    if matches!(&*state, SockState::Closed) {
-        return selected_open_result(call, args, "error", "closed");
-    }
-    let value = match args.with_term_ref(3, selected_rcvbuf_value) {
-        Ok(Ok(value)) => value,
-        Ok(Err(exception)) => return selected_socket_raise(call, exception),
-        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
-            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
-        }
-        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
-    };
-    let Some((reads, size)) = value else {
-        return selected_open_result(call, args, "invalid", "value");
-    };
-    let outcome = match call.return_atom(args, Atom::known("ok")) {
-        Ok(outcome) => outcome,
-        Err(failure) => {
-            return selected_socket_raise(call, selected_socket_install_failure(failure));
-        }
-    };
-    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        let mut otp = slot.otp.lock().expect("socket otp options poisoned");
-        otp.rnum = reads;
-        otp.rbufsz = size;
-    }
-    drop(state);
-    outcome
+    socket_options_selected::set(call, args)
 }
 
 /// Read the same descriptor-local pair under the owner, then construct
@@ -6099,104 +5997,7 @@ pub fn bif_ps_nif_getopt_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let Some(registry) = current_prim_socket_registry() else {
-        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
-    };
-    let key = match selected_socket_key(args, &registry) {
-        Ok(key) => key,
-        Err(exception) => return selected_socket_raise(call, exception),
-    };
-    let Some(slot) = registry.get(&key) else {
-        return if registry.closed_info(&key).is_some() {
-            selected_open_result(call, args, "error", "closed")
-        } else {
-            selected_socket_raise(call, ExceptionSpec::Badarg)
-        };
-    };
-    let option = match selected_socket_option_number(args, 2) {
-        Ok(Some(option)) => option,
-        Ok(None) => return selected_socket_integer_range(call, args, 2),
-        Err(exception) => return selected_socket_raise(call, exception),
-    };
-    let level = match selected_option_level(args) {
-        Ok(level) => level,
-        Err(exception) => return selected_socket_raise(call, exception),
-    };
-    match level {
-        SelectedOptionLevel::Native(level) => return selected_plain_get(call, args, &slot, level, option),
-        SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),
-        SelectedOptionLevel::Otp => {}
-    }
-    if option == 1009 {
-        return socket_meta_selected::start_get(slot);
-    }
-    if option == 1008 {
-        let fd = {
-            let state = slot.state.lock().expect("socket slot poisoned");
-            if matches!(&*state, SockState::Closed) {
-                return selected_open_result(call, args, "error", "closed");
-            }
-            slot.origin.reported_fd().unwrap_or(slot.primary_fd)
-        };
-        return call.return_built(args, &[], move |builder| {
-            let ok = builder.atom(Atom::known("ok"))?;
-            let fd = builder.signed_integer(i64::from(fd))?;
-            let result = builder.tuple(&[ok, fd])?;
-            builder.select(result)
-        }).unwrap_or_else(|failure| {
-            selected_socket_raise(call, selected_socket_install_failure(failure))
-        });
-    }
-    if option == 1011 {
-        let select_read = {
-            let state = slot.state.lock().expect("socket slot poisoned");
-            if matches!(&*state, SockState::Closed) {
-                return selected_open_result(call, args, "error", "closed");
-            }
-            slot.otp
-                .lock()
-                .expect("socket otp options poisoned")
-                .select_read
-        };
-        return call
-            .return_built(args, &[], move |builder| {
-                let ok = builder.atom(Atom::known("ok"))?;
-                let value =
-                    builder.atom(Atom::known(if select_read { "true" } else { "false" }))?;
-                let result = builder.tuple(&[ok, value])?;
-                builder.select(result)
-            })
-            .unwrap_or_else(|failure| {
-                selected_socket_raise(call, selected_socket_install_failure(failure))
-            });
-    }
-    if option != 1004 {
-        return selected_open_result(call, args, "invalid", "socket_option");
-    }
-    let (reads, size) = {
-        let state = slot.state.lock().expect("socket slot poisoned");
-        if matches!(&*state, SockState::Closed) {
-            return selected_open_result(call, args, "error", "closed");
-        }
-        let otp = slot.otp.lock().expect("socket otp options poisoned");
-        (otp.rnum, otp.rbufsz)
-    };
-    call.return_built(args, &[], move |builder| {
-        let size = match i64::try_from(size) {
-            Ok(size) => builder.signed_integer(size)?,
-            Err(_) => builder.bigint(num_bigint::BigInt::from(size))?,
-        };
-        let value = if reads == 0 {
-            size
-        } else {
-            let reads = builder.signed_integer(i64::from(reads))?;
-            builder.tuple(&[reads, size])?
-        };
-        let ok = builder.atom(Atom::known("ok"))?;
-        let result = builder.tuple(&[ok, value])?;
-        builder.select(result)
-    })
-    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+    socket_options_selected::get(call, args)
 }
 
 fn selected_socket_binary_arg(args: BifArgs<'_>, ordinal: usize) -> Result<Vec<u8>, ExceptionSpec> {

@@ -684,6 +684,12 @@ file.
 
 ### Modern `socket`
 
+Descriptor-local set/get routes cover debug and counter-wrap flags, receive
+and control buffer sizes, controller, metadata, descriptor identity, domain,
+and one-way registry activation. A closed `use_registry` read uses its frozen
+snapshot. Encoded read-only or unknown numeric options raise OTP's
+`otp_socket_option` exception envelope.
+
 Socket OTP metadata accepts an unrestricted value under the current
 controller and open-descriptor check. Its yielding setter retains one
 argument root and detaches that exact graph once under the complete running
