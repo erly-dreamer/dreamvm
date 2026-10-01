@@ -292,6 +292,45 @@ pub(crate) enum SelectedHandleFailure {
     NotController,
 }
 
+/// Why an admitted socket sendfile start cannot duplicate its actual source.
+#[derive(Debug)]
+pub enum SelectedSendfileSourceFailure {
+    /// The resource is not a raw file owned by this provider.
+    InvalidResource,
+    /// The caller differs from the file's controlling process.
+    NotController,
+    /// The descriptor is closed or the host refuses duplication.
+    Host(std::io::Error),
+}
+
+/// Duplicate the actual file resource after the socket writer is admitted.
+///
+/// This operation creates no retained adapter. Its caller owns the returned
+/// descriptor and must publish it into the selected socket operation or retire
+/// it on rejection. The file mutex preserves the existing close and owner-down
+/// ordering, including completion of a pending close when this guard drops.
+///
+/// # Errors
+///
+/// Returns a typed resource/controller refusal, or the host duplication error.
+/// A closed source returns `EINVAL`, matching OTP's `prim_file` dyncall.
+pub fn duplicate_selected_sendfile_resource(
+    reference: &ResourceRef,
+    caller: &Pid,
+) -> Result<std::os::fd::OwnedFd, SelectedSendfileSourceFailure> {
+    let handle = selected_handle_from_resource(reference, Some(caller)).map_err(|failure| match failure {
+        SelectedHandleFailure::FunctionClause => SelectedSendfileSourceFailure::InvalidResource,
+        SelectedHandleFailure::NotController => SelectedSendfileSourceFailure::NotController,
+    })?;
+    let file = handle.file_ref().lock().expect("sendfile source mutex poisoned");
+    let Some(file) = file.as_ref() else {
+        return Err(SelectedSendfileSourceFailure::Host(std::io::Error::from(
+            rustix::io::Errno::INVAL,
+        )));
+    };
+    file.try_clone().map(std::os::fd::OwnedFd::from).map_err(SelectedSendfileSourceFailure::Host)
+}
+
 /// Recover one selected raw-file owner from its projected resource identity.
 ///
 /// The caller has already checked the enclosing `#file_descriptor{}` tuple.

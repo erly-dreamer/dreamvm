@@ -46,6 +46,17 @@ bodies publish `BifRegistration` through macro inventory. The replaced static
 registry, raw operation modules, owning reply builder, and callback trap-send
 helpers are absent. Workers return semantic replies for construction on the
 resumed caller's heap.
+`prim_file:internal_get_nif_resource/1` consumes the raw descriptor data,
+retains that exact resource as its process root, and returns the same resource
+after checking its controlling identity. Malformed data raises a rooted
+`{badmatch, Data}`; a foreign controller raises `not_on_controlling_process`.
+Extraction permits a closed resource, as the pinned OTP provider does.
+The scheduler-facing `duplicate_selected_sendfile_resource` operation locks
+the existing file resource and duplicates its live descriptor only after
+socket writer admission. A closed resource returns the host `EINVAL` error.
+This operation does not install a second file resource or retain a callback
+adapter. The socket sendfile consumer must own and retire the returned
+descriptor through its selected writer lifecycle.
 `prim_file:list_dir/1` has one canonical lexical ProcessBIF registration in
 the ordinary authority. Its process-owned continuation retains the caller
 identity and projects the path before dirty-I/O admission;

@@ -87,6 +87,8 @@ mod reply;
 mod selected;
 mod trap;
 
+pub use handles::{SelectedSendfileSourceFailure, duplicate_selected_sendfile_resource};
+
 pub use encoding::{
     FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode, set_native_name_encoding,
 };
@@ -113,6 +115,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         selected::prim_file_read_handle_info1_selected_shim as *const (),
         selected::prim_file_read_handle_info2_selected_shim as *const (),
         selected::prim_file_get_handle_selected_shim as *const (),
+        selected::prim_file_internal_get_nif_resource_selected_shim as *const (),
         selected::prim_file_set_cwd_selected_shim as *const (),
         selected::prim_file_delete_selected_shim as *const (),
         selected::prim_file_make_dir_selected_shim as *const (),

@@ -29,6 +29,92 @@ use crate::trap::{FileReply, FileTrapTerminal, file_resume_recipe};
 const BYTE_SLICE: usize = 64 * 1024;
 const LIST_SLICE: usize = 256;
 
+struct SendfileResourceSeed(Pid);
+
+impl YieldingBifSeed for SendfileResourceSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [data] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SendfileResourceContinuation {
+            caller: self.0,
+            data: *data,
+        }))
+    }
+}
+
+struct SendfileResourceContinuation {
+    caller: Pid,
+    data: YieldingRootId,
+}
+
+impl YieldingBifContinuation for SendfileResourceContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let reference = context.resource_ref(self.data)?;
+        let handle = reference.as_ref().map_or(
+            Err(SelectedHandleFailure::FunctionClause),
+            |reference| selected_handle_from_resource(reference, Some(&self.caller)),
+        );
+        match handle {
+            Ok(_) => context.return_root(self.data)?,
+            Err(SelectedHandleFailure::NotController) => {
+                return handle_failure(context, SelectedHandleFailure::NotController);
+            }
+            Err(SelectedHandleFailure::FunctionClause) => {
+                context.raise_error(&[self.data], |builder, roots| {
+                    let data = builder.existing(roots.get(0).ok_or(
+                        RegionSetTermBuildRejection::InvalidBuiltTerm,
+                    )?)?;
+                    let tag = builder.atom(Atom::known("badmatch"))?;
+                    let reason = builder.tuple(&[tag, data])?;
+                    builder.select_result(reason)
+                })?;
+            }
+        }
+        Ok(YieldingBifStep::Complete { reductions: 1 })
+    }
+}
+
+/// Return the raw descriptor's existing resource under its controlling identity.
+/// Closed resources remain extractable; sendfile validates closure when admitted.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "internal_get_nif_resource",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_internal_get_nif_resource_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call.raise(ExceptionSpec::RustPanic).expect("file caller terminal");
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SendfileResourceSeed(caller.clone())))
+}
+
 struct ListDirSeed {
     caller: Pid,
     invalid_name: crate::reply::InvalidName,
