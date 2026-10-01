@@ -656,20 +656,6 @@ pub struct ListenerState {
     /// created off a scheduler slot (unit tests), which the sweep never runs
     /// against.
     owner: std::sync::Mutex<Option<Pid>>,
-    /// Per-listener async-operation reference counter.
-    ///
-    /// OTP's C inet driver keeps the async-ref counter *per descriptor* --
-    /// `desc->op_ref`, incremented per async op via
-    /// `NEW_ASYNC_ID(desc) ((desc)->op_ref++ & 0xffff)`
-    /// (`erts/emulator/drivers/common/inet_drv.c`). Each listen socket therefore
-    /// has its own independent ref sequence starting at 0, so the refs in
-    /// `{inet_async, L1, N, _}` and `{inet_async, L2, N, _}` for two different
-    /// listen sockets do not collide by sharing a process-global counter -- the
-    /// uniqueness contract is *within a single listen socket's outstanding async
-    /// ops*. Each `prim_inet:async_accept/2` on this listener mints the next
-    /// value here (post-increment, wrapping at `u16::MAX` to match OTP's 2-byte
-    /// `?u16(R1,R0)` wire encoding in `erts/preloaded/src/prim_inet.erl`).
-    async_ref: std::sync::atomic::AtomicU16,
     /// The `{mode, binary | list}` the listen socket was opened with.
     ///
     /// `true` == binary. OTP's `gen_tcp` default is list; a listener opened with
@@ -736,7 +722,6 @@ impl ListenerState {
             }),
             local_addr,
             owner: std::sync::Mutex::new(owner),
-            async_ref: std::sync::atomic::AtomicU16::new(0),
             soft_opts: std::sync::Mutex::new(soft_opts),
             listen_active: std::sync::Mutex::new(
                 dreamvm_resources::socket_delivery::ActiveMode::Passive,
@@ -785,23 +770,6 @@ impl ListenerState {
             .expect("listener soft_opts mutex poisoned"))
     }
 
-    /// Mint the next async-operation reference for *this* listener.
-    ///
-    /// Returns the pre-increment value (first call on a fresh listener returns
-    /// `0`) and post-increments the per-listener counter, wrapping at `u16::MAX`.
-    /// This mirrors OTP's `NEW_ASYNC_ID(desc) ((desc)->op_ref++ & 0xffff)` in
-    /// `erts/emulator/drivers/common/inet_drv.c`: the counter is per descriptor,
-    /// so two distinct listen sockets have independent ref sequences. The same
-    /// value is echoed in the later `{inet_async, ListenSocket, Ref, Result}`
-    /// message so the caller can correlate the completion with its
-    /// `prim_inet:async_accept/2` call on this specific listener.
-    pub(crate) fn next_async_ref(&self) -> u16 {
-        // fetch_add returns the OLD value and wraps naturally at u16::MAX,
-        // matching OTP's post-increment + 2-byte mask.
-        self.async_ref
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Return the local address (bound address) of this listener.
     pub(crate) fn local_addr(&self) -> Endpoint {
         self.local_addr.clone()
@@ -828,27 +796,6 @@ impl ListenerState {
         Arc::clone(&self.inner)
     }
 
-    /// Read the listener's live kernel options off its own fd, if still open.
-    /// Briefly locks the cell to clone the listener `Arc` (no `.await`), then
-    /// runs synchronous `getsockopt` reads against the borrowed fd.
-    ///
-    /// A Unix-domain listener reads the same way: it is not an inet descriptor,
-    /// but it is a socket, and the `SOL_SOCKET` options (`broadcast`,
-    /// `dontroute`, the negotiated `recbuf`/`sndbuf` sizes, `linger`,
-    /// `reuseaddr`) answer on it exactly as they do on a TCP one.
-    /// [`read_kernel_opts`] already leaves the names an `AF_UNIX` descriptor
-    /// cannot answer -- the `IPPROTO_IP` / `IPPROTO_TCP` ones -- as `None`, and
-    /// `getopts` omits those, which is what OTP's `inet_fill_opts` does for the
-    /// same descriptor.
-    pub(crate) fn kernel_opts(&self) -> Option<KernelOptSnapshot> {
-        self.inner.kind().map(|kind| read_kernel_opts(&kind))
-    }
-
-    /// The live listening descriptor, for a synchronous `getsockopt` read.
-    /// `None` once the listener has been closed.
-    pub(crate) fn kernel_listener(&self) -> Option<ListenerKind> {
-        self.inner.kind()
-    }
 }
 
 /// The error a closed listener reports to an accept, in flight or not.
@@ -1574,20 +1521,6 @@ pub struct SocketState {
     /// `controlling_process/2` re-targets the owner by id. A `std::sync::Mutex`
     /// so it is mutable from inside a `Resource::with_value` closure.
     delivery_id: std::sync::Mutex<Option<u64>>,
-    /// A connect-time active-mode arm parked for the scheduler to apply on-slot.
-    ///
-    /// `gen_tcp:connect` defaults a connected socket to `{active, true}` (OTP
-    /// `connect_options/2`), but the connect trap future runs on a tokio worker
-    /// thread where the per-VM `socket_delivery` registry is not installed, so it
-    /// cannot arm the reader itself. It records the desired mode here; the
-    /// scheduler consumes it via `take_pending_active` on the slot thread (where
-    /// the registry IS installed) right after the connect trap resumes. `None`
-    /// for a passive connect, for accepted sockets (armed via setopts on-slot),
-    /// and once consumed.
-    pending_active: std::sync::Mutex<Option<dreamvm_resources::socket_delivery::ActiveMode>>,
-    /// Whether a connect-time numeric active option must emit `tcp_passive`
-    /// when the off-thread connect trap resumes on its scheduler slot.
-    pending_passive: std::sync::atomic::AtomicBool,
     /// Write timeout for `gen_tcp:send/2`, set by `inet:setopts({send_timeout, N})`.
     ///
     /// `None` means no timeout (indefinite, the default). `Some(ms)` races the
@@ -1701,8 +1634,6 @@ impl SocketState {
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
-            pending_active: std::sync::Mutex::new(None),
-            pending_passive: std::sync::atomic::AtomicBool::new(false),
             send_timeout_ms: std::sync::Mutex::new(None),
             send_timeout_close: std::sync::Mutex::new(false),
             soft_opts: std::sync::Mutex::new(SoftOpts::default()),
@@ -1766,41 +1697,6 @@ impl SocketState {
     /// Record the active-mode delivery registration id (first arming only).
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
-    }
-
-    /// Park a connect-time active mode for the scheduler to arm on-slot.
-    ///
-    /// Set by the `gen_tcp:connect` trap future (which runs off any scheduler
-    /// slot and so cannot register active-mode delivery itself). See the
-    /// `pending_active` field and `tcp::arm_pending_connect_active`.
-    pub(crate) fn set_pending_active(&self, mode: dreamvm_resources::socket_delivery::ActiveMode) {
-        *self
-            .pending_active
-            .lock()
-            .expect("pending_active mutex poisoned") = Some(mode);
-    }
-
-    /// Take (and clear) the parked connect-time active mode, if any. The
-    /// scheduler calls this once, on-slot, when the connect trap resumes.
-    pub(crate) fn take_pending_active(
-        &self,
-    ) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {
-        self.pending_active
-            .lock()
-            .expect("pending_active mutex poisoned")
-            .take()
-    }
-
-    /// Park a connect-time immediate passive notification for on-slot delivery.
-    pub(crate) fn set_pending_passive(&self) {
-        self.pending_passive
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Take the connect-time passive notification flag.
-    pub(crate) fn take_pending_passive(&self) -> bool {
-        self.pending_passive
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Return the send timeout in milliseconds, if set.
@@ -1878,19 +1774,6 @@ impl SocketState {
         self.inner
             .show_econnreset
             .store(opts.show_econnreset, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Return the current `exit_on_close` value.
-    ///
-    /// `true` (default): EOF on the read side closes the full socket.
-    /// `false`: EOF shuts down only the read half; write half stays open.
-    ///
-    /// OTP: `inet_descriptor.exitf` in
-    /// `erts/emulator/drivers/common/inet_drv.c:1240`.
-    pub(crate) fn exit_on_close(&self) -> bool {
-        self.inner
-            .exit_on_close
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Set the `exit_on_close` flag.
@@ -4228,6 +4111,7 @@ pub fn socket_set_nopush(_fd: impl AsFd, _val: bool) {}
 /// and answers each requested key from this snapshot. Connected TCP sockets use
 /// the same path so all three socket kinds report identical, OS-negotiated
 /// values rather than a cached default.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct KernelOptSnapshot {
     pub recbuf: usize,
@@ -4292,6 +4176,7 @@ fn read_priority_opt(_fd: &impl AsFd) -> Option<i32> {
 }
 
 /// Read the full live kernel-option set off one borrowed fd.
+#[cfg(test)]
 pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
     let sock = socket2::SockRef::from(&fd);
     KernelOptSnapshot {

@@ -53,7 +53,7 @@ pub fn bif_getifaddrs_0_selected<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let interfaces = match collect_interfaces() {
         Ok(interfaces) => Some(interfaces),
-        Err(CollectFailure::Io(_)) => None,
+        Err(CollectFailure::Io) => None,
         Err(CollectFailure::Storage) => return selected_raise(call, ExceptionSpec::SystemLimit),
     };
     call.return_built(args, &[], move |builder| {
@@ -181,7 +181,7 @@ enum HostAddress {
 
 #[derive(Debug)]
 enum CollectFailure {
-    Io(i32),
+    Io,
     Storage,
 }
 
@@ -225,8 +225,7 @@ fn collect_interfaces() -> Result<Vec<Iface>, CollectFailure> {
     // SAFETY: `getifaddrs` writes a list into `head` on success.
     let rc = unsafe { libc::getifaddrs(&mut head) };
     if rc != 0 {
-        // SAFETY: reading the thread-local errno is always sound.
-        return Err(CollectFailure::Io(unsafe { *libc::__errno_location() }));
+        return Err(CollectFailure::Io);
     }
     let list = IfaddrsList(head);
     let mut positions: HashMap<Vec<u8>, usize> = HashMap::new();
