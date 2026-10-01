@@ -870,6 +870,21 @@ impl Scheduler {
             return false;
         }
 
+        if runnable
+            && self
+                .kernel
+                .with_beam_task(pid, |task| task.pending_resident_materialization.is_some())
+                .unwrap_or(false)
+        {
+            // The queued Task owns the fiber's issued effect until its
+            // materialization settles. Preserve that exact run-lane receipt:
+            // parking it here would strand the effect, and publishing the
+            // body trap could resume the coroutine before its result exists.
+            // The Task turn retains and folds any arriving signals before
+            // publishing the body trap with the completed effect.
+            return true;
+        }
+
         // A fiber's synthetic bytecode tail must never be scheduled while its
         // body trap is live. Events make the trap pollable; they do not make the
         // process bytecode-runnable. Some delivery paths pre-flip a mailbox wait,
