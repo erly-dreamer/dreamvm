@@ -6137,9 +6137,7 @@ impl Scheduler {
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
-                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Yield {
-                                resume_ip: _,
-                            }) => {
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Yield) => {
                                 finish_slot!(RunResult::Yielded(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::DirectProcessBifYield {

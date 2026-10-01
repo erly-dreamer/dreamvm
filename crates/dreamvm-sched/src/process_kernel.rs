@@ -145,8 +145,8 @@ use dreamvm_process::{
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MonitorRef, NameRegError, PendingWorkDefaultsStore,
     PendingWorkLimits, ProcessLimit, ProcessServices, ProcessState, ProcessStatus, RegName,
-    ResidentCloseClaim, ResidentMessageAdmission, ResidentOwner, ResidentRetirement,
-    SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    ResidentCloseClaim, ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore,
+    SpawnOpts,
 };
 
 use dreamvm_process::{
@@ -171,9 +171,10 @@ use dreamvm_term::OwnedTerm;
 use dreamvm_term::PreparedTermBuildPlan;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
 
-use dreamvm_term::{OwnedBinaryBytes, SchedulerTermLease};
 #[cfg(feature = "beam")]
-use dreamvm_term::{RegionSetPinnedTerm, RegionSetTermBuildRejection};
+use dreamvm_term::RegionSetPinnedTerm;
+use dreamvm_term::RegionSetTermBuildRejection;
+use dreamvm_term::{OwnedBinaryBytes, SchedulerTermLease};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 #[cfg(not(feature = "beam"))]
@@ -2371,9 +2372,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
         call: dreamvm_interp::ResidentProcessBifCall,
         start: dreamvm_error::MailboxAwaitStart,
     },
-    Yield {
-        resume_ip: usize,
-    },
+    Yield,
     /// A synchronous rootless ProcessBIF terminal committed and must reach the
     /// ordinary yielded-slot epilogue before the process is re-enqueued.
     DirectProcessBifYield {
@@ -6243,7 +6242,7 @@ pub(crate) enum RunningOwnedTermBuildFailure {
     RootInventory,
     Preparation,
     Build,
-    Detach(dreamvm_gc::ProcessOwnedTermDetachFailure),
+    Detach,
 }
 
 /// Why a selected destination-owned message could not become visible.
@@ -6254,14 +6253,14 @@ pub(crate) enum RunningOwnedTermBuildFailure {
 #[cfg(feature = "beam")]
 #[derive(Debug)]
 pub(crate) enum ResidentMailboxPublicationFailure {
-    Resident(ResidentSeatError),
-    NativeOwner(TasklessGcBlock),
-    RustHostOwner(RustHostGcBlock),
-    UnsupportedExecution(ResidentExecutionKind),
+    Resident,
+    NativeOwner,
+    RustHostOwner,
+    UnsupportedExecution,
     OutputAllocation,
     /// An earlier visible arrival still owns its receiver trace terminal.
     TracePending,
-    Reservation(dreamvm_process::InboxMessageInsertionReservationRejection),
+    Reservation,
     RootInventory,
     RootScratchAllocation,
     ImportPreparation,
@@ -7917,9 +7916,7 @@ pub(crate) enum PendingSelectedOwnerExitDrive {
     Contained(PreparedSelectedResidentTerminal),
     /// A live host accepted the exact panic terminal asynchronously.
     Deferred,
-    Reparked {
-        retry_not_before_ms: u64,
-    },
+    Reparked,
 }
 
 enum PendingWorkOverflowReasonBuild {
@@ -11756,7 +11753,6 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     services: &'scope ProcessServices,
     hosts: &'scope mut HostAttachmentStore,
     fibers: &'scope mut NativeFiberRegistry,
-    resource_owners: &'scope ResourceOwnerRegistry,
 
     vm_registries: Option<&'scope dreamvm_bif_erlang::VmRegistries>,
 
@@ -12352,7 +12348,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             services: _,
             hosts,
             fibers,
-            resource_owners: _,
             vm_registries: _,
             persistent_term_table: _,
             terminal: _,
@@ -12535,7 +12530,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             services: _,
             hosts,
             fibers,
-            resource_owners: _,
             vm_registries,
             persistent_term_table: _,
             terminal: _,
@@ -22403,7 +22397,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 built.publish_into(&mut output);
                 let detached = heap_scope
                     .detach_owned_term(term_lease, output)
-                    .map_err(RunningOwnedTermBuildFailure::Detach)?;
+                    .map_err(|_| RunningOwnedTermBuildFailure::Detach)?;
                 drop(retained_zero_roots);
                 Ok(detached)
             },
@@ -33466,8 +33460,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 task.pending_selected_dist_spawn = Some(ticket);
                 match task.interp.finish_direct_process_bif_yielding(call, start) {
-                    Ok(resume_ip) => {
-                        return Ok(RunningSelectedProcessBifSettlement::Yield { resume_ip });
+                    Ok(_) => {
+                        return Ok(RunningSelectedProcessBifSettlement::Yield);
                     }
                     Err(failure) => {
                         drop(task.pending_selected_dist_spawn.take());
@@ -33622,10 +33616,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if prepared_publication.is_some() {
                     return Err(ResidentStatelessBifFailure::Dispatch);
                 }
-                let resume_ip = task
-                    .interp
+                task.interp
                     .finish_direct_process_bif_yielding(call, start)?;
-                Ok(RunningSelectedProcessBifSettlement::Yield { resume_ip })
+                Ok(RunningSelectedProcessBifSettlement::Yield)
             }
             ResidentStatelessBifInvocation::MailboxAwait(start) => {
                 if prepared_publication.is_some() {
@@ -39010,7 +39003,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             services: _,
             hosts,
             fibers,
-            resource_owners: _,
             vm_registries: _,
             persistent_term_table: _,
             terminal: _,
@@ -42846,7 +42838,7 @@ impl ProcessKernel {
             live_node: _,
             external_ingress_notify,
             reply_scope: _,
-            resource_owner_registry,
+            resource_owner_registry: _,
             #[cfg(feature = "beam")]
                 gc_accounting: _,
             #[cfg(feature = "beam")]
@@ -42885,7 +42877,6 @@ impl ProcessKernel {
                         services,
                         hosts: host_attachments,
                         fibers,
-                        resource_owners: resource_owner_registry,
 
                         vm_registries: vm_registries.as_deref(),
 
@@ -47120,11 +47111,11 @@ impl ProcessKernel {
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = match self.split_resident_gc_owner(target) {
             Ok(parts) => parts,
-            Err(block) => {
+            Err(_) => {
                 let retirement_incident =
                     retire_selected_device_apply_attempt(&mut owned, &mut plan);
                 return SelectedDeviceApplyPublication::Fatal {
-                    failure: ResidentMailboxPublicationFailure::NativeOwner(block),
+                    failure: ResidentMailboxPublicationFailure::NativeOwner,
                     retirement_incident,
                 };
             }
@@ -47149,7 +47140,7 @@ impl ProcessKernel {
                     return SelectedDeviceApplyPublication::Retry;
                 }
                 return SelectedDeviceApplyPublication::Fatal {
-                    failure: ResidentMailboxPublicationFailure::Resident(failure),
+                    failure: ResidentMailboxPublicationFailure::Resident,
                     retirement_incident,
                 };
             }
@@ -47185,8 +47176,7 @@ impl ProcessKernel {
                                         ReservationFailure::Allocation(_)
                                             | ReservationFailure::Reservation(EpochFailure::Busy)
                                     );
-                                    let failure =
-                                        ResidentMailboxPublicationFailure::Reservation(failure);
+                                    let failure = ResidentMailboxPublicationFailure::Reservation;
                                     return if retry {
                                         Transaction::Retry { failure }
                                     } else {
@@ -47279,7 +47269,7 @@ impl ProcessKernel {
                         }
                     })
                     .unwrap_or(Transaction::Fatal {
-                        failure: ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
+                        failure: ResidentMailboxPublicationFailure::UnsupportedExecution,
                         retirement_incident: false,
                     })
             }
@@ -47307,8 +47297,7 @@ impl ProcessKernel {
                                     ReservationFailure::Allocation(_)
                                         | ReservationFailure::Reservation(EpochFailure::Busy)
                                 );
-                                let failure =
-                                    ResidentMailboxPublicationFailure::Reservation(failure);
+                                let failure = ResidentMailboxPublicationFailure::Reservation;
                                 return if retry {
                                     Transaction::Retry { failure }
                                 } else {
@@ -47374,14 +47363,14 @@ impl ProcessKernel {
                         }
                     })
                     .unwrap_or(Transaction::Fatal {
-                        failure: ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
+                        failure: ResidentMailboxPublicationFailure::UnsupportedExecution,
                         retirement_incident: false,
                     })
             }
             ResidentExecutionKind::Fiber
             | ResidentExecutionKind::RustHost
             | ResidentExecutionKind::PendingSpawn => Transaction::Fatal {
-                failure: ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
+                failure: ResidentMailboxPublicationFailure::UnsupportedExecution,
                 retirement_incident: false,
             },
         };
@@ -47399,8 +47388,8 @@ impl ProcessKernel {
                 }
                 match restored {
                     Ok(()) => SelectedDeviceApplyPublication::Retry,
-                    Err(failure) => SelectedDeviceApplyPublication::Fatal {
-                        failure: ResidentMailboxPublicationFailure::Resident(failure),
+                    Err(_) => SelectedDeviceApplyPublication::Fatal {
+                        failure: ResidentMailboxPublicationFailure::Resident,
                         retirement_incident: false,
                     },
                 }
@@ -47414,7 +47403,7 @@ impl ProcessKernel {
                 let failure =
                     match finish_selected_lease_disposition(lease, PeerDisposition::Restore) {
                         Ok(()) => failure,
-                        Err(failure) => ResidentMailboxPublicationFailure::Resident(failure),
+                        Err(_) => ResidentMailboxPublicationFailure::Resident,
                     };
                 SelectedDeviceApplyPublication::Fatal {
                     failure,
@@ -48126,17 +48115,15 @@ impl ProcessKernel {
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
         let receive_vm = self.vm_registries.clone();
         let Some((directory, key)) = self.host_attachments.active_identity(target) else {
-            return Err(ResidentMailboxPublicationFailure::RustHostOwner(
-                RustHostGcBlock::MissingAttachment,
-            ));
+            return Err(ResidentMailboxPublicationFailure::RustHostOwner);
         };
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, native_owner) = self
             .split_rust_host_gc_owner(target, directory, RustHostEffectPurpose::Live)
-            .map_err(ResidentMailboxPublicationFailure::RustHostOwner)?;
+            .map_err(|_| ResidentMailboxPublicationFailure::RustHostOwner)?;
         let Some(mut lease) = residents
             .lease_pid(target)
-            .map_err(ResidentMailboxPublicationFailure::Resident)?
+            .map_err(|_| ResidentMailboxPublicationFailure::Resident)?
         else {
             return Ok(None);
         };
@@ -48162,7 +48149,7 @@ impl ProcessKernel {
                 let reservation = process
                     .inbox
                     .reserve_message_insertion(token, priority, output.len())
-                    .map_err(ResidentMailboxPublicationFailure::Reservation)?;
+                    .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
                 let receive_trace = from.and_then(|from| {
                     (!routes.is_empty()).then(|| dreamvm_process::SelectedPendingReceiveTrace {
                         bookmark: reservation.selected_message_bookmark(),
@@ -48228,21 +48215,21 @@ impl ProcessKernel {
                 ))
             }) {
                 Ok(transaction) => transaction,
-                Err(crate::resident_store::ResidentRootAuthorityBlock::Execution(kind)) => Err(
-                    ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
-                ),
+                Err(crate::resident_store::ResidentRootAuthorityBlock::Execution(_)) => {
+                    Err(ResidentMailboxPublicationFailure::UnsupportedExecution)
+                }
             };
 
         let (outcome, wake, disposition) = match transaction {
             Ok(transaction) => transaction,
             Err(failure) => {
                 finish_selected_lease_disposition(lease, PeerDisposition::Restore)
-                    .map_err(ResidentMailboxPublicationFailure::Resident)?;
+                    .map_err(|_| ResidentMailboxPublicationFailure::Resident)?;
                 return Err(failure);
             }
         };
         finish_selected_lease_disposition(lease, disposition)
-            .map_err(ResidentMailboxPublicationFailure::Resident)?;
+            .map_err(|_| ResidentMailboxPublicationFailure::Resident)?;
         if wake == ResidentDeliveryWake::Owner {
             // Direct host-mailbox import must hand the committed message to
             // the restored owner's ordinary receive service.
@@ -48293,10 +48280,10 @@ impl ProcessKernel {
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = self
             .split_resident_gc_owner(target)
-            .map_err(ResidentMailboxPublicationFailure::NativeOwner)?;
+            .map_err(|_| ResidentMailboxPublicationFailure::NativeOwner)?;
         let Some(mut lease) = residents
             .lease_pid(target)
-            .map_err(ResidentMailboxPublicationFailure::Resident)?
+            .map_err(|_| ResidentMailboxPublicationFailure::Resident)?
         else {
             return Ok(None);
         };
@@ -48332,7 +48319,7 @@ impl ProcessKernel {
                             .process_mut()
                             .inbox
                             .reserve_message_insertion(token, priority, output.len())
-                            .map_err(ResidentMailboxPublicationFailure::Reservation)?;
+                            .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
                         let receive_trace = from.and_then(|from| {
                             (!routes.is_empty()).then(|| {
                                 dreamvm_process::SelectedPendingReceiveTrace {
@@ -48455,7 +48442,7 @@ impl ProcessKernel {
                             disposition,
                         ))
                     })
-                    .map_err(ResidentMailboxPublicationFailure::UnsupportedExecution)?
+                    .map_err(|_| ResidentMailboxPublicationFailure::UnsupportedExecution)?
             }
             ResidentExecutionKind::Taskless => {
                 let native_owner = TasklessNativeOwnerAuthority { absence };
@@ -48479,7 +48466,7 @@ impl ProcessKernel {
                         let reservation = process
                             .inbox
                             .reserve_message_insertion(token, priority, output.len())
-                            .map_err(ResidentMailboxPublicationFailure::Reservation)?;
+                            .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
                         let receive_trace = from.and_then(|from| {
                             (!routes.is_empty()).then(|| {
                                 dreamvm_process::SelectedPendingReceiveTrace {
@@ -48584,28 +48571,28 @@ impl ProcessKernel {
                         ))
                     })
                     .map_err(|block| match block {
-                        crate::resident_store::ResidentRootAuthorityBlock::Execution(kind) => {
-                            ResidentMailboxPublicationFailure::UnsupportedExecution(kind)
+                        crate::resident_store::ResidentRootAuthorityBlock::Execution(_) => {
+                            ResidentMailboxPublicationFailure::UnsupportedExecution
                         }
                     })?
             }
             ResidentExecutionKind::Fiber
             | ResidentExecutionKind::RustHost
-            | ResidentExecutionKind::PendingSpawn => Err(
-                ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
-            ),
+            | ResidentExecutionKind::PendingSpawn => {
+                Err(ResidentMailboxPublicationFailure::UnsupportedExecution)
+            }
         };
 
         let (outcome, wake, disposition) = match transaction {
             Ok(transaction) => transaction,
             Err(failure) => {
                 finish_selected_lease_disposition(lease, PeerDisposition::Restore)
-                    .map_err(ResidentMailboxPublicationFailure::Resident)?;
+                    .map_err(|_| ResidentMailboxPublicationFailure::Resident)?;
                 return Err(failure);
             }
         };
         finish_selected_lease_disposition(lease, disposition)
-            .map_err(ResidentMailboxPublicationFailure::Resident)?;
+            .map_err(|_| ResidentMailboxPublicationFailure::Resident)?;
         if wake == ResidentDeliveryWake::Owner {
             // A direct import has no arrival Action to nominate its owner
             // service. Publish the same handoff only after the exact seat is
@@ -52188,9 +52175,7 @@ impl ProcessKernel {
             };
             let retry_not_before_ms = now_ms.saturating_add(1);
             claim.repark_selected(attempt, retry_not_before_ms);
-            return Some(PendingSelectedOwnerExitDrive::Reparked {
-                retry_not_before_ms,
-            });
+            return Some(PendingSelectedOwnerExitDrive::Reparked);
         }
         let prefix_fatal = if self
             .residents
@@ -52223,9 +52208,7 @@ impl ProcessKernel {
                     let retry_not_before_ms =
                         now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                     claim.repark_selected(next_attempt, retry_not_before_ms);
-                    return Some(PendingSelectedOwnerExitDrive::Reparked {
-                        retry_not_before_ms,
-                    });
+                    return Some(PendingSelectedOwnerExitDrive::Reparked);
                 }
                 ResidentStagedDrainOutcome::Missing => return None,
                 ResidentStagedDrainOutcome::Fatal(mut fatal) => {
@@ -52261,9 +52244,7 @@ impl ProcessKernel {
                 let retry_not_before_ms =
                     now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                 claim.repark_selected(next_attempt, retry_not_before_ms);
-                return Some(PendingSelectedOwnerExitDrive::Reparked {
-                    retry_not_before_ms,
-                });
+                return Some(PendingSelectedOwnerExitDrive::Reparked);
             }
         };
         if let Some(
@@ -52359,9 +52340,7 @@ impl ProcessKernel {
                         let retry_not_before_ms =
                             now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                         claim.repark_selected(next_attempt, retry_not_before_ms);
-                        return Some(PendingSelectedOwnerExitDrive::Reparked {
-                            retry_not_before_ms,
-                        });
+                        return Some(PendingSelectedOwnerExitDrive::Reparked);
                     }
                     Err((_, SelectedOwnerExitPrepareDisposition::Capacity))
                     | Err((_, SelectedOwnerExitPrepareDisposition::Invariant)) => {
@@ -52469,9 +52448,7 @@ impl ProcessKernel {
                     let retry_not_before_ms =
                         now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                     claim.repark_selected(next_attempt, retry_not_before_ms);
-                    Some(PendingSelectedOwnerExitDrive::Reparked {
-                        retry_not_before_ms,
-                    })
+                    Some(PendingSelectedOwnerExitDrive::Reparked)
                 }
             };
         }
@@ -52507,9 +52484,7 @@ impl ProcessKernel {
                 let delay = selected_owner_exit_retry_delay_ms(next_attempt);
                 let retry_not_before_ms = now_ms.saturating_add(delay);
                 claim.repark_override(next_attempt, retry_not_before_ms);
-                Some(PendingSelectedOwnerExitDrive::Reparked {
-                    retry_not_before_ms,
-                })
+                Some(PendingSelectedOwnerExitDrive::Reparked)
             }
             Err(DeferredOwnerExitOverrideFailure::Invariant) => Some(
                 PendingSelectedOwnerExitDrive::Contained(claim.commit_override_containment()),
@@ -52550,9 +52525,7 @@ impl ProcessKernel {
                     let retry_not_before_ms =
                         now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                     claim.repark_selected(next_attempt, retry_not_before_ms);
-                    return Some(PendingSelectedOwnerExitDrive::Reparked {
-                        retry_not_before_ms,
-                    });
+                    return Some(PendingSelectedOwnerExitDrive::Reparked);
                 }
                 ResidentStagedDrainOutcome::Missing => return None,
                 ResidentStagedDrainOutcome::Fatal(mut fatal) => {
@@ -52614,9 +52587,7 @@ impl ProcessKernel {
                 let retry_not_before_ms =
                     now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                 claim.repark_selected(next_attempt, retry_not_before_ms);
-                return Some(PendingSelectedOwnerExitDrive::Reparked {
-                    retry_not_before_ms,
-                });
+                return Some(PendingSelectedOwnerExitDrive::Reparked);
             }
         }
         if let Some(ClaimedSelectedOwnerExitWork::LivePanic {
@@ -52656,9 +52627,7 @@ impl ProcessKernel {
                     let retry_not_before_ms =
                         now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                     claim.repark_selected(next_attempt, retry_not_before_ms);
-                    return Some(PendingSelectedOwnerExitDrive::Reparked {
-                        retry_not_before_ms,
-                    });
+                    return Some(PendingSelectedOwnerExitDrive::Reparked);
                 }
             }
         }
@@ -52741,9 +52710,7 @@ impl ProcessKernel {
                     let retry_not_before_ms =
                         now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                     claim.repark_selected(next_attempt, retry_not_before_ms);
-                    Some(PendingSelectedOwnerExitDrive::Reparked {
-                        retry_not_before_ms,
-                    })
+                    Some(PendingSelectedOwnerExitDrive::Reparked)
                 }
             };
         }
@@ -52769,9 +52736,7 @@ impl ProcessKernel {
                 let retry_not_before_ms =
                     now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
                 claim.repark_override(next_attempt, retry_not_before_ms);
-                Some(PendingSelectedOwnerExitDrive::Reparked {
-                    retry_not_before_ms,
-                })
+                Some(PendingSelectedOwnerExitDrive::Reparked)
             }
         }
     }
@@ -56743,7 +56708,7 @@ impl ProcessKernel {
                     self.finish_contained_prepared_selected_resident_terminal(prepared);
                 }
                 PendingSelectedOwnerExitDrive::Deferred
-                | PendingSelectedOwnerExitDrive::Reparked { .. } => {}
+                | PendingSelectedOwnerExitDrive::Reparked => {}
             }
             progressed = true;
         }
@@ -63976,7 +63941,6 @@ impl ProcessKernel {
         let services = &self.services;
         let hosts = &mut self.host_attachments;
         let fibers = &mut self.fibers;
-        let resource_owners = &self.resource_owner_registry;
         let vm_registries = self.vm_registries.as_deref();
         let persistent_term_table = self.persistent_term_table.as_deref();
         let query_router = self.query_router.as_ref();
@@ -64002,7 +63966,6 @@ impl ProcessKernel {
                 services,
                 hosts,
                 fibers,
-                resource_owners,
                 vm_registries,
                 persistent_term_table,
                 terminal: &mut terminal,
@@ -64040,7 +64003,6 @@ impl ProcessKernel {
         let services = &self.services;
         let hosts = &mut self.host_attachments;
         let fibers = &mut self.fibers;
-        let resource_owners = &self.resource_owner_registry;
         let vm_registries = self.vm_registries.as_deref();
         let persistent_term_table = self.persistent_term_table.as_deref();
         let query_router = self.query_router.as_ref();
@@ -64063,7 +64025,6 @@ impl ProcessKernel {
                 services,
                 hosts,
                 fibers,
-                resource_owners,
                 vm_registries,
                 persistent_term_table,
                 terminal: &mut terminal,
@@ -67645,7 +67606,7 @@ mod tests {
             .expect("the overflow exit retains one due entry");
         assert!(matches!(
             kernel.drive_due_pending_owner_exit(first_due),
-            Some(PendingSelectedOwnerExitDrive::Reparked { .. })
+            Some(PendingSelectedOwnerExitDrive::Reparked)
         ));
         assert_eq!(kernel.pending_owner_exit_retry_len(), 1);
         assert!(kernel.resident_has_pending_owner_exit(&pid));
@@ -67659,7 +67620,7 @@ mod tests {
                 panic!("a successful rootless build does not require containment")
             }
             Some(PendingSelectedOwnerExitDrive::Deferred)
-            | Some(PendingSelectedOwnerExitDrive::Reparked { .. })
+            | Some(PendingSelectedOwnerExitDrive::Reparked)
             | None => panic!("the released overflow reason becomes terminal-ready"),
         };
         let mut visitor = ReasonVisitor::default();
@@ -67984,7 +67945,7 @@ mod tests {
             .expect("the trace-blocked exit has one deadline");
         assert!(matches!(
             kernel.drive_due_pending_owner_exit(first_due),
-            Some(PendingSelectedOwnerExitDrive::Reparked { .. })
+            Some(PendingSelectedOwnerExitDrive::Reparked)
         ));
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
 
@@ -68003,7 +67964,7 @@ mod tests {
             Some(PendingSelectedOwnerExitDrive::Deferred) => {
                 panic!("the immediate fixture host cannot defer its terminal")
             }
-            Some(PendingSelectedOwnerExitDrive::Reparked { .. }) | None => {
+            Some(PendingSelectedOwnerExitDrive::Reparked) | None => {
                 panic!("the released owner exit must become terminal-ready")
             }
         };

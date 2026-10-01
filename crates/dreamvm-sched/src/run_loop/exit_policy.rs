@@ -823,9 +823,7 @@ impl Scheduler {
                         self.finish_contained_prepared_selected_process_immediately(prepared);
                 }
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Deferred => {}
-                crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked {
-                    retry_not_before_ms: _,
-                } => {}
+                crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked => {}
             }
             if active_completion.is_some() {
                 break;
@@ -1076,7 +1074,7 @@ mod selected_port_owner_close_retry_tests {
                 panic!("ordinary port-capacity refusal preserves ordinary exit policy")
             }
             Some(PendingSelectedOwnerExitDrive::Deferred)
-            | Some(PendingSelectedOwnerExitDrive::Reparked { .. })
+            | Some(PendingSelectedOwnerExitDrive::Reparked)
             | None => panic!("released port capacity makes the exact terminal ready"),
         };
         assert!(

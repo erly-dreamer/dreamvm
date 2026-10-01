@@ -2382,7 +2382,7 @@ impl Scheduler {
                 match self.kernel.publish_selected_message_build_plan(&target, plan, true) {
                     Ok(_) => Ok(None),
                     Err(
-                        crate::process_kernel::ResidentMailboxPublicationFailure::UnsupportedExecution(_)
+                        crate::process_kernel::ResidentMailboxPublicationFailure::UnsupportedExecution
                         | crate::process_kernel::ResidentMailboxPublicationFailure::UnsupportedToken,
                     ) => Ok(None),
                     Err(_) => Err(CrossSchedSignal::SelectedTimerInfo {
@@ -2408,7 +2408,7 @@ impl Scheduler {
                         Ok(None)
                     }
                     Err(
-                        crate::process_kernel::ResidentMailboxPublicationFailure::UnsupportedExecution(_)
+                        crate::process_kernel::ResidentMailboxPublicationFailure::UnsupportedExecution
                         | crate::process_kernel::ResidentMailboxPublicationFailure::UnsupportedToken,
                     ) => {
                         tracing::error!(
