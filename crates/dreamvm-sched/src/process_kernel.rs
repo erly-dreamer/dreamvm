@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
+#[cfg(feature = "beam")]
 use std::collections::VecDeque;
 #[cfg(not(feature = "beam"))]
 use std::future::Future;
@@ -1735,6 +1736,7 @@ enum ResidentAccess<'store> {
 
 impl ResidentAccess<'_> {
     /// The exact current resident, when one is leased.
+    #[cfg(feature = "beam")]
     fn current_process(&self) -> Option<&dreamvm_process::Process> {
         match self {
             Self::Current(lease) => Some(lease.process()),
@@ -3466,6 +3468,7 @@ fn finish_selected_staged_action_lease(
     }
 }
 
+#[cfg(feature = "beam")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResidentDeliveryWake {
     None,
@@ -3800,6 +3803,7 @@ impl ResidentCallbackContext<'_, '_> {
     /// so a failed seat or stale resident must return the future intact. The
     /// caller can then abort the continuation before it retires the future,
     /// including when the future's destructor panics.
+    #[cfg(any(feature = "beam", test))]
     fn install_pending_direct_process_bif_trap(
         &mut self,
         pid: &DreamPid,
@@ -3809,6 +3813,7 @@ impl ResidentCallbackContext<'_, '_> {
     }
 
     /// Install one selected trap future without consuming it on refusal.
+    #[cfg(any(feature = "beam", test))]
     fn install_pending_trap_recovering(
         &mut self,
         pid: &DreamPid,
@@ -4530,6 +4535,7 @@ impl ResidentCallbackContext<'_, '_> {
 
     /// Classify one delivery wake without granting native execution a BEAM
     /// run-lane disposition.
+    #[cfg(feature = "beam")]
     fn classify_delivery_wake(
         kind: ResidentExecutionKind,
         process: &mut dreamvm_process::Process,
@@ -5621,6 +5627,7 @@ impl NativeFiber {
     /// `resume` exposes its ordinary term slots, while the coroutine is opaque
     /// and therefore blocks taskless collection whenever this owner is
     /// resident. No zero-root authority is minted from this record.
+    #[cfg(feature = "beam")]
     fn assert_gc_field_contract(&mut self) {
         let Self {
             future: _future,
@@ -5646,6 +5653,7 @@ struct NativeFiberEntry {
 }
 
 impl NativeFiberEntry {
+    #[cfg(feature = "beam")]
     fn assert_gc_field_contract(&mut self) {
         let Self {
             pid: _pid,
@@ -5834,6 +5842,7 @@ struct NativeFiberRegistry {
 
 impl NativeFiberRegistry {
     /// Compile-time tripwire for the registry owner shape.
+    #[cfg(feature = "beam")]
     fn assert_gc_field_contract(&mut self) {
         let Self {
             identity_domain: _identity_domain,
@@ -51300,6 +51309,7 @@ impl ProcessKernel {
             })
     }
 
+    #[cfg(feature = "beam")]
     #[allow(
         clippy::result_large_err,
         reason = "refusal preserves the original terminal and move-only preselection replacement inline"
@@ -51451,15 +51461,6 @@ impl ProcessKernel {
                 }
             }
         }
-        #[cfg(not(feature = "beam"))]
-        {
-            return self.prepare_native_selected_resident_terminal(
-                selected,
-                preselection_replacement,
-                containment,
-            );
-        }
-
         let now_ms = dreamvm_timer::now_ms();
         let _pending_pid = if let Some(reason) = preselection_replacement {
             self.park_live_panic_owner_exit_retry(
@@ -51480,6 +51481,25 @@ impl ProcessKernel {
             )
         };
         Ok(None)
+    }
+
+    #[cfg(not(feature = "beam"))]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original move-only terminal and preselection source without allocating"
+    )]
+    fn prepare_selected_resident_terminal_inner(
+        &mut self,
+        selected: SelectedResidentTerminal,
+        preselection_replacement: Option<OwnedTerm>,
+        containment: bool,
+    ) -> Result<Option<PreparedSelectedResidentTerminal>, SelectedResidentTerminalPrepareFailure>
+    {
+        self.prepare_native_selected_resident_terminal(
+            selected,
+            preselection_replacement,
+            containment,
+        )
     }
 
     /// Prepare a native-only owner exit through the same process and heap
@@ -59110,11 +59130,6 @@ impl ProcessKernel {
                     runtime_slot,
                     reply,
                 } => {
-                    let current = self
-                        .state()
-                        .pid_directory_handle()
-                        .directory_generation(&pid)
-                        == Some(generation);
                     if reply.is_closed() {
                         if let Some(close) = runtime_slot
                             .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
@@ -60418,6 +60433,10 @@ impl ProcessKernel {
         allow_selected_system_task_service: bool,
         #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
     ) -> bool {
+        // Native-only owners have no interpreter system-task service. The
+        // common caller still supplies its service admission decision.
+        #[cfg(not(feature = "beam"))]
+        let _ = allow_selected_system_task_service;
         let Some(pid_key) = self.local_pid_key(resident_pid) else {
             return false;
         };
@@ -65208,7 +65227,7 @@ impl ProcessKernel {
             let Some(resume) = self.resolve_fiber_wake(&pid, &mut progressed) else {
                 continue;
             };
-            let polled = { { self.poll_selected_native_fiber_under_exact_lease(&pid, resume) } };
+            let polled = self.poll_selected_native_fiber_under_exact_lease(&pid, resume);
             match polled {
                 NativeFiberPoll::Deferred => continue,
                 NativeFiberPoll::Closed => {
@@ -66231,7 +66250,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
-        let pid_key = self.local_pid_key(pid)?;
+        self.local_pid_key(pid)?;
         let park = {
             let fiber = self.fibers.get_mut(pid)?;
             std::mem::replace(&mut fiber.park, NativeFiberPark::Ready)

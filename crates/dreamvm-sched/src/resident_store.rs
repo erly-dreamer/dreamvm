@@ -33,7 +33,9 @@ use dreamvm_process::{ProcessState, SpawnOpts};
 use dreamvm_process::{SpawnIntent, SpawnLimitError};
 
 use dreamvm_resources::{OwnedBatchQueue, PreparedOwnedBatch};
-use dreamvm_term::{Pid, Ref as DreamRef, VmIdentityDomain};
+#[cfg(feature = "beam")]
+use dreamvm_term::Ref as DreamRef;
+use dreamvm_term::{Pid, VmIdentityDomain};
 
 #[cfg(feature = "beam")]
 use crate::Task;

@@ -555,6 +555,7 @@ pub(crate) struct RustHostAttachmentRootAuthority<'scope> {
 }
 
 impl RustHostAttachmentRootAuthority<'_> {
+    #[cfg(feature = "beam")]
     pub(crate) fn key(&self) -> HostAttachmentKey {
         self.entry.key
     }
@@ -594,6 +595,7 @@ impl RustHostAttachmentRootAuthority<'_> {
         let _: &Option<PendingSelectedHostedExit> = pending_hosted_exit;
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn reborrow(&self) -> RustHostAttachmentRootAuthority<'_> {
         RustHostAttachmentRootAuthority {
             entry: self.entry,
@@ -608,6 +610,7 @@ impl RustHostAttachmentRootAuthority<'_> {
     /// which resumed its host is still hidden behind the receive-trace gate.
     /// Reading the bit through the keyed root authority avoids a second,
     /// unqualified host lookup between owner validation and heap admission.
+    #[cfg(feature = "beam")]
     pub(crate) fn receive_trace_pending(&self) -> bool {
         self.entry.pending_receive_trace.is_some()
     }
@@ -1032,6 +1035,7 @@ impl HostAttachmentStore {
     }
 
     /// Retain the exact terminal host or tombstone for a close-qualified scope.
+    #[cfg(feature = "beam")]
     pub(crate) fn exact_callback_root_authority(
         &self,
         pid: &Pid,
@@ -1293,6 +1297,7 @@ impl HostAttachmentStore {
 
     /// Return one active host's exact root-scope identity without exposing its
     /// attachment payload.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn active_identity(
         &self,
         pid: &Pid,
@@ -1489,6 +1494,7 @@ impl HostAttachmentStore {
 
     /// Whether the callback abandoned its build result after owner-exit
     /// selection began.
+    #[cfg(feature = "beam")]
     pub(crate) fn selected_hosted_exit_callback_abandoned(&self, pid: &Pid) -> bool {
         self.entries
             .iter()
