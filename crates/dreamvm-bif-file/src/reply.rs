@@ -70,7 +70,6 @@ pub(crate) fn list_dir_invalid_name() -> InvalidName {
 /// Both values are process-independent host descriptions. The scheduler later
 /// builds the return and every logger event together under one destination
 /// transaction.
-
 pub(crate) struct SelectedListDirReply {
     pub(crate) reply: FileReply,
     pub(crate) warnings: Vec<FilenameWarning>,
@@ -81,7 +80,6 @@ pub(crate) struct SelectedListDirReply {
 ///
 /// The worker produces only the host reply and purpose-specific warning
 /// descriptions. It does not consult thread-local VM settings.
-
 pub(crate) fn selected_list_dir_reply_in_encoding(
     names: Vec<Vec<u8>>,
     invalid: InvalidName,
@@ -141,7 +139,6 @@ pub(crate) fn selected_decode_native_name(
 ///
 /// OTP's `read_link_1/2` maps a failed `internal_native2name/1` decode to
 /// `einval` for `read_link/1`, while `read_link_all/1` returns the raw binary.
-
 pub(crate) fn selected_read_link_reply(
     bytes: Vec<u8>,
     accept_raw_names: bool,

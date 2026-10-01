@@ -81,7 +81,6 @@ fn blocking_list_dir(path: &Path, token: &CancelToken) -> BlockingIo<Vec<Vec<u8>
 /// The worker retains only the canonical caller identity and raw filesystem
 /// bytes. Filename warnings stay as purpose-specific descriptions until the
 /// scheduler prepares their current group-leader and timestamp metadata.
-
 pub(crate) fn blocking_selected_list_dir(
     path: &Path,
     caller: &dreamvm_term::Pid,
@@ -116,7 +115,6 @@ pub(crate) fn blocking_selected_list_dir(
 /// Successful listings share `prim_file:list_dir/1`'s selected filename
 /// conversion and warning transaction. The loader's `check_file_result/3`
 /// then collapses a translation failure to bare `error`.
-
 pub(crate) fn blocking_selected_loader_list_dir(
     path: &Path,
     caller: &dreamvm_term::Pid,

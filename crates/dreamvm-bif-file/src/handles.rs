@@ -314,6 +314,10 @@ pub enum SelectedSendfileSourceFailure {
 ///
 /// Returns a typed resource/controller refusal, or the host duplication error.
 /// A closed source returns `EINVAL`, matching OTP's `prim_file` dyncall.
+///
+/// # Panics
+///
+/// Panics if the retained source file mutex is poisoned.
 pub fn duplicate_selected_sendfile_resource(
     reference: &ResourceRef,
     caller: &Pid,
@@ -337,7 +341,6 @@ pub fn duplicate_selected_sendfile_resource(
 /// Controller identity is compared with the pid captured when the yielding
 /// continuation was admitted, rather than consulting thread-local scheduler
 /// state after a later resume.
-
 pub(crate) fn selected_handle_from_resource(
     reference: &ResourceRef,
     owner: Option<&Pid>,
@@ -748,10 +751,9 @@ fn selected_read(
                     Err(()) => reply(FileReply::error_named("enomem")),
                 };
             }
-        } else if let Some(RegionSetNumber::Float(value)) = size.as_ref() {
-            if *value <= state.buffer.len() as f64 {
-                return reply(FileReply::error_named("badarg"));
-            }
+        } else if let Some(RegionSetNumber::Float(value)) = size.as_ref()
+            && *value <= state.buffer.len() as f64 {
+            return reply(FileReply::error_named("badarg"));
         }
         // OTP consumes buffered bytes before evaluating the next native size.
         let mut bytes = std::mem::take(&mut state.buffer);
@@ -1090,12 +1092,12 @@ fn selected_range_io(
         } else {
             result
         };
-        return reply(match result {
+        reply(match result {
             Ok(()) => FileReply::ok(),
             Err(error) => crate::reply::selected_error_posix(io_error_to_posix(
                 &std::io::Error::from_raw_os_error(error.raw_os_error()),
             )),
-        });
+        })
     }
     #[cfg(any(
         not(unix),
