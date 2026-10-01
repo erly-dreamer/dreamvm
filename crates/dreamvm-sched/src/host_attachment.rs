@@ -1563,7 +1563,12 @@ impl HostAttachmentStore {
             return Err(pending);
         };
         let phase_matches = match pending.purpose() {
-            RustHostEffectPurpose::Live => matches!(entry.phase, HostAttachmentPhase::Active(_)),
+            RustHostEffectPurpose::Live => matches!(
+                entry.phase,
+                HostAttachmentPhase::Pending { .. }
+                    | HostAttachmentPhase::ActiveGated { .. }
+                    | HostAttachmentPhase::Active(_)
+            ),
             RustHostEffectPurpose::TerminalCallback => {
                 matches!(
                     entry.phase,
@@ -2070,6 +2075,9 @@ mod selected_tests {
             )
             .unwrap_or_else(|_| panic!("the exact startup attachment retains one send head"));
 
+        let (_, _, _, pending) = store.take_selected_send().expect("withdraw the startup FIFO head");
+        store.restore_selected_send(&pid, directory, key, pending)
+            .unwrap_or_else(|_| panic!("the exact pending attachment retains its retry source"));
         assert!(store.exact_active_root_authority(&pid, directory).is_none());
         store.exact_retained_send_root_authority(&pid, directory, key).unwrap().retain();
         store.mark_active_gated(&pid, key, &gate);
@@ -2082,6 +2090,10 @@ mod selected_tests {
         assert!(!progressed);
         assert!(exits.is_empty());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        let (_, _, _, pending) = store.take_selected_send().expect("withdraw the gated FIFO head");
+        store.restore_selected_send(&pid, directory, key, pending)
+            .unwrap_or_else(|_| panic!("the exact gated attachment retains its retry source"));
+        assert_eq!(store.selected_send_identity(), Some((pid.clone(), directory, key)));
         assert!(!store.release(&pid, directory, key, &gate));
         gate.release();
         assert!(store.release(&pid, directory, key, &gate));
