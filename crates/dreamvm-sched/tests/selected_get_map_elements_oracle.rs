@@ -41,7 +41,16 @@ fn fixture_bif_table() -> BifTable {
             .expect("the fixture-only selected terminal installs")
     }
 
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
+    for arity in [1, 2] {
+        assert!(
+            table
+                .resolve_bif(&Atom::known("lists"), &Atom::known("reverse"), arity)
+                .is_some(),
+            "real charlist construction must use the production lists:reverse/{arity} provider",
+        );
+    }
     table.extend_process_bif_resolver();
     let list_to_atom = table
         .resolve_bif(
@@ -7118,6 +7127,14 @@ impl Scenario {
                     panic!("selected get_map_elements fixture exited abnormally: {reason:?}")
                 }
                 RunResult::Exception(pid, error) if pid == *entry => {
+                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                        panic!(
+                            "selected fixture raised {:?}: {:?}, stack {:?}",
+                            exception.class(),
+                            dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                            dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                        );
+                    }
                     panic!("selected get_map_elements fixture raised: {error:?}")
                 }
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
@@ -7956,6 +7973,14 @@ fn selected_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_gua
 #[test]
 fn selected_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_shared_table() {
     let mut scenario = Scenario::new(FIXTURE);
+    let lists = dreamvm_test_fixtures::otp_fixture_bytes("lists")
+        .expect("committed pinned OTP lists fixture");
+    let lists = dreamvm_loader::parse_beam(lists).expect("parse pinned lists.beam");
+    let lists = lower(&lists, &fixture_bif_table()).expect("lower real lists reverse dependency");
+    scenario
+        .scheduler
+        .activate_portable_module(Arc::new(lists))
+        .expect("activate pinned lists owner for charlist construction");
     assert!(
         scenario
             .scheduler
