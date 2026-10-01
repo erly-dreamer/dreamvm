@@ -2984,9 +2984,18 @@ pub fn bif_ps_nif_supports_1_selected<'call>(
                 }
             }
             Some("options") => {
-                for (level, _) in OPTION_LEVELS.iter().rev() {
+                for (level, plain) in OPTION_LEVELS.iter().rev() {
                     let mut options = builder.nil()?;
-                    for name in supported_option_names(level).into_iter().rev() {
+                    // The private encoding table includes hosted options even
+                    // when OTP's public capability query hides them.
+                    let mut names: Vec<_> = plain.iter().filter(|option| option.hosted)
+                        .map(|option| option.name).collect();
+                    if let Some((_, structured)) = STRUCTURED_OPTIONS.iter()
+                        .find(|(candidate, _)| candidate == level) {
+                        names.extend_from_slice(structured);
+                    }
+                    names.sort_unstable();
+                    for name in names.into_iter().rev() {
                         let name_word = builder.atom(Atom::known(name))?;
                         let option = if let Some(number) = selected_nif_option_number(level, name) {
                             let number = builder.signed_integer(i64::from(number))?;
@@ -5016,13 +5025,16 @@ fn selected_plain_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
         Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
     };
     drop(state);
-    bytes.truncate(length);
     let value = match option.shape {
         OptShape::Str { strip_nul, .. } => {
+            bytes.truncate(length);
             if strip_nul && bytes.last() == Some(&0) { bytes.pop(); }
             SelectedOptionValue::String(bytes)
         }
         _ => {
+            // OTP's scalar helpers initialize a full C int to zero and read
+            // it even when the kernel reports fewer bytes (IPv6 ancillary
+            // toggles can return an empty value). Keep the initialized tail.
             let Ok(bytes) = <[u8; 4]>::try_from(bytes.as_slice()) else {
                 return selected_socket_raise(call, ExceptionSpec::RustPanic);
             };
