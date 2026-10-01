@@ -48854,11 +48854,24 @@ fn write_resident_descriptor_record(
         .records
         .get(index)
         .ok_or(B5BuildRejection::MissingDescriptorInput)?;
+    write_resident_descriptor_record_at(draft.base(), draft.layout, plan, record)?;
+    draft.descriptor_records_initialized += 1;
+    Ok(plan)
+}
+
+/// Initialize one checked vacant typed record in an unpublished extent.
+/// The caller owns its exact initialized-prefix ledger and publishes it only
+/// after every physical write completes.
+fn write_resident_descriptor_record_at(
+    base: NonNull<u8>,
+    allocation: Layout,
+    plan: DescriptorRecordPlan,
+    record: ResidentDescriptorInput,
+) -> Result<(), B5BuildRejection> {
     if plan.kind != record.kind() {
         return Err(B5BuildRejection::MissingDescriptorInput);
     }
-    validate_record_extent(plan.offset, plan.kind.layout(), draft.layout.size())?;
-    let base = draft.base();
+    validate_record_extent(plan.offset, plan.kind.layout(), allocation.size())?;
     match record {
         ResidentDescriptorInput::BigInt(record) => {
             // SAFETY: caller validated the concrete kind, exact offset,
@@ -48985,8 +48998,7 @@ fn write_resident_descriptor_record(
             }
         }
     }
-    draft.descriptor_records_initialized += 1;
-    Ok(plan)
+    Ok(())
 }
 
 unsafe fn write_hamt_descriptor_record(
