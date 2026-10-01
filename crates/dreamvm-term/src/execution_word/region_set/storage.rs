@@ -25798,7 +25798,7 @@ impl RegionSetOwner {
     }
 
     /// Import activated literal roles and construct their enclosing result in
-    /// one stopped RegionSet replacement.
+    /// one atomic stopped RegionSet installation.
     ///
     /// The prepared builder's local roots name the ordered literal roles.
     /// Neither those roots nor any intermediate imported value is published
@@ -25855,7 +25855,7 @@ impl RegionSetOwner {
     }
 
     /// Import OwnedTerm roles and construct their enclosing result in one
-    /// stopped RegionSet replacement.
+    /// atomic stopped RegionSet installation.
     ///
     /// The prepared builder's local roots name the ordered owned roles. No
     /// imported role is published independently of the enclosing result.
@@ -26056,6 +26056,40 @@ impl RegionSetOwner {
                 });
             }
         }
+        if transits.is_empty() {
+            match self.try_install_inline_imported_tuple_update(
+                lease,
+                &existing_roots,
+                &roles,
+                &plan,
+                binary_vheap_base,
+                &faults,
+            ) {
+                Ok(Some(commit)) => {
+                    return Ok(RegionSetImportedTermBuildCommit {
+                        rewritten_existing_roots: existing_roots,
+                        exported_root: commit.exported_root,
+                        report: RegionSetFragmentInstallReport {
+                            exported_roots: 0,
+                            replacement_young_binary_words: commit.replacement_young_binary_words,
+                            replacement_old_binary_words: commit.replacement_old_binary_words,
+                            imported_young_binary_words: 0,
+                            imported_young_binary_leases: 0,
+                        },
+                        constructed_objects,
+                        constructed_words,
+                        retirement_incident: false,
+                    });
+                }
+                Ok(None) => {}
+                Err(rejection) => {
+                    return Err(RegionSetFragmentInstallFailure {
+                        rejection: map_fragment_install_rejection(rejection),
+                        retirement_incident: false,
+                    });
+                }
+            }
+        }
         let handle = self
             .handle
             .take()
@@ -26099,6 +26133,244 @@ impl RegionSetOwner {
                 })
             }
         }
+    }
+
+    fn try_install_inline_imported_tuple_update(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        roles: &[PreparedImportedTermBuildRole],
+        plan: &PreparedTermBuild,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        import_faults: &OwnedTermImportBatchFaultSelector,
+    ) -> Result<Option<RegionSetTermBuildCommit>, FragmentHeapCopyRejection> {
+        let [
+            TermBuildNode::TupleUpdate {
+                source: tuple_source,
+                fields,
+            },
+        ] = plan.nodes.as_slice()
+        else {
+            return Ok(None);
+        };
+        if roles
+            .iter()
+            .any(|role| !matches!(role, PreparedImportedTermBuildRole::Inline(_)))
+        {
+            return Ok(None);
+        }
+        let Some(PreparedTermBuildValue::ExistingRoot(source_root)) =
+            plan.values.get(*tuple_source)
+        else {
+            return Ok(None);
+        };
+        let copy_faults = import_faults.copy_selector();
+        copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
+        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        let descriptor = source.descriptor;
+        let young_end = descriptor
+            .young_len
+            .checked_add(plan.direct_words)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        if young_end > descriptor.young_capacity {
+            return Ok(None);
+        }
+        if plan.cold_descriptors != 0
+            || plan.young_binary_words != 0
+            || plan.direct_words
+                != fields
+                    .len()
+                    .checked_add(1)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?
+            || plan.direct_starts.len() != plan.direct_words
+            || plan.direct_starts.first() != Some(&DirectStartShape::Boxed)
+            || plan
+                .direct_starts
+                .iter()
+                .skip(1)
+                .any(|shape| *shape != DirectStartShape::Interior)
+            || plan.active_writable_alias.is_some()
+            || !matches!(
+                plan.node_placements.as_ref(),
+                [TermBuildNodePlacement::Direct {
+                    offset: 0,
+                    kind: DirectKind::Boxed
+                }]
+            )
+            || !matches!(
+                plan.values.get(plan.root),
+                Some(PreparedTermBuildValue::Node(0))
+            )
+        {
+            return Err(FragmentHeapCopyRejection::Destination);
+        }
+        let tuple = *roots
+            .get(*source_root)
+            .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+        let DecodedExecutionWord::Direct(reference) = tuple
+            .decode()
+            .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+        else {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        };
+        let (space, index, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(*source_root))
+            .map_err(map_fragment_relocation_rejection)?;
+        let header = source
+            .word(space, index)
+            .map_err(map_fragment_relocation_rejection)?;
+        if kind != DirectKind::Boxed
+            || !matches!(header.decode_control(), Ok(ObjectStorageControl::Header(header))
+            if header.kind() == ObjectKind::Tuple && header.payload_words() == fields.len() as u64)
+        {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        }
+        for index in descriptor.young_len..young_end {
+            if source
+                .start(DirectSpace::Young, index)
+                .map_err(map_fragment_relocation_rejection)?
+                != DirectStartShape::Vacant
+                || !matches!(
+                    source
+                        .word(DirectSpace::Young, index)
+                        .map_err(map_fragment_relocation_rejection)?
+                        .decode_control(),
+                    Ok(ObjectStorageControl::Uninitialized)
+                )
+            {
+                return Err(FragmentHeapCopyRejection::Destination);
+            }
+        }
+        copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
+        import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+        let mut inline_roles = Vec::new();
+        inline_roles
+            .try_reserve_exact(roles.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for role in roles {
+            let PreparedImportedTermBuildRole::Inline(role) = role else {
+                unreachable!("inline roles were checked")
+            };
+            inline_roles.push(
+                match role {
+                    DetachedInlineTerm::Small(value) => ExecutionWord::small(*value),
+                    DetachedInlineTerm::Atom(atom) => ExecutionWord::atom(atom.index()),
+                    DetachedInlineTerm::Nil => Ok(ExecutionWord::nil()),
+                }
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
+            );
+        }
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(plan.direct_words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut validated_roots = Vec::new();
+        validated_roots
+            .try_reserve_exact(
+                roots
+                    .len()
+                    .checked_add(fields.len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        validated_roots.extend_from_slice(roots);
+        words.push(header);
+        let mut work = B5RelocationWork::default();
+        for (offset, update) in fields.iter().copied().enumerate() {
+            let word = if let Some(value) = update {
+                if matches!(
+                    plan.values.get(value),
+                    Some(PreparedTermBuildValue::Node(_))
+                ) {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+                resolve_term_build_value(
+                    plan,
+                    roots,
+                    &inline_roles,
+                    value,
+                    &source,
+                    source.base,
+                    &source.direct,
+                    descriptor.young_len,
+                    descriptor.cold_len,
+                    RelocationWordLocation::Direct {
+                        space: DirectSpace::Young,
+                        index: descriptor.young_len + offset + 1,
+                    },
+                    &mut work,
+                )
+                .map_err(map_term_build_fragment_rejection)?
+            } else {
+                source
+                    .word(
+                        space,
+                        index
+                            .checked_add(offset)
+                            .and_then(|index| index.checked_add(1))
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    )
+                    .map_err(map_fragment_relocation_rejection)?
+                    .decode_execution()
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+            };
+            words.push(ObjectStorageWord::execution(word));
+            validated_roots.push(word);
+        }
+        // All references still name the original owner. Validate the complete
+        // resident cohort and staged children before publishing any new cell.
+        trace_b5_reachability(&source, &validated_roots)
+            .map_err(map_fragment_import_scan_rejection)?;
+        let exported_root = resolve_term_build_value(
+            plan,
+            roots,
+            &inline_roles,
+            plan.root,
+            &source,
+            source.base,
+            &source.direct,
+            descriptor.young_len,
+            descriptor.cold_len,
+            RelocationWordLocation::Root(0),
+            &mut work,
+        )
+        .map_err(map_term_build_fragment_rejection)?;
+        let (destination, _) = self
+            .begin_fragment_heap_copy(lease)
+            .map_err(FragmentHeapCopyRejection::TermDomain)?;
+        copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
+        copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
+        source
+            .marker()
+            .validate_fragment_heap_copy_destination(&destination, lease)
+            .map_err(|rejection| {
+                FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
+                    rejection,
+                ))
+            })?;
+        copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
+        let tail = PreparedTermBuildTail {
+            base: source.base,
+            allocation: source.allocation,
+            direct: source.direct,
+            descriptor,
+            young_end,
+            cold_end: descriptor.cold_len,
+            words,
+            starts: &plan.direct_starts,
+            records: Vec::new(),
+        };
+        drop(source);
+        self.commit_prepared_term_tail(tail);
+        Ok(Some(RegionSetTermBuildCommit {
+            rewritten_existing_roots: None,
+            exported_root,
+            constructed_objects: 1,
+            constructed_words: plan.direct_words,
+            replacement_young_binary_words: binary_base.young_binary_words,
+            replacement_old_binary_words: binary_base.old_binary_words,
+            retirement_incident: false,
+        }))
     }
 
     /// Install one prepared ordered owned-term cohort into this same-VM owner.
@@ -57224,43 +57496,109 @@ mod tests {
             let domain = Domain::new();
             let fixture = binary_graph_fixture(&domain);
             let mut owner = fixture.owner;
-            let base = owner.scan_binary_vheap(&fixture.roots).unwrap();
+            let mut roots = fixture.roots;
+            if !build_binary {
+                let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
+                let grown = match owner.grow_stopped(
+                    roots,
+                    B5Growth {
+                        young_capacity: descriptor.young_len + 16,
+                        old_capacity: descriptor.old_capacity,
+                        cold_capacity: descriptor.cold_capacity,
+                    },
+                ) {
+                    Ok(grown) => grown,
+                    Err(failure) => panic!("fixture growth refused: {:?}", failure.rejection),
+                };
+                owner = grown.owner;
+                roots = grown.roots;
+            }
+            let before = owner_projection_state(&owner);
+            let base = owner.scan_binary_vheap(&roots).unwrap();
             assert_eq!(base.young_words, 128);
             assert_eq!(base.old_words, 128);
-            let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
-                let source = builder.existing(roots.get(0).unwrap())?;
-                let old_binary = builder.existing(roots.get(1).unwrap())?;
-                let updated = builder.tuple_update(source, 4, &[(3, old_binary)])?;
-                let result = if build_binary {
-                    let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x73; 128]))?;
-                    builder.tuple(&[updated, binary])?
-                } else {
-                    updated
-                };
-                builder.select_result(result)
-            })
-            .unwrap()
-            .prepare_same_vm_native_record_term_build(
-                crate::PreparedModuleLiteralValueBatch::empty(),
-                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-                TermBuildRootMap::from_complete_inventory_ordinals(
-                    fixture.roots.len(),
-                    Box::new([0, 3]),
+            let make_plan = || {
+                PreparedTermBuildPlan::build(2, |builder, roots| {
+                    let source = builder.existing(roots.get(0).unwrap())?;
+                    let old_binary = builder.existing(roots.get(1).unwrap())?;
+                    let updated = builder.tuple_update(source, 4, &[(3, old_binary)])?;
+                    let result = if build_binary {
+                        let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x73; 128]))?;
+                        builder.tuple(&[updated, binary])?
+                    } else {
+                        updated
+                    };
+                    builder.select_result(result)
+                })
+                .unwrap()
+                .prepare_same_vm_native_record_term_build(
+                    crate::PreparedModuleLiteralValueBatch::empty(),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    TermBuildRootMap::from_complete_inventory_ordinals(
+                        roots.len(),
+                        Box::new([0, 3]),
+                    )
+                    .unwrap(),
                 )
-                .unwrap(),
-            )
-            .unwrap();
+                .unwrap()
+            };
+            if !build_binary {
+                for fault in [
+                    OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+                    OwnedTermImportBatchFaultPoint::BeforeSourceTransitScratch,
+                    OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+                    OwnedTermImportBatchFaultPoint::Copy(
+                        FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+                    ),
+                    OwnedTermImportBatchFaultPoint::Copy(
+                        FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+                    ),
+                    OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+                ] {
+                    let refused = owner
+                        .install_prepared_same_vm_module_literal_term_build_with_fault(
+                            &domain.lease,
+                            roots.clone(),
+                            make_plan(),
+                            RegionSetFragmentInstallVHeapBase {
+                                young_binary_words: base.young_words,
+                                old_binary_words: base.old_words,
+                            },
+                            fault,
+                        );
+                    assert!(
+                        refused.is_err(),
+                        "fitting transaction must refuse at {fault:?}"
+                    );
+                    assert_eq!(owner_projection_state(&owner), before);
+                    assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
+                }
+            }
             let commit = owner
                 .install_prepared_same_vm_module_literal_term_build(
                     &domain.lease,
-                    fixture.roots,
-                    plan,
+                    roots.clone(),
+                    make_plan(),
                     RegionSetFragmentInstallVHeapBase {
                         young_binary_words: base.young_words,
                         old_binary_words: base.old_words,
                     },
                 )
                 .unwrap();
+            if !build_binary {
+                let after = owner_projection_state(&owner);
+                assert_eq!(after.base_address, before.base_address);
+                assert_eq!(after.requested_bytes, before.requested_bytes);
+                assert_eq!(after.descriptors, before.descriptors);
+                assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len);
+                assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 5);
+                assert_eq!(commit.rewritten_existing_roots, roots);
+            } else {
+                assert_ne!(
+                    owner_projection_state(&owner).base_address,
+                    before.base_address
+                );
+            }
             let added = if build_binary { 16 } else { 0 };
             assert_eq!(
                 commit.report.replacement_young_binary_words,

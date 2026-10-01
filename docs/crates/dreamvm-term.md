@@ -67,6 +67,12 @@ Fused imported builds traverse the complete result for validity and aliases,
 but add binary charges only for reachable descriptors after the preserved
 source prefix. This includes imported and newly built binary leases and HAMT
 external leases. Shallow tuple copies retain their existing lease charges.
+An imported tuple update with no shared source and only inline roles can
+append its shallow copy into vacant young words. Its source tuple, unchanged
+fields, overwritten fields and complete resident root cohort are validated
+before the existing writer publishes any cell. The original allocation,
+descriptor edges, root coordinates and binary charges remain unchanged.
+Capacity misses and compound imported roles retain the stopped replacement.
 
 Binary range projection retains the same backing with its immutable pinned
 charge. An active accumulator keeps its allocation-capacity charge in the
