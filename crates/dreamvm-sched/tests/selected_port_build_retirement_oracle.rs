@@ -20,6 +20,14 @@ use erly_symbols::Atom;
 const FIXTURE: &str = "selected_port_build_retirement";
 const DRIVE_BUDGET: usize = 10_000;
 
+struct PortDataSender;
+
+impl dreamvm_rust_process::RustProcess for PortDataSender {
+    fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+        Vec::new()
+    }
+}
+
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -161,6 +169,14 @@ impl Scenario {
         );
 
         let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        for name in ["ets", "maps"] {
+            let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
+                .unwrap_or_else(|| panic!("the pinned OTP {name} fixture is present"));
+            let repr = dreamvm_loader::parse_beam(bytes).expect("parse OTP support module");
+            let support = lower(&repr, &fixture_bif_table()).expect("lower OTP support module");
+            scheduler.activate_portable_module(Arc::new(support))
+                .expect("activate the actual OTP support module");
+        }
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate selected port-retirement fixture");
@@ -207,15 +223,27 @@ impl Scenario {
     }
 
     fn drive_to_exit(&mut self, entry: &dreamvm_term::Pid) -> String {
+        decode_atom(self.drive_to_return(entry))
+    }
+
+    fn drive_to_return(&mut self, entry: &dreamvm_term::Pid) -> OwnedTerm {
+        let mut last_result = String::new();
         for _ in 0..DRIVE_BUDGET {
-            match self.scheduler.run_one() {
+            let result = self.scheduler.run_one();
+            last_result = format!("{result:?}");
+            match result {
                 RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
-                    return decode_atom(value);
+                    return value;
                 }
                 RunResult::Exited(pid, reason, _) if &pid == entry => {
                     panic!("selected port-retirement probe exited abnormally: {reason:?}")
                 }
                 RunResult::Exception(pid, error) if &pid == entry => {
+                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+                        let (class, _, reason, stacktrace) = exception.into_parts();
+                        panic!("selected port-retirement probe raised {class:?}: reason={:?}, stacktrace={:?}",
+                            dreamvm_etf::owned_to_etf(reason), dreamvm_etf::owned_to_etf(stacktrace));
+                    }
                     panic!("selected port-retirement probe raised: {error:?}")
                 }
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
@@ -224,7 +252,7 @@ impl Scenario {
                 _ => {}
             }
         }
-        panic!("selected port-retirement probe did not finish")
+        panic!("selected port-retirement probe did not finish; last result: {last_result}")
     }
 }
 
@@ -299,8 +327,11 @@ fn direct_port_data_retains_dynamic_nested_maps_and_live_ets_reference() {
     let runtime = tokio::runtime::Runtime::new().expect("create selected port-data runtime");
     let _runtime_guard = runtime.enter();
     let mut scenario = Scenario::new();
-    let port_owner = scenario.scheduler.test_admit_resident(SpawnOpts::default());
-    let port = scenario.scheduler.port_table_mut().register_ram_file(true, port_owner)
+    let port_owner = scenario.scheduler.admit_root_rust_host(
+        PortDataSender,
+        dreamvm_sched::RootRustHostConfig::new(SpawnOpts::default(), "port-data-sender"),
+    ).expect("admit the actual host attachment producing the port-data message");
+    let port = scenario.scheduler.port_table_mut().register_ram_file(true, port_owner.clone())
         .expect("register the live RAM-file port for data publication");
     let entry = scenario.spawn_named_probe("probe_data");
     scenario.drive_to_probe_wait(&entry);
@@ -312,7 +343,7 @@ fn direct_port_data_retains_dynamic_nested_maps_and_live_ets_reference() {
         &message, scenario.scheduler.vm_identity_domain(),
     ).expect("the exact local port identity enters the selected message source");
     scenario.scheduler.host_op_sender().send_selected_host_source(
-        entry.clone(), dreamvm_node_substrate::SendDest::LocalPid(entry.clone()), source,
+        port_owner, dreamvm_node_substrate::SendDest::LocalPid(entry.clone()), source,
     ).unwrap_or_else(|_| panic!("the waiting port-data probe accepts its source"));
     let actual = scenario.drive_to_exit(&entry);
     assert_eq!(actual, "port_data_success");
@@ -324,15 +355,57 @@ fn direct_port_data_retains_dynamic_nested_maps_and_live_ets_reference() {
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     let eval = format!(
         "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
-         process_flag(trap_exit,true), Port=open_port({{spawn,\"ram_file\"}},[binary]), \
+         process_flag(trap_exit,true), Port=open_port({{spawn,\"ram_file_drv\"}},[binary]), \
          self() ! {{continue,Port}}, Result={FIXTURE}:probe_data(), \
          io:format(\"~0p~n\",[Result]), halt().",
         fixture.display(),
     );
     let output = Command::new(otp.root().join("bin/erl"))
+        .env("ERL_FLAGS", "+S 1:1 +SDcpu 1 +SDio 1")
         .args(["-noshell", "-eval"]).arg(eval).output()
         .expect("run the pinned OTP direct port-data oracle");
     assert!(output.status.success(), "OTP port-data oracle fails: {}",
         String::from_utf8_lossy(&output.stderr));
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), actual);
+}
+
+#[test]
+fn completed_return_retains_dynamic_nested_map_and_reference() {
+    let runtime = tokio::runtime::Runtime::new().expect("create completed-return runtime");
+    let _runtime_guard = runtime.enter();
+    let mut scenario = Scenario::new();
+    let entry = scenario.spawn_named_probe("probe_return");
+    let returned = scenario.drive_to_return(&entry);
+    let actual = dreamvm_etf::owned_to_etf(returned)
+        .expect("the complete dynamic return projects through public scheduler egress");
+    let erly_etf::Term::Map(pairs) = &actual else {
+        panic!("completed return must retain its HAMT map");
+    };
+    assert_eq!(pairs.len(), 33);
+    for key in 1..=32 {
+        assert!(pairs.contains(&(
+            erly_etf::Term::SmallInteger(key),
+            erly_etf::Term::Atom(Atom::known("v")),
+        )));
+    }
+    let nested = pairs.iter().find(|(key, _)|
+        key == &erly_etf::Term::Atom(Atom::known("nested")))
+        .map(|(_, value)| value).expect("the runtime replacement retains nested");
+    let erly_etf::Term::Map(nested) = nested else {
+        panic!("the runtime replacement remains a nested map");
+    };
+    assert_eq!(nested.len(), 2);
+    assert!(nested.iter().any(|(key, value)|
+        key == &erly_etf::Term::Atom(Atom::known("tid"))
+            && matches!(value, erly_etf::Term::Reference(_))));
+    assert!(nested.contains(&(
+        erly_etf::Term::Atom(Atom::known("value")),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(Atom::known("deep")),
+            erly_etf::Term::List {
+                elements: vec![erly_etf::Term::SmallInteger(1), erly_etf::Term::SmallInteger(2)],
+                tail: Box::new(erly_etf::Term::Nil),
+            },
+        ]),
+    )));
 }
