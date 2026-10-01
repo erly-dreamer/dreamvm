@@ -70,8 +70,13 @@ fn runtime() -> Runtime {
         .expect("runtime builds")
 }
 
-fn reply_to_next_ticktime_request(state: &NetTicktimeState, reply: NetTicktimeReply) -> (u64, u64) {
+fn reply_to_next_ticktime_request(
+    sched: &mut Scheduler,
+    state: &NetTicktimeState,
+    reply: NetTicktimeReply,
+) -> (u64, u64) {
     for _ in 0..300 {
+        let _ = sched.run_one();
         if let Some(request) = state.drain().into_iter().next() {
             let values = (request.milliseconds, request.transition_period_ms);
             let _ = request.reply.send(reply);
@@ -417,7 +422,11 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     );
     let _ = sched.run_one();
     assert_eq!(
-        reply_to_next_ticktime_request(&net_ticktime_state, NetTicktimeReply::Unchanged),
+        reply_to_next_ticktime_request(
+            &mut sched,
+            &net_ticktime_state,
+            NetTicktimeReply::Unchanged,
+        ),
         (60_000, 60_000)
     );
     let same_tick_reply = poll_for_reply(&mut sched, &caller, &mut pending, &same_tick_ref, 300);
@@ -447,7 +456,11 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     );
     let _ = sched.run_one();
     assert_eq!(
-        reply_to_next_ticktime_request(&net_ticktime_state, NetTicktimeReply::ChangeInitiated),
+        reply_to_next_ticktime_request(
+            &mut sched,
+            &net_ticktime_state,
+            NetTicktimeReply::ChangeInitiated,
+        ),
         (30_000, 60_000)
     );
     let changed_tick_reply = poll_for_reply(&mut sched, &caller, &mut pending, &changed_tick_ref, 300);
