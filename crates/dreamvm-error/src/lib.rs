@@ -398,6 +398,10 @@ impl<'resume> MailboxMessageResumeContext<'resume> {
     }
 
     /// Observe tuple arity without exposing the matched resident value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination failure if the requested matched-message path cannot be projected.
     pub fn tuple_arity(
         &mut self,
         path: MailboxMessagePath,
@@ -406,6 +410,10 @@ impl<'resume> MailboxMessageResumeContext<'resume> {
     }
 
     /// Observe atom identity without exposing the matched resident value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination failure if the requested matched-message path cannot be projected.
     pub fn atom_identity(
         &mut self,
         path: MailboxMessagePath,
@@ -439,6 +447,11 @@ impl<'resume> MailboxMessageResumeContext<'resume> {
     }
 
     /// Return one exact role of the matched message.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated terminal attempt or propagates a final destination failure.
+    /// A transient prepublication refusal returns an intact retry disposition.
     pub fn return_message_role(
         &mut self,
         retirement: Box<dyn MailboxResumeRecipe + Send>,
@@ -448,6 +461,11 @@ impl<'resume> MailboxMessageResumeContext<'resume> {
     }
 
     /// Build one result around an exact role of the matched message.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated terminal attempt or propagates a final destination failure.
+    /// A transient prepublication refusal returns an intact retry disposition.
     pub fn return_message_role_build(
         &mut self,
         retirement: Box<dyn MailboxResumeRecipe + Send>,
@@ -461,6 +479,11 @@ impl<'resume> MailboxMessageResumeContext<'resume> {
     }
 
     /// Return a rootless result after matching the current message.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated terminal attempt or propagates a final destination failure.
+    /// A transient prepublication refusal returns an intact retry disposition.
     pub fn return_rootless(
         &mut self,
         retirement: Box<dyn MailboxResumeRecipe + Send>,
@@ -496,6 +519,11 @@ impl<'resume> MailboxResumeContext<'resume> {
     }
 
     /// Return a rootless timeout or interruption result.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated terminal attempt or propagates a final destination failure.
+    /// A transient prepublication refusal returns an intact retry disposition.
     pub fn return_rootless(
         &mut self,
         retirement: Box<dyn MailboxResumeRecipe + Send>,
@@ -508,6 +536,11 @@ impl<'resume> MailboxResumeContext<'resume> {
     }
 
     /// Retry one already selected terminal without invoking its recipe again.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated terminal attempt or propagates a final destination failure.
+    /// A transient prepublication refusal returns an intact retry disposition.
     pub fn resume_request(
         &mut self,
         request: MailboxResumeRequest,
@@ -667,6 +700,10 @@ impl PrimFileListDirResumeRequest {
     }
 
     /// Seal one thread-bound return plan for the current attempt.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the retained source's build-plan preparation rejection.
     pub fn prepare_return_plan(
         &self,
     ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
@@ -800,6 +837,10 @@ impl LoaderFileResumeRequest {
     }
 
     /// Seal the rootless return plan for one destination attempt.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the retained source's build-plan preparation rejection.
     pub fn prepare_return_plan(
         &self,
     ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
@@ -1012,6 +1053,11 @@ impl<'resume> ResumeContext<'resume> {
     ///
     /// The exact destination checks the retained generation and executable
     /// owner. No callback executes and no result value is published here.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated terminal attempt or a destination refusal of the retained
+    /// Rustler completion and its generation or executable owner.
     pub fn resume_rustler_call(
         &mut self,
         request: RustlerCallResumeRequest,
@@ -1358,6 +1404,11 @@ impl<'resume> ResumeContext<'resume> {
     /// A transient destination refusal produces a retry disposition that owns
     /// the same rootless request. The trap body and filesystem operation are
     /// never replayed.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated terminal attempt or propagates a final destination failure.
+    /// A transient refusal retains the request in a retry disposition.
     pub fn return_prim_file_list_dir(
         &mut self,
         warnings: Vec<FilenameWarning>,
@@ -1370,6 +1421,11 @@ impl<'resume> ResumeContext<'resume> {
     }
 
     /// Settle the loader error event and its bare `error` return together.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated terminal attempt or propagates a final destination failure.
+    /// A transient refusal retains the request in a retry disposition.
     pub fn return_loader_file_error(
         &mut self,
         error: LoaderFileError,
@@ -3310,6 +3366,11 @@ pub struct YieldingResumeContext<'resume> {
 impl<'resume> YieldingResumeContext<'resume> {
     /// Settle one source-free selected trace request through the scheduler's
     /// process owner and final destination transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the trace request or its final transaction.
     pub fn settle_trace4(
         &mut self,
         request: &YieldingTrace4Request,
@@ -3437,6 +3498,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Advance one bounded semantic comparison over two retained roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained roots or requested semantic operation.
     pub fn advance_semantic_pair(
         &mut self,
         left: YieldingRootId,
@@ -3450,6 +3516,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Read a positive portable-hash range from one retained integer root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained roots or requested semantic operation.
     pub fn portable_hash_range(
         &mut self,
         root: YieldingRootId,
@@ -3459,6 +3530,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Advance one bounded portable hash over the exact retained source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained roots or requested semantic operation.
     pub fn advance_portable_hash(
         &mut self,
         source: YieldingRootId,
@@ -3470,6 +3546,12 @@ impl<'resume> YieldingResumeContext<'resume> {
             .advance_portable_hash(source, algorithm, work_budget)
     }
 
+    /// Read the lexical class of one retained ETF source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained source projection.
     pub fn etf_term_class(
         &mut self,
         root: YieldingRootId,
@@ -3478,6 +3560,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_term_class(root)
     }
 
+    /// Read an ETF source identity when its class carries one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained identity projection.
     pub fn etf_identity(
         &mut self,
         root: YieldingRootId,
@@ -3486,6 +3574,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_identity(root)
     }
 
+    /// Read the header of one retained fun source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained fun-header projection.
     pub fn etf_fun_header(
         &mut self,
         root: YieldingRootId,
@@ -3494,6 +3588,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_fun_header(root)
     }
 
+    /// Retain one fun environment value by index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the fun root, environment index, or root retention.
     pub fn retain_etf_fun_environment(
         &mut self,
         root: YieldingRootId,
@@ -3503,6 +3603,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.retain_etf_fun_environment(root, index)
     }
 
+    /// Read one retained native record header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained native record projection.
     pub fn etf_native_record_header(
         &mut self,
         root: YieldingRootId,
@@ -3511,6 +3617,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_native_record_header(root)
     }
 
+    /// Retain one native record field value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the native record root, requested field, or root retention.
     pub fn retain_etf_native_record_value(
         &mut self,
         root: YieldingRootId,
@@ -3520,6 +3632,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.retain_etf_native_record_value(root, field)
     }
 
+    /// Read the bit length of one retained bitstring source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained bitstring projection.
     pub fn etf_bitstring_len(
         &mut self,
         root: YieldingRootId,
@@ -3528,6 +3646,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_bitstring_len(root)
     }
 
+    /// Observe whether an ETF source has a scattered payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained iovec payload projection.
     pub fn etf_iovec_scattered_payload(
         &mut self,
         root: YieldingRootId,
@@ -3536,6 +3660,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_iovec_scattered_payload(root)
     }
 
+    /// Read the prepared binary source for ETF iovec construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained binary source preparation.
     pub fn etf_iovec_binary_source(
         &mut self,
         root: YieldingRootId,
@@ -3545,6 +3675,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_iovec_binary_source(root)
     }
 
+    /// Read one bounded bitstring chunk for ETF encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the retained bitstring or requested chunk.
     pub fn etf_bitstring_chunk(
         &mut self,
         root: YieldingRootId,
@@ -3556,11 +3692,23 @@ impl<'resume> YieldingResumeContext<'resume> {
             .etf_bitstring_chunk(root, bit_offset, width)
     }
 
+    /// Retain a nil root for ETF construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects nil-root retention.
     pub fn retain_etf_nil_root(&mut self) -> Result<YieldingRootId, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.retain_etf_nil_root()
     }
 
+    /// Read the destination VM identity domain for ETF processing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the VM identity-domain query.
     pub fn etf_identity_domain(
         &mut self,
     ) -> Result<dreamvm_term::VmIdentityDomain, YieldingResumeFailure> {
@@ -3568,6 +3716,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_identity_domain()
     }
 
+    /// Resolve an atom through the selected ETF admission policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects atom resolution under the requested admission policy.
     pub fn resolve_etf_atom(
         &mut self,
         atom: &erly_symbols::Atom,
@@ -3577,6 +3731,12 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.resolve_etf_atom(atom, admission)
     }
 
+    /// Resolve an export through the selected ETF admission policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects export resolution under the requested admission policy.
     pub fn resolve_etf_export(
         &mut self,
         module: &erly_symbols::Atom,
@@ -3589,6 +3749,12 @@ impl<'resume> YieldingResumeContext<'resume> {
             .resolve_etf_export(module, function, arity, admission)
     }
 
+    /// Recover the retained payload of a magic reference when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects magic-reference payload recovery.
     pub fn recover_etf_magic(
         &mut self,
         reference: &dreamvm_term::Ref,
@@ -3599,6 +3765,11 @@ impl<'resume> YieldingResumeContext<'resume> {
 
     /// Publish one ordered MagicRef recovery association through the runtime
     /// identity authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects publication of the magic-reference recovery association.
     pub fn save_etf_magic_reference(
         &mut self,
         reference: &dreamvm_term::Ref,
@@ -3919,6 +4090,11 @@ impl<'resume> YieldingResumeContext<'resume> {
 
     /// Advance a bounded scalar prefix or the destination's ordinary single
     /// entry path, preserving the exact committed association count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects the snapshot, accumulator, or bounded advance.
     pub fn advance_map_snapshot_batch(
         &mut self,
         snapshot: YieldingMapSnapshotId,
@@ -4099,6 +4275,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     /// The builder sees that owner as ExistingRoot ordinal zero. A rejected
     /// plan or destination leaves this context active; callers that may retry
     /// must retain their source and supply a fresh cheap owner clone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal, the builder
+    /// rejects the plan, or the destination rejects its atomic installation.
     pub fn return_owned_term_build(
         &mut self,
         value: dreamvm_term::OwnedTerm,
@@ -4128,6 +4309,11 @@ impl<'resume> YieldingResumeContext<'resume> {
 
     /// Build one result around immutable source roles retained by this call.
     /// A refusal leaves the context active and publishes no source role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal, the builder
+    /// rejects the plan, or the destination rejects its atomic installation.
     pub fn return_owned_terms_build(
         &mut self,
         values: Vec<dreamvm_term::OwnedTerm>,
@@ -4156,6 +4342,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Atomically publish one already prepared destination-local build plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects atomic publication.
     pub fn return_prepared_term_plan(
         &mut self,
         plan: dreamvm_term::PreparedTermBuildPlan,
@@ -4220,6 +4411,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Atomically raise `badarg` with the canonical EEP-54 `badopt` cause.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects atomic publication.
     pub fn raise_badopt(&mut self) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
@@ -4236,6 +4432,11 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Atomically raise `system_limit` from the current yielding BIF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] if the context is terminal or the
+    /// destination rejects atomic publication.
     pub fn raise_system_limit(&mut self) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
