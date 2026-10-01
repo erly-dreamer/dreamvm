@@ -13,7 +13,7 @@ use dreamvm_host_runtime::{
     TypedCallReply, TypedGenServer, calls,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, TermRef};
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
@@ -64,7 +64,7 @@ impl TypedGenServer for ChannelCounter {
         TypedAction::Continue
     }
 
-    fn handle_foreign_cast(&mut self, _term: TermRef<'_>, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_foreign_cast(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction {
         self.foreign_casts += 1;
         TypedAction::Continue
     }
@@ -86,7 +86,7 @@ impl HandleCall<StopChannelCounter> for ChannelCounter {
         _request: StopChannelCounter,
         _: &mut SvcCtx<'_>,
     ) -> TypedCallReply<i64> {
-        TypedCallReply::stop(0, Atom::known("normal"))
+        TypedCallReply::stop(0, OwnedTerm::portable_atom(Atom::known("normal")))
     }
 }
 

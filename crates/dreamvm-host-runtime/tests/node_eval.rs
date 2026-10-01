@@ -110,8 +110,8 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
         };
         match ingress.try_send(op) {
             Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            Err(error) if error.is_full() => break,
+            Err(_) => {
                 panic!("scheduler ingress closed before the test started")
             }
         }

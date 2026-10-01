@@ -3,7 +3,6 @@
 #![cfg(feature = "beam")]
 
 use dreamvm_host_runtime::{BeamEnvironment, ShutdownOutcome, Vm, VmConfig};
-use dreamvm_nif::IoData;
 use erly_symbols::Atom;
 use std::time::Duration;
 
@@ -24,7 +23,7 @@ fn vm_config_controls_beam_environment_and_child_inheritance() {
     ))
     .expect("start with explicit environment");
 
-    let configured: IoData = vm
+    let configured: Vec<u8> = vm
         .node()
         .eval_blocking(
             "environment_probe",
@@ -49,7 +48,7 @@ fn vm_config_controls_beam_environment_and_child_inheritance() {
 
     #[cfg(unix)]
     {
-        let output: IoData = vm
+        let output: Vec<u8> = vm
             .node()
             .eval_blocking(
                 "environment_probe",
@@ -79,7 +78,7 @@ fn vm_config_controls_beam_environment_and_child_inheritance() {
     if let Ok(host_path) = std::env::var("PATH") {
         let vm = Vm::start_blocking(config(BeamEnvironment::host_snapshot()))
             .expect("start with host snapshot");
-        let vm_path: IoData = vm
+        let vm_path: Vec<u8> = vm
             .node()
             .eval_blocking(
                 "environment_probe",

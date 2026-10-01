@@ -18,8 +18,7 @@ use dreamvm_host_runtime::raw_gen_server::{
 use dreamvm_host_runtime::{
     CompileError, EvalError, Node, ServiceSpec, ShutdownOutcome, Vm, VmConfig,
 };
-use dreamvm_nif::{ExceptionClass, ImportError, OwnedTerm, beam_module};
-use dreamvm_term::Term;
+use dreamvm_nif::{ExceptionClass, ImportError, beam_module};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Mfa};
 
@@ -107,105 +106,13 @@ impl GenServer for DeferredAdder {
     }
 }
 
-fn atom(s: &str) -> Term {
-    Term::atom(Atom::known(s))
-}
-
-fn list(items: Vec<Term>) -> Term {
-    items
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |acc, t| Term::cons(t, acc))
-}
-
-/// An Erlang string (a list of codepoints), as expected by `erl_scan:string/1`.
-fn erl_string(s: &str) -> Term {
-    list(s.chars().map(|c| Term::int(c as i64)).collect())
-}
-
-fn to_vec(t: &Term) -> Vec<Term> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        let next = match cur.view() {
-            dreamvm_term::ReprView::Cons(h, tl) => {
-                out.push(h.clone());
-                tl.clone()
-            }
-            _ => return out,
-        };
-        cur = next;
-    }
-}
-
-fn is_atom(t: &Term, s: &str) -> bool {
-    matches!(t.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == s)
-}
-
-/// `{Tag, ..}` -> its elements.
-fn expect_tagged(t: &Term, tag: &str) -> Vec<Term> {
-    let elems = t
-        .as_tuple()
-        .unwrap_or_else(|| panic!("expected a {{{tag}, ..}} tuple, got {t:?}"));
-    assert!(is_atom(&elems[0], tag), "expected {tag}, got {t:?}");
-    elems.to_vec()
-}
-
-fn eval_terms(node: &Node, module: &str, function: &str, args: Vec<Term>) -> Term {
-    node.eval_terms_blocking(
-        module,
-        function,
-        args.iter().map(OwnedTerm::from_raw).collect(),
-        Duration::from_secs(10),
-    )
-    .map(OwnedTerm::into_raw)
-    .unwrap_or_else(|error| panic!("{module}:{function} failed: {error}"))
-}
-
-/// `erl_scan` -> `erl_parse:parse_form` per form -> `compile:forms/2` ->
-/// `erlang:load_module/2`, all running inside the embedded VM.
+/// Compile and load Erlang source through the embedded VM's scanner, parser,
+/// compiler, and code loader, using their owned argument and reply boundaries.
 fn define_erlang_module(node: &Node, src: &str) -> String {
-    let scanned = eval_terms(node, "erl_scan", "string", vec![erl_string(src)]);
-    let tokens = to_vec(&expect_tagged(&scanned, "ok")[1]);
-
-    let mut forms = Vec::new();
-    let mut chunk = Vec::new();
-    for t in tokens {
-        let is_dot = t
-            .as_tuple()
-            .and_then(|e| e.first())
-            .map(|h| is_atom(h, "dot"))
-            .unwrap_or(false);
-        chunk.push(t);
-        if is_dot {
-            let parsed = eval_terms(
-                node,
-                "erl_parse",
-                "parse_form",
-                vec![list(std::mem::take(&mut chunk))],
-            );
-            forms.push(expect_tagged(&parsed, "ok")[1].clone());
-        }
-    }
-
-    let opts = list(vec![atom("binary"), atom("return_errors")]);
-    let compiled = eval_terms(node, "compile", "forms", vec![list(forms), opts]);
-    let ok = expect_tagged(&compiled, "ok");
-    let module = match ok[1].view() {
-        dreamvm_term::ReprView::Atom(a) => a.atom().as_str().to_string(),
-        other => panic!("compile:forms/2 module name was not an atom: {other:?}"),
-    };
-    let beam = ok[2].clone();
-    assert!(
-        beam.is_binary(),
-        "compile:forms/2 must return a binary image"
-    );
-
-    // OTP represents prepared code as a reference, so DREAM's loader does too.
-    let loaded = eval_terms(node, "erlang", "load_module", vec![ok[1].clone(), beam]);
-    let m = expect_tagged(&loaded, "module");
-    assert!(is_atom(&m[1], &module));
-    module
+    node.compile_and_load_blocking(src, Duration::from_secs(10))
+        .expect("embedded VM compiles and loads Erlang source")
+        .as_str()
+        .to_owned()
 }
 
 /// Resolve the pinned OTP root through the one sanctioned resolver.
@@ -500,7 +407,10 @@ fn node_eval_and_compile_match_pinned_otp_terminal_shapes() {
         panic!("boom/0 must preserve its typed exception")
     };
     assert_eq!(exception.class, ExceptionClass::Error);
-    let reason: Atom = exception.reason.decode().expect("decode raised atom");
+    let reason_term = dreamvm_etf::owned_to_etf(exception.reason).expect("project raised reason");
+    let EtfTerm::Atom(reason) = &reason_term else {
+        panic!("boom/0 reason must be an atom")
+    };
     let reason = reason.as_str();
     let dream_shape = format!("{{{value},error,{reason}}}\n");
     assert_eq!(dream_shape, otp_shape);

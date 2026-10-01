@@ -1,8 +1,7 @@
 //! Selected typed-host consumers of `dreamvm_native:get_state/1,2`.
 //!
-//! The default typed-gen-server integration target exercises the legacy
-//! borrowed codec. This focused target keeps the selected owned codec active
-//! while running the same committed BEAM probe through a real scheduler.
+//! A real scheduler runs the committed BEAM probe against the ordinary owned
+//! codec and canonical process BIF provider.
 
 #![cfg(feature = "beam")]
 
@@ -13,13 +12,11 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
-use dreamvm_error::{BifCostMetadata, BifVisibility};
 use dreamvm_host_runtime::{NoMessage, SchedulerRuntime, TypedGenServer, spawn_typed_gen_server};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{BifResolver, OwnedTerm};
+use dreamvm_term::OwnedTerm;
 use erly_symbols::Atom;
 use tokio::runtime::Runtime;
 
@@ -35,44 +32,11 @@ fn runtime() -> Runtime {
         .expect("runtime builds")
 }
 
-fn unexpected_fixture_bif<'call>(
-    call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.raise(ExceptionSpec::Badarg)
-        .expect("fixture-only selected terminal installs")
-}
-
 fn get_state_bif_table() -> BifTable {
     // Keep the concrete provider linked into this focused integration binary.
     let _process_table_anchor = dreamvm_bif_erlang::process::ProcessBifTable::new();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
-        .iter()
-        .copied()
-        .filter(|&(module, function, arity)| {
-            let module = Atom::from_utf8(module.as_bytes()).unwrap();
-            let function = Atom::from_utf8(function.as_bytes()).unwrap();
-            bifs.resolve_bif(&module, &function, arity).is_none()
-                && bifs
-                    .resolve_process_bif_index(&module, &function, arity)
-                    .is_none()
-        })
-        .map(|(module, function, arity)| BifRegistration {
-            module,
-            function,
-            arity,
-            cost_model: BifCostModel::Constant(1),
-            func: unexpected_fixture_bif,
-            cost_metadata: BifCostMetadata::legacy(),
-            capability: None,
-            visibility: BifVisibility::Public,
-            native_impl: env!("CARGO_PKG_NAME"),
-            origin: module_path!(),
-        })
-        .collect::<Vec<_>>();
-    bifs.extend_entries(missing);
     bifs
 }
 

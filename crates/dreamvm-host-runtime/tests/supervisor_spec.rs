@@ -18,14 +18,17 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::ProcessLimit;
 use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec,
-    RestartType, SchedulerRuntime, ServiceSpec, Shutdown, SpawnError, SpecError,
-    SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-    SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+    AutoShutdown, Child, PendingWorkLimit, PendingWorkLimits, ProcessSpec, RestartType,
+    SchedulerRuntime, ServiceSpec, Shutdown, SpawnError, SpecError, SupervisorChildCounts,
+    SupervisorChildStartError, SupervisorChildStatus, SupervisorOperationError, SupervisorSpec,
+    SupervisorStartError, SupervisorStrategy,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Encode, TermBuilder};
-use dreamvm_process::ExitReason;
+use dreamvm_nif::{
+    Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
+    SelectedEncodeContext,
+};
+use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_sched::Scheduler;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -169,8 +172,29 @@ impl GenServer for RestartWorker {
 struct StopWorker;
 
 impl Encode for StopWorker {
-    fn encode(&self, builder: &mut TermBuilder) {
-        atom("stop").encode(builder);
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        atom("stop").encode_selected(context)
+    }
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve owned reason cursor")),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode the exact owned exit reason"),
+        };
     }
 }
 
@@ -211,11 +235,10 @@ fn node_start_preserves_the_gen_server_init_error_source() {
         panic!("expected a typed initial gen_server failure, got {error:?}");
     };
     assert_eq!(id, atom("failing_worker"));
-    assert!(matches!(
-        source,
-        SpawnError::InitFailed { reason }
-            if reason.decode::<Atom>() == Ok(atom("bad_configuration"))
-    ));
+    let SpawnError::InitFailed { reason } = source else {
+        panic!("expected the callback's initialization failure");
+    };
+    assert_eq!(decode_owned::<Atom>(reason), atom("bad_configuration"));
 
     drop(vm);
 }
@@ -230,11 +253,10 @@ fn user_system_limit_init_reason_is_not_process_admission() {
         )))
         .expect_err("the callback deliberately rejects initialization");
 
-    assert!(matches!(
-        error,
-        SpawnError::InitFailed { reason }
-            if reason.decode::<Atom>() == Ok(atom("system_limit"))
-    ));
+    let SpawnError::InitFailed { reason } = error else {
+        panic!("expected the callback's initialization failure");
+    };
+    assert_eq!(decode_owned::<Atom>(reason), atom("system_limit"));
 }
 
 #[test]
@@ -380,12 +402,12 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
         .terminate_child_blocking(id.clone())
         .expect("termination waits for the child to stop");
     assert_eq!(
-        first
-            .wait_blocking()
-            .expect("stopped address reports monitor result")
-            .decode::<Atom>()
-            .expect("atom reason")
-            .as_str(),
+        decode_owned::<Atom>(
+            first
+                .wait_blocking()
+                .expect("stopped address reports monitor result")
+        )
+        .as_str(),
         "noproc"
     );
     let children = supervisor.children_blocking().expect("list stopped child");
@@ -432,7 +454,7 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
         let _factory_owns_application_state = &factory_marker;
         ProcessSpec::async_task(|mut ctx| async move {
             ctx.ready();
-            std::future::pending::<Result<(), ExitReason>>().await
+            std::future::pending::<Result<(), SelectedNativeExitSource>>().await
         })
         .registered(temporary_name.clone())
     })
@@ -540,9 +562,12 @@ fn supervised_restart_reuses_capacity_at_the_process_limit() {
                             ctx.ready();
                             if generation == 0 {
                                 tokio::time::sleep(Duration::from_millis(20)).await;
-                                Err(ExitReason::shutdown("restart probe".to_owned()))
+                                Err(SelectedNativeExitSource::from_typed((
+                                    atom("shutdown"),
+                                    "restart probe".to_owned(),
+                                )))
                             } else {
-                                std::future::pending::<Result<(), ExitReason>>().await
+                                std::future::pending::<Result<(), SelectedNativeExitSource>>().await
                             }
                         })
                     })
@@ -582,9 +607,12 @@ fn supervised_restart_starts_with_fresh_pending_message_accounting() {
                                 while !release_first.load(Ordering::SeqCst) {
                                     tokio::time::sleep(Duration::from_millis(5)).await;
                                 }
-                                Err(ExitReason::shutdown("restart probe".to_owned()))
+                                Err(SelectedNativeExitSource::from_typed((
+                                    atom("shutdown"),
+                                    "restart probe".to_owned(),
+                                )))
                             } else {
-                                std::future::pending::<Result<(), ExitReason>>().await
+                                std::future::pending::<Result<(), SelectedNativeExitSource>>().await
                             }
                         })
                         .pending_work_limits(pending_limits)
