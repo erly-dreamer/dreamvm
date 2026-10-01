@@ -72353,7 +72353,7 @@ mod tests {
                 },
                 RelocationFaultSelector::default(),
             )
-            .unwrap();
+            .unwrap_or_else(|failure| panic!("resident fixture growth: {:?}", failure.rejection));
         owner = grown.owner;
         let binary = grown.roots[0];
         let tuple = grown.roots[1];
