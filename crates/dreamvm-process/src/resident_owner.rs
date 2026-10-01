@@ -95,6 +95,10 @@ pub trait ResidentOwner {
     /// Failure returns the intact observational request. Success proves the
     /// subsequent commit is allocation-free and infallible, so a producer can
     /// reserve here before mutating resident state or publishing ingress.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the intact move-only observational request without allocating"
+    )]
     fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,
@@ -243,6 +247,10 @@ pub trait ResidentOwner {
 
     /// Park one selected sender only after both halves of the port-keyed
     /// relationship have allocation-complete storage.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "allocation refusal preserves the existing port relationship for retry"
+    )]
     fn settle_selected_dist_port_suspend(
         &mut self,
         sender: &Pid,
@@ -295,6 +303,10 @@ pub trait ResidentOwner {
 
     /// Retain the exact scheduler-local sender cohort before a selected
     /// resume-all cursor performs its first effect.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "snapshot admission has one opaque allocation refusal before effects"
+    )]
     fn try_snapshot_selected_dist_port_parked(
         &self,
         dist_port: &DreamPort,
@@ -308,6 +320,10 @@ pub trait ResidentOwner {
     /// The caller advances its durable cursor only after this returns `Ok`.
     /// Allocation failure therefore leaves both forward and reverse holds
     /// intact and the original distribution event at the FIFO head.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "allocation refusal retains both holds and the original FIFO event for retry"
+    )]
     fn settle_selected_dist_port_resume_sender(
         &mut self,
         sender: &Pid,

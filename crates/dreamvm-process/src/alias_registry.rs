@@ -516,7 +516,7 @@ impl AliasRegistry {
                     return Err(sender);
                 }
                 self.channel_monitors_by_target
-                    .insert(target_key.clone(), (target.clone(), aliases));
+                    .insert(target_key, (target.clone(), aliases));
             }
         }
         sender.monitor_target = Some(target.clone());
@@ -1090,6 +1090,10 @@ impl Drop for SelectedChannelAliasReservation {
 /// `Ok(None)` means the alias is absent or is a process alias. `Err(())`
 /// means another send owns the route or the nonwrapping generation exhausted.
 #[doc(hidden)]
+#[allow(
+    clippy::result_unit_err,
+    reason = "the existing reservation protocol exposes an opaque refusal without another owner"
+)]
 pub fn reserve_selected_channel_alias(
     registry: &SharedAliasRegistry,
     alias: &Ref,

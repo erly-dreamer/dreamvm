@@ -32,6 +32,10 @@ impl SeqTraceResetGeneration {
     /// # Errors
     ///
     /// Returns `Err(())` without mutation when the generation is exhausted.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "generation exhaustion is the sole refusal and retains the current stamp"
+    )]
     pub fn advance(&self) -> Result<(), ()> {
         self.0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {

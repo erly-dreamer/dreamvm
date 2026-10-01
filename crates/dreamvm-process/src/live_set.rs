@@ -1376,7 +1376,6 @@ pub(crate) enum RouteUpdateError {
     NotLive,
     RouteAlreadyPresent,
     StaleGeneration,
-    StaleProducer,
     RoutesDisabled,
     HomeOutOfRange,
     CorruptState,
@@ -1909,6 +1908,10 @@ impl LiveSet {
     /// arrival-state locks have been released, so it may query this live set
     /// and acquire its own resource locks. A later cleanup claim does not
     /// notify again.
+    ///
+    /// # Panics
+    ///
+    /// Panics if VM construction binds a second close observer.
     pub fn register_close_observer(&self, observer: Arc<dyn Fn(&Pid) + Send + Sync>) {
         assert!(
             self.publication.close_observer.set(observer).is_ok(),
@@ -2128,6 +2131,10 @@ impl LiveSet {
     /// # Errors
     ///
     /// Returns the scratch allocation refusal before producing a snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a stored local address was not minted by this VM.
     pub fn try_snapshot(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
         let mut guards = Vec::new();
         guards.try_reserve_exact(self.publication.shards.len())?;
@@ -2230,13 +2237,6 @@ impl LiveSet {
     }
 
     #[cfg(test)]
-    pub(crate) fn fail_next_publication_reservation(&self) {
-        self.publication
-            .fail_next_reservation
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_route_epoch(&self, pid: &Pid, epoch: RouteEpoch) {
         let key = self
             .publication
@@ -2258,41 +2258,10 @@ impl LiveSet {
     }
 
     #[cfg(test)]
-    pub(crate) fn closing_source_phase(&self, pid: &Pid) -> Option<PublicationPhase> {
-        let key = self.publication.local_key(pid)?;
-        let guard = self.publication.shards[shard_of_key(key)]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cell = guard.entries.get(&key).and_then(PublicationEntry::live)?;
-        let state = cell
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let decoded = cell.decode(&state).ok()?;
-        if matches!(decoded.phase, ArrivalPhase::Closing) {
-            decoded.source_phase
-        } else {
-            None
-        }
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_next_directory_generation(&self, generation: u64) {
         self.publication
             .next_generation
             .store(generation, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn dead_tombstone(&self, pid: &Pid) -> Option<(DirectoryGeneration, usize)> {
-        let key = self.publication.local_key(pid)?;
-        let guard = self.publication.shards[shard_of_key(key)]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.entries.get(&key)? {
-            PublicationEntry::Live(_) => None,
-            PublicationEntry::Dead(dead) => Some((dead.generation, dead.cell.strong_count())),
-        }
     }
 
     #[cfg(test)]

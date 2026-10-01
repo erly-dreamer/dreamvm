@@ -363,7 +363,7 @@ impl PidDirectory {
         self.admission.limit()
     }
 
-    #[cfg(any(test, feature = "fault-inject"))]
+    #[cfg(feature = "fault-inject")]
     pub(crate) fn admitted_count(&self) -> u32 {
         self.admission.count()
     }
@@ -396,6 +396,7 @@ impl PidDirectory {
         Ok((pid, generation))
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_close(self: &Arc<Self>, pid: &Pid) -> Option<ClosingPid> {
         self.begin_close_exact(pid, None, true)
     }
@@ -699,6 +700,11 @@ impl ResolvedPidRoute {
     }
 
     /// Lazily install or retrieve the selected ingress for this still-current route.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a stale generation or epoch, invalid packed state, missing route,
+    /// or a route whose current phase no longer admits this arrival owner.
     pub fn open_arrival_ingress(&self) -> Result<Arc<crate::ArrivalIngress>, PidMigrationError> {
         self.route.open_arrival_ingress().map_err(Into::into)
     }
@@ -1402,8 +1408,6 @@ pub enum PidRouteUpdateError {
     RouteAlreadyPresent,
     /// The supplied directory generation no longer names the live record.
     StaleGeneration,
-    /// A retry supplied a producer other than the one already installed.
-    StaleProducer,
     /// Cross-scheduler routes have not been enabled for this VM.
     RoutesDisabled,
     /// A scheduler home cannot be represented by the checked u16 topology.
@@ -1482,7 +1486,6 @@ impl std::fmt::Display for PidRouteUpdateError {
             Self::NotLive => "the pid has no live directory generation",
             Self::RouteAlreadyPresent => "the live pid already has a route",
             Self::StaleGeneration => "the supplied directory generation is stale",
-            Self::StaleProducer => "the route update supplied a stale inbox producer",
             Self::RoutesDisabled => "cross-scheduler routes are disabled",
             Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
             Self::CorruptState => "the packed route state is invalid",
@@ -1500,7 +1503,6 @@ impl From<RouteUpdateError> for PidRouteUpdateError {
             RouteUpdateError::NotLive => Self::NotLive,
             RouteUpdateError::RouteAlreadyPresent => Self::RouteAlreadyPresent,
             RouteUpdateError::StaleGeneration => Self::StaleGeneration,
-            RouteUpdateError::StaleProducer => Self::StaleProducer,
             RouteUpdateError::RoutesDisabled => Self::RoutesDisabled,
             RouteUpdateError::HomeOutOfRange => Self::HomeOutOfRange,
             RouteUpdateError::CorruptState => Self::CorruptState,

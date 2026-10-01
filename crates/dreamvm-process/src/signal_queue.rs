@@ -206,6 +206,10 @@ pub enum ResidentSignalExitOrigin {
 /// placed in `SignalQueue`'s high-priority queue and is drained before any
 /// normal-priority signal. All other variants use the normal FIFO queue.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "prepared reply receipts retain their exact owners without a second fallible allocation"
+)]
 pub enum Signal {
     /// An exit signal sent directly via `erlang:exit/2` or propagated from
     /// a dying linked process.
@@ -458,19 +462,29 @@ pub enum Signal {
 
     /// Ordered suspension control carrying only preadmitted caller replies.
     ProcessSuspensionRequest {
+        /// Origin whose ordered request changes the suspension count.
         requester: Pid,
+        /// Exact suspension operation to fold.
         control: ProcessSuspensionControl,
+        /// Preadmitted primary reply to the origin.
         reply: crate::PreparedResidentSignalDelivery,
+        /// Optional preadmitted tagged reply to the origin.
         tag_reply: Option<crate::PreparedResidentSignalDelivery>,
     },
 
     /// Retire the caller-owned count after the canonical target exits.
-    SuspendTargetGone { target: Pid },
+    SuspendTargetGone {
+        /// Exited target whose origin count must retire.
+        target: Pid,
+    },
 
     /// Caller-ingress settlement of one exact origin count change.
     ProcessSuspensionReply {
+        /// Target named by the caller's exact count change.
         target: Pid,
+        /// Suspension operation settled by this reply.
         control: ProcessSuspensionControl,
+        /// Sole caller-owned completion for the operation.
         fence: dreamvm_resources::ProcessSuspensionReplyFence,
     },
 
