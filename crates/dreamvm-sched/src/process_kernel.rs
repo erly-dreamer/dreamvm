@@ -71851,6 +71851,84 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(feature = "beam")]
+    #[test]
+    fn rust_host_source_detach_charges_retry_and_ready_to_process_and_vm() {
+        struct OpaqueHost;
+        impl dreamvm_rust_process::RustProcess for OpaqueHost {
+            fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
+                Vec::new()
+            }
+        }
+
+        let mut kernel = claimed_kernel();
+        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
+        kernel.set_vm_registries(Arc::clone(&vm));
+        let pid = kernel
+            .admit_root_rust_host(
+                OpaqueHost,
+                RootRustHostConfig::new(SpawnOpts::default(), "detach-accounting"),
+            )
+            .expect("test host admission");
+        let (directory, key) = kernel.host_attachments.active_identity(&pid).unwrap();
+        let preflight = match kernel.prepare_rust_host_selected_send_preflight_for(
+            &pid,
+            crate::task::PendingResidentSendTarget::Pid(pid.clone()),
+            crate::host_attachment::RustHostEffectPurpose::Live,
+        ) {
+            RustHostResidentSendPreflightOutcome::Ready(preflight) => preflight,
+            _ => panic!("the live host accepts its own stable route"),
+        };
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut list = builder.nil()?;
+            for value in 0..513 {
+                let value = builder.small(value)?;
+                list = builder.cons(value, list)?;
+            }
+            builder.select_result(list)
+        })
+        .unwrap();
+        let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            kernel.state.term_domain_lease(),
+            plan,
+            |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        let mut pending = crate::host_attachment::PendingSelectedRustHostSend::from_state_for(
+            crate::host_attachment::RustHostEffectPurpose::Live,
+            crate::host_attachment::PendingSelectedRustHostSendState::Owned {
+                preflight,
+                source,
+                retirement_incident: false,
+            },
+        );
+        let mut charged_retry = false;
+        for _ in 0..256 {
+            let before = kernel.with_resident(&pid, |p| p.reductions).unwrap();
+            let vm_before = vm.runtime_metrics.reductions_total();
+            let outcome = kernel.prepare_rust_host_selected_send_source(
+                &pid, directory, key, pending,
+            );
+            let charged = kernel.with_resident(&pid, |p| p.reductions).unwrap() - before;
+            assert_eq!(vm.runtime_metrics.reductions_total() - vm_before, charged);
+            match outcome {
+                RustHostSendSourceSettlement::Retry(restored) => {
+                    charged_retry |= charged > 0;
+                    pending = restored;
+                }
+                RustHostSendSourceSettlement::Ready(prepared) => {
+                    assert!(charged_retry, "the large source requires charged detach retries");
+                    assert!(charged > 0, "the final detach pass charges its reported work");
+                    drop(prepared);
+                    return;
+                }
+                _ => panic!("the admitted same-VM source remains recoverable"),
+            }
+        }
+        panic!("the bounded source detach did not finish");
+    }
+
     #[cfg(not(feature = "beam"))]
     #[derive(Encode)]
     #[term(tuple)]
