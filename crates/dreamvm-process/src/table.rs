@@ -14620,6 +14620,10 @@ impl ProcessTable {
     /// are held after return. Called at fault time by the L9 daemon/capture
     /// site, which converts each entry to `dreamvm_logging::crashdump::
     /// ProcessInfo`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a retained process has lost its physical heap seat.
     pub fn process_snapshot(&self) -> Vec<ProcessSnapshot> {
         let mut out = Vec::with_capacity(self.processes.len());
         let names = self
@@ -14772,6 +14776,11 @@ impl ProcessTable {
     /// O(n_processes) scan of the honestly-tracked per-process heap + mailbox;
     /// broader allocator carriers are deliberately out (DREAM has no
     /// `alloc_util` framework to attribute them).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a retained process has lost its physical heap seat, or if
+    /// aggregate heap or message counts overflow with overflow checks enabled.
     pub fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
         let mut total_heap_words = 0usize;
         let mut total_message_queue_len = 0usize;

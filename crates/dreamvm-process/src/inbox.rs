@@ -1102,7 +1102,6 @@ impl ResidentStagedMessage {
     ///
     /// Panics if the source detacher and token disagree about whether a live
     /// label role exists. That mismatch is an internal producer invariant.
-    #[must_use]
     #[doc(hidden)]
     pub(crate) fn from_exact_current_source(
         batch: ProcessDetachedMessageRootBatch,
@@ -5072,7 +5071,6 @@ pub enum ResidentSignalPublicationPreparationError {
 
 impl ResidentSignalPublicationPreparationError {
     /// Recover the exact unconsumed recipe.
-    #[must_use]
     pub fn into_recipe(self) -> ResidentSignalPublicationRecipe {
         match self {
             Self::Reservation { recipe, .. }
@@ -5723,6 +5721,21 @@ impl PrevalidatedResidentStagedPublication {
 
 impl PrevalidatedResidentInboxPublication {
     /// Install the coupled payload and label under one complete root inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source recipe for retry if inventory admission or
+    /// root scratch allocation fails before transit. Invalid source or term
+    /// preparation and failures after source transit return terminal rejections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rejected preparation fails to retain its promised source
+    /// owner, or a prevalidated publication loses its exact destination layout.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
+    )]
     pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -5873,6 +5886,21 @@ impl PrevalidatedResidentInboxPublication {
 
 impl PrevalidatedResidentSystemTaskReplyPublication {
     /// Build and install one reply under the requester's complete inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source recipe for retry if inventory admission or
+    /// root scratch allocation fails before transit. Invalid source or term
+    /// preparation and failures after source transit return terminal rejections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rejected preparation fails to retain its promised source
+    /// owner, or a prevalidated publication loses its exact destination layout.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
+    )]
     pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -5977,6 +6005,21 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
 
 impl PrevalidatedResidentCallTracePublication {
     /// Build and install one call event under the tracer's complete inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source recipe for retry if inventory admission or
+    /// root scratch allocation fails before transit. Invalid source or term
+    /// preparation and failures after source transit return terminal rejections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rejected preparation fails to retain its promised source
+    /// owner, or a prevalidated publication loses its exact destination layout.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
+    )]
     pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -6084,6 +6127,21 @@ impl PrevalidatedResidentCallTracePublication {
 
 impl PrevalidatedResidentExitTracePublication {
     /// Build and install one exit event under the tracer's complete inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source recipe for retry if inventory admission or
+    /// root scratch allocation fails before transit. Invalid source or term
+    /// preparation and failures after source transit return terminal rejections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rejected preparation fails to retain its promised source
+    /// owner, or a prevalidated publication loses its exact destination layout.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
+    )]
     pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -6184,6 +6242,21 @@ impl PrevalidatedResidentExitTracePublication {
 
 impl PrevalidatedResidentSendTracePublication {
     /// Build and install one ordinary send event under the tracer inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source recipe for retry if inventory admission or
+    /// root scratch allocation fails before transit. Invalid source or term
+    /// preparation and failures after source transit return terminal rejections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rejected preparation fails to retain its promised source
+    /// owner, or a prevalidated publication loses its exact destination layout.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
+    )]
     pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -6285,6 +6358,21 @@ impl PrevalidatedResidentSendTracePublication {
 
 impl PrevalidatedResidentSeqTraceSendPublication {
     /// Build and install one sequential SEND under the tracer inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source recipe for retry if inventory admission or
+    /// root scratch allocation fails before transit. Invalid source or term
+    /// preparation and failures after source transit return terminal rejections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rejected preparation fails to retain its promised source
+    /// owner, or a prevalidated publication loses its exact destination layout.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
+    )]
     pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -6390,6 +6478,21 @@ impl PrevalidatedResidentSeqTraceSendPublication {
 
 impl PrevalidatedResidentSeqTraceReceivePublication {
     /// Build and install one receive event under the tracer's complete inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source recipe for retry if inventory admission or
+    /// root scratch allocation fails before transit. Invalid source or term
+    /// preparation and failures after source transit return terminal rejections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rejected preparation fails to retain its promised source
+    /// owner, or a prevalidated publication loses its exact destination layout.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
+    )]
     pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -6564,6 +6667,21 @@ impl PrevalidatedResidentSignalPublication {
 
 impl PrevalidatedResidentSignalPublication {
     /// Install zero, one, or two signal roles under one complete inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source recipe for retry if inventory admission or
+    /// root scratch allocation fails before transit. Invalid source or term
+    /// preparation and failures after source transit return terminal rejections.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rejected preparation fails to retain its promised source
+    /// owner, or a prevalidated publication loses its exact destination layout.
+    #[allow(
+        clippy::result_large_err,
+        reason = "pretransit rejection returns the unchanged move-only source recipe without another allocation"
+    )]
     pub fn install_for_scheduler_terminal<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -10692,7 +10810,7 @@ impl Inbox {
     #[cfg(test)]
     pub(crate) fn native_receive_snapshot_for_test(
         &self,
-    ) -> impl Copy + std::fmt::Debug + Eq + PartialEq + use<> {
+    ) -> impl Copy + std::fmt::Debug + Eq + use<> {
         self.publication_snapshot()
     }
 
@@ -13311,7 +13429,6 @@ impl Inbox {
     }
 
     /// Snapshot the next link identity and inherited sessions without consuming it.
-    #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_link_source(
         &self,
