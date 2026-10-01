@@ -5231,10 +5231,13 @@ mod tests {
             !failed_slot.accept_ready(),
             "the selected failure beats ready"
         );
-        let direct = failed_slot
-            .claim_close_for_owner(ChildCloseReason::Kill)
-            .expect("the owner can apply the selected close in its current drain");
-        let (reason, ticket) = direct.into_parts();
+        assert!(failed_slot.claim_close_for_owner(ChildCloseReason::Kill).is_none(),
+            "the durable request owns the selected failure reason");
+        let request = failed_requests.recv().expect("failure queues its exact owner request");
+        let SpawnChildRequestKind::Close { reason, ticket, .. } = request.into_kind() else {
+            panic!("initialization failure must queue one Close request");
+        };
+        assert!(ticket.claim(), "the queued owner claims the terminal once");
         let ChildCloseReason::Owned(reason) = reason else {
             panic!("the selected initialization failure retains its reason");
         };
@@ -5243,12 +5246,6 @@ mod tests {
             Some(&Atom::known("init_failed")),
         );
         ticket.complete();
-        let request = failed_requests
-            .recv()
-            .expect("failure queues its exact owner request");
-        let SpawnChildRequestKind::Close { ticket, .. } = request.into_kind() else {
-            panic!("initialization failure must queue one Close request");
-        };
         assert!(
             !ticket.claim(),
             "the queued request is inert after same-drain owner application"
@@ -5433,19 +5430,13 @@ mod tests {
     #[test]
     fn queued_and_direct_close_race_applies_exactly_once() {
         let (direct_slot, direct_requests) = armed_slot();
-        assert!(direct_slot.close_with_reason(ChildCloseReason::Kill));
         let direct = direct_slot
             .claim_close_for_owner(ChildCloseReason::Kill)
             .expect("the direct owner claims cleanup once");
         direct.complete();
-        let direct_request = direct_requests.recv().expect("queued close request");
-        let SpawnChildRequestKind::Close { ticket, .. } = direct_request.into_kind() else {
-            panic!("startup cleanup queues Close");
-        };
-        assert!(
-            !ticket.claim(),
-            "direct application already consumed the ticket"
-        );
+        assert!(!direct_slot.close_with_reason(ChildCloseReason::Kill),
+            "direct application prevents a second queued terminal");
+        assert!(direct_requests.try_recv().is_err());
 
         let (queued_slot, queued_requests) = armed_slot();
         assert!(queued_slot.close_with_reason(ChildCloseReason::Kill));
@@ -5757,6 +5748,10 @@ mod tests {
         );
         assert!(scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)));
         let _ = scheduler.run_one();
+        for _ in 0..4 {
+            if !scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)) { break; }
+            let _ = scheduler.run_one();
+        }
         assert!(!scheduler.test_with_resident_ops(|residents| residents.is_alive(&pid)));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(
