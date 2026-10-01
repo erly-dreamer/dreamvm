@@ -44,6 +44,7 @@ main(_) ->
         sendmsg_delivery([#{level => ip, type => tos,
                            data => [<<40:32/native-signed>>, []]}])
     end),
+    p("sendmsg_rights_delivery", fun sendmsg_rights_delivery/0),
     p("sendmmsg_no_family", fun sendmmsg_no_family/0),
     p("sendmmsg_extra_key", fun sendmmsg_extra_key/0),
     halt(0).
@@ -241,6 +242,49 @@ sendmsg_local_extra_key() -> sendmsg(#{family => local, path => <<"/tmp/nope">>,
 sendmsg_unknown_family() -> sendmsg(#{family => wibble, addr => loopback}).
 sendmsg_bad_addr() -> sendmsg(#{family => inet, addr => not_an_addr, port => 9}).
 sendmsg_not_a_map() -> sendmsg({1, 2, 3}).
+
+sendmsg_rights_delivery() ->
+    case os:type() of
+        {unix, linux} -> sendmsg_rights_linux();
+        _ -> {skip, non_linux}
+    end.
+
+sendmsg_rights_linux() ->
+    {ok, Receiver} = socket:open(local, dgram, default),
+    try
+        Address = #{family => local, path => <<0,"dream-scm-rights-probe">>},
+        ok = socket:bind(Receiver, Address),
+        {ok, Sender} = socket:open(local, dgram, default),
+        try
+            Original = udp(),
+            try
+                ok = socket:bind(Original, #{family => inet, addr => loopback, port => 0}),
+                {ok, Endpoint} = socket:sockname(Original),
+                {ok, FD} = socket:getopt(Original, {otp, fd}),
+                ok = socket:sendmsg(Sender, #{addr => Address, iov => [<<"rights">>],
+                    ctrl => [#{level => 1, type => 1, data => <<FD:32/native-signed>>}]}, [], 1000),
+                {ok, #{iov := [<<"rights">>], ctrl := Controls}} =
+                    socket:recvmsg(Receiver, 16, 64, [], 1000),
+                [#{level := socket, type := rights,
+                   data := <<ReceivedFD:32/native-signed>>}] = Controls,
+                {ok, Transferred} = socket:open(ReceivedFD, #{dup => false}),
+                Result = try
+                    {ok, Endpoint} = socket:sockname(Transferred),
+                    {ok, Peer} = gen_udp:open(0, [binary, {active, false}, {ip, {127,0,0,1}}]),
+                    try
+                        {ok, {{127,0,0,1}, Port}} = inet:sockname(Peer),
+                        ok = socket:sendto(Transferred, <<"live">>,
+                            #{family => inet, addr => loopback, port => Port}, [], 1000),
+                        {ok, {{127,0,0,1}, SourcePort, <<"live">>}} = gen_udp:recv(Peer, 0, 1000),
+                        #{port := SourcePort} = Endpoint,
+                        {ok, true}
+                    after gen_udp:close(Peer) end
+                after socket:close(Transferred) end,
+                {ok, Endpoint} = socket:sockname(Original),
+                Result
+            after socket:close(Original) end
+        after socket:close(Sender) end
+    after socket:close(Receiver) end.
 
 sendmsg_delivery(Controls) ->
     {ok, Receiver} = gen_udp:open(
