@@ -4950,6 +4950,7 @@ enum SelectedOptionValue {
     Bool(bool),
     Integer(i64),
     String(Vec<u8>),
+    Binary(Vec<u8>),
     Atom(&'static str),
     Linger(bool, i32),
 }
@@ -5063,6 +5064,7 @@ fn selected_option_return<'call>(call: &mut NativeCall<'call>, args: BifArgs<'ca
         let value = match value {
             SelectedOptionValue::Bool(value) => builder.atom(Atom::known(if value { "true" } else { "false" }))?,
             SelectedOptionValue::Integer(value) => builder.signed_integer(value)?,
+            SelectedOptionValue::Binary(bytes) => builder.binary(bytes)?,
             SelectedOptionValue::Atom(value) => builder.atom(Atom::known(value))?,
             SelectedOptionValue::Linger(onoff, seconds) => {
                 let onoff = builder.atom(Atom::known(if onoff { "true" } else { "false" }))?;
@@ -5219,6 +5221,145 @@ fn selected_structured_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     }
 }
 
+fn selected_native_invalid_value<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>)
+    -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], |builder| {
+        let invalid = builder.atom(Atom::known("invalid"))?;
+        let value = builder.atom(Atom::known("value"))?;
+        let reason = builder.tuple(&[invalid, value])?;
+        let error = builder.atom(Atom::known("error"))?;
+        let result = builder.tuple(&[error, reason])?;
+        builder.select(result)
+    }).unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+fn selected_native_payload(value: TermRef<'_>) -> Result<Option<Vec<u8>>, ExceptionSpec> {
+    if let Some(binary) = value.as_binary_bytes().map_err(selected_option_projection_failure)? {
+        return Ok(Some(binary));
+    }
+    if let Some(integer) = selected_option_payload(value, OptShape::Int)? {
+        return Ok(Some(integer));
+    }
+    selected_option_payload(value, OptShape::Bool)
+}
+
+fn selected_native_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    slot: &Slot, level: i32, number: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    let payload = match args.with_term_ref(3, selected_native_payload) {
+        Ok(Ok(Some(payload))) => payload,
+        Ok(Ok(None)) => return selected_native_invalid_value(call, args),
+        Ok(Err(exception)) => return selected_socket_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) =>
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit),
+        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let result = crate::raw_sockopt::raw_setsockopt_ordinal(slot.primary_fd, level, number, &payload);
+    drop(state);
+    match result {
+        Ok(()) => call.return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure))),
+        Err(error) => selected_open_result(call, args, "error", io_reason(&error)),
+    }
+}
+
+enum SelectedNativeRead {
+    Integer,
+    Boolean,
+    Binary(Vec<u8>),
+}
+
+fn selected_native_read_spec(value: TermRef<'_>) -> Result<Option<SelectedNativeRead>, ExceptionSpec> {
+    if let Some(atom) = value.as_atom().map_err(selected_option_projection_failure)? {
+        return Ok(match atom.as_str() {
+            "integer" => Some(SelectedNativeRead::Integer),
+            "boolean" => Some(SelectedNativeRead::Boolean),
+            _ => None,
+        });
+    }
+    if let Some(binary) = value.as_binary_bytes().map_err(selected_option_projection_failure)? {
+        return Ok(Some(SelectedNativeRead::Binary(binary)));
+    }
+    let size = match value.integer_sign_magnitude().map_err(selected_option_projection_failure)? {
+        TermIntegerSignMagnitude::Nonnegative(size) => i32::try_from(size).ok(),
+        TermIntegerSignMagnitude::Negative(size) => i64::try_from(size).ok()
+            .and_then(i64::checked_neg).and_then(|size| i32::try_from(size).ok()),
+        _ => None,
+    };
+    let Some(size) = size else { return Ok(None); };
+    // OTP converts GET_INT to socklen_t and verifies a round trip back to int.
+    // Keep that width conversion before the fallible host buffer reservation.
+    let native_size = size as libc::socklen_t;
+    if native_size as i32 != size { return Ok(None); }
+    let size = usize::try_from(native_size).map_err(|_| ExceptionSpec::SystemLimit)?;
+    let mut binary = Vec::new();
+    binary.try_reserve_exact(size).map_err(|_| ExceptionSpec::SystemLimit)?;
+    binary.resize(size, 0);
+    Ok(Some(SelectedNativeRead::Binary(binary)))
+}
+
+/// OTP's native getter carries a sized or seeded byte buffer, or one scalar
+/// codec. Only host bytes are captured across destination construction.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_getopt", arity = 5,
+    cost = 5, visibility = "private_nif")]
+pub fn bif_ps_nif_getopt_5_selected<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>)
+    -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let number = match selected_socket_option_number(args, 2) {
+        Ok(Some(number)) => number,
+        Ok(None) => return selected_socket_integer_range(call, args, 2),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let level = match selected_option_level(args) {
+        Ok(SelectedOptionLevel::Native(level)) => level,
+        Ok(SelectedOptionLevel::IntegerRange) => return selected_socket_integer_range(call, args, 1),
+        Ok(SelectedOptionLevel::Otp) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else { selected_socket_raise(call, ExceptionSpec::Badarg) };
+    };
+    let native = match selected_socket_atom_arg(args, 3) {
+        Ok(kind) => kind.is_some_and(|kind| kind.as_str() == "native"),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    if !native { return selected_plain_get(call, args, &slot, level, number); }
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    let spec = match args.with_term_ref(4, selected_native_read_spec) {
+        Ok(Ok(Some(spec))) => spec,
+        Ok(Ok(None)) => return selected_open_result(call, args, "invalid", "value"),
+        Ok(Err(exception)) => return selected_socket_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) =>
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit),
+        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let result = match spec {
+        SelectedNativeRead::Integer => selected_option_int(slot.primary_fd, level, number)
+            .map(|value| SelectedOptionValue::Integer(i64::from(value))),
+        SelectedNativeRead::Boolean => selected_option_int(slot.primary_fd, level, number)
+            .map(|value| SelectedOptionValue::Bool(value != 0)),
+        SelectedNativeRead::Binary(mut binary) =>
+            crate::raw_sockopt::raw_getsockopt_into_ordinal(slot.primary_fd, level, number, &mut binary)
+                .map(|length| { binary.truncate(length); SelectedOptionValue::Binary(binary) }),
+    };
+    drop(state);
+    match result {
+        Ok(value) => selected_option_return(call, args, value),
+        Err(error) => selected_open_result(call, args, "error", io_reason(&error)),
+    }
+}
+
 fn selected_plain_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
     slot: &Slot, level: i32, number: i32,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -5289,13 +5430,13 @@ pub fn bif_ps_nif_setopt_5_selected<'call>(
         Ok(level) => level,
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    if native != 0 {
-        return selected_socket_raise(call, ExceptionSpec::Badarg);
-    }
     match level {
-        SelectedOptionLevel::Native(level) => return selected_plain_set(call, args, &slot, level, option),
+        SelectedOptionLevel::Native(level) => return if native == 0 {
+            selected_plain_set(call, args, &slot, level, option)
+        } else { selected_native_set(call, args, &slot, level, option) },
         SelectedOptionLevel::IntegerRange => return selected_socket_integer_range(call, args, 1),
-        SelectedOptionLevel::Otp => {}
+        SelectedOptionLevel::Otp if native == 0 => {}
+        SelectedOptionLevel::Otp => return selected_socket_raise(call, ExceptionSpec::Badarg),
     }
     if option == 1003 {
         return selected_set_controller(call, args, &registry, key, &slot);

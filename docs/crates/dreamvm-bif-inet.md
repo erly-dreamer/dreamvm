@@ -1338,14 +1338,19 @@ claims that the behavior is permanently out of scope.
   not reproduce, recorded in the
   [upstream issue register](../process/upstream-issues.md#otp-nif-connect-sockaddr-decode-fallthrough)
   and [footguns](../process/upstream-footguns.md).
-- `prim_socket:setopt_native/3`, `getopt_native/3`, `bind/3`, `peeloff/2`,
-  `socknames/2`, and `peernames/2` are not intercepted, so they reach
-  `prim_socket.erl`'s stubs and raise `error:notsup`. On this host OTP answers
-  `ok` and `{ok, Value}` for the two native option calls, `{error, enoprotoopt}`
-  for `bind/3` on a TCP socket, `error:badarg` for `peeloff/2`, and
-  `{error, enotsup}` for the two multihoming name queries. The native option
-  pair is the escape hatch for every option level above, so it is the first of
-  these to close.
+- `prim_socket:setopt_native/3` and `getopt_native/3` use the selected private
+  option producers and the same Slot primary descriptor as ordinary options.
+  Setters accept a binary, C integer, or boolean. Getters accept an integer
+  buffer size, a seeded binary, or the `integer` and `boolean` codecs. Input
+  bytes are copied through the lexical projection; returned bytes move into
+  destination-owned binary construction after the host syscall. Buffer
+  reservation is fallible, and native invalid-value results retain OTP's
+  distinct setter and getter shapes.
+- `prim_socket:bind/3`, `peeloff/2`, `socknames/2`, and `peernames/2` are not
+  intercepted, so they reach `prim_socket.erl`'s stubs and raise `error:notsup`.
+  On this host OTP answers `{error, enoprotoopt}` for `bind/3` on a TCP socket,
+  `error:badarg` for `peeloff/2`, and `{error, enotsup}` for the two multihoming
+  name queries.
 - `recvmsg`, `recvmmsg`, and `sendmsg` are implemented for datagram sockets,
   including the IPv6 ancillary-control delivery and encoding above, the `#{iov,
   ctrl, addr, flags}` message map, and the same select-handle protocol as
