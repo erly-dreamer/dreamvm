@@ -68,7 +68,6 @@ use dreamvm_native_code::{
     SyntheticSourceKind, TargetSpec, UnsupportedTarget,
 };
 
-use crate::legacy_layout::LegacyRecursionSite;
 use dreamvm_bif_erlang::BifTable;
 #[cfg(any(test, feature = "test-observability"))]
 use dreamvm_code_server::ActivatedExecutionModule;
@@ -706,7 +705,6 @@ pub(crate) struct ExtRawFixnumOp {
 /// callees whose bindings and code must outlive the calling body.
 #[derive(Debug, Clone, Copy)]
 struct NativeCalleeEdge {
-    identity: NativeFunctionIdentity,
     func_id: FuncId,
     context_ordinal: usize,
 }
@@ -2754,7 +2752,6 @@ fn artifact_native_map(
             .insert(
                 entry_label,
                 NativeCalleeEdge {
-                    identity,
                     func_id,
                     context_ordinal: ordinal as usize,
                 },
@@ -4989,7 +4986,6 @@ struct State {
     /// head (id 0) and each inlined body on disjoint blocks. A plain leaf compile
     /// only ever uses instance id 0.
     label_blocks: HashMap<(u32, u32), Block>,
-    native_recursion_sites: Vec<LegacyRecursionSite>,
     /// When true, continuation stack base/cap SSA Variables are active
     /// (multi-member SCC only -- avoids register pressure on single-function
     /// recursion like fib where the tighter body makes extra live registers
@@ -5003,7 +4999,6 @@ impl State {
         Self {
             materials: MaterializationStore::default(),
             label_blocks: HashMap::new(),
-            native_recursion_sites: Vec::new(),
             use_cont_vars: false,
             cont_stack_var: Variable::from_u32(0),
         }
@@ -7440,18 +7435,6 @@ fn pack_list_filter_costs(instrs: &[Instruction]) -> Option<u64> {
     )
 }
 
-/// Declare and define the list-filter specialization without finalizing a
-/// backend or asking it for an executable address.
-fn emit_list_filter_rem_ne_zero(
-    jit_module: &mut impl Module,
-    func_id: FuncId,
-    plan: ListFilterRemNeZeroPlan,
-) -> Result<(), JitError> {
-    let mut ctx = lower_list_filter_rem_ne_zero(jit_module, func_id, plan);
-    define_shared_clif(jit_module, func_id, &mut ctx, None)?;
-    Ok(())
-}
-
 fn lower_list_filter_rem_ne_zero(
     jit_module: &mut impl Module,
     func_id: FuncId,
@@ -7768,69 +7751,6 @@ fn fused_non_tail_shared_body_inputs(
     (instrs, source_ips, y_depth)
 }
 
-#[cfg(feature = "unsafe-jit")]
-pub(crate) fn static_fused_native_resume_sites(
-    module: &DreamModule,
-    root_entry: u32,
-    retained_entries: &[u32],
-    bif_table: &BifTable,
-) -> Option<Arc<[LegacyRecursionSite]>> {
-    let root = module
-        .functions
-        .iter()
-        .find(|function| function.entry.0 == root_entry)?;
-    let mut members = recursion_scc(module, root, bif_table)?;
-    members.sort_by_key(|member| member.func_ir.entry.0);
-
-    let mut expected = retained_entries.to_vec();
-    expected.sort_unstable();
-    expected.dedup();
-    let actual: Vec<_> = members
-        .iter()
-        .map(|member| member.func_ir.entry.0)
-        .collect();
-    if members.len() <= 1
-        || actual != expected
-        || !fused_non_tail_scc_admitted(module, &members)
-        || !fused_non_tail_typed_hot_admitted(module, &members, bif_table)
-    {
-        return None;
-    }
-
-    let member_labels: HashSet<_> = actual.into_iter().collect();
-    let (instructions, source_ips, y_depth) = fused_non_tail_shared_body_inputs(module, &members);
-    let sites = instructions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, instruction)| {
-            let Instruction::Call { label, .. } = instruction else {
-                return None;
-            };
-            member_labels.contains(&label.0).then(|| {
-                let resume_ip = source_ips
-                    .get(index + 1)
-                    .copied()
-                    .unwrap_or_else(|| source_ips[index] + 1);
-                let y_len = y_depth
-                    .get(index + 1)
-                    .copied()
-                    .unwrap_or_else(|| y_depth.get(index).copied().unwrap_or(0));
-                LegacyRecursionSite {
-                    id: 0,
-                    resume_ip,
-                    y_len,
-                }
-            })
-        })
-        .enumerate()
-        .map(|(index, mut site)| {
-            site.id = index + 1;
-            site
-        })
-        .collect::<Vec<_>>();
-    (!sites.is_empty()).then(|| Arc::from(sites))
-}
-
 fn fused_tail_body_inputs(
     module: &DreamModule,
     members: &[SccMember],
@@ -8045,16 +7965,6 @@ fn emit_instrs(
             continuation_sites.insert(idx, site);
             continuation_dispatch.push(site);
         }
-    }
-    if typed_hot_state {
-        state.native_recursion_sites = continuation_dispatch
-            .iter()
-            .map(|site| LegacyRecursionSite {
-                id: site.id as usize,
-                resume_ip: site.resume_ip as usize,
-                y_len: site.y_len as usize,
-            })
-            .collect();
     }
     let fused_return_block = rec
         .as_ref()

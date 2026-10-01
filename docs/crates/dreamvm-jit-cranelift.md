@@ -102,6 +102,9 @@ summary evidence.
 The unused live wrapper emission and process-region admission adapters are
 absent. Closed artifact emission calls the shared body and wrapper lowerers
 directly and retains its own admission checks.
+The historical fused-resume site export and its unused compiler-side snapshot
+are absent. Artifact lowering retains its actual continuation dispatch;
+observation-only register geometry is compiled with `test-observability`.
 
 ## Historical artifact ABI
 

@@ -96,8 +96,6 @@ pub(crate) const NATIVE_TARGET_CODE_CTX_OFFSET: i32 =
 pub const JITFRAME_OK: u32 = 0;
 /// Status: deopt requested (unsupported opcode in function being JIT'd).
 pub const JITFRAME_DEOPT: u32 = 1;
-/// Status: exception raised.
-pub const JITFRAME_EXCEPTION: u32 = 2;
 /// Status: return instruction reached at top of call stack.
 /// Reserved for intra-module call support.
 #[allow(dead_code)]
@@ -134,29 +132,15 @@ pub const JITFRAME_UNWIND: u32 = 5;
 pub const JITFRAME_BAIL: u32 = 6;
 /// Status: typed fused recursion suspended as process-owned native state.
 pub const JITFRAME_NATIVE_RECURSION_YIELD: u32 = 7;
-/// Status: process-aware native region exited to the interpreter.
-pub const JITFRAME_PROCESS_EXIT: u32 = 8;
-
-/// Process exit step: continue in the interpreter.
-pub const JITFRAME_PROCESS_STEP_CONTINUE: u32 = 0;
-/// Process exit step: park on receive.
-pub const JITFRAME_PROCESS_STEP_WAIT: u32 = 1;
-
 /// Number of X-register slots in the JIT register file.
+#[cfg(feature = "test-observability")]
 pub const X_REG_COUNT: usize = 1024;
 
 /// Historical Y-register scratch geometry used by object inspection.
+#[cfg(feature = "test-observability")]
 pub(crate) const LEGACY_Y_STACK_WORDS: usize = 256;
 /// Historical continuation scratch geometry used by object inspection.
 pub(crate) const LEGACY_CONT_STACK_WORDS: usize = 8192;
-
-/// Portable location described by one historical fused-recursion continuation.
-#[derive(Debug, Clone)]
-pub(crate) struct LegacyRecursionSite {
-    pub(crate) id: usize,
-    pub(crate) resume_ip: usize,
-    pub(crate) y_len: usize,
-}
 
 /// Historical dense helper slot geometry, without a callable address.
 #[repr(C)]
