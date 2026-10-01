@@ -3536,3 +3536,9 @@ normal home restores its original host CPU mask and retires its realized
 binding before that thread can enter another host task. Binding prior-result
 heap preparation runs without the setter lock; checked owner generation is
 revalidated before the allocation-free return and policy publication.
+
+Owner-exit prefix folding carries explicit exit intent. It preserves the
+resident status until terminal commit while suppressing live introspection
+service boundaries. The complete sealed arrival prefix still folds under its
+ordinary owner and root authority; queued and folded introspection requests
+retire through the existing exact-once default-undefined reply transaction.

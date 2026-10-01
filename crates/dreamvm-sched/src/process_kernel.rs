@@ -6345,6 +6345,13 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
     },
 }
 
+/// Whether a folded introspection request may open live owner service.
+#[derive(Clone, Copy)]
+enum ResidentStagedDrainIntent {
+    Service,
+    OwnerExit,
+}
+
 /// Owner-side result of consuming one selected arrival front.
 // Preserve the completed or refused move-only terminal inline without
 // allocating after effects or during exact-owner restoration.
@@ -44128,6 +44135,7 @@ impl ProcessKernel {
     fn drain_native_selected_resident_staging(
         &mut self,
         target: &DreamPid,
+        intent: ResidentStagedDrainIntent,
     ) -> ResidentStagedDrainOutcome {
         #[allow(
             clippy::large_enum_variant,
@@ -44198,7 +44206,8 @@ impl ProcessKernel {
                             retirement_incident: false,
                         });
                     };
-                    let introspect_boundary = front.is_selected_introspect_request()
+                    let introspect_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                        && front.is_selected_introspect_request()
                         && !matches!(
                             process.status,
                             ProcessStatus::Exiting(_) | ProcessStatus::Exited
@@ -44619,6 +44628,20 @@ impl ProcessKernel {
         target: &DreamPid,
         port_table: Option<&mut dreamvm_port::PortTable>,
     ) -> ResidentStagedDrainOutcome {
+        self.drain_selected_resident_staging_with_intent(
+            target,
+            port_table,
+            ResidentStagedDrainIntent::Service,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    fn drain_selected_resident_staging_with_intent(
+        &mut self,
+        target: &DreamPid,
+        port_table: Option<&mut dreamvm_port::PortTable>,
+        intent: ResidentStagedDrainIntent,
+    ) -> ResidentStagedDrainOutcome {
         match self.service_selected_receive_trace(target, port_table) {
             SelectedReceiveTraceService::None | SelectedReceiveTraceService::Completed => {}
             SelectedReceiveTraceService::Pending => return ResidentStagedDrainOutcome::Parked,
@@ -44705,7 +44728,8 @@ impl ProcessKernel {
                                         break ResidentStagedDrainTransaction::Parked;
                                     }
                                 };
-                                let introspect_boundary = front
+                                let introspect_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                    && front
                                     .is_selected_introspect_request()
                                     && !matches!(
                                         resident.process().status,
@@ -44884,7 +44908,8 @@ impl ProcessKernel {
                                             );
                                         }
                                     };
-                                    let introspect_boundary = front
+                                    let introspect_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                    && front
                                         .is_selected_introspect_request()
                                         && !matches!(
                                             process.status,
@@ -51498,7 +51523,11 @@ impl ProcessKernel {
                 process.seal_running_resident_inbox_admission();
             })
             .expect("a selected terminal retains its resident before preparation");
-            let outcome = self.drain_selected_resident_staging(&pid, None);
+            let outcome = self.drain_selected_resident_staging_with_intent(
+                &pid,
+                None,
+                ResidentStagedDrainIntent::OwnerExit,
+            );
             match (execution_kind, outcome) {
                 (
                     Some(
@@ -52402,7 +52431,11 @@ impl ProcessKernel {
         {
             None
         } else {
-            match self.drain_selected_resident_staging(&due_pid, None) {
+            match self.drain_selected_resident_staging_with_intent(
+                &due_pid,
+                None,
+                ResidentStagedDrainIntent::OwnerExit,
+            ) {
                 ResidentStagedDrainOutcome::Drained { .. } => None,
                 ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
                     unreachable!("a due owner exit drains introspection without opening service")
@@ -52726,7 +52759,9 @@ impl ProcessKernel {
         {
             None
         } else {
-            match self.drain_native_selected_resident_staging(&pid) {
+            match self
+                .drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::OwnerExit)
+            {
                 ResidentStagedDrainOutcome::Drained { .. } => None,
                 ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
                     unreachable!("an exiting native resident has no live introspect boundary")
@@ -56991,7 +57026,9 @@ impl ProcessKernel {
         progressed |= self.drain_native_signals();
         #[cfg(not(feature = "beam"))]
         if let Some(pid) = self.residents.pending_action_front_pid() {
-            match self.drain_native_selected_resident_staging(&pid) {
+            match self
+                .drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::Service)
+            {
                 ResidentStagedDrainOutcome::Drained {
                     retirement_incident,
                 }
@@ -68720,6 +68757,85 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn selected_owner_exit_retires_folded_and_queued_introspection_once() {
+        use dreamvm_resources::{
+            IntrospectItems, ResidentIntrospectReplyAck, ResidentIntrospectResult,
+        };
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let mut kernel = claimed_kernel();
+        let requester = kernel.spawn_resident(SpawnOpts::default());
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        kernel
+            .with_resident_mut(&target, |process| {
+                process.status = ProcessStatus::Runnable;
+            })
+            .unwrap();
+        let mut waits = Vec::new();
+        for ordinal in 0..2 {
+            let (ack, wait) = ResidentIntrospectReplyAck::channel();
+            waits.push(wait);
+            let reply = kernel
+                .state
+                .prepare_resident_delivery_route(&requester)
+                .unwrap()
+                .unwrap()
+                .prepare_introspect_reply(ack)
+                .unwrap();
+            let request = kernel
+                .state
+                .prepare_resident_delivery_route(&target)
+                .unwrap()
+                .unwrap()
+                .prepare_introspect_request(IntrospectItems::CurrentFunction, reply, false)
+                .unwrap();
+            assert!(
+                kernel
+                    .with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
+                    })
+                    .unwrap()
+            );
+            if ordinal == 0 {
+                assert!(matches!(
+                    kernel.drain_selected_resident_staging(&target, None),
+                    ResidentStagedDrainOutcome::IntrospectBoundary { .. }
+                ));
+            }
+        }
+        assert_eq!(
+            kernel.with_resident(&target, |process| process.status.clone()),
+            Some(ProcessStatus::Runnable)
+        );
+        kernel.exit_process(&target, ExitReason::Kill);
+        if kernel.contains_resident(&target) {
+            let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+            let prepared = match kernel.drive_due_pending_owner_exit(due) {
+                Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => prepared,
+                _ => panic!("the exact owner exit completes its sealed prefix"),
+            };
+            kernel.finish_prepared_selected_resident_terminal(prepared);
+        }
+        assert!(!kernel.contains_resident(&target));
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&requester, None),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        kernel.drain_native_process_signals_without_service(&requester);
+        let mut context = Context::from_waker(Waker::noop());
+        for wait in &mut waits {
+            assert!(matches!(
+                std::pin::Pin::new(wait).poll(&mut context),
+                Poll::Ready(ResidentIntrospectResult::Undefined)
+            ));
+        }
+        assert!(!kernel.resident_has_staged_ingress(&requester));
+        assert!(!kernel.drain_native_process_signals_without_service(&requester));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn selected_service_retry_redrives_taskless_reply_exactly_once() {
         let mut kernel = claimed_kernel();
         let requester = kernel.spawn_resident(SpawnOpts::default());
@@ -72251,7 +72367,7 @@ mod tests {
         ));
         #[cfg(not(feature = "beam"))]
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&pid),
+            kernel.drain_native_selected_resident_staging(&pid, ResidentStagedDrainIntent::Service),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
         assert!(kernel.drive_hosts());
@@ -72630,7 +72746,8 @@ mod tests {
         ));
         #[cfg(not(feature = "beam"))]
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&host),
+            kernel
+                .drain_native_selected_resident_staging(&host, ResidentStagedDrainIntent::Service),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
 
@@ -72686,7 +72803,8 @@ mod tests {
         ));
         #[cfg(not(feature = "beam"))]
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&host),
+            kernel
+                .drain_native_selected_resident_staging(&host, ResidentStagedDrainIntent::Service),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
 
@@ -73194,7 +73312,10 @@ mod tests {
             ));
             #[cfg(not(feature = "beam"))]
             assert!(matches!(
-                kernel.drain_native_selected_resident_staging(&pid),
+                kernel.drain_native_selected_resident_staging(
+                    &pid,
+                    ResidentStagedDrainIntent::Service
+                ),
                 ResidentStagedDrainOutcome::Drained { .. }
             ));
             assert_eq!(
@@ -73273,7 +73394,10 @@ mod tests {
         ));
         #[cfg(not(feature = "beam"))]
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&observer),
+            kernel.drain_native_selected_resident_staging(
+                &observer,
+                ResidentStagedDrainIntent::Service
+            ),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
 
@@ -73687,7 +73811,10 @@ mod tests {
             to: target_pid,
         });
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&source),
+            kernel.drain_native_selected_resident_staging(
+                &source,
+                ResidentStagedDrainIntent::Service
+            ),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
 
@@ -73738,7 +73865,10 @@ mod tests {
         });
         assert!(kernel.drain_host_ops());
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&target),
+            kernel.drain_native_selected_resident_staging(
+                &target,
+                ResidentStagedDrainIntent::Service
+            ),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
         assert!(
@@ -73753,7 +73883,10 @@ mod tests {
         });
 
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&source),
+            kernel.drain_native_selected_resident_staging(
+                &source,
+                ResidentStagedDrainIntent::Service
+            ),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
         assert_native_pending_link_noproc(&mut kernel, &source, &target);
@@ -73818,7 +73951,10 @@ mod tests {
         });
         assert!(kernel.drain_host_ops());
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&target),
+            kernel.drain_native_selected_resident_staging(
+                &target,
+                ResidentStagedDrainIntent::Service
+            ),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
         assert!(
@@ -73912,7 +74048,10 @@ mod tests {
             "the bounded scalar callback exit publishes exactly once"
         );
         assert!(matches!(
-            kernel.drain_native_selected_resident_staging(&target),
+            kernel.drain_native_selected_resident_staging(
+                &target,
+                ResidentStagedDrainIntent::Service
+            ),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
         assert!(kernel.drain_native_process_signals(&target));
