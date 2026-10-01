@@ -197,8 +197,12 @@ native_roundtrips() ->
     E = socket:setopt_native(S, Opt, Value),
     F = native_binary_result(socket:getopt_native(S, Opt, 4), Value),
     G = native_binary_result(socket:getopt_native(S, Opt, <<255:64>>), Value),
+    H = socket:setopt_native(S, Opt,
+                            [binary:part(Value, 0, 2),
+                             [binary:part(Value, 2, 1) | binary:part(Value, 3, 1)]]),
+    I = socket:getopt_native(S, Opt, integer),
     socket:close(S),
-    {A, B, C, D, E, F, G}.
+    {A, B, C, D, E, F, G, H, I}.
 
 native_binary_result({ok, Binary}, Expected) -> {ok, Binary =:= Expected};
 native_binary_result(Other, _) -> Other.
@@ -218,10 +222,11 @@ native_numeric_route() ->
 native_rejects() ->
     S = udp(),
     Opt = {socket, reuseaddr},
-    A = socket:setopt_native(S, Opt, [1]),
+    A = socket:setopt_native(S, Opt, #{}),
     B = socket:getopt_native(S, Opt, bogus),
+    C = socket:getopt_native(S, Opt, []),
     socket:close(S),
-    {A, B}.
+    {A, B, C}.
 
 p(Tag, Fun) ->
     Result = try Fun() catch Class:Reason -> {caught, Class, Reason} end,

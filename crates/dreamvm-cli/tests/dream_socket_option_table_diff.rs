@@ -66,7 +66,7 @@ fn dream_socket_option_table_matches_otp() {
     assert_eq!(otp_lines.len(), 21, "OTP probe did not complete:\n{otp}");
     assert!(
         otp_lines.iter().any(|line| line
-            == "native_roundtrips|{ok,{ok,1},ok,{ok,false},ok,{ok,true},{ok,true}}"),
+            == "native_roundtrips|{ok,{ok,1},ok,{ok,false},ok,{ok,true},{ok,true},ok,{ok,1}}"),
         "OTP native value codecs did not roundtrip:\n{otp}"
     );
     let numeric_result = if cfg!(target_os = "linux") {
@@ -80,7 +80,7 @@ fn dream_socket_option_table_matches_otp() {
     );
     assert!(
         otp_lines.iter().any(|line| line
-            == "native_rejects|{{error,{invalid,value}},{error,{invalid,{value_spec,bogus}}}}"),
+            == "native_rejects|{{error,{invalid,value}},{error,{invalid,{value_spec,bogus}}},{error,{invalid,{value_spec,[]}}}}"),
         "OTP native rejection shapes changed:\n{otp}"
     );
     assert_result_lines_match(
