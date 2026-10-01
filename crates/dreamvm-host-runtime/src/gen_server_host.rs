@@ -71,9 +71,9 @@ pub(crate) fn callback_can_route_pid(
 /// `{'$gen_call', {From, Tag}, Req}` to the name), a `gen_server:cast`, a
 /// `{system, ...}` sys message, a plain `!` message, and a fired receive-timeout
 /// all land in this process's mailbox; the scheduler drives them through
-/// [`Self::handle_message`], which forwards each verbatim to the drive task. On
-/// exit `Drop` closes the inbound channel and the drive loop ends -- tying the
-/// task's lifetime to this process.
+/// [`RustProcess::handle_message_owned`], which transfers each mailbox owner to
+/// the drive task. On exit `Drop` closes the inbound channel and the drive loop
+/// ends, tying the task's lifetime to this process.
 pub struct SupervisedGenServer {
     /// The inbound bridge to the drive task.
     inbound_tx: UnboundedSender<GenServerInboundEvent>,

@@ -331,13 +331,13 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
             fiber
                 .send(
                     Dest::global(resolver_name(target_pid.clone()))
-                        .expect("prepare global resolver name"),
+                        .unwrap_or_else(|_| panic!("prepare global resolver name")),
                     AddReq { a: 10, b: 11 },
                 )
                 .expect("global send resolves");
             let reply = fiber.call(
                 Dest::via(atom("fiber_via_registry"), resolver_name(target_pid))
-                    .expect("prepare via resolver name"),
+                    .unwrap_or_else(|_| panic!("prepare via resolver name")),
                 AddReq { a: 20, b: 22 },
                 Duration::from_millis(1_000),
             );
