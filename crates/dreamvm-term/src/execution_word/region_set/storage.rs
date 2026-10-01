@@ -72509,7 +72509,9 @@ mod tests {
             panic!("the fixture keeps the original binary backing");
         };
         let backing = descriptor.owner.storage().refc_info().id;
-        let creator = domain.vm.mint_pid(101, 3).unwrap();
+        // Local fun values carry OTP's normalized creator identity, as in
+        // the existing same-VM local-fun build fixtures.
+        let creator = domain.vm.mint_pid(0, 0).unwrap();
         let make_plan = || {
             PreparedTermBuildPlan::build(0, |builder, _roots| {
                 let context = builder.binary_match_context(&source)?;
@@ -72539,10 +72541,10 @@ mod tests {
         };
         let mut refused = make_plan();
         refused.root = usize::MAX;
-        assert!(matches!(
-            owner.try_install_prepared_term_tail(&roots, &refused, base),
-            Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
-        ));
+        match owner.try_install_prepared_term_tail(&roots, &refused, base) {
+            Err(error) => assert_eq!(error, RegionSetTermBuildRejection::InvalidBuiltTerm),
+            Ok(_) => panic!("the malformed result ordinal must refuse before publication"),
+        }
         assert_eq!(owner_projection_state(&owner), before);
         let appended = owner
             .install_prepared_term_build(&domain.lease, roots.clone(), base, make_plan())
