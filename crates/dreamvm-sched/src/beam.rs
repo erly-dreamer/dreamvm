@@ -9304,7 +9304,7 @@ mod tests {
                 .test_take_mailbox_message(&pid)
                 .unwrap()
                 .unwrap()
-                .as_int(),
+                .as_portable_small(),
             Some(42)
         );
     }
@@ -9371,7 +9371,7 @@ mod tests {
                 .test_take_mailbox_message(&pid)
                 .unwrap()
                 .unwrap()
-                .as_int(),
+                .as_portable_small(),
             Some(77)
         );
         assert_eq!(sched.kernel.residents.run_queue_observer().len(), 1);
@@ -9399,12 +9399,10 @@ mod tests {
         assert_eq!(sched.test_resident_count(), resident_count);
     }
 
-    /// `apply_dist_events` with `DistEvent::Exit` (link-propagated) pushes a
-    /// `Signal::Exit` with `link_exit=true` onto the target's signal queue.
+    /// A link-propagated distribution kill remains trappable and retains the
+    /// exact remote sender and kill reason in the EXIT message.
     #[test]
     fn apply_exit_link_exit_pushes_signal_to_live_target() {
-        use dreamvm_process::ExitReason;
-        use dreamvm_process::signal_queue::Signal;
         use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
@@ -9414,33 +9412,30 @@ mod tests {
         let from = make_erl_pid_remote("remote@host");
         let from_dream = DreamPid::external(from);
 
-        // kill atom -> ExitReason::Kill to verify the conversion path fires.
-        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
+        sched.test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.flags.trap_exit = true;
+            process.try_reserve_selected_process_link().unwrap();
+            process.commit_selected_process_link(from_dream.clone());
+        }).unwrap();
 
-        sched.apply_dist_events(vec![DistEvent::Exit {
+        sched.dist_inbox_sender().push(DistEvent::Exit {
             to: resident_pid(&sched, &pid),
-            from: from_dream,
-            reason: off(reason_term),
+            from: from_dream.clone(),
+            envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                dreamvm_resources::SelectedEtfExitReason::Kill, None),
             link_exit: true,
-            trace_token: None,
-        }]);
+        });
+        let _ = sched.run_one();
 
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&pid, |process| {
-                process.next_signal().expect("Exit signal must be queued")
-            })
-            .unwrap();
-        assert!(
-            matches!(
-                sig,
-                Signal::Exit {
-                    link_exit: true,
-                    reason: ExitReason::Kill,
-                    ..
-                }
-            ),
-            "link-propagated Exit must carry link_exit=true and Kill reason; got {sig:?}"
-        );
+        assert!(sched.is_alive(&pid), "a trapping peer survives a linked kill");
+        let exit = sched.test_take_mailbox_message(&pid).unwrap().expect("linked kill is trapped");
+        assert_eq!(dreamvm_etf::owned_to_etf(exit).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+            erly_etf::Term::Pid(from_dream.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("kill")),
+        ]));
+        assert_eq!(sched.test_with_resident(&pid, |process| process.selected_process_link_state(&from_dream)), Some((false, false)));
+        assert!(sched.test_take_mailbox_message(&pid).unwrap().is_none());
     }
 
     /// `apply_dist_events` with `DistEvent::Exit` to a dead pid is a silent
@@ -9729,15 +9724,13 @@ mod tests {
         assert!(sched.has_runnable_work());
     }
 
-    /// `apply_dist_events` with `DistEvent::RegExit` to a LIVE registered name
-    /// pushes a direct (NOT link-propagated) `Signal::Exit` to the resolved pid.
+    /// A registered-name distribution exit reaches its resolved target even
+    /// when the sender has no link to that target.
     ///
     /// OTP: dist.c:2654-2683 (NAME flag -> whereis; EXIT flag ->
     /// erts_proc_sig_send_dist_exit, a direct exit).
     #[test]
     fn apply_reg_exit_live_name_pushes_direct_exit() {
-        use dreamvm_process::ExitReason;
-        use dreamvm_process::signal_queue::Signal;
         use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
@@ -9752,37 +9745,31 @@ mod tests {
             })
             .unwrap();
         let from = make_erl_pid_remote("remote@host");
-        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
-
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::RegExit {
+        let remote = DreamPid::external(from);
+        sched.test_with_resident_mut_preserving_membership(&target, |process| {
+            process.flags.trap_exit = true;
+            assert_eq!(process.selected_process_link_state(&remote), (false, false));
+        }).unwrap();
+        let recipe = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+            &erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
+            sched.vm_identity_domain(), dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024),
+        ).expect("the named exit prepares its semantic reason before ingress");
+        sched.dist_inbox_sender().push(DistEvent::RegExit {
             name: "exit_target".to_string(),
-            from: DreamPid::external(from),
-            reason: off(reason_term),
-            trace_token: None,
-        }]);
+            from: remote.clone(),
+            envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                dreamvm_resources::SelectedEtfExitReason::abnormal(recipe), None),
+        });
+        let _ = sched.run_one();
 
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&target, |process| {
-                process.next_signal().expect("Exit signal must be queued")
-            })
-            .unwrap();
-        match sig {
-            Signal::Exit {
-                link_exit, reason, ..
-            } => {
-                assert!(
-                    !link_exit,
-                    "ALTACT name-exit must be a direct exit/2 (not linked)"
-                );
-                assert!(
-                    matches!(reason, ExitReason::Abnormal(_)),
-                    "shutdown reason must be Abnormal; got {reason:?}"
-                );
-            }
-            other => panic!("expected Signal::Exit; got {other:?}"),
-        }
+        assert!(sched.is_alive(&target));
+        let exit = sched.test_take_mailbox_message(&target).unwrap().expect("the direct name exit is trapped");
+        assert_eq!(dreamvm_etf::owned_to_etf(exit).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+            erly_etf::Term::Pid(remote.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
+        ]));
+        assert!(sched.test_take_mailbox_message(&target).unwrap().is_none());
     }
 
     /// The op-37 TOKEN flag reaches the delivered `Signal::Exit` for a
