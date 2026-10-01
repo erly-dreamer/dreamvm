@@ -935,8 +935,7 @@ fn halt_caller_must_not_deliver_down_to_monitor_observer() {
         match sched.run_one() {
             RunResult::Exited(_, _, ref v) => {
                 // If the observer returns `got_down`, the DOWN signal was delivered.
-                if let dreamvm_term::ReprView::Atom(a) = v.view()
-                    && a.atom().as_str() == "got_down"
+                if v.as_portable_atom().is_some_and(|a| a.as_str() == "got_down")
                 {
                     observer_got_down = true;
                 }
@@ -1036,8 +1035,8 @@ fn normal_exit_must_still_deliver_down_to_monitor_observer() {
     for _ in 0..200_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, ref v) if pid == _observer_pid => {
-                if let dreamvm_term::ReprView::Atom(a) = v.view() {
-                    observer_return = Some(a.atom().as_str().to_string());
+                if let Some(a) = v.as_portable_atom() {
+                    observer_return = Some(a.as_str().to_string());
                 }
                 break;
             }
