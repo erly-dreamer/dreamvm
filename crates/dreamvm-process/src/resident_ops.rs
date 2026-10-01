@@ -4029,7 +4029,6 @@ pub struct ResidentOwnedSendSourcePreparationFailure {
 
 impl ResidentOwnedSendSourcePreparationFailure {
     /// Recover the exact unconsumed application-owned payload.
-    #[must_use]
     #[doc(hidden)]
     pub fn into_parts(self) -> (OwnedTerm, ResidentSendSourcePreparationFailure) {
         (self.source, self.failure)
@@ -4058,6 +4057,10 @@ enum ResidentSendFinishedPayload {
 impl ResidentSendSources {
     /// Split the exact destination roles without exposing a resident word.
     #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the terminal returns each exact move-only destination role in publication order"
+    )]
     pub fn into_parts(
         self,
     ) -> (
@@ -4094,6 +4097,10 @@ impl ResidentSendSources {
     /// message is present only when the lexical call returns that message.
     /// Ordinary and sequential trace roles follow in their published order.
     #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the terminal returns each exact move-only port and trace role in publication order"
+    )]
     pub fn into_port_parts(
         self,
     ) -> (
@@ -5560,6 +5567,10 @@ enum NativeMailboxTakeMode<'refs> {
     },
 }
 
+#[allow(
+    clippy::type_complexity,
+    reason = "the detached payload retains its optional sequence token and exact receive match metadata"
+)]
 fn take_native_mailbox_message_owned_from(
     process: &mut Process,
     heap: &dyn ProcessTermLender,
@@ -6067,7 +6078,6 @@ impl<'a> ResidentOps<'a> {
             .expect("resident mailbox preparation requires one exact current process");
         let placeholder = self
             .current_heap
-            .as_deref()
             .expect("resident mailbox preparation requires the exact current heap controller")
             .nil();
         self.write_process(&pid, |process| {
@@ -6683,8 +6693,6 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Peek the message at a resident's selective-receive save position.
-    #[must_use]
     /// Install the exact current selected receive candidate into one already
     /// reserved interpreter root slot.
     ///

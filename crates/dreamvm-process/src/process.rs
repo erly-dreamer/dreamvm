@@ -2197,11 +2197,8 @@ impl ResidentIoReply {
 /// [`DetachedTerm`] awaiting installation in the exact resumed process heap;
 /// no `Term`, raw word, or heap authority crosses the async boundary.
 #[doc(hidden)]
-
 pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;
 
-/// One cross-scheduler introspection reply rendezvous cell.
-#[doc(hidden)]
 /// One selected sibling-control reply rendezvous cell.
 ///
 /// Selected process introspection uses its purpose-specific caller-ingress
@@ -2209,7 +2206,6 @@ pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;
 /// timer acknowledgements. Its ready value owns one immutable result recipe
 /// until the requester installs it in its exact heap.
 #[doc(hidden)]
-
 pub type IntrospectReplyCell = Arc<Mutex<Option<OwnedTerm>>>;
 
 impl Default for ProcessFlags {
@@ -5118,6 +5114,10 @@ impl Process {
         clippy::result_unit_err,
         reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
     )]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the snapshot keeps pinned roots, message ordinals, and the sequence-token ordinal distinct"
+    )]
     pub fn selected_process_info_pins(
         &mut self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -5465,25 +5465,6 @@ impl Process {
         self.inbox
             .prepare_scheduler_resident_inbox_postcommit(publication)
     }
-
-    /// Seal cross-scheduler ingress and take every entry admitted first.
-    #[doc(hidden)]
-    /// Atomically preflight exit-signal capture, close ingress, and take the
-    /// exact staged batch which won admission first.
-    #[doc(hidden)]
-
-    /// Fill an allocation-complete exit-signal snapshot after staged work was
-    /// folded into the inner arrival queue.
-    #[doc(hidden)]
-
-    /// Preflight the parent half of one private child admission.
-    ///
-    /// The returned token owns the exact semantic snapshot needed to apply
-    /// and, until committed, roll back the parent's sequence-trace advance and
-    /// optional link. Link capacity is retained here, before either process is
-    /// made visible. The child remains private while the scheduler prepares
-    /// its concrete resident seat.
-    #[doc(hidden)]
 
     /// Retain capacity for one link inserted after a sibling state owner has
     /// atomically staged the peer half.
@@ -6671,16 +6652,15 @@ impl Process {
         {
             self.flags.seq_trace_token = None;
         }
-        if let Some(rare) = self.rare.as_deref_mut() {
-            if rare
+        if let Some(rare) = self.rare.as_deref_mut()
+            && rare
                 .seq_trace_counter_generation
                 .as_ref()
                 .is_some_and(|stamp| !stamp.is_current())
-            {
-                rare.seq_trace_clock = 0;
-                rare.seq_trace_lastcnt = 0;
-                rare.seq_trace_counter_generation = None;
-            }
+        {
+            rare.seq_trace_clock = 0;
+            rare.seq_trace_lastcnt = 0;
+            rare.seq_trace_counter_generation = None;
         }
         self.inbox.clear_stale_seq_trace_tokens();
     }
@@ -7547,9 +7527,7 @@ impl Process {
         generation: core::num::NonZeroU64,
     ) -> Option<SelectedMailboxAwaitCleanup> {
         let rare = self.rare_opt_mut()?;
-        let Some(state) = rare.selected_mailbox_await.as_ref() else {
-            return None;
-        };
+        let state = rare.selected_mailbox_await.as_ref()?;
         if state.common().generation != generation || state.message_root_count() != 0 {
             return None;
         }
@@ -8661,7 +8639,7 @@ impl Process {
         self.rare_opt().is_some_and(|r| {
             let public = !r.pending_system_code_checks.is_empty();
 
-            { public || !r.pending_internal_system_code_checks.is_empty() }
+            public || !r.pending_internal_system_code_checks.is_empty()
         })
     }
 
@@ -9079,7 +9057,7 @@ impl Process {
     /// Whether owner-served signal work owes an ordered liveness answer.
     #[doc(hidden)]
     pub fn has_pending_process_liveness_barrier(&self) -> bool {
-        { self.inbox.has_pending_process_liveness_barrier() }
+        self.inbox.has_pending_process_liveness_barrier()
     }
 
     /// Whether a queued exit signal would TERMINATE this process at its next
@@ -9122,20 +9100,12 @@ impl Process {
         buf.push_back((module, function, arity));
     }
 
-    /// Admit one message while retaining the exact I/O-reply intercept and
-    /// receive-trace classification.
-    ///
-    /// Any monitor cleanup is returned as owned work so the caller can restore
-    /// the resident body before touching a peer. This prevents a nested
-    /// resident operation from reentering an active body visitor.
-    #[doc(hidden)]
     /// Try to consume one complete classified batch into an I/O reply waiter.
     ///
     /// The waiter is removed first. Only that successful one-shot admission
     /// permits selection of the reply body. A miss returns the entire batch,
     /// including its payload and optional trace-label roles, unchanged for
     /// ordinary mailbox installation.
-
     #[doc(hidden)]
     #[allow(
         clippy::result_large_err,

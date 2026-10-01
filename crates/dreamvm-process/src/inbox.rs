@@ -672,6 +672,10 @@ impl ResidentOwnedSendPayload {
 
     /// Bind this source to one process-alias signal recipe.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unchanged move-only payload without another allocation"
+    )]
     pub fn into_alias_signal(
         self,
         alias: Ref,
@@ -1043,6 +1047,10 @@ pub struct ResidentStagedMessage {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the exact detached cohort remains inline so transferring a prepared message needs no new allocation"
+)]
 enum ResidentStagedMessageSource {
     ExactCurrent(dreamvm_term::RegionSetDetachedMailboxCohort),
     Owned(Vec<dreamvm_term::OwnedTerm>),
@@ -1664,6 +1672,10 @@ impl ResidentSendTraceRecipe {
         ))
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry and fatal preparation failures retain the complete immutable trace recipe"
+    )]
     fn into_prepared_parts(
         self,
     ) -> Result<
@@ -1881,6 +1893,10 @@ impl ResidentSeqTraceSendRecipe {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry and fatal preparation failures retain the complete immutable trace recipe"
+    )]
     fn into_prepared_parts(
         self,
     ) -> Result<
@@ -2136,6 +2152,10 @@ impl ResidentSeqTraceReceiveRecipe {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry and fatal preparation failures retain the complete immutable trace recipe"
+    )]
     fn into_prepared_parts(
         self,
     ) -> Result<
@@ -2495,6 +2515,10 @@ impl ResidentCallTraceRecipe {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry and fatal preparation failures retain the complete immutable trace recipe"
+    )]
     fn into_prepared_parts(
         self,
     ) -> Result<
@@ -3236,6 +3260,10 @@ enum ResidentSignalRecipeKind {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the preallocated signal target must retain its exact publication carrier without another allocation"
+)]
 enum PreparedSignalTarget {
     Zero {
         storage: Box<Signal>,
@@ -3689,6 +3717,10 @@ impl ResidentSignalPublicationRecipe {
         Ok(())
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     fn exact_owned_roots(
         roots: Option<ResidentSignalOwnedRoots>,
         expected: usize,
@@ -3709,6 +3741,10 @@ impl ResidentSignalPublicationRecipe {
         Ok(Self { roots, kind })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     fn exact(
         roots: Option<OwnedTermCohort>,
         expected: usize,
@@ -3718,6 +3754,10 @@ impl ResidentSignalPublicationRecipe {
         Self::exact_owned_roots(roots, expected, kind)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     fn exit(
         from: dreamvm_term::Pid,
         roots: Option<OwnedTermCohort>,
@@ -3745,6 +3785,10 @@ impl ResidentSignalPublicationRecipe {
     }
 
     /// Prepare a scalar normal exit and its optional trace label.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub(crate) fn normal_exit(
         from: dreamvm_term::Pid,
         trace_roots: Option<OwnedTermCohort>,
@@ -3765,6 +3809,10 @@ impl ResidentSignalPublicationRecipe {
     }
 
     /// Prepare scalar `system_limit` containment and its optional trace label.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub(crate) fn system_limit_exit(
         from: dreamvm_term::Pid,
         trace_roots: Option<OwnedTermCohort>,
@@ -3785,6 +3833,10 @@ impl ResidentSignalPublicationRecipe {
     }
 
     /// Prepare a scalar kill exit and its optional trace label.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub(crate) fn kill_exit(
         from: dreamvm_term::Pid,
         trace_roots: Option<OwnedTermCohort>,
@@ -3806,6 +3858,10 @@ impl ResidentSignalPublicationRecipe {
 
     /// Publish a scalar `killed` reason from a direct-kill owner terminal.
     /// The linked recipient may trap it and must not treat it as a new kill.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub(crate) fn killed_exit(
         from: dreamvm_term::Pid,
         trace_roots: Option<OwnedTermCohort>,
@@ -3827,6 +3883,10 @@ impl ResidentSignalPublicationRecipe {
 
     /// Prepare an abnormal exit. Roots are ordered as reason, then optional
     /// sequential-trace label.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub(crate) fn abnormal_exit(
         from: dreamvm_term::Pid,
         roots: OwnedTermCohort,
@@ -3846,6 +3906,10 @@ impl ResidentSignalPublicationRecipe {
         )
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     fn selected_exact_exit(
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
@@ -3882,6 +3946,10 @@ impl ResidentSignalPublicationRecipe {
     /// identity domain. This constructor is therefore the only valid route for
     /// cross-scheduler and other local producers.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn selected_local_exit(
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
@@ -3903,6 +3971,10 @@ impl ResidentSignalPublicationRecipe {
     /// The destination fold validates the active link before accepting the
     /// synthetic source, including an external-shaped stale or disconnected PID.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn selected_link_failure(
         from: dreamvm_term::Pid,
         roots: Vec<OwnedTerm>,
@@ -3926,6 +3998,10 @@ impl ResidentSignalPublicationRecipe {
     /// performs no allocation and cannot split signal publication from token
     /// install.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn selected_inbound_dist_exit(
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
@@ -3949,6 +4025,10 @@ impl ResidentSignalPublicationRecipe {
     /// in the recipe so its lifetime and EEP-76 priority gate are requalified
     /// at the ordered receiver fold, matching OTP's `handle_exit_signal`.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn selected_inbound_dist_alias_exit(
         from: dreamvm_term::Pid,
         alias: Ref,
@@ -3976,6 +4056,10 @@ impl ResidentSignalPublicationRecipe {
     /// This scalar cross-scheduler envelope has already resolved its target;
     /// authored aliases use `selected_local_alias_exit` instead.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn selected_local_priority_exit(
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
@@ -4000,6 +4084,10 @@ impl ResidentSignalPublicationRecipe {
     /// The receiver requalifies alias lifetime and priority at the ordered
     /// signal fold, as OTP does in `handle_exit_signal`.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn selected_local_alias_exit(
         from: dreamvm_term::Pid,
         alias: Ref,
@@ -4015,6 +4103,10 @@ impl ResidentSignalPublicationRecipe {
         Ok(recipe)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     fn port_exit(
         from: dreamvm_term::Port,
         roots: Option<OwnedTermCohort>,
@@ -4029,6 +4121,10 @@ impl ResidentSignalPublicationRecipe {
     }
 
     /// Prepare one scalar normal port exit.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub(crate) fn normal_port_exit(
         from: dreamvm_term::Port,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
@@ -4037,6 +4133,10 @@ impl ResidentSignalPublicationRecipe {
 
 
     /// Prepare one abnormal port-exit reason.
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub(crate) fn abnormal_port_exit(
         from: dreamvm_term::Port,
         roots: OwnedTermCohort,
@@ -4046,6 +4146,10 @@ impl ResidentSignalPublicationRecipe {
 
     /// Prepare one monitor DOWN reason.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn down(
         ref_id: Ref,
         object: MonitorObject,
@@ -4064,6 +4168,10 @@ impl ResidentSignalPublicationRecipe {
 
     /// Prepare one custom-tag monitor DOWN. Roots are ordered as tag, reason.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn tagged_down(
         ref_id: Ref,
         object: MonitorObject,
@@ -4086,6 +4194,10 @@ impl ResidentSignalPublicationRecipe {
     /// lets the monitor origin reinstall it before the newly-built reason is
     /// retired and the durable distribution event retries.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "a mismatched recipe returns unchanged with its tag and reason owners intact"
+    )]
     pub fn into_tagged_down_sources(self) -> Result<(OwnedTerm, OwnedTerm), Self> {
         let Self { roots, kind } = self;
         if !matches!(kind, ResidentSignalRecipeKind::Down { tagged: true, .. }) {
@@ -4107,6 +4219,10 @@ impl ResidentSignalPublicationRecipe {
 
     /// Prepare one system-task request identifier.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub fn system_task(
         roots: OwnedTermCohort,
         requester: dreamvm_term::Pid,
@@ -4130,6 +4246,10 @@ impl ResidentSignalPublicationRecipe {
     /// Prepare an alias-message payload. Roots are ordered as message, then
     /// optional live sequential-trace label.
     #[cfg(test)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains the exact roots and purpose metadata for retry or retirement"
+    )]
     pub(crate) fn alias_message(
         alias: Ref,
         roots: OwnedTermCohort,
@@ -5321,6 +5441,10 @@ pub enum ResidentRootlessStagedPublicationPreparationFailure {
 
 #[derive(Debug)]
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "pretransit retry variants retain the exact move-only source needed to restore the producer front"
+)]
 pub enum ResidentInboxPublicationInstallFailure<InventoryError> {
     /// No source entered transit; restore this exact message at producer front.
     RetryMessage {
@@ -9279,6 +9403,10 @@ pub struct GuardedResidentRootlessStagedPublication<'drain> {
 
 /// Result of reserving one guarded rootless producer front.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the guarded source and its prepared destination stay together for allocation-free restoration"
+)]
 pub enum ResidentRootlessStagedFrontPreparation<'drain> {
     /// The source and destination reservation remain joined until publication.
     Prepared(GuardedResidentRootlessStagedPublication<'drain>),
