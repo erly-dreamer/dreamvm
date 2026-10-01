@@ -25428,6 +25428,10 @@ impl RegionSetOwner {
     /// # Errors
     ///
     /// Retains the selection on publication, pin, domain, or allocation refusal.
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested results distinguish ready output, unchanged fallback batch, and refusal retaining the original batch"
+    )]
     pub fn try_install_resident_get_map_elements_selection(
         &self,
         lease: &SchedulerTermLease,
@@ -26073,6 +26077,10 @@ impl RegionSetOwner {
     /// Returns the original batch with a typed source, destination, encoding,
     /// or scratch refusal. No source enters transit or retires in this call.
     #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested results distinguish ready output, unchanged fallback batch, and refusal retaining the original batch"
+    )]
     pub fn try_install_prepared_inline_module_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -26091,6 +26099,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested results distinguish ready output, unchanged fallback batch, and refusal retaining the original batch"
+    )]
     fn try_install_prepared_inline_module_literal_batch_inner(
         &self,
         lease: &SchedulerTermLease,

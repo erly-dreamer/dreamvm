@@ -5001,6 +5001,10 @@ impl ProcessTermScope<'_> {
     /// # Errors
     ///
     /// Retains the selection on activation, publication, pin, or allocation refusal.
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested results distinguish ready output, unchanged fallback batch, and refusal retaining the original batch"
+    )]
     pub fn try_install_resident_get_map_elements_selection(
         &self,
         lease: &SchedulerTermLease,
@@ -5181,6 +5185,10 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns the original immediate batch beside its typed refusal.
     #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested results distinguish ready output, unchanged fallback batch, and refusal retaining the original batch"
+    )]
     pub fn try_install_inline_module_literal_batch(
         &self,
         lease: &SchedulerTermLease,
