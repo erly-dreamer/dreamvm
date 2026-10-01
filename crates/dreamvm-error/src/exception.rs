@@ -192,6 +192,10 @@ impl ResidentExceptionInstallMetadata {
     /// The atomic transaction supplies the reason atom and complete
     /// `error_info` map. The live interpreted frame remains the exact raise
     /// site, while the metadata marks the map as top-frame extended info.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
     pub fn binary_construction_failure(system_limit: bool) -> Self {
         let reason_code = if system_limit { 15 } else { 3 };
@@ -243,6 +247,10 @@ impl ResidentExceptionInstallMetadata {
     /// The four roles are reason, module, function, and argument list. Native
     /// callback errors carry no synthetic error-info map. A local NIF-start
     /// call omits the already represented private stub frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
     pub fn private_nif_error(reason_code: u8, omit_raise_site_frame: bool) -> Self {
         Self {
@@ -274,6 +282,10 @@ impl ResidentExceptionInstallMetadata {
     }
 
     /// Prepare one yielding BIF `badarg` with EEP-54 `badopt` cause data.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
     pub fn yielding_badopt() -> Self {
         Self {
@@ -438,6 +450,10 @@ impl ResidentExceptionInstallMetadata {
     ///
     /// The transaction supplies `distribution_not_started` and the complete
     /// `{auth,set_cookie,Arity,Location}` frame. No BIF error-info is present.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
     pub fn cookie_distribution_not_started() -> Self {
         Self {
@@ -458,6 +474,10 @@ impl ResidentExceptionInstallMetadata {
     }
 
     /// Prepare a BIF `badarg` with its original arguments and EEP-54 cause.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
     pub fn bif_badarg_with_error_info() -> Self {
         let flags = ExceptionFlags::generic_error()
@@ -479,6 +499,10 @@ impl ResidentExceptionInstallMetadata {
     /// function, and original argument list. This is the resident form used
     /// when a process-aware BIF rejects a call before entering any callee
     /// frame, such as the `calling_self` system-request boundary.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
     pub fn bif_exit_with_synthetic_frame() -> Self {
         Self {
@@ -496,6 +520,10 @@ impl ResidentExceptionInstallMetadata {
     /// The atomic transaction supplies the reason, module, function, and
     /// argument-list roles. Unlike a BIF argument failure, undef carries no
     /// EEP-54 `error_info` map.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
     pub fn undef_with_synthetic_frame() -> Self {
         Self {
@@ -527,6 +555,10 @@ impl ResidentExceptionInstallMetadata {
     /// `{Fun, Args, []}` frame. Unlike a missing MFA, an unavailable local fun
     /// is reported through `error_handler:undefined_lambda/3`, whose terminal
     /// frame names the fun value rather than a module and function pair.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed exception role layout violates its construction invariant.
     #[must_use]
     pub fn undef_with_prebuilt_lambda_frame() -> Self {
         Self {
@@ -583,6 +615,11 @@ impl ResidentExceptionInstallMetadata {
     /// for every other value. `has_arglist` still records the original
     /// `EXF_ARGLIST` flag for both `error/2` and `error/3`. A valid `error/3`
     /// option adds the map as a separate top-frame extended-info role.
+    ///
+    /// # Panics
+    ///
+    /// Panics if argument or error-info roles are requested without an argument list,
+    /// or if a non-error class requests an argument list or error info.
     #[must_use]
     pub fn user_raise(
         class: Class,

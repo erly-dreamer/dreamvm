@@ -50,7 +50,6 @@ impl SelectedTraceMatchProgramRef {
     }
 
     /// Retain the canonical source without exposing compiler storage.
-    #[must_use]
     pub fn source_for_trace_info(&self) -> OwnedTerm {
         self.0.source_for_trace_info()
     }
@@ -742,6 +741,10 @@ impl SelectedTraceSessionIdentity {
     ///
     /// A refused return may leave a gap in either counter. Neither counter is
     /// a live-session rank, so a gap does not change any visible identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns exhaustion when either nonwrapping identity counter is full.
     pub fn mint(name: Atom) -> Result<Self, SelectedTraceSessionIdentityExhausted> {
         let id = NEXT_SELECTED_SESSION_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
@@ -789,7 +792,12 @@ pub enum SelectedSessionTracer {
     /// A local port tracer.
     Port(ErlPort),
     /// A registered tracer module with its exact detached state.
-    Module { module: Atom, state: OwnedTerm },
+    Module {
+        /// Tracer module selected by the validated trace request.
+        module: Atom,
+        /// Immutable detached state passed to the tracer module.
+        state: OwnedTerm,
+    },
 }
 
 /// Selected strong session payload stored behind one magic reference.
@@ -1006,6 +1014,10 @@ struct SelectedLinkTraceChange {
 
 impl SelectedLinkTraceInheritance {
     /// Clone admitted session metadata only after its exact storage exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation refusal before cloning the retained changes.
     pub fn try_clone(&self) -> Result<Self, SelectedTraceePublicationRejection> {
         let mut changes = Vec::new();
         changes
@@ -1056,6 +1068,11 @@ fn selected_tracee_reservation_matches(
 impl SessionMap {
     /// Freeze OTP's set-on-link session changes before admitting the link.
     /// Retain the write guard through link publication and source clearing.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation refusal or a missing custom session handle before
+    /// clearing any source flags.
     pub fn prepare_selected_link_trace_source(
         &self,
         source: &ErlPid,
@@ -1104,6 +1121,11 @@ impl SessionMap {
 
     /// Clear one-shot source flags only after the ordered link is admitted.
     /// The same guard that froze the source excludes intervening trace changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the retained guard no longer protects an admitted session or
+    /// its exact source membership.
     pub fn commit_selected_link_trace_source(
         &mut self,
         source: &ErlPid,
@@ -1133,6 +1155,14 @@ impl SessionMap {
 
     /// Reserve target inheritance and snapshot the resulting process-event routes.
     /// Keep the write guard through target signal removal and publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation or missing-session refusal before target publication.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the admitted registration space cannot represent its offset.
     pub fn prepare_selected_link_trace_target(
         &mut self,
         target: &ErlPid,
@@ -1203,7 +1233,7 @@ impl SessionMap {
                                 .iter()
                                 .take_while(|(r, _)| r.session_id != session_id)
                                 .filter(|(r, _)| {
-                                    self.0[&r.session_id].selected_tracees.get(target).is_none()
+                            !self.0[&r.session_id].selected_tracees.contains_key(target)
                                 })
                                 .count();
                             next_order + u64::try_from(offset).expect("reserved registration space")
@@ -1245,6 +1275,10 @@ impl SessionMap {
 
     /// Apply the admitted target rows after consuming the ordered link front.
     /// Return displaced associations for retirement after releasing the guard.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the retained guard loses an admitted session or target seat.
     pub fn commit_selected_link_trace_target(
         &mut self,
         target: ErlPid,
@@ -1269,6 +1303,15 @@ impl SessionMap {
     /// by the scheduler's source-free semantic and process/port authorities.
     /// The result includes the hypothetical OR across all selected sessions;
     /// the PCB stores only this derived event gate.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing-session or conflicting live-tracer rejection, or the
+    /// supplied semantic comparison or liveness probe's failure.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact target, mutation, and two source-free semantic probes remain explicit"
+    )]
     pub fn prepare_selected_tracee_change<ProbeFailure>(
         &self,
         session_id: u64,
@@ -1300,6 +1343,15 @@ impl SessionMap {
     /// Prepare OTP's match-action disable-then-enable mutation. A missing
     /// tracer clears tracee flags; an existing live tracer may be replaced.
     /// This shares the ordinary preparation and publication transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing-session rejection or a supplied semantic comparison or
+    /// liveness probe's failure before publication.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the exact target, ordered flag delta, and semantic probes remain explicit"
+    )]
     pub fn prepare_selected_tracee_delta<ProbeFailure>(
         &self,
         session_id: u64,
@@ -1326,6 +1378,10 @@ impl SessionMap {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the shared transaction retains both ordinary and match-action mutation contracts"
+    )]
     fn prepare_selected_tracee_mutation<ProbeFailure>(
         &self,
         session_id: u64,
@@ -1422,6 +1478,11 @@ impl SessionMap {
     /// Reserve the complete selected tracee transaction before any process
     /// flags or return terminal are published. The caller holds the trace
     /// write guard across this preparation and the later publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns allocation or registration-space refusal, or missing-session
+    /// rejection before reserving a complete publication.
     pub fn reserve_selected_tracee(
         &mut self,
         session_id: u64,
@@ -1466,7 +1527,15 @@ impl SessionMap {
     /// under the same write guard before this call. The displaced association
     /// is returned for retirement after releasing that guard: detached module
     /// state may contain resource finalizers that reenter trace teardown.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged publication if its exact reserved session is gone.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a set publication has no flags, lacks reserved capacity, or
+    /// exhausts registration space that preparation already admitted.
     pub fn publish_selected_tracee(
         &mut self,
         reservation: &SelectedTraceeReservation,
@@ -1570,7 +1639,14 @@ impl SessionMap {
     /// Publish a prepared future-process change after its count terminal is
     /// installed. The displaced association is returned for retirement after
     /// releasing the trace guard, just like per-process publication.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged publication if its exact reserved session is gone.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a set publication has no future-process flags.
     pub fn publish_selected_new_process_trace(
         &mut self,
         reservation: &SelectedTraceeReservation,

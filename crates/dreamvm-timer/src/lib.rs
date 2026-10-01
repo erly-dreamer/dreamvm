@@ -523,6 +523,10 @@ impl TimerWheel {
     /// and performs no intervening timer operation. A successful reservation
     /// therefore makes [`Self::commit_selected`] allocation-free.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing insertion protocol exposes opaque capacity or sequence refusal before publication"
+    )]
     pub fn reserve_selected_insertion(&mut self) -> Result<(), ()> {
         if self.seq == u64::MAX {
             return Err(());

@@ -1467,6 +1467,14 @@ impl SelectedEtfEncodeStream {
     /// # Errors
     ///
     /// Returns the untouched chunks on capacity, width, or shape rejection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a preflighted semantic child loses its reserved shape slot.
+    #[allow(
+        clippy::type_complexity,
+        reason = "refusal returns both the typed failure and exact unchanged encoded chunks"
+    )]
     pub fn push_preencoded_owned_body(
         &mut self,
         chunks: Vec<Box<[u8]>>,

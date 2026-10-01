@@ -569,7 +569,6 @@ pub struct MailboxAwaitStart {
 
 impl MailboxAwaitStart {
     /// Form one rootless mailbox await before any alias or monitor is minted.
-    #[must_use]
     pub fn new(
         target: dreamvm_term::Pid,
         timeout_ms: Option<u64>,
@@ -610,7 +609,6 @@ pub struct FilenameWarning {
 
 impl FilenameWarning {
     /// Form one process-independent warning description.
-    #[must_use]
     pub fn new(caller: dreamvm_term::Pid, raw_name: Box<[u8]>) -> Self {
         Self { caller, raw_name }
     }
@@ -653,7 +651,6 @@ pub struct PrimFileListDirResumeRequest {
 }
 
 impl PrimFileListDirResumeRequest {
-    #[must_use]
     fn new(
         warnings: Vec<FilenameWarning>,
         return_source: Box<dyn PrimFileListDirReturnPlan + Send>,
@@ -665,7 +662,6 @@ impl PrimFileListDirResumeRequest {
     }
 
     /// Borrow the immutable warning descriptions for one preparation attempt.
-    #[must_use]
     pub fn warnings(&self) -> &[FilenameWarning] {
         &self.warnings
     }
@@ -702,13 +698,11 @@ pub enum PrimFileListDirResumeRejection {
 
 impl PrimFileListDirResumeRejection {
     /// Retain the exact request for another scheduler-owned attempt.
-    #[must_use]
     pub fn retry(request: PrimFileListDirResumeRequest) -> Self {
         Self::Retry(request)
     }
 
     /// Record one final failure after the request has retired.
-    #[must_use]
     pub fn failed(failure: ResumeFailure) -> Self {
         Self::Failed(failure)
     }
@@ -826,13 +820,11 @@ pub enum LoaderFileResumeRejection {
 
 impl LoaderFileResumeRejection {
     /// Retain the whole request after a transient preparation refusal.
-    #[must_use]
     pub fn retry(request: LoaderFileResumeRequest) -> Self {
         Self::Retry(request)
     }
 
     /// Record one final failure after the request retired.
-    #[must_use]
     pub fn failed(failure: ResumeFailure) -> Self {
         Self::Failed(failure)
     }
