@@ -96,7 +96,6 @@ impl ResidentEtsOwnerTransfer {
     }
 
     /// Recover the recipient and every semantic message field.
-    #[must_use]
     pub fn into_parts(self) -> (Pid, ResidentEtsPublicHandle, Pid, OwnedTerm) {
         (self.recipient, self.handle, self.previous_owner, self.data)
     }
@@ -304,11 +303,17 @@ pub struct ResidentEtsInfoSnapshot {
     pub value: Option<ResidentEtsInfoValue>,
 }
 
+// Keep the frozen traversal state inline. Boxing introduces another allocation
+// refusal when admitting a cursor without changing its retained table owners.
+#[allow(clippy::large_enum_variant)]
 enum ResidentEtsBinaryInfoSource {
     Hash(ResidentEtsHashSnapshot),
     Ordered(crate::ResidentEtsOrderedSnapshotCursor),
 }
 
+// Preserve the same allocation-free transfer of an already admitted cursor
+// into whole-table or selected-key binary observation.
+#[allow(clippy::large_enum_variant)]
 enum ResidentEtsBinaryInfoObjects {
     Table(ResidentEtsBinaryInfoSource),
     HashKey(ResidentEtsObjectCursor),
@@ -339,6 +344,15 @@ pub enum ResidentEtsRawKeyRejection {
 
 impl ResidentEtsRawKeyCursor {
     /// Advance by at most one table object and return its independently owned key.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` when snapshot traversal or key selection cannot
+    /// reserve storage, or `Projection` if a stored object violates its tuple
+    /// contract. A refused key selection retains that exact object for retry.
+    // This fallible cursor must retain a refused object rather than advance an
+    // Iterator<Item = Result<...>> past the source on its next call.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsRawKeyRejection> {
         let path = OwnedTermRolePath::root()
             .tuple_field(self.keypos - 1)
@@ -473,6 +487,16 @@ impl ResidentAcTabHostQuery {
     /// every pending step. A mismatched key is discarded without inspecting
     /// its value. The matching value is selected from the same owned row and
     /// never exposes a table or process root to the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Terminal` after the query completes, `Allocation` when traversal
+    /// or role-selection storage is refused, or `Projection` if the frozen row
+    /// or semantic cursor cannot satisfy the query's projection contract.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal pending-row state is absent after its admission.
     pub fn advance(
         &mut self,
     ) -> Result<ResidentAcTabHostQueryStep, ResidentAcTabHostQueryRejection> {
@@ -631,6 +655,12 @@ impl OwnedTermBoundedVisitor for ResidentAcTabPidObserver {
 
 impl ResidentAcTabApplicationMasters {
     /// Examine one row or one semantic value event from the frozen table.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Terminal` after the scan ends, `Allocation` if snapshot traversal
+    /// or value-selection storage is refused, or `Projection` if the stored row
+    /// or semantic cursor cannot satisfy the application-master projection.
     pub fn advance(
         &mut self,
     ) -> Result<ResidentAcTabApplicationMastersStep, ResidentAcTabHostQueryRejection> {
@@ -874,7 +904,6 @@ impl OwnedTermBoundedVisitor for ResidentEtsBinaryInfoObserver {
 
 impl ResidentEtsBinaryInfoCursor {
     /// Observe only the exact hash key selected by the resident ETS route.
-    #[must_use]
     pub fn from_hash_key(objects: ResidentEtsObjectCursor) -> Self {
         Self {
             source: ResidentEtsBinaryInfoObjects::HashKey(objects),
@@ -883,7 +912,6 @@ impl ResidentEtsBinaryInfoCursor {
     }
 
     /// Observe only the exact ordered key selected by the resident ETS route.
-    #[must_use]
     pub fn from_ordered_key(objects: crate::ResidentEtsOrderedObjectCursor) -> Self {
         Self {
             source: ResidentEtsBinaryInfoObjects::OrderedKey(objects),
@@ -892,7 +920,6 @@ impl ResidentEtsBinaryInfoCursor {
     }
 
     /// An exact key absent from a live table has no binary references.
-    #[must_use]
     pub fn empty_key() -> Self {
         Self {
             source: ResidentEtsBinaryInfoObjects::Empty,
@@ -905,6 +932,16 @@ impl ResidentEtsBinaryInfoCursor {
     /// Every object and all internal traversal owners remain held by the
     /// frozen source. MagicRef recovery hooks are not published because this
     /// diagnostic does not export any reference identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Allocation` when snapshot or semantic traversal storage is
+    /// refused, or `Projection` when the frozen object cannot be observed by
+    /// the binary-info cursor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal current-object state is absent after selection.
     pub fn advance(
         &mut self,
     ) -> Result<ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection> {
