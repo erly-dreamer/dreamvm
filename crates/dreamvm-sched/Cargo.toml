@@ -163,9 +163,10 @@ rustler = { path = "../dreamvm-rustler-shim" }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
+dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 # Resolve the pinned reference compiler and OTP application paths without a
 # dependency back-edge through the default BEAM test facade. Live
 # differentials also use this leaf to prove the resolved oracle is C BEAM.
