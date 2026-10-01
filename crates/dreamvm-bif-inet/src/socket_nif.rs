@@ -991,6 +991,7 @@ impl Slot {
 /// syscall batching.
 #[derive(Clone, Default)]
 struct SocketCounters {
+    sendfile: Option<socket_sendfile_selected::SendfileCounters>,
     read_byte: u64,
     read_fails: u64,
     read_pkg: u64,
@@ -8496,7 +8497,7 @@ pub fn bif_ps_nif_info_1_selected<'call>(call: &mut NativeCall<'call>, args: Bif
         };
     call.return_built(args, &[], move |builder| {
         let mut count_pairs = Vec::new();
-        count_pairs.try_reserve_exact(16)
+        count_pairs.try_reserve_exact(if counters.sendfile.is_some() { 24 } else { 16 })
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for (name, count) in [
             ("acc_fails", counters.acc_fails), ("acc_success", counters.acc_success),
@@ -8509,6 +8510,20 @@ pub fn bif_ps_nif_info_1_selected<'call>(call: &mut NativeCall<'call>, args: Bif
             ("write_tries", counters.write_tries), ("write_waits", counters.write_waits),
         ] {
             count_pairs.push((Atom::known(name), selected_socket_count(builder, count)?));
+        }
+        if let Some(sendfile) = &counters.sendfile {
+            for (name, count) in [
+                ("sendfile", sendfile.cnt),
+                ("sendfile_byte", sendfile.byte),
+                ("sendfile_fails", sendfile.fails),
+                ("sendfile_max", sendfile.max),
+                ("sendfile_pkg", sendfile.pkg),
+                ("sendfile_pkg_max", sendfile.pkg_max),
+                ("sendfile_tries", sendfile.tries),
+                ("sendfile_waits", sendfile.waits),
+            ] {
+                count_pairs.push((Atom::known(name), selected_socket_count(builder, count)?));
+            }
         }
         let counters = builder.ordered_atom_map(&count_pairs)?;
         let ctype = match origin {

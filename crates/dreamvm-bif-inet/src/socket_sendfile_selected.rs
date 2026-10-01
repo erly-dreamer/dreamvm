@@ -9,6 +9,19 @@ use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecip
 use dreamvm_process::ProcessBifContext;
 use dreamvm_resources::sendfile_duplication::SelectedSendfileDuplicationFailure;
 
+#[derive(Clone, Default)]
+pub(super) struct SendfileCounters {
+    pub(super) byte: u64,
+    pub(super) fails: u64,
+    pub(super) max: u64,
+    pub(super) pkg: u64,
+    pub(super) pkg_max: u64,
+    pub(super) tries: u64,
+    pub(super) waits: u64,
+    pub(super) cnt: u64,
+    max_cnt: u64,
+}
+
 struct WriterReservation {
     slot: Arc<Slot>,
     key: RefKey,
@@ -23,7 +36,7 @@ impl WriterReservation {
     }
 
     fn release(&self, failure: Option<&'static str>) {
-        let (registration, mut waiting, mut followers) = {
+        let (registration, mut waiting, mut followers, source) = {
             let mut queue = self.slot.write_queue.lock().expect("write queue poisoned");
             let mut pending = self.slot.pending_send.lock().expect("pending send poisoned");
             if !self.current(&queue, &pending) {
@@ -38,11 +51,14 @@ impl WriterReservation {
                 (VecDeque::new(), HashMap::new())
             };
             let mut active = self.slot.active_sendfile.lock().expect("active sendfile poisoned");
-            if active.as_ref().is_some_and(|active| Arc::ptr_eq(&active.registration, &self.registration)) {
-                drop(active.take());
-            }
-            (registration, waiting, followers)
+            let source = if active.as_ref().is_some_and(|active| Arc::ptr_eq(&active.registration, &self.registration)) {
+                active.take()
+            } else {
+                None
+            };
+            (registration, waiting, followers, source)
         };
+        drop(source);
         if let Some(registration) = registration {
             cancel_select_registration(&registration);
         }
@@ -136,14 +152,20 @@ impl ResumeRecipe for SendfileRecipe {
     }
 }
 
-fn attempt(reservation: &WriterReservation, file: Arc<OwnedFd>, offset: i64, count: usize) -> Terminal {
+fn attempt(reservation: &WriterReservation, file: Arc<OwnedFd>, offset: i64, count: usize, new_source: bool) -> Terminal {
     let state = reservation.slot.state.lock().expect("socket slot poisoned");
     let queue = reservation.slot.write_queue.lock().expect("write queue poisoned");
     let pending = reservation.slot.pending_send.lock().expect("pending send poisoned");
     if matches!(&*state, SockState::Closed) || !reservation.current(&queue, &pending) {
         return Terminal::Error("closed");
     }
-    let outcome = sendfile_now(reservation.slot.primary_fd, file.as_fd(), offset, count);
+    let mut counters = reservation.slot.counters.lock().expect("socket counters poisoned");
+    let counters = counters.sendfile.get_or_insert_with(SendfileCounters::default);
+    if new_source {
+        counters.tries = counters.tries.wrapping_add(1);
+        counters.max_cnt = 0;
+    }
+    let outcome = sendfile_now(reservation.slot.primary_fd, file.as_fd(), offset, count, counters);
     let mut active = reservation.slot.active_sendfile.lock().expect("active sendfile poisoned");
     match outcome {
         Terminal::Select(_) => {
@@ -159,29 +181,42 @@ fn attempt(reservation: &WriterReservation, file: Arc<OwnedFd>, offset: i64, cou
     outcome
 }
 
-fn sendfile_now(fd: i32, file: BorrowedFd<'_>, offset: i64, count: usize) -> Terminal {
-    const CHUNK: usize = 128 * 1024;
-    let remaining = if count == 0 && offset >= 0 {
-        match rustix::fs::fstat(file) {
-            Ok(stat) => u64::try_from(stat.st_size).unwrap_or(0).saturating_sub(offset as u64),
-            Err(error) => return Terminal::Error(io_reason(&io::Error::from(error))),
-        }
-    } else if count == 0 {
-        CHUNK as u64
-    } else {
-        count as u64
-    };
-    // Even an empty source must validate the output ordinal in the kernel.
-    let want = if remaining == 0 { CHUNK } else { remaining.min(CHUNK as u64) as usize };
+fn sendfile_now(fd: i32, file: BorrowedFd<'_>, offset: i64, count: usize, counters: &mut SendfileCounters) -> Terminal {
+    // OTP essio_sendfile uses this syscall chunk and loops successful writes.
+    const CHUNK: usize = 0x2000_0000;
+    let mut remaining = count;
+    let mut total = 0_u64;
     let mut offset = offset;
     loop {
-        match crate::raw_sockopt::sendfile_ordinal(fd, file, &mut offset, want) {
-            Ok(0) => return Terminal::Complete(0),
-            Ok(bytes) if bytes as u64 == remaining => return Terminal::Complete(bytes as u64),
-            Ok(bytes) => return Terminal::Select(bytes as u64),
+        let want = if count == 0 { CHUNK } else { remaining.min(CHUNK) };
+        let result = crate::raw_sockopt::sendfile_ordinal(fd, file, &mut offset, want);
+        counters.cnt = counters.cnt.wrapping_add(1);
+        if let Ok(bytes) = result.as_ref() {
+            if *bytes > 0 {
+                total = total.wrapping_add(*bytes as u64);
+                counters.pkg = counters.pkg.wrapping_add(1);
+                counters.byte = counters.byte.wrapping_add(*bytes as u64);
+                counters.pkg_max = counters.pkg_max.max(total);
+                counters.max_cnt = counters.max_cnt.wrapping_add(*bytes as u64);
+                counters.max = counters.max.max(counters.max_cnt);
+                if count > 0 {
+                    remaining -= *bytes;
+                    if remaining == 0 { return Terminal::Complete(total); }
+                }
+            }
+        }
+        match result {
+            Ok(0) => return Terminal::Complete(total),
+            Ok(_) => continue,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Terminal::Select(0),
-            Err(error) => return Terminal::Error(io_reason(&error)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                counters.waits = counters.waits.wrapping_add(1);
+                return Terminal::Select(total);
+            }
+            Err(error) => {
+                counters.fails = counters.fails.wrapping_add(1);
+                return Terminal::Error(io_reason(&error));
+            }
         }
     }
 }
@@ -193,6 +228,18 @@ fn integer(args: BifArgs<'_>, ordinal: usize) -> Result<TermIntegerSignMagnitude
         | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => Err(ExceptionSpec::SystemLimit),
         _ => Err(ExceptionSpec::RustPanic),
     }
+}
+
+fn failed_duplication(reservation: &WriterReservation, terminal: Terminal) -> Terminal {
+    let state = reservation.slot.state.lock().expect("socket slot poisoned");
+    let queue = reservation.slot.write_queue.lock().expect("write queue poisoned");
+    let pending = reservation.slot.pending_send.lock().expect("pending send poisoned");
+    if !matches!(&*state, SockState::Closed) && reservation.current(&queue, &pending) {
+        let mut counters = reservation.slot.counters.lock().expect("socket counters poisoned");
+        let counters = counters.sendfile.get_or_insert_with(SendfileCounters::default);
+        counters.fails = counters.fails.wrapping_add(1);
+    }
+    terminal
 }
 
 fn range(args: BifArgs<'_>) -> Result<(i64, usize), Result<usize, ExceptionSpec>> {
@@ -226,11 +273,6 @@ fn start<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>
     if process.current_pid() != Some(caller) {
         return selected_socket_raise(call, ExceptionSpec::RustPanic);
     }
-    let (offset, count) = match range(args) {
-        Ok(range) => range,
-        Err(Ok(ordinal)) => return selected_socket_integer_range(call, args, ordinal),
-        Err(Err(exception)) => return selected_socket_raise(call, exception),
-    };
     let Some(registry) = current_prim_socket_registry() else {
         return selected_socket_raise(call, ExceptionSpec::SystemLimit);
     };
@@ -238,13 +280,10 @@ fn start<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>
         Ok(key) => key,
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    let Some(slot) = registry.get(&key) else {
-        return if registry.closed_info(&key).is_some() {
-            selected_open_result(call, args, "error", "closed")
-        } else {
-            selected_socket_raise(call, ExceptionSpec::Badarg)
-        };
-    };
+    let slot = registry.get(&key);
+    if slot.is_none() && registry.closed_info(&key).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
     let handle = match selected_select_handle_arg(args, 1) {
         Ok(Some(handle)) => handle,
         Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
@@ -254,14 +293,11 @@ fn start<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>
         Ok(key) => key,
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    {
-        let state = slot.state.lock().expect("socket slot poisoned");
-        match &*state {
-            SockState::Closed => return selected_open_result(call, args, "error", "closed"),
-            SockState::Connecting(_) | SockState::Nonowning { connecting: true, .. } => return invalid_state(call, args),
-            _ => {}
-        }
-    }
+    let (offset, count) = match range(args) {
+        Ok(range) => range,
+        Err(Ok(ordinal)) => return selected_socket_integer_range(call, args, ordinal),
+        Err(Err(exception)) => return selected_socket_raise(call, exception),
+    };
     let source = if continuation {
         None
     } else {
@@ -276,6 +312,17 @@ fn start<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>
             _ => return selected_socket_raise(call, ExceptionSpec::RustPanic),
         }
     };
+    let Some(slot) = slot else {
+        return selected_open_result(call, args, "error", "closed");
+    };
+    {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        match &*state {
+            SockState::Closed => return selected_open_result(call, args, "error", "closed"),
+            SockState::Connecting(_) | SockState::Nonowning { connecting: true, .. } => return invalid_state(call, args),
+            _ => {}
+        }
+    }
     let retained_file = if continuation {
         let queue = slot.write_queue.lock().expect("write queue poisoned");
         let pending = slot.pending_send.lock().expect("pending send poisoned");
@@ -315,14 +362,15 @@ fn start<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>
     };
     let reservation = Arc::new(WriterReservation { slot, key: handle_key, registration, retained: AtomicBool::new(false) });
     if let Some(file) = retained_file {
-        let terminal = attempt(&reservation, file, offset, count);
+        let terminal = attempt(&reservation, file, offset, count, false);
         return dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
             TrapCompletion::Resume(Box::new(SendfileRecipe { reservation, terminal }))
         }));
     }
     let Some(source) = source else {
+        let terminal = failed_duplication(&reservation, Terminal::InvalidFile);
         return dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
-            TrapCompletion::Resume(Box::new(SendfileRecipe { reservation, terminal: Terminal::InvalidFile }))
+            TrapCompletion::Resume(Box::new(SendfileRecipe { reservation, terminal }))
         }));
     };
     let wait = match process.select_sendfile_duplication(source) {
@@ -331,10 +379,10 @@ fn start<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>
     };
     dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
         let terminal = match wait.wait().await {
-            Ok(Some(Ok(file))) => attempt(&reservation, Arc::new(file), offset, count),
-            Ok(Some(Err(SelectedSendfileDuplicationFailure::InvalidResource))) => Terminal::InvalidFile,
-            Ok(Some(Err(SelectedSendfileDuplicationFailure::NotController))) => Terminal::Error("einval"),
-            Ok(Some(Err(SelectedSendfileDuplicationFailure::Host(error)))) => Terminal::Error(io_reason(&error)),
+            Ok(Some(Ok(file))) => attempt(&reservation, Arc::new(file), offset, count, true),
+            Ok(Some(Err(SelectedSendfileDuplicationFailure::InvalidResource))) => failed_duplication(&reservation, Terminal::InvalidFile),
+            Ok(Some(Err(SelectedSendfileDuplicationFailure::NotController))) => failed_duplication(&reservation, Terminal::Error("einval")),
+            Ok(Some(Err(SelectedSendfileDuplicationFailure::Host(error)))) => failed_duplication(&reservation, Terminal::Error(io_reason(&error))),
             Ok(Some(Err(SelectedSendfileDuplicationFailure::Cancelled))) | Ok(None) => Terminal::Error("closed"),
             Err(_) => Terminal::Error("system_limit"),
         };
