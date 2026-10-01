@@ -92,6 +92,12 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
              done.\n",
     );
 
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime services selected port demonitor authority");
+    let _runtime_context = runtime.enter();
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.clone());
 
