@@ -50563,6 +50563,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if function.entry != label || function.arity != arity {
             return None;
         }
+        // A loaded native entry issues its retained call at the actual NIF
+        // instruction. Issuing at the preceding entry label would let replay
+        // advance to that instruction with a different retained request IP.
+        let first = module.instructions.get(target_ip..)?.iter().find(|instruction| {
+            !matches!(instruction, Instruction::Label { .. } | Instruction::Line { .. })
+        })?;
+        if matches!(first, Instruction::NifStartBifIntercept { .. }) {
+            return None;
+        }
         let bif = dreamvm_term::BifResolver::resolve_bif(
             self.bif_table,
             module.atom(module.name).atom(),

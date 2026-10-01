@@ -29,6 +29,9 @@ OTP wrappers such as `prim_file:write_file/3` calling local `open/2`, without
 running a second native file implementation or constructing OTP's native
 descriptor representation. Private NIF registrations remain available only
 through the loader's binding of actual `nif_start` instructions.
+Local entry dispatch leaves a bound native entry to its actual NIF instruction
+after label and line metadata. A retained callback therefore issues and resumes
+at one instruction position rather than first issuing at the entry label.
 
 
 ## Runtime boundary
