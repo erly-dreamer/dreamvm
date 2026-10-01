@@ -62,8 +62,8 @@ struct TraceReq {
 fn spawn_trace_sink(node: &dreamvm_host_runtime::Node) -> (ProcessHandle, Receiver<OwnedTerm>) {
     let (tx, rx) = channel();
     let spec = ProcessSpec::async_task(move |mut ctx| async move {
-        while let Some(delivery) = ctx.recv::<OwnedTerm>().await {
-            if let Delivery::Info(event) = delivery {
+        while let Some(delivery) = ctx.recv::<()>().await {
+            if let Delivery::Foreign(event) = delivery {
                 tx.send(event).expect("trace receiver remains live");
             }
         }

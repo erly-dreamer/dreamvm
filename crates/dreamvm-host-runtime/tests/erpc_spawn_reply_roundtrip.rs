@@ -177,10 +177,10 @@ fn erpc_spawn_reply_retains_requester_and_independent_carrying_peer() {
         atom(NODE),
         "the allocated work pid is local to the accepting node"
     );
-    assert!(
-        reply.error_reason.is_empty(),
-        "an Accepted reply carries no error reason, got {:?}",
-        reply.error_reason
+    assert_eq!(
+        reply.error_reason,
+        Atom::known("undefined"),
+        "an Accepted reply carries the canonical unused reason"
     );
 
     drop(rt);

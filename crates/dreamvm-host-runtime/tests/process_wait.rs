@@ -8,10 +8,11 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, WaitError};
+use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, WaitError};
 use dreamvm_nif::{
     Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
 };
+use dreamvm_node_substrate::SelectedNativeExitSource;
 #[cfg(not(feature = "beam"))]
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -73,7 +74,10 @@ fn async_wait_returns_exact_normal_and_structured_reasons() {
         .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
             ctx.ready();
             let _ = ctx.recv::<Atom>().await;
-            Err(ExitReason::shutdown("finished".to_owned()))
+            Err(SelectedNativeExitSource::from_typed((
+                atom("shutdown"),
+                "finished".to_owned(),
+            )))
         }))
         .expect("spawn abnormal process");
 
