@@ -684,6 +684,12 @@ impl ModernDatagram {
 }
 
 enum SockState {
+    /// Caller-owned ordinal. Dropping this state never closes the descriptor.
+    Nonowning {
+        descriptor: socket_descriptor::Nonowning,
+        connected: bool,
+        connecting: bool,
+    },
     /// Freshly `open`ed or `bind`ed: still owns the raw `socket2` handle, from
     /// which `listen` builds a `TcpListener` and `connect` builds a `TcpStream`.
     Raw(socket2::Socket),
@@ -931,6 +937,7 @@ impl Slot {
     ) -> Self {
         use std::os::fd::AsRawFd;
         let primary_fd = match &state {
+            SockState::Nonowning { descriptor, .. } => descriptor.0,
             SockState::Raw(socket) => socket.as_raw_fd(),
             SockState::Listener(listener) => listener.as_fd().as_raw_fd(),
             SockState::Stream(stream) => stream.primary_fd,
@@ -1980,6 +1987,16 @@ fn connect_endpoint(socket: &socket2::Socket, endpoint: &SocketEndpoint) -> io::
     }
 }
 
+fn ordinal_endpoint(endpoint: &SocketEndpoint) -> io::Result<socket2::SockAddr> {
+    match endpoint {
+        SocketEndpoint::Inet(address) => Ok((*address).into()),
+        SocketEndpoint::Local(path) => {
+            use std::os::unix::ffi::OsStrExt;
+            socket2::SockAddr::unix(std::ffi::OsStr::from_bytes(path))
+        }
+    }
+}
+
 fn endpoint_from_sockaddr(address: &socket2::SockAddr) -> Option<SocketEndpoint> {
     if let Some(address) = address.as_socket() {
         return Some(SocketEndpoint::Inet(address));
@@ -2132,6 +2149,7 @@ fn with_host_socket<T>(
         }
         SockState::Udp(socket) => operation(&socket2::SockRef::from(socket.as_ref())),
         SockState::Connecting(_) => Err(io::ErrorKind::WouldBlock.into()),
+        SockState::Nonowning { .. } => Err(io::ErrorKind::Unsupported.into()),
         SockState::Closed => Err(io::ErrorKind::NotConnected.into()),
     }
 }
@@ -2588,6 +2606,7 @@ pub fn bif_ps_nif_shutdown_2_selected<'call>(
             // `shutdown(2)` on an in-progress connection reports the host's
             // actual errno; it does not wait for connect completion.
             SockState::Connecting(stream) => Some(socket2::SockRef::from(stream).shutdown(how)),
+            SockState::Nonowning { descriptor, .. } => Some(descriptor.shutdown(how)),
             _ => Some(with_host_socket(&state, |socket| socket.shutdown(how))),
         }
     };
@@ -3159,9 +3178,6 @@ pub fn bif_ps_nif_open_2_selected<'call>(
         Ok(value) => value,
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    if !duplicate {
-        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
-    }
     let option = |name| match args.with_term_ref(1, |value| {
         value.atom_map_scalar(&Atom::known(name), usize::MAX)
     }) {
@@ -3221,21 +3237,33 @@ pub fn bif_ps_nif_open_2_selected<'call>(
     };
     let protocol = socket_descriptor::integer_option(fd, libc::SO_PROTOCOL)
         .ok().or(protocol_option).unwrap_or(0);
-    let descriptor = match socket_descriptor::duplicate(fd) {
-        Ok(descriptor) => descriptor,
-        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
-    };
-    let listening = adopted_socket_int(&descriptor, libc::SO_ACCEPTCONN)
+    let listening = socket_descriptor::integer_option(fd, libc::SO_ACCEPTCONN).ok()
         .is_some_and(|value| value != 0);
-    let socket = socket2::Socket::from(descriptor);
-    if let Err(error) = socket.set_nonblocking(true) {
-        return selected_open_result(call, args, "error", io_reason(&error));
-    }
-    let bound = socket.local_addr().ok()
-        .and_then(|address| endpoint_from_sockaddr(&address)).is_some();
-    let state = match adopted_socket_state(socket, domain, typ, listening) {
-        Ok(state) => state,
-        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+    let (state, bound) = if duplicate {
+        let descriptor = match socket_descriptor::duplicate(fd) {
+            Ok(descriptor) => descriptor,
+            Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+        };
+        let socket = socket2::Socket::from(descriptor);
+        if let Err(error) = socket.set_nonblocking(true) {
+            return selected_open_result(call, args, "error", io_reason(&error));
+        }
+        let bound = socket.local_addr().ok()
+            .and_then(|address| endpoint_from_sockaddr(&address)).is_some();
+        let state = match adopted_socket_state(socket, domain, typ, listening) {
+            Ok(state) => state,
+            Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+        };
+        (state, bound)
+    } else {
+        let descriptor = socket_descriptor::Nonowning(fd);
+        if let Err(error) = descriptor.nonblocking() {
+            return selected_open_result(call, args, "error", io_reason(&error));
+        }
+        let bound = descriptor.address(false).ok()
+            .and_then(|address| endpoint_from_sockaddr(&address)).is_some();
+        let connected = descriptor.address(true).is_ok();
+        (SockState::Nonowning { descriptor, connected, connecting: false }, bound)
     };
     let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
     let reference = registry.identity_domain.mint_ref(words)
@@ -3247,7 +3275,7 @@ pub fn bif_ps_nif_open_2_selected<'call>(
         SocketRegistryEntry::new(reference.clone(), Arc::clone(&inbox), use_registry),
         domain, typ, protocol, owner, state,
     );
-    slot.origin = SocketOrigin::Duplicated(fd);
+    slot.origin = if duplicate { SocketOrigin::Duplicated(fd) } else { SocketOrigin::Adopted(fd) };
     slot.bound.store(bound, Ordering::Release);
     slot.listening.store(listening, Ordering::Release);
     let returned = reference.clone();
@@ -3343,6 +3371,11 @@ pub fn bif_ps_nif_finalize_close_1_selected<'call>(
 
 fn selected_listen_host(slot: &Slot, backlog: i32) -> Result<(), &'static str> {
     let mut state = slot.state.lock().expect("slot lock");
+    if let SockState::Nonowning { descriptor, .. } = &*state {
+        descriptor.listen(backlog).map_err(|error| io_reason(&error))?;
+        slot.listening.store(true, Ordering::Release);
+        return Ok(());
+    }
     if slot.typ.is_message_oriented() {
         let result = match &mut *state {
             SockState::Closed => return Err("closed"),
@@ -4306,6 +4339,12 @@ fn selected_bind_host(slot: &Slot, endpoint: &SocketEndpoint) -> Result<(), &'st
         return Err("eafnosupport");
     }
     let mut state = slot.state.lock().expect("slot lock");
+    if let SockState::Nonowning { descriptor, .. } = &*state {
+        let address = ordinal_endpoint(endpoint).map_err(|error| io_reason(&error))?;
+        descriptor.bind(&address).map_err(|error| io_reason(&error))?;
+        slot.bound.store(true, Ordering::Release);
+        return Ok(());
+    }
     match &mut *state {
         SockState::Raw(socket) => {
             bind_endpoint(socket, endpoint).map_err(|error| io_reason(&error))?;
@@ -4407,10 +4446,20 @@ fn selected_endpoint_query<'call>(
                 .map_err(|error| io_reason(&error))
                 .and_then(|address| endpoint_from_sockaddr(&address).ok_or("einval")),
             SockState::Closed => Err("closed"),
+            SockState::Nonowning { descriptor, .. } => descriptor.address(true)
+                .map_err(|error| io_reason(&error))
+                .and_then(|address| endpoint_from_sockaddr(&address).ok_or("einval")),
             _ => Err("enotconn"),
         }
     } else {
-        local_addr_of(&slot).ok_or("einval")
+        let state = slot.state.lock().expect("slot lock");
+        if let SockState::Nonowning { descriptor, .. } = &*state {
+            descriptor.address(false).map_err(|error| io_reason(&error))
+                .and_then(|address| endpoint_from_sockaddr(&address).ok_or("einval"))
+        } else {
+            drop(state);
+            local_addr_of(&slot).ok_or("einval")
+        }
     };
     let endpoint = match endpoint {
         Ok(endpoint) => endpoint,
@@ -6463,6 +6512,10 @@ fn selected_info_states(slot: &Slot) -> (u8, u8) {
     if !slot.pending_accept.lock().expect("pending accept poisoned").is_empty() { read |= 4; }
     if matches!(&*state, SockState::Connecting(_)) { write |= 8; }
     if matches!(&*state, SockState::Stream(_)) { write |= 16; }
+    if let SockState::Nonowning { connected, connecting, .. } = &*state {
+        if *connecting { write |= 8; }
+        if *connected { write |= 16; }
+    }
     if slot.read_selected.load(Ordering::Acquire) { read |= 32; }
     if slot.write_selected.load(Ordering::Acquire) { write |= 32; }
     if slot.closing.load(Ordering::Acquire) { read |= 128; write |= 128; }
