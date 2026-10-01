@@ -11,53 +11,13 @@
 //! integrations that drive the instruction loop themselves, and for focused
 //! tools and tests that run a single function without a full scheduler.
 //!
-//! # Example
+//! # Driving execution
 //!
-//! [`call_function`] runs one function to completion with no scheduler. It
-//! accepts a VM-activated module generation rather than raw portable IR, so a
-//! focused tool activates its lowered [`dreamvm_ir::DreamModule`] in a
-//! [`dreamvm_code_server::CodeServer`] before dispatch. Application embedding
-//! should use `Vm` from `dreamvm-native`.
-//!
-//! ```
-//! use std::sync::Arc;
-//!
-//! use dreamvm_atom_table::AtomTable;
-//! use dreamvm_bif_erlang::BifTable;
-//! use dreamvm_code_server::CodeServer;
-//! use dreamvm_interp::call_function;
-//! use dreamvm_ir::DreamModule;
-//! use dreamvm_term::{Term, VmIdentityDomain};
-//!
-//! fn run(portable_module: Arc<DreamModule>) -> Result<Term, Box<dyn std::error::Error>> {
-//!     let atoms = Arc::new(AtomTable::default());
-//!     let name = atoms.intern("run")?;
-//!     let module = CodeServer::new(VmIdentityDomain::new(), Arc::clone(&atoms))
-//!         .activate_default_direct(portable_module)?;
-//!     Ok(call_function(&module, name, &[Term::int(42)], &BifTable::new())?)
-//! }
-//! # use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage};
-//! # use erly_symbols::Atom;
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! # let module_name = Atom::from_utf8(b"identity")?;
-//! # let function_name = Atom::from_utf8(b"run")?;
-//! # let atom_image = PortableModuleAtomImage::new(vec![module_name.clone(), function_name.clone()])?;
-//! # let module_locus = atom_image.locus_of(&module_name).expect("module atom belongs to its image");
-//! # let function_locus = atom_image.locus_of(&function_name).expect("function atom belongs to its image");
-//! # let entry = Label(1);
-//! # let mut labels = LabelOffsets::new();
-//! # labels.insert(entry, 0);
-//! # let portable_module = Arc::new(DreamModule::with_defaults(
-//! #     atom_image,
-//! #     module_locus,
-//! #     vec![FunctionIr { name: function_locus, arity: 1, entry }],
-//! #     vec![Instruction::Label { n: 1 }, Instruction::Return],
-//! #     labels,
-//! # ));
-//! # assert_eq!(run(portable_module)?, Term::int(42));
-//! # Ok(())
-//! # }
-//! ```
+//! Runtime integrations construct a resident [`ProcessImpl`] under its term
+//! scope, then drive [`Dispatcher`] with the activated module generation and
+//! call-scoped [`ProcessBifCtx`]. Scheduler-dependent outcomes require the
+//! scheduler to retain and resume that resident. Application embedding should
+//! use `Vm` from `dreamvm-native`.
 //!
 //! # Background: the BEAM dispatch loop
 //!
@@ -82,8 +42,8 @@
 //!   This boundary also completes `ets:internal_request_all/0`: ETS supplies
 //!   the directory snapshot, then the interpreter mints its request ref and
 //!   queues the scheduler-count replies into the caller's mailbox.
-//! - [`call_function`] and [`run`]: standalone entries that run one function
-//!   without installing a scheduler.
+//! - [`run`]: drives an existing process without preemption. Operations that
+//!   park still require scheduler support.
 //! - [`InterpError`]: the typed error at the public boundary.
 //!
 //! # Bit-syntax match failures
@@ -5352,6 +5312,7 @@ fn normalize_captured_boot_tail<T>(
     }
 }
 
+/// Exact retained call-entry trace mark selected for exception publication.
 pub struct ResidentExceptionFromMark {
     frame_index: usize,
     route_index: usize,
@@ -12849,20 +12810,11 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Shared reference to the global module table, set by `dispatch_loop` at
     /// entry when the scheduler provides a `ProcessBifCtx`.
     ///
-    /// Used by synchronous inline/legacy callbacks to look up the closure's defining
-    /// module (per the closure's `module` atom) so a fun created in module A
-    /// can be invoked from a BIF called by a process whose home module is B
-    /// (e.g. `supervisor:check_startspec` calls `lists:all(Fun, ...)` from a
-    /// process whose entry module was `proc_lib`).
-    ///
-    /// On the scheduler path this is populated from the slot's
-    /// `ProcessBifCtx` at `dispatch_loop` entry. On the single-process
-    /// convenience path it is seeded by [`call_function_with_modules`] (the
-    /// `Vm::call` entry passes the loaded modules); the table-less
-    /// [`call_function_with_policy`] leaves it `None`. When it is `None`,
-    /// synchronous apply falls back to `process.module`, correct only for
-    /// same-module closures, so a cross-module closure apply without a table
-    /// raises `undef`.
+    /// Dispatch copies this table from [`ProcessBifCtx`] when available.
+    /// Callable resolution uses it to locate an activated defining module
+    /// outside the process's current module. A context table takes precedence
+    /// over this retained table; absent entries cannot authorize a callable
+    /// generation.
     ///
     /// OTP: the C BEAM uses absolute code pointers so closure resolution is
     /// implicit; the closure's `ErlFunEntry` already points at the right
@@ -12983,7 +12935,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// (`erts/emulator/beam/beam_common.c` sets `freason = SYSTEM_LIMIT`,
     /// reason atom `am_system_limit`).
     ///
-    /// Reset to 0 in [`ProcessImpl::new`].
+    /// Initialized to zero when the resident process is constructed.
     pub apply_fun_depth: u32,
     /// Floating-point register bank (`FR0..FRn`).
     ///
@@ -13151,7 +13103,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// A successful resident unwind has populated X0 through X3 for a handler.
     caught_exception_pending: bool,
 
-    /// Where the completed value of [`Self::yielding_bif`] must land.
+    /// Destination register for the retained yielding BIF's completed value.
     ///
     /// A `call_ext`-dispatched native call returns through `X[0]`, so that is
     /// the resting value. A `bif` / `gc_bif` opcode instead names an arbitrary
@@ -13161,8 +13113,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// inventory has nothing to visit here.
     pub yielding_bif_dst: Register,
 
-    /// Failure label of the `bif` / `gc_bif` opcode that parked
-    /// [`Self::yielding_bif`], or [`Label::NO_FAIL`] for a `call_ext` park.
+    /// Failure label of the `bif` / `gc_bif` opcode that parked a yielding
+    /// continuation, or [`Label::NO_FAIL`] for a `call_ext` park.
     ///
     /// A guard-context BIF opcode *branches* on an exception instead of raising
     /// it. The non-yielding arms resolve that label inline; a continuation that
@@ -13409,294 +13361,6 @@ pub fn bif_format_module(module: &str) -> Option<&'static str> {
         }
         _ => None,
     }
-}
-
-/// Genuine C BIFs in the non-`erlang` `format_module` modules
-/// (`erts/emulator/beam/bif.tab`, OTP 29.0.5), sorted by `(module, function,
-/// arity)` for binary search.
-///
-/// OTP's `save_stacktrace` only synthesises the `{Mod, F, Args, [{error_info,
-/// ...}]}` top frame for functions it dispatches as a `bif_mfa` -- i.e. genuine
-/// entries in `bif.tab`. The stdlib/kernel modules ALSO contain pure-Erlang
-/// functions (`maps:get/3`, `lists:nth/2`, `unicode:characters_to_binary/1`,
-/// ...) whose faults produce an ordinary `{Mod, Helper, Arity, [{file, ...}]}`
-/// frame -- NOT the arglist + error_info BIF shape. DREAM registers many of
-/// those pure-Erlang functions as `#[bif]` for performance, so module
-/// membership alone is not enough to decide whether the BIF frame applies; this
-/// allowlist is the precise discriminator.
-///
-/// The `erlang` module is deliberately absent: virtually every `erlang`
-/// function is a genuine `ubif`/`bif`/`gcbif` or an inlined operator that
-/// faults with `erl_erts_errors`, so [`Self::inject_erlang_bif_fault`] stamps
-/// them unconditionally (the handful of `erlang`-module pure-Erlang shims DREAM
-/// registers are not error-raising fault sites).
-/// Stdlib and kernel functions OTP implements in ERLANG that still attach
-/// `error_info`.
-///
-/// A second discriminator beside [`GENUINE_BIF_TAB`], and a necessary one:
-/// `save_stacktrace` synthesises the BIF frame for `bif.tab` entries, but
-/// OTP's own Erlang stdlib ALSO produces that shape by calling
-/// `erlang:error(Reason, Args, [{error_info, #{module => erl_stdlib_errors}}])`
-/// by hand. `maps:get/3` is Erlang in `maps.erl` and still renders
-/// `*** argument 2: not a map`, because the explanation is computed by
-/// `erl_stdlib_errors:format_error/2` from the MFA and args -- the marker is
-/// all DREAM has to supply.
-///
-/// DREAM implements these natively, so nothing else would attach the marker,
-/// and without it every argument explanation disappeared while the class,
-/// reason and called-as line stayed correct. `maps_SUITE:error_info` reported
-/// 32 such cases.
-///
-/// Derived from the `error_with_info` / `badarg_with_info` call sites in OTP
-/// 29.0.5's own sources rather than written by hand, so it can be re-derived
-/// when the pin moves.
-const ERLANG_IMPL_ERROR_INFO: &[(&str, &str, u32)] = &[
-    // `atomics.erl`'s and `counters.erl`'s `error_with_info/2` call sites. Both
-    // modules are in the `erl_erts_errors` arm of the switch, but only part of
-    // `atomics` reaches `bif.tab`: `new/2` wraps `erts_internal:atomics_new/2`
-    // and `sub/3` / `sub_get/3` negate and delegate to `add/3` / `add_get/3`.
-    // `counters` reaches `bif.tab` through `erts_internal:counters_*`
-    // exclusively, so EVERY exported `counters` function is an Erlang wrapper.
-    // DREAM implements all nine natively.
-    ("atomics", "new", 2),
-    ("atomics", "sub", 3),
-    ("atomics", "sub_get", 3),
-    // `binary.erl`'s `badarg_with_info/1` and `error_with_info/2` call sites:
-    // the nine `binary` functions OTP implements in Erlang rather than as
-    // `bif.tab` entries. `binary_module_SUITE:error_info` covers 70 calls
-    // across the module; these nine accounted for all 27 that rendered without
-    // their `*** argument N: ...` lines, and `binary_module_SUITE:doctests`
-    // fails on the `decode_hex/1` and `bin_to_list/3` shells of the same gap.
-    ("binary", "bin_to_list", 1),
-    ("binary", "bin_to_list", 2),
-    ("binary", "bin_to_list", 3),
-    ("binary", "decode_hex", 1),
-    ("binary", "encode_hex", 1),
-    ("binary", "encode_hex", 2),
-    ("binary", "join", 2),
-    ("binary", "replace", 3),
-    ("binary", "replace", 4),
-    ("counters", "add", 3),
-    ("counters", "get", 2),
-    ("counters", "info", 1),
-    ("counters", "new", 2),
-    ("counters", "put", 3),
-    ("counters", "sub", 3),
-    ("maps", "filter", 2),
-    ("maps", "filtermap", 2),
-    ("maps", "fold", 3),
-    ("maps", "foreach", 2),
-    ("maps", "get", 3),
-    ("maps", "groups_from_list", 2),
-    ("maps", "groups_from_list", 3),
-    ("maps", "intersect", 2),
-    ("maps", "intersect_with", 3),
-    ("maps", "iterator", 1),
-    ("maps", "iterator", 2),
-    ("maps", "map", 2),
-    ("maps", "merge_with", 3),
-    ("maps", "next", 1),
-    ("maps", "size", 1),
-    ("maps", "to_list", 1),
-    ("maps", "update_with", 3),
-    ("maps", "update_with", 4),
-    ("maps", "with", 2),
-    ("maps", "without", 2),
-    // `os.erl`'s `badarg_with_info/1` and `badarg_with_cause/2` call sites.
-    // `os:getenv/1`, `putenv/2`, `perf_counter/0` and the rest of the module ARE
-    // `bif.tab` entries; these four are not, and DREAM implements all four
-    // natively. `os` formats through `erl_kernel_errors`, not
-    // `erl_stdlib_errors` -- [`bif_format_module`] picks the module, this table
-    // only decides that a marker applies at all.
-    ("os", "cmd", 1),
-    ("os", "cmd", 2),
-    ("os", "getenv", 2),
-    ("os", "perf_counter", 1),
-    // `unicode.erl`'s `error_with_info/2` call sites. Only `/2` of each pair is
-    // in `bif.tab`; the `/1` and `/3` shells are Erlang, and DREAM implements
-    // all five natively.
-    ("unicode", "characters_to_binary", 1),
-    ("unicode", "characters_to_binary", 3),
-    ("unicode", "characters_to_list", 1),
-];
-
-const GENUINE_BIF_TAB: &[(&str, &str, u32)] = &[
-    ("atomics", "add", 3),
-    ("atomics", "add_get", 3),
-    ("atomics", "compare_exchange", 4),
-    ("atomics", "exchange", 3),
-    ("atomics", "get", 2),
-    ("atomics", "info", 1),
-    ("atomics", "put", 3),
-    ("binary", "at", 2),
-    ("binary", "compile_pattern", 1),
-    ("binary", "copy", 1),
-    ("binary", "copy", 2),
-    ("binary", "decode_unsigned", 1),
-    ("binary", "decode_unsigned", 2),
-    ("binary", "encode_unsigned", 1),
-    ("binary", "encode_unsigned", 2),
-    ("binary", "first", 1),
-    ("binary", "last", 1),
-    ("binary", "list_to_bin", 1),
-    ("binary", "longest_common_prefix", 1),
-    ("binary", "longest_common_suffix", 1),
-    ("binary", "match", 2),
-    ("binary", "match", 3),
-    ("binary", "matches", 2),
-    ("binary", "matches", 3),
-    ("binary", "part", 2),
-    ("binary", "part", 3),
-    ("binary", "referenced_byte_size", 1),
-    ("binary", "split", 2),
-    ("binary", "split", 3),
-    ("code", "coverage_support", 0),
-    ("code", "get_coverage", 2),
-    ("code", "get_coverage_mode", 0),
-    ("code", "get_coverage_mode", 1),
-    ("code", "get_debug_info", 1),
-    ("code", "reset_coverage", 1),
-    ("code", "set_coverage_mode", 1),
-    ("ets", "delete", 1),
-    ("ets", "delete", 2),
-    ("ets", "delete_object", 2),
-    ("ets", "first", 1),
-    ("ets", "first_lookup", 1),
-    ("ets", "give_away", 3),
-    ("ets", "info", 1),
-    ("ets", "info", 2),
-    ("ets", "insert", 2),
-    ("ets", "insert_new", 2),
-    ("ets", "internal_delete_all", 2),
-    ("ets", "internal_request_all", 0),
-    ("ets", "internal_select_delete", 2),
-    ("ets", "is_compiled_ms", 1),
-    ("ets", "last", 1),
-    ("ets", "last_lookup", 1),
-    ("ets", "lookup", 2),
-    ("ets", "lookup_element", 3),
-    ("ets", "lookup_element", 4),
-    ("ets", "match", 1),
-    ("ets", "match", 2),
-    ("ets", "match", 3),
-    ("ets", "match_object", 1),
-    ("ets", "match_object", 2),
-    ("ets", "match_object", 3),
-    ("ets", "match_spec_compile", 1),
-    ("ets", "match_spec_run_r", 3),
-    ("ets", "member", 2),
-    ("ets", "new", 2),
-    ("ets", "next", 2),
-    ("ets", "next_lookup", 2),
-    ("ets", "prev", 2),
-    ("ets", "prev_lookup", 2),
-    ("ets", "rename", 2),
-    ("ets", "safe_fixtable", 2),
-    ("ets", "select", 1),
-    ("ets", "select", 2),
-    ("ets", "select", 3),
-    ("ets", "select_count", 2),
-    ("ets", "select_replace", 2),
-    ("ets", "select_reverse", 1),
-    ("ets", "select_reverse", 2),
-    ("ets", "select_reverse", 3),
-    ("ets", "setopts", 2),
-    ("ets", "slot", 2),
-    ("ets", "take", 2),
-    ("ets", "update_counter", 3),
-    ("ets", "update_counter", 4),
-    ("ets", "update_element", 3),
-    ("ets", "update_element", 4),
-    ("ets", "whereis", 1),
-    ("lists", "keyfind", 3),
-    ("lists", "keymember", 3),
-    ("lists", "keysearch", 3),
-    ("lists", "member", 2),
-    ("lists", "reverse", 2),
-    ("maps", "find", 2),
-    ("maps", "from_keys", 2),
-    ("maps", "from_list", 1),
-    ("maps", "get", 2),
-    ("maps", "is_key", 2),
-    ("maps", "keys", 1),
-    ("maps", "merge", 2),
-    ("maps", "put", 3),
-    ("maps", "remove", 2),
-    ("maps", "take", 2),
-    ("maps", "update", 3),
-    ("maps", "values", 1),
-    ("math", "acos", 1),
-    ("math", "acosh", 1),
-    ("math", "asin", 1),
-    ("math", "asinh", 1),
-    ("math", "atan", 1),
-    ("math", "atan2", 2),
-    ("math", "atanh", 1),
-    ("math", "ceil", 1),
-    ("math", "cos", 1),
-    ("math", "cosh", 1),
-    ("math", "erf", 1),
-    ("math", "erfc", 1),
-    ("math", "exp", 1),
-    ("math", "floor", 1),
-    ("math", "fmod", 2),
-    ("math", "log", 1),
-    ("math", "log10", 1),
-    ("math", "log2", 1),
-    ("math", "pow", 2),
-    ("math", "sin", 1),
-    ("math", "sinh", 1),
-    ("math", "sqrt", 1),
-    ("math", "tan", 1),
-    ("math", "tanh", 1),
-    ("os", "env", 0),
-    ("os", "getenv", 1),
-    ("os", "getpid", 0),
-    ("os", "perf_counter", 0),
-    ("os", "putenv", 2),
-    ("os", "set_signal", 2),
-    ("os", "system_time", 0),
-    ("os", "system_time", 1),
-    ("os", "timestamp", 0),
-    ("os", "unsetenv", 1),
-    ("persistent_term", "erase", 1),
-    ("persistent_term", "get", 0),
-    ("persistent_term", "get", 1),
-    ("persistent_term", "get", 2),
-    ("persistent_term", "info", 0),
-    ("persistent_term", "put", 2),
-    ("persistent_term", "put_new", 2),
-    ("re", "compile", 1),
-    ("re", "compile", 2),
-    ("re", "import", 1),
-    ("re", "inspect", 2),
-    ("re", "internal_run", 4),
-    ("re", "run", 2),
-    ("re", "run", 3),
-    ("re", "version", 0),
-    ("unicode", "bin_is_7bit", 1),
-    ("unicode", "characters_to_binary", 2),
-    ("unicode", "characters_to_list", 2),
-];
-
-/// Whether `(module, function, arity)` is a genuine C BIF in a non-`erlang`
-/// `format_module` module -- i.e. an entry OTP's `save_stacktrace` would
-/// dispatch as a `bif_mfa` and stamp with `error_info`. See [`GENUINE_BIF_TAB`].
-///
-/// Returns `false` for pure-Erlang stdlib functions DREAM registers as `#[bif]`
-/// (e.g. `maps:get/3`, `lists:nth/2`): those fault as ordinary calls in OTP, so
-/// DREAM must NOT synthesise a BIF top frame for them.
-/// Whether the MFA carries an `error_info` marker in OTP, whether because it is
-/// a `bif.tab` entry or because OTP's Erlang implementation attaches one.
-fn carries_error_info(module: &str, function: &str, arity: u32) -> bool {
-    is_genuine_otp_bif(module, function, arity)
-        || ERLANG_IMPL_ERROR_INFO.contains(&(module, function, arity))
-}
-
-fn is_genuine_otp_bif(module: &str, function: &str, arity: u32) -> bool {
-    GENUINE_BIF_TAB
-        .binary_search(&(module, function, arity))
-        .is_ok()
 }
 
 /// OTP's `MAX_ARG`: the maximum number of arguments a function may take, and
@@ -14062,21 +13726,6 @@ impl Default for InitStartedGate {
 ///
 /// The halt is armed only after this, and `init:stop/0` is asynchronous in OTP
 /// too, so heart runs during the halt drain like any other runnable process.
-fn registered_process(
-    services: &ProcessServices,
-    atom_table: &AtomTable,
-    name: &str,
-) -> Option<Pid> {
-    match atom_table
-        .intern(name)
-        .ok()
-        .and_then(|atom| services.whereis_name(&atom))
-    {
-        Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
-        _ => None,
-    }
-}
-
 /// Derive the OTP installation root from the current code path.
 ///
 /// Compute `net_kernel:longnames/0`'s answer from the init flags.
@@ -15518,31 +15167,6 @@ impl ErlDebuggerBreakpointVerdict {
             dreamvm_bif_erlang::breakpoint::clear_interpreted(module);
         }
     }
-}
-
-/// Run a `#[bif]` dispatch under the P6 [`dreamvm_resources::CaughtDispatch`]
-/// guard.
-///
-/// The `#[bif]` macro wraps every BIF body in `catch_unwind`; a panic there is
-/// caught and converted to an Erlang exception. Holding a thread-local
-/// `CaughtDispatch` across the dispatch tells the daemon panic hook -- which
-/// runs on the panicking thread *before* the stack unwinds into that
-/// `catch_unwind` -- that this panic is being isolated, so it stays quiet and
-/// does not overwrite the crash dump or spam stderr with a banner meant for a
-/// genuine VM crash. The guard is a
-/// re-entrant depth counter, so it nests with the `RustProcessHost::drive`
-/// guard and with itself.
-///
-/// The interp cannot emit this into the `#[bif]` macro: eight `#[bif]` consumer
-/// crates do not depend on `dreamvm-resources`, so generated
-/// `::dreamvm_resources::CaughtDispatch` would not compile. `dreamvm-interp`
-/// does depend on it, so the guard lives on the interp dispatch path instead --
-/// scoped to the dispatch *call*, never the surrounding opcode work, so a
-/// genuine panic in interp-core code still reaches the real-crash path.
-#[inline]
-fn with_caught_dispatch<R>(f: impl FnOnce() -> R) -> R {
-    let _caught = dreamvm_resources::CaughtDispatch::new();
-    f()
 }
 
 fn init_get_arguments_entries(
@@ -60126,8 +59750,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // bytecode inline: HO BIFs return an `ApplyFunCall` continuation the outer
         // loop runs OUTSIDE this guard), so scoping the guard to the whole body
         // does not mask a genuine interp-core crash. The GcBif / Bif opcode
-        // handlers and the synchronous `apply_fun_inner` path bypass this funnel
-        // and hold their own guards via `with_caught_dispatch`.
+        // handlers have their own selected dispatch paths.
         let _caught = dreamvm_resources::CaughtDispatch::new();
         let is_tail = site.is_tail();
         let dest_arity = arity;
@@ -68139,7 +67762,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // P6 -- interp dispatch guard (`with_caught_dispatch`)
+    // Runtime intercept admission
     // -----------------------------------------------------------------------
 
     #[test]
@@ -68167,64 +67790,6 @@ mod tests {
             "blocking_pool_info",
             0
         ));
-    }
-
-    /// The interp wraps every `#[bif]` dispatch that bypasses the
-    /// `dispatch_resolved_mfa` funnel in [`with_caught_dispatch`]. The guard must
-    /// be live for the DURATION of the wrapped dispatch call -- that is the window
-    /// in which the `#[bif]` body's `catch_unwind` runs, and the daemon panic hook
-    /// (which fires on the panicking thread before the stack unwinds) reads
-    /// `in_caught_dispatch()` there -- and released the instant the call returns.
-    #[test]
-    fn with_caught_dispatch_holds_the_guard_across_the_call() {
-        assert!(
-            !dreamvm_resources::in_caught_dispatch(),
-            "no guard active before the dispatch"
-        );
-        let inside = with_caught_dispatch(dreamvm_resources::in_caught_dispatch);
-        assert!(
-            inside,
-            "the guard is live for the duration of the dispatch call (P6)"
-        );
-        assert!(
-            !dreamvm_resources::in_caught_dispatch(),
-            "the guard is released once the dispatch returns"
-        );
-    }
-
-    /// The `#[bif]` macro catches a BIF-body panic and converts it to an Erlang
-    /// exception; the interp dispatch guard must self-heal (RAII `Drop`) even when
-    /// the wrapped call unwinds, so a later genuine crash on the same thread is not
-    /// masked. This mirrors what the daemon hook observes: `true` at panic time,
-    /// `false` afterwards.
-    #[test]
-    fn with_caught_dispatch_flag_is_set_at_panic_time_and_self_heals() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        assert!(!dreamvm_resources::in_caught_dispatch());
-        let observed_at_panic = AtomicUsize::new(0);
-        let result = with_caught_dispatch(|| {
-            catch_unwind(AssertUnwindSafe(|| {
-                // A real panic hook runs right here, before the stack unwinds into
-                // the `#[bif]` macro's `catch_unwind`, and must observe `true`.
-                observed_at_panic.store(
-                    usize::from(dreamvm_resources::in_caught_dispatch()),
-                    Ordering::SeqCst,
-                );
-                panic!("simulated #[bif] body panic");
-            }))
-        });
-        assert!(result.is_err(), "the panic was caught inside the dispatch");
-        assert_eq!(
-            observed_at_panic.load(Ordering::SeqCst),
-            1,
-            "in_caught_dispatch() reads `true` at panic time -- the daemon hook stays quiet (P6)"
-        );
-        assert!(
-            !dreamvm_resources::in_caught_dispatch(),
-            "the guard clears even though the wrapped call unwound (self-healing)"
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -70752,44 +70317,6 @@ mod tests {
         for m in ["crypto", "prim_inet", "io", "gen_server", ""] {
             assert_eq!(bif_format_module(m), None, "{m}");
         }
-    }
-
-    /// `GENUINE_BIF_TAB` must stay sorted -- `is_genuine_otp_bif` binary-searches
-    /// it, so an out-of-order edit would silently return false negatives.
-    #[test]
-    fn genuine_bif_tab_is_sorted_for_binary_search() {
-        assert!(
-            GENUINE_BIF_TAB.is_sorted(),
-            "GENUINE_BIF_TAB must be sorted by (module, function, arity)"
-        );
-    }
-
-    /// `is_genuine_otp_bif` accepts genuine `bif.tab` entries and rejects the
-    /// pure-Erlang stdlib functions DREAM registers as `#[bif]` -- the
-    /// discriminator that keeps DREAM from inventing a BIF top frame OTP never
-    /// emits (e.g. `maps:get/3`, `lists:nth/2`, `unicode:characters_to_binary/1`).
-    #[test]
-    fn is_genuine_otp_bif_separates_real_bifs_from_pure_erlang_shims() {
-        // Genuine bif.tab BIFs -> true.
-        assert!(is_genuine_otp_bif("binary", "part", 2));
-        assert!(is_genuine_otp_bif("lists", "keyfind", 3));
-        assert!(is_genuine_otp_bif("math", "sqrt", 1));
-        assert!(is_genuine_otp_bif("ets", "lookup", 2));
-        assert!(is_genuine_otp_bif("os", "getenv", 1));
-        assert!(is_genuine_otp_bif("maps", "get", 2));
-
-        // Pure-Erlang stdlib functions DREAM registers as #[bif] -> false.
-        // OTP faults these as ordinary calls (file/line, no error_info), so
-        // DREAM must NOT stamp a `{Mod, F, Args, error_info}` BIF frame.
-        assert!(!is_genuine_otp_bif("maps", "get", 3));
-        assert!(!is_genuine_otp_bif("lists", "nth", 2));
-        assert!(!is_genuine_otp_bif("lists", "nthtail", 2));
-        assert!(!is_genuine_otp_bif("lists", "sort", 1));
-        assert!(!is_genuine_otp_bif("unicode", "characters_to_binary", 1));
-        assert!(!is_genuine_otp_bif("binary", "bin_to_list", 1));
-        assert!(!is_genuine_otp_bif("os", "cmd", 1));
-        // erlang is handled unconditionally, never via this allowlist.
-        assert!(!is_genuine_otp_bif("erlang", "div", 2));
     }
 
     /// Finding 2 (differential vs OTP 29.0.5): the PROPAGATED exit reason a
