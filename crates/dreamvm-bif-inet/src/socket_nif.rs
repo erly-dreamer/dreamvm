@@ -9696,6 +9696,24 @@ mod tests {
             bif_ps_nif_accept_2_selected_shim)
     }
 
+    fn selected_test_connect(registry: &PrimSocketRegistry, socket: dreamvm_term::Ref,
+        handle: dreamvm_term::Ref, address: SocketAddr) -> SocketTestReply
+    {
+        let endpoint = PreparedTermBuildPlan::build(0, |builder, _| {
+            let SocketAddr::V4(address) = address else { panic!("IPv4 connect fixture"); };
+            let family = builder.atom(Atom::known("inet"))?;
+            let octets = address.ip().octets().map(|byte| builder.small(i64::from(byte)))
+                .into_iter().collect::<Result<Vec<_>, _>>()?;
+            let addr = builder.tuple(&octets)?;
+            let port = builder.small(i64::from(address.port()))?;
+            let endpoint = builder.ordered_atom_map(&[(Atom::known("addr"), addr),
+                (Atom::known("family"), family), (Atom::known("port"), port)])?;
+            builder.select_result(endpoint)
+        }).unwrap();
+        selected_socket_test_call(registry, vec![socket_test_plan(socket),
+            socket_test_plan(handle), endpoint], bif_ps_nif_connect_3_selected_shim)
+    }
+
     fn selected_accepted(reply: SocketTestReply) -> dreamvm_term::Ref {
         match reply {
             SocketTestReply::Ref(reference) => reference,
@@ -10391,32 +10409,31 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 57);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner);
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let socket = stream_socket_for_select_test();
-        let (handle, _) = mint_ref();
+        let socket = selected_test_open(&registry, false);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            connect_return(
+            selected_test_connect(&registry,
                 socket.clone(),
                 handle.clone(),
                 listener.local_addr().expect("listener address")
             ),
-            atom("select")
+            SocketTestReply::Atom("select".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("connect"), handle.clone())
-                .expect("cancel connect"),
-            ok()
+            selected_test_cancel_operation(&registry, socket.clone(), "connect", handle.clone()),
+            SocketTestReply::Atom("ok".into())
         );
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("connect"), handle).expect("repeat cancel"),
-            atom("not_found")
+            selected_test_cancel_operation(&registry, socket.clone(), "connect", handle),
+            SocketTestReply::Atom("not_found".into())
         );
         assert!(matches!(
-            &*get_slot(&socket)
+            &*registry.get(&selected_test_key(&socket))
                 .expect("socket slot")
                 .state
                 .lock()
@@ -10430,7 +10447,7 @@ mod tests {
             "cancel left a connect readiness notification"
         );
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -10448,22 +10465,22 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 58);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner);
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let socket = stream_socket_for_select_test();
-        let (handle, key) = mint_ref();
+        let socket = selected_test_open(&registry, false);
+        let (handle, key) = selected_test_ref(&registry);
         assert_eq!(
-            connect_return(
+            selected_test_connect(&registry,
                 socket.clone(),
                 handle.clone(),
                 listener.local_addr().expect("listener address")
             ),
-            atom("select")
+            SocketTestReply::Atom("select".into())
         );
-        let registration = get_slot(&socket)
+        let registration = registry.get(&selected_test_key(&socket))
             .expect("socket slot")
             .pending_connect
             .lock()
@@ -10485,16 +10502,15 @@ mod tests {
         });
 
         assert_eq!(
-            bif_ps_cancel_3_inner(socket.clone(), atom("connect"), handle)
-                .expect("cancel queued connect"),
-            atom("select_sent")
+            selected_test_cancel_operation(&registry, socket.clone(), "connect", handle),
+            SocketTestReply::Atom("select_sent".into())
         );
         assert!(
             inbox.drain().is_empty(),
             "queued connect select survived cancellation"
         );
         assert!(matches!(
-            &*get_slot(&socket)
+            &*registry.get(&selected_test_key(&socket))
                 .expect("socket slot")
                 .state
                 .lock()
@@ -10502,7 +10518,7 @@ mod tests {
             SockState::Raw(_)
         ));
 
-        let _ = bif_ps_close_1_inner(socket);
+        let _ = selected_test_close(&registry, socket);
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
@@ -10520,28 +10536,28 @@ mod tests {
         ));
         let inbox = Arc::new(NativeMessageInbox::new());
         let owner = test_pid(&registry, 59);
-        set_current_prim_socket_registry(registry);
+        set_current_prim_socket_registry(Arc::clone(&registry));
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let socket = stream_socket_for_select_test();
-        let (handle, _) = mint_ref();
+        let socket = selected_test_open(&registry, false);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            connect_return(
+            selected_test_connect(&registry,
                 socket.clone(),
                 handle.clone(),
                 listener.local_addr().expect("listener address")
             ),
-            atom("select")
+            SocketTestReply::Atom("select".into())
         );
-        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+        assert_eq!(selected_test_close(&registry, socket.clone()), SocketTestReply::Atom("ok".into()));
 
         let messages = inbox.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].to, owner);
 
-        assert_socket_abort_message(&messages[0], &socket, &handle);
+        selected_test_abort_message(&messages[0], &socket, &handle);
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();
@@ -10565,18 +10581,18 @@ mod tests {
         async_bif::set_current_pid(owner.clone());
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let socket = stream_socket_for_select_test();
-        let (handle, _) = mint_ref();
+        let socket = selected_test_open(&registry, false);
+        let (handle, _) = selected_test_ref(&registry);
         assert_eq!(
-            connect_return(
+            selected_test_connect(&registry,
                 socket.clone(),
                 handle,
                 listener.local_addr().expect("listener address")
             ),
-            atom("select")
+            SocketTestReply::Atom("select".into())
         );
         assert_eq!(registry.close_owned_by(&owner), 1);
-        assert!(get_slot(&socket).is_none());
+        assert!(registry.get(&selected_test_key(&socket)).is_none());
         runtime.block_on(async { tokio::task::yield_now().await });
         assert!(
             inbox.drain().is_empty(),
