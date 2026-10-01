@@ -608,6 +608,9 @@ pub(crate) enum SelectedPendingBeamActivation {
 }
 
 #[cfg(feature = "beam")]
+// Transfer the complete unpublished interpreter without another allocation at
+// child activation or retry restoration.
+#[allow(clippy::large_enum_variant)]
 enum SelectedPendingBeamBuild {
     Ready {
         interp: dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
@@ -647,6 +650,9 @@ pub(crate) enum RunningMapUpdateSettlement {
 
 /// Scheduler settlement for one selected Rustler module initialization.
 #[cfg(feature = "beam")]
+// Retry and send transfer their exact retained request owners inline; boxing
+// would introduce another refusal after source admission.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentNifInitSettlement {
     ResultReady(dreamvm_interp::ResidentStatelessBifRequest),
     Retry {
@@ -699,6 +705,9 @@ pub(crate) enum RunningWritableConstructionException {
 
 /// Complete scheduler settlement for one selected writable opcode.
 #[cfg(feature = "beam")]
+// The terminal error can carry the completed move-only interpreter handoff.
+// Returning it must not allocate after writable effects have committed.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningWritableConstructionSettlement {
     Installed,
     RetryPhaseOne(dreamvm_interp::WritableConstructionSettlementRequest),
@@ -708,6 +717,8 @@ pub(crate) enum RunningWritableConstructionSettlement {
 
 /// Complete scheduler settlement for one selected `bs_init_writable`.
 #[cfg(feature = "beam")]
+// Preserve the exact terminal handoff without allocating on the failure path.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningWritableInitialization {
     Installed,
     Retry(dreamvm_interp::WritableInitializationRequest),
@@ -776,6 +787,9 @@ enum SelectedMailboxAwaitReturnPreparation {
 }
 
 #[cfg(feature = "beam")]
+// The prepared signal carrier already reserves publication; keep that owner
+// inline rather than adding a fallible allocation before its terminal.
+#[allow(clippy::large_enum_variant)]
 enum PreparedSelectedMailboxAwaitDemonitor {
     Resident,
     Routed(Option<dreamvm_process::PreparedResidentSignalDelivery>),
@@ -784,6 +798,8 @@ enum PreparedSelectedMailboxAwaitDemonitor {
 
 /// Outcome of one selected send preparation or publication attempt.
 #[cfg(feature = "beam")]
+// Restore the complete paused send source on retry without another allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentSendSettlement {
     Installed(crate::task::PendingResidentSendOutcome),
     Retry(crate::task::PendingResidentSend),
@@ -792,6 +808,9 @@ pub(crate) enum RunningResidentSendSettlement {
 
 /// Outcome of one bounded selected classic-inet ownership-transfer pass.
 #[cfg(feature = "beam")]
+// All phases transfer their admitted forwarding or paused source owners
+// directly, preserving retry without a new allocation refusal.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentInetControlSettlement {
     /// One matching message is ready for the common send transaction.
     Send(crate::task::PendingResidentSend),
@@ -818,6 +837,8 @@ pub(crate) enum RustHostResidentSendPreflightOutcome {
 
 /// Result of one task-independent Rust-host send settlement pass.
 #[cfg(feature = "beam")]
+// The failed pass returns the exact admitted send holder inline for restoration.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RustHostResidentSendSettlement {
     Installed,
     Retry(crate::task::PendingResidentSend),
@@ -15803,75 +15824,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         policy: dreamvm_interp::SelectedSendPolicy,
     ) -> Result<PreparedSelectedSendDestination, crate::task::PendingResidentSendTarget> {
         prepare_selected_send_destination_in(self.context.state, sender, target, policy)
-    }
-
-    /// Freeze one Rust-host reply destination and trace-provider snapshot.
-    ///
-    /// The returned token owns no term source. The host must retain it while
-    /// its exact RustHost inventory builds and detaches the encoding, then
-    /// pair it with the resulting [`dreamvm_process::ResidentSendSources`]
-    /// through [`crate::task::PendingResidentSend::rust_host_prepared`].
-    pub(crate) fn prepare_rust_host_selected_send_preflight(
-        &mut self,
-        target: dreamvm_messaging::runtime::ReplyTarget,
-    ) -> RustHostResidentSendPreflightOutcome {
-        use crate::task::{PendingResidentSendCompletion, PendingResidentSendPreflight};
-        use dreamvm_interp::SelectedSendFailure as Failure;
-
-        let target = crate::task::PendingResidentSendTarget::from(target);
-        let Some(vm) = self.vm_registries else {
-            return RustHostResidentSendPreflightOutcome::Fatal {
-                target,
-                failure: Failure::ProgramGeneration,
-            };
-        };
-        let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
-        let sender = self.process().pid.clone();
-        let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
-            vm,
-            &sender,
-            dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-        ) {
-            Ok(routes) => routes,
-            Err(_) => return RustHostResidentSendPreflightOutcome::Retry(target),
-        };
-        if routes.iter().any(|route| route.program.is_some()) {
-            return RustHostResidentSendPreflightOutcome::Fatal {
-                target,
-                failure: Failure::UnsupportedPattern,
-            };
-        }
-        if routes
-            .iter()
-            .any(|route| route.generation != provider_generation)
-        {
-            return RustHostResidentSendPreflightOutcome::Fatal {
-                target,
-                failure: Failure::ProgramGeneration,
-            };
-        }
-        let mut ordinary = Vec::new();
-        if ordinary.try_reserve_exact(routes.len()).is_err() {
-            return RustHostResidentSendPreflightOutcome::Retry(target);
-        }
-        let prepared = match self.prepare_selected_send_destination(
-            &sender,
-            target,
-            dreamvm_interp::SelectedSendPolicy::default(),
-        ) {
-            Ok(prepared) => prepared,
-            Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target),
-        };
-        RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
-            completion: PendingResidentSendCompletion::RustHost,
-            destination: prepared.destination,
-            trace_target: prepared.trace_target,
-            seq_trace_receiver: prepared.seq_trace_receiver,
-            operation: prepared.operation,
-            provider_generation,
-            routes,
-            ordinary,
-        })
     }
 
     /// Advance one selected `inet:controlling_process/2` transaction.
@@ -36413,94 +36365,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
-    /// Publish one selected malformed/non-owner port signal after its lexical
-    /// send terminal is private.
-    fn settle_running_selected_port_badsig_effect(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        request: dreamvm_interp::ResidentPortSettlementRequest,
-        port: dreamvm_term::Port,
-        owner: DreamPid,
-        terminal_word: dreamvm_interp::ProcessWord,
-        return_source: Option<dreamvm_port::SelectedPortWriteReturn>,
-    ) -> Result<RunningSelectedPortSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_interp::ResidentStatelessBifFailure;
-
-        let badsig = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("badsig"));
-        let caller = self.process().pid.clone();
-        let delivery = match self.context.state.prepare_resident_port_exit(
-            &owner,
-            &caller,
-            &port,
-            dreamvm_process::PreparedResidentPortExitReason::Abnormal(&badsig),
-        ) {
-            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Some(delivery),
-            dreamvm_process::PreparedResidentPortExit::Missing => None,
-            dreamvm_process::PreparedResidentPortExit::Retry => {
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(return_source)))
-                {
-                    crate::host_attachment::retire_panic_contained(payload);
-                }
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(badsig)))
-                {
-                    crate::host_attachment::retire_panic_contained(payload);
-                }
-                return Err(ResidentStatelessBifFailure::TerminalInstall);
-            }
-        };
-        let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
-        let armed = match task.interp.arm_direct_port_call(request) {
-            Ok(armed) => armed,
-            Err((failure, request)) => {
-                if let Err(payload) = request.retire() {
-                    crate::host_attachment::retire_panic_contained(payload);
-                }
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(return_source)))
-                {
-                    crate::host_attachment::retire_panic_contained(payload);
-                }
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(badsig)))
-                {
-                    crate::host_attachment::retire_panic_contained(payload);
-                }
-                return Err(failure);
-            }
-        };
-        task.interp
-            .finish_direct_port_return_word(armed, terminal_word);
-        if let Some(delivery) = delivery {
-            let publication =
-                dreamvm_process::commit_prepared_resident_port_exit(&mut self.context, delivery);
-            match publication {
-                Ok(commit) if commit.must_drain_self() => {
-                    self.context.residents.request_self_signal_drain();
-                }
-                Ok(_) => {}
-                Err(payload) => {
-                    retain_first_panic(Err(payload), &mut containment.terminal.holder_drop_panic)
-                }
-            }
-        }
-        retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(return_source))),
-            &mut containment.terminal.holder_drop_panic,
-        );
-        retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(badsig))),
-            &mut containment.terminal.holder_drop_panic,
-        );
-        if containment.terminal.holder_drop_panic.is_some() {
-            return Ok(RunningSelectedPortSettlement::PostpublicationIncident(
-                containment,
-            ));
-        }
-        Ok(RunningSelectedPortSettlement::Continue)
-    }
-
     fn prepare_running_process_bif_postpublication_containment(
         &mut self,
     ) -> Result<PreparedRunningProcessBifContainment, dreamvm_interp::ResidentStatelessBifFailure>
@@ -43550,6 +43414,7 @@ impl ProcessKernel {
         use dreamvm_interp::SelectedSendFailure as Failure;
 
         let purpose = pending.purpose();
+        let vm_registries = self.vm_registries.clone();
         let state = pending.into_state();
         let (preflight, source_state) = match state {
             PendingSelectedRustHostSendState::Build {
@@ -43778,7 +43643,12 @@ impl ProcessKernel {
                         term_lease,
                         request,
                     ) {
-                        Ok(RustHostResidentSendDetachOutcome::Retry { work_charged: _ }) => {
+                        Ok(RustHostResidentSendDetachOutcome::Retry { work_charged }) => {
+                            let reductions = u64::try_from(work_charged).unwrap_or(u64::MAX);
+                            process.reductions = process.reductions.saturating_add(reductions);
+                            if let Some(vm) = &vm_registries {
+                                vm.runtime_metrics.add_reductions(reductions);
+                            }
                             RustHostSourceBuildPass::Retry(
                                 PendingSelectedRustHostSendState::Detaching {
                                     preflight,
@@ -43788,15 +43658,22 @@ impl ProcessKernel {
                             )
                         }
                         Ok(RustHostResidentSendDetachOutcome::Ready {
-                            work_charged: _,
+                            work_charged,
                             sources,
-                        }) => RustHostSourceBuildPass::Ready(
-                            crate::task::PendingResidentSend::rust_host_prepared(
-                                preflight,
-                                sources,
-                                retirement_incident,
-                            ),
-                        ),
+                        }) => {
+                            let reductions = u64::try_from(work_charged).unwrap_or(u64::MAX);
+                            process.reductions = process.reductions.saturating_add(reductions);
+                            if let Some(vm) = &vm_registries {
+                                vm.runtime_metrics.add_reductions(reductions);
+                            }
+                            RustHostSourceBuildPass::Ready(
+                                crate::task::PendingResidentSend::rust_host_prepared(
+                                    preflight,
+                                    sources,
+                                    retirement_incident,
+                                ),
+                            )
+                        }
                         Err(failure)
                             if failure.is_allocation_retry()
                                 && process.resident_send_source_detach_installed(request) =>
@@ -57228,8 +57105,14 @@ impl ProcessKernel {
                 ) {
                     RustHostExitSourceBuildPass::Ready {
                         source,
-                        retirement_incident: _,
-                    } => PendingSelectedHostedExitState::Owned(source),
+                        retirement_incident,
+                    } => {
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "hosted exit source",
+                        );
+                        PendingSelectedHostedExitState::Owned(source)
+                    }
                     RustHostExitSourceBuildPass::Retry {
                         owned,
                         plan,
@@ -64531,13 +64414,6 @@ impl ProcessKernel {
             .unwrap_or(false)
     }
 
-    /// Whether `pid` owns the same-IP lexical semantic Service barrier.
-    pub(crate) fn resident_has_pending_lexical_semantic_service(&self, pid: &DreamPid) -> bool {
-        self.residents
-            .resident_has_pending_lexical_semantic_service(pid)
-            .unwrap_or(false)
-    }
-
     /// Whether `pid` owns an unpublished receive-removal cutoff.
     pub(crate) fn resident_has_pending_receive_removal_service(&self, pid: &DreamPid) -> bool {
         self.residents
@@ -64807,13 +64683,6 @@ impl ProcessKernel {
             )
         })
         .unwrap_or(false)
-    }
-
-    /// Hand the drained wake buffer back so the steady state reuses one
-    /// allocation.
-    #[cfg(feature = "beam")]
-    pub(crate) fn restore_wakeups_buffer(&mut self, buffer: Vec<DreamPid>) {
-        self.residents.restore_wakeups_buffer(buffer);
     }
 
     /// Aggregate memory across this owner's residents.
