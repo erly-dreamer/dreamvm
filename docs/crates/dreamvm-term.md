@@ -36,6 +36,11 @@ Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
 resident selections retain their existing generation and base accounting.
 
+Binary range projection retains the same backing with its immutable pinned
+charge. An active accumulator keeps its allocation-capacity charge in the
+source descriptor; a projected slice charges the complete pinned backing,
+including bytes outside the slice, and cannot continue the source writer.
+
 ## Public surface
 
 The bounded detached visitor can optionally retain canonical node sources for

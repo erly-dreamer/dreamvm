@@ -108,27 +108,26 @@ use super::super::fragment_lifecycle::{
 use super::super::persistent_map::{PersistentMapPairRoot, PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
-    LexicalBoundedMapField, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor,
-    OwnedSemanticPairProgress, PersistentMapCensusScratchReport,
-    PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
-    PersistentMapSnapshotBorrowedSelection, PersistentMapSnapshotCheckpoint,
-    PersistentMapSnapshotDirection, PersistentMapSnapshotImport, PersistentMapSnapshotRole,
-    PersistentMapSnapshotSelection, PersistentMapStore, PersistentMapUpdateQueryRoute,
-    PersistentNestedStoreEdge, PersistentSemanticForest, PersistentSemanticPlan,
-    PersistentSemanticPlanBindingSession, PreparedSemanticObject, PreparedSemanticOperation,
-    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
-    SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticObjectHeader,
-    SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
-    SemanticWorkspaceScratchBudget, compare_scalars, hash_scalar, lexical_atom_map_scalar,
-    lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
-    lexical_visit_projected_list, lexical_visit_persistent_list,
-    lexical_project_iodata, lexical_project_persistent_iodata,
-    SocketPersistentObject, socket_persistent_root_value, socket_persistent_header, socket_persistent_field, socket_persistent_native_field,
-    LexicalSocketField, LexicalSocketAddress, LexicalSocketControlMessage, lexical_socket_address, lexical_socket_controls,
-    lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
-    lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, scalar_equal_with, scalar_rank,
-    semantic_compare_prepared_operation, semantic_equal_prepared_operation,
-    semantic_hash_prepared_operation,
+    LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlMessage, LexicalSocketField,
+    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor, OwnedSemanticPairProgress,
+    PersistentMapCensusScratchReport, PersistentMapExternalLeaseObservation,
+    PersistentMapObservation, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
+    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
+    PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
+    PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
+    PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
+    PreparedSemanticOperation, ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
+    SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality,
+    SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
+    SemanticWorkspaceScratchBudget, SocketPersistentObject, compare_scalars, hash_scalar,
+    lexical_atom_map_scalar, lexical_binary_bit_len, lexical_bounded_map_field,
+    lexical_bounded_persistent_root, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
+    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
+    lexical_project_iodata, lexical_project_persistent_iodata, lexical_socket_address,
+    lexical_socket_controls, lexical_visit_persistent_list, lexical_visit_projected_list,
+    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
+    semantic_equal_prepared_operation, semantic_hash_prepared_operation, socket_persistent_field,
+    socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -8383,7 +8382,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             .and_then(|semantic| semantic.map_membership)
                             .is_some_and(|membership| {
                                 membership.map
-                                    == PreparedLexicalSemanticObjectLocus::RootedResident(parent_role)
+                                    == PreparedLexicalSemanticObjectLocus::RootedResident(
+                                        parent_role,
+                                    )
                             });
                         let mode = match purpose {
                             PreparedLexicalSemanticPurpose::ExactHash => {
@@ -10996,29 +10997,54 @@ impl RegionSetTermRef<'_> {
     /// failure. Missing keys and non-map inputs return `None`; improper and
     /// cyclic lists retain their distinct visit outcome.
     pub fn visit_atom_map_list(
-        &self, key: &Atom, tuple_limit: usize,
+        &self,
+        key: &Atom,
+        tuple_limit: usize,
         mut visit: impl FnMut(LexicalBoundedMapField) -> bool,
     ) -> Result<Option<RegionSetListVisit>, RegionSetTermProjectionRejection> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
-        let SemanticValue::Object(map) = source.root_value().map_err(map_live_semantic_rejection)?
-            else { return Ok(None); };
-        let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)
-            .map_err(map_live_semantic_rejection)? else { return Ok(None); };
+        let SemanticValue::Object(map) =
+            source.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = source
+            .object_header(map)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
         if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)) = map
-            && reference.kind == DescriptorRecordKind::HamtMap {
-            let descriptor = self.owner.project_hamt_descriptor(reference)
+            && reference.kind == DescriptorRecordKind::HamtMap
+        {
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor(reference)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
             loop {
-                match descriptor.store.representation_snapshot_borrowed_entry(checkpoint,
-                    PersistentMapSnapshotDirection::Forward).map_err(map_live_semantic_rejection)? {
+                match descriptor
+                    .store
+                    .representation_snapshot_borrowed_entry(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                    )
+                    .map_err(map_live_semantic_rejection)?
+                {
                     PersistentMapSnapshotBorrowedSelection::End { .. } => break,
-                    PersistentMapSnapshotBorrowedSelection::Selected { key: candidate, value, next_checkpoint, .. } => {
+                    PersistentMapSnapshotBorrowedSelection::Selected {
+                        key: candidate,
+                        value,
+                        next_checkpoint,
+                        ..
+                    } => {
                         if matches!(lexical_bounded_persistent_root(candidate, 0).map_err(map_live_semantic_rejection)?,
-                            LexicalBoundedMapField::Atom(candidate) if candidate == *key) {
+                            LexicalBoundedMapField::Atom(candidate) if candidate == *key)
+                        {
                             return lexical_visit_persistent_list(value, tuple_limit, &mut visit)
-                                .map(Some).map_err(map_live_semantic_rejection);
+                                .map(Some)
+                                .map_err(map_live_semantic_rejection);
                         }
                         checkpoint = next_checkpoint;
                     }
@@ -11028,30 +11054,59 @@ impl RegionSetTermRef<'_> {
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             for entry in descriptor.origins.entries() {
                 let role_word = |token, role| {
-                    let qualified = live.qualify_resident_map_origin(descriptor, token, role,
-                        RelocationWordLocation::Root(0))
+                    let qualified = live
+                        .qualify_resident_map_origin(
+                            descriptor,
+                            token,
+                            role,
+                            RelocationWordLocation::Root(0),
+                        )
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    qualified.descriptor.child(qualified.offset)
+                    qualified
+                        .descriptor
+                        .child(qualified.offset)
                         .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
                 };
-                let candidate = RegionSetTermRef { owner: self.owner,
-                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?, _thread_bound: PhantomData };
-                if candidate.as_atom()?.as_ref() != Some(key) { continue; }
-                let value_source = LiveRegionSemanticSource::new(self.owner,
-                    role_word(*entry.value(), ResidentMapOriginRole::Value)?)
-                    .map_err(map_live_semantic_rejection)?;
-                return lexical_visit_projected_list(&value_source,
-                    value_source.root_value().map_err(map_live_semantic_rejection)?, tuple_limit, &mut visit)
-                    .map(Some).map_err(map_live_semantic_rejection);
+                let candidate = RegionSetTermRef {
+                    owner: self.owner,
+                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?,
+                    _thread_bound: PhantomData,
+                };
+                if candidate.as_atom()?.as_ref() != Some(key) {
+                    continue;
+                }
+                let value_source = LiveRegionSemanticSource::new(
+                    self.owner,
+                    role_word(*entry.value(), ResidentMapOriginRole::Value)?,
+                )
+                .map_err(map_live_semantic_rejection)?;
+                return lexical_visit_projected_list(
+                    &value_source,
+                    value_source
+                        .root_value()
+                        .map_err(map_live_semantic_rejection)?,
+                    tuple_limit,
+                    &mut visit,
+                )
+                .map(Some)
+                .map_err(map_live_semantic_rejection);
             }
             return Ok(None);
         }
         for index in 0..pair_count {
             if matches!(source.object_field_value(map, index).map_err(map_live_semantic_rejection)?,
-                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str()) {
-                return lexical_visit_projected_list(&source,
-                    source.object_field_value(map, pair_count + index).map_err(map_live_semantic_rejection)?,
-                    tuple_limit, &mut visit).map(Some).map_err(map_live_semantic_rejection);
+                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str())
+            {
+                return lexical_visit_projected_list(
+                    &source,
+                    source
+                        .object_field_value(map, pair_count + index)
+                        .map_err(map_live_semantic_rejection)?,
+                    tuple_limit,
+                    &mut visit,
+                )
+                .map(Some)
+                .map_err(map_live_semantic_rejection);
             }
         }
         Ok(None)
@@ -11069,26 +11124,49 @@ impl RegionSetTermRef<'_> {
     /// Returns a projection rejection for malformed owner storage or failure
     /// to allocate traversal scratch or output bytes.
     pub fn atom_map_iodata(
-        &self, key: &Atom,
+        &self,
+        key: &Atom,
     ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
-        let SemanticValue::Object(map) = source.root_value().map_err(map_live_semantic_rejection)?
-            else { return Ok(None); };
-        let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)
-            .map_err(map_live_semantic_rejection)? else { return Ok(None); };
+        let SemanticValue::Object(map) =
+            source.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = source
+            .object_header(map)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
         if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)) = map
-            && reference.kind == DescriptorRecordKind::HamtMap {
-            let descriptor = self.owner.project_hamt_descriptor(reference)
+            && reference.kind == DescriptorRecordKind::HamtMap
+        {
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor(reference)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
             loop {
-                match descriptor.store.representation_snapshot_borrowed_entry(checkpoint,
-                    PersistentMapSnapshotDirection::Forward).map_err(map_live_semantic_rejection)? {
+                match descriptor
+                    .store
+                    .representation_snapshot_borrowed_entry(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                    )
+                    .map_err(map_live_semantic_rejection)?
+                {
                     PersistentMapSnapshotBorrowedSelection::End { .. } => break,
-                    PersistentMapSnapshotBorrowedSelection::Selected { key: candidate, value, next_checkpoint, .. } => {
+                    PersistentMapSnapshotBorrowedSelection::Selected {
+                        key: candidate,
+                        value,
+                        next_checkpoint,
+                        ..
+                    } => {
                         if matches!(lexical_bounded_persistent_root(candidate, 0).map_err(map_live_semantic_rejection)?,
-                            LexicalBoundedMapField::Atom(candidate) if candidate == *key) {
+                            LexicalBoundedMapField::Atom(candidate) if candidate == *key)
+                        {
                             return lexical_project_persistent_iodata(value)
                                 .map_err(map_live_semantic_rejection);
                         }
@@ -11100,30 +11178,53 @@ impl RegionSetTermRef<'_> {
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             for entry in descriptor.origins.entries() {
                 let role_word = |token, role| {
-                    let qualified = live.qualify_resident_map_origin(descriptor, token, role,
-                        RelocationWordLocation::Root(0))
+                    let qualified = live
+                        .qualify_resident_map_origin(
+                            descriptor,
+                            token,
+                            role,
+                            RelocationWordLocation::Root(0),
+                        )
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    qualified.descriptor.child(qualified.offset)
+                    qualified
+                        .descriptor
+                        .child(qualified.offset)
                         .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
                 };
-                let candidate = RegionSetTermRef { owner: self.owner,
-                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?, _thread_bound: PhantomData };
-                if candidate.as_atom()?.as_ref() != Some(key) { continue; }
-                let value_source = LiveRegionSemanticSource::new(self.owner,
-                    role_word(*entry.value(), ResidentMapOriginRole::Value)?)
-                    .map_err(map_live_semantic_rejection)?;
-                return lexical_project_iodata(&value_source,
-                    value_source.root_value().map_err(map_live_semantic_rejection)?)
-                    .map_err(map_live_semantic_rejection);
+                let candidate = RegionSetTermRef {
+                    owner: self.owner,
+                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?,
+                    _thread_bound: PhantomData,
+                };
+                if candidate.as_atom()?.as_ref() != Some(key) {
+                    continue;
+                }
+                let value_source = LiveRegionSemanticSource::new(
+                    self.owner,
+                    role_word(*entry.value(), ResidentMapOriginRole::Value)?,
+                )
+                .map_err(map_live_semantic_rejection)?;
+                return lexical_project_iodata(
+                    &value_source,
+                    value_source
+                        .root_value()
+                        .map_err(map_live_semantic_rejection)?,
+                )
+                .map_err(map_live_semantic_rejection);
             }
             return Ok(None);
         }
         for index in 0..pair_count {
             if matches!(source.object_field_value(map, index).map_err(map_live_semantic_rejection)?,
-                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str()) {
-                return lexical_project_iodata(&source,
-                    source.object_field_value(map, pair_count + index).map_err(map_live_semantic_rejection)?)
-                    .map_err(map_live_semantic_rejection);
+                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str())
+            {
+                return lexical_project_iodata(
+                    &source,
+                    source
+                        .object_field_value(map, pair_count + index)
+                        .map_err(map_live_semantic_rejection)?,
+                )
+                .map_err(map_live_semantic_rejection);
             }
         }
         Ok(None)
@@ -11138,9 +11239,13 @@ impl RegionSetTermRef<'_> {
     ///
     /// Returns a projection rejection for malformed owner or manifest joins,
     /// or failure to allocate output and traversal scratch.
-    pub fn socket_message_address(&self)
-        -> Result<LexicalSocketField<LexicalSocketAddress>, RegionSetTermProjectionRejection> {
-        let source = SocketMessageSource { live: LiveRegionSemanticSource::new(self.owner, self.word).map_err(map_live_semantic_rejection)? };
+    pub fn socket_message_address(
+        &self,
+    ) -> Result<LexicalSocketField<LexicalSocketAddress>, RegionSetTermProjectionRejection> {
+        let source = SocketMessageSource {
+            live: LiveRegionSemanticSource::new(self.owner, self.word)
+                .map_err(map_live_semantic_rejection)?,
+        };
         lexical_socket_address(&source).map_err(map_live_semantic_rejection)
     }
 
@@ -11153,9 +11258,16 @@ impl RegionSetTermRef<'_> {
     ///
     /// Returns a projection rejection for malformed owner or manifest joins,
     /// or failure to allocate output and traversal scratch.
-    pub fn socket_message_controls(&self)
-        -> Result<LexicalSocketField<Vec<LexicalSocketControlMessage>>, RegionSetTermProjectionRejection> {
-        let source = SocketMessageSource { live: LiveRegionSemanticSource::new(self.owner, self.word).map_err(map_live_semantic_rejection)? };
+    pub fn socket_message_controls(
+        &self,
+    ) -> Result<
+        LexicalSocketField<Vec<LexicalSocketControlMessage>>,
+        RegionSetTermProjectionRejection,
+    > {
+        let source = SocketMessageSource {
+            live: LiveRegionSemanticSource::new(self.owner, self.word)
+                .map_err(map_live_semantic_rejection)?,
+        };
         lexical_socket_controls(&source).map_err(map_live_semantic_rejection)
     }
 
@@ -11520,7 +11632,14 @@ impl RegionSetTermRef<'_> {
                 PreparedResidentBinaryMatchBacking::Leased {
                     descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
                         BinaryLeaseGeneration::Young,
-                        descriptor.owner.clone_exact(),
+                        // The extracted value is immutable even when its source
+                        // still has an active writer. Retain the same backing
+                        // with its pinned charge, rather than the writer's
+                        // allocation-capacity charge.
+                        descriptor
+                            .owner
+                            .clone_pinned_exact()
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
                     ),
                     bit_start,
                 }
@@ -37492,26 +37611,46 @@ struct SocketMessageSource<'source> {
 }
 
 impl<'source> SocketMessageSource<'source> {
-    fn word_value(&self, word: ExecutionWord)
-        -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {
-        if let DecodedExecutionWord::External(reference) = word.decode().map_err(|_| PersistentMapRejection::InvalidFragmentWord)? {
-            let qualified = LiveRegionSemanticSource::qualified_descriptor(self.live.owner, &self.live.source, reference)?;
+    fn word_value(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {
+        if let DecodedExecutionWord::External(reference) = word
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        {
+            let qualified = LiveRegionSemanticSource::qualified_descriptor(
+                self.live.owner,
+                &self.live.source,
+                reference,
+            )?;
             if qualified.kind == DescriptorRecordKind::HamtMap {
-                self.live.owner.project_hamt_descriptor(qualified).map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                return Ok(SemanticValue::Object(SocketMessageObject::Live(LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(qualified)))));
+                self.live
+                    .owner
+                    .project_hamt_descriptor(qualified)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                return Ok(SemanticValue::Object(SocketMessageObject::Live(
+                    LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(qualified)),
+                )));
             }
         }
         Ok(match self.live.word_value(word)? {
             SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-            SemanticValue::Object(object) => SemanticValue::Object(SocketMessageObject::Live(object)),
+            SemanticValue::Object(object) => {
+                SemanticValue::Object(SocketMessageObject::Live(object))
+            }
         })
     }
 
-    fn persistent_value(&self, root: &'source PersistentRoot)
-        -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {
+    fn persistent_value(
+        &self,
+        root: &'source PersistentRoot,
+    ) -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {
         Ok(match socket_persistent_root_value(root)? {
             SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-            SemanticValue::Object(object) => SemanticValue::Object(SocketMessageObject::Persistent(object)),
+            SemanticValue::Object(object) => {
+                SemanticValue::Object(SocketMessageObject::Persistent(object))
+            }
         })
     }
 }
@@ -37523,60 +37662,129 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
         self.word_value(self.live.root)
     }
 
-    fn object_header(&self, object: Self::Object) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+    fn object_header(
+        &self,
+        object: Self::Object,
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
         match object {
             SocketMessageObject::Live(object) => self.live.object_header(object),
             SocketMessageObject::Persistent(object) => socket_persistent_header(object),
         }
     }
 
-    fn native_record_field_name(&self, object: Self::Object, index: usize) -> Result<&str, PersistentMapRejection> {
+    fn native_record_field_name(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<&str, PersistentMapRejection> {
         match object {
             SocketMessageObject::Live(object) => self.live.native_record_field_name(object, index),
-            SocketMessageObject::Persistent(object) => socket_persistent_native_field(object, index),
+            SocketMessageObject::Persistent(object) => {
+                socket_persistent_native_field(object, index)
+            }
         }
     }
 
-    fn object_field_value(&self, object: Self::Object, index: usize)
-        -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+    fn object_field_value(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         match object {
-            SocketMessageObject::Persistent(object) => Ok(match socket_persistent_field(object, index)? {
-                SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-                SemanticValue::Object(object) => SemanticValue::Object(SocketMessageObject::Persistent(object)),
-            }),
-            SocketMessageObject::Live(LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)))
-                if reference.kind == DescriptorRecordKind::HamtMap => {
-                let descriptor = self.live.owner.project_hamt_descriptor(reference)
+            SocketMessageObject::Persistent(object) => {
+                Ok(match socket_persistent_field(object, index)? {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(SocketMessageObject::Persistent(object))
+                    }
+                })
+            }
+            SocketMessageObject::Live(LiveSemanticObject::Resident(
+                LiveResidentSemanticObject::Descriptor(reference),
+            )) if reference.kind == DescriptorRecordKind::HamtMap => {
+                let descriptor = self
+                    .live
+                    .owner
+                    .project_hamt_descriptor(reference)
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                 let count = descriptor.logical_len()?;
-                if index >= count.checked_mul(2).ok_or(PersistentMapRejection::CounterOverflow)? { return Err(PersistentMapRejection::InvalidFragmentProjection); }
+                if index
+                    >= count
+                        .checked_mul(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
                 let pair = index % count;
                 let base_count = descriptor.store.len();
                 if pair < base_count {
                     let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
                     for selected_pair in 0..=pair {
-                        match descriptor.store.representation_snapshot_borrowed_entry(checkpoint, PersistentMapSnapshotDirection::Forward)? {
-                            PersistentMapSnapshotBorrowedSelection::Selected { key, value, next_checkpoint, .. } => {
-                                if selected_pair == pair { return self.persistent_value(if index < count { key } else { value }); }
+                        match descriptor.store.representation_snapshot_borrowed_entry(
+                            checkpoint,
+                            PersistentMapSnapshotDirection::Forward,
+                        )? {
+                            PersistentMapSnapshotBorrowedSelection::Selected {
+                                key,
+                                value,
+                                next_checkpoint,
+                                ..
+                            } => {
+                                if selected_pair == pair {
+                                    return self.persistent_value(if index < count {
+                                        key
+                                    } else {
+                                        value
+                                    });
+                                }
                                 checkpoint = next_checkpoint;
                             }
-                            PersistentMapSnapshotBorrowedSelection::End { .. } => return Err(PersistentMapRejection::InvalidFragmentProjection),
+                            PersistentMapSnapshotBorrowedSelection::End { .. } => {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            }
                         }
                     }
                     Err(PersistentMapRejection::InvalidFragmentProjection)
                 } else {
-                    let entry = descriptor.origins.entries().nth(pair - base_count).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    let (token, role) = if index < count { (*entry.key(), ResidentMapOriginRole::Key) } else { (*entry.value(), ResidentMapOriginRole::Value) };
-                    let qualified = self.live.source.qualify_resident_map_origin(descriptor, token, role, RelocationWordLocation::Root(0))
+                    let entry = descriptor
+                        .origins
+                        .entries()
+                        .nth(pair - base_count)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let (token, role) = if index < count {
+                        (*entry.key(), ResidentMapOriginRole::Key)
+                    } else {
+                        (*entry.value(), ResidentMapOriginRole::Value)
+                    };
+                    let qualified = self
+                        .live
+                        .source
+                        .qualify_resident_map_origin(
+                            descriptor,
+                            token,
+                            role,
+                            RelocationWordLocation::Root(0),
+                        )
                         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                    self.word_value(qualified.descriptor.child(qualified.offset).ok_or(PersistentMapRejection::InvalidFragmentProjection)?)
+                    self.word_value(
+                        qualified
+                            .descriptor
+                            .child(qualified.offset)
+                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                    )
                 }
             }
-            SocketMessageObject::Live(LiveSemanticObject::Resident(object)) => self.word_value(self.live.resident_field_word(object, index)?),
-            SocketMessageObject::Live(object) => Ok(match self.live.object_field_value(object, index)? {
-                SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-                SemanticValue::Object(object) => SemanticValue::Object(SocketMessageObject::Live(object)),
-            }),
+            SocketMessageObject::Live(LiveSemanticObject::Resident(object)) => {
+                self.word_value(self.live.resident_field_word(object, index)?)
+            }
+            SocketMessageObject::Live(object) => {
+                Ok(match self.live.object_field_value(object, index)? {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(SocketMessageObject::Live(object))
+                    }
+                })
+            }
         }
     }
 }
@@ -69396,9 +69604,7 @@ mod tests {
         let base_key = atom("base_sources").atom().clone();
         let overlay_key = atom("slist").atom().clone();
         let mut input = direct_input(2, DirectStartShape::Cons);
-        input.words[0] = ObjectStorageWord::execution(
-            ExecutionWord::small(65).unwrap(),
-        );
+        input.words[0] = ObjectStorageWord::execution(ExecutionWord::small(65).unwrap());
         let mut base_owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
@@ -69408,67 +69614,93 @@ mod tests {
                 hamt_descriptors: Box::new([]),
                 descriptor_capacity: 0,
             },
-        ).unwrap();
+        )
+        .unwrap();
         let base_list = base_owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
             .unwrap();
-        let detached = base_owner.detach_fragment_root_batch(&domain.lease, &[base_list]).unwrap();
-        let shared = detached.fragment.into_shared().unwrap();
-        let base_value = PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0)
+        let detached = base_owner
+            .detach_fragment_root_batch(&domain.lease, &[base_list])
             .unwrap();
+        let shared = detached.fragment.into_shared().unwrap();
+        let base_value =
+            PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0).unwrap();
         drop(shared);
         base_owner.close();
-        let store = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![(PersistentRoot::inline(PortableImmediate::atom(base_key.clone())), base_value)],
-        ).unwrap());
-        let hash = store.map_update_hash_for_test(
-            &PersistentRoot::inline(PortableImmediate::atom(overlay_key.clone())),
-        ).unwrap();
-        let mut input = direct_input(2, DirectStartShape::Cons);
-        input.words[0] = ObjectStorageWord::execution(
-            ExecutionWord::small(66).unwrap(),
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(
+                    PersistentRoot::inline(PortableImmediate::atom(base_key.clone())),
+                    base_value,
+                )],
+            )
+            .unwrap(),
         );
+        let hash = store
+            .map_update_hash_for_test(&PersistentRoot::inline(PortableImmediate::atom(
+                overlay_key.clone(),
+            )))
+            .unwrap();
+        let mut input = direct_input(2, DirectStartShape::Cons);
+        input.words[0] = ObjectStorageWord::execution(ExecutionWord::small(66).unwrap());
         let mut owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young: input,
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(vec![
-                        ExecutionWord::atom(atom_registry::intern_atom(&overlay_key).index()).unwrap(),
-                        ExecutionWord::nil(),
-                    ].into_boxed_slice()).unwrap(),
-                ))].into_boxed_slice(),
+                    ResidentMapOriginDescriptor::new(
+                        vec![
+                            ExecutionWord::atom(atom_registry::intern_atom(&overlay_key).index())
+                                .unwrap(),
+                            ExecutionWord::nil(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                ))]
+                .into_boxed_slice(),
                 hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
                     store, 1, 1, hash,
-                )].into_boxed_slice(),
+                )]
+                .into_boxed_slice(),
                 descriptor_capacity: 2,
             },
-        ).unwrap();
+        )
+        .unwrap();
         let overlay_list = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
             .unwrap();
-        owner.overwrite_descriptor_child_for_test(
-            NonZeroU32::new(1).unwrap(), 1, overlay_list,
-        ).unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(1).unwrap(), 1, overlay_list)
+            .unwrap();
         let mut roots = [external_word(2)];
         for collect in [false, true] {
             if collect {
-                owner.compact_stopped_roots(
-                    &domain.lease, RegionSetCollectionKind::Full, &mut roots,
-                ).unwrap();
+                owner
+                    .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+                    .unwrap();
             }
             for (key, expected) in [(&base_key, 65), (&overlay_key, 66)] {
-                owner.with_owner_term_ref(roots[0], |map| {
-                    let mut observed = Vec::new();
-                    assert_eq!(map.visit_atom_map_list(key, 4, |field| {
-                        observed.push(field);
-                        true
-                    }).unwrap(), Some(RegionSetListVisit::Proper { elements: 1 }));
-                    assert_eq!(observed, vec![LexicalBoundedMapField::Small(expected)]);
-                    assert_eq!(map.atom_map_iodata(key).unwrap(), Some(vec![expected as u8]));
-                }).unwrap();
+                owner
+                    .with_owner_term_ref(roots[0], |map| {
+                        let mut observed = Vec::new();
+                        assert_eq!(
+                            map.visit_atom_map_list(key, 4, |field| {
+                                observed.push(field);
+                                true
+                            })
+                            .unwrap(),
+                            Some(RegionSetListVisit::Proper { elements: 1 })
+                        );
+                        assert_eq!(observed, vec![LexicalBoundedMapField::Small(expected)]);
+                        assert_eq!(
+                            map.atom_map_iodata(key).unwrap(),
+                            Some(vec![expected as u8])
+                        );
+                    })
+                    .unwrap();
             }
         }
         owner.close();
@@ -71563,6 +71795,82 @@ mod tests {
             assert_eq!(commit.replacement_old_binary_words, 17);
             owner.close();
         }
+    }
+
+    #[test]
+    fn binary_match_slice_pins_active_backing_without_losing_writer_charge() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let bytes = (0_u8..160).collect::<Vec<_>>();
+        let placeholder = OwnedBitstringBytes::try_from_vec(bytes.clone(), 1_280).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let binary = builder.active_writable_from_placeholder(
+                &placeholder,
+                RegionSetWritableAppendMode::Private,
+            )?;
+            builder.select_result(binary)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let original = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let source = owner
+            .with_owner_term_ref(original.exported_root, |term| {
+                term.prepare_binary_match_source().unwrap().unwrap()
+            })
+            .unwrap();
+        let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
+            panic!("the accumulator retains its backing allocation");
+        };
+        descriptor.validate().unwrap();
+        assert_eq!(descriptor.owner.retained_byte_charge(), bytes.len());
+        assert!(original.replacement_young_binary_words > bytes.len() / BEAM_WORD_BYTES);
+        let plan = PreparedTermBuildPlan::build(1, |builder, _roots| {
+            let slice = builder.binary_match_value(
+                &source,
+                &PreparedResidentBinaryMatchValue::Binary {
+                    bit_start: 128,
+                    bit_len: 640,
+                },
+            )?;
+            builder.select_result(slice)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let slice = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([original.exported_root]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: original.replacement_young_binary_words,
+                    old_binary_words: original.replacement_old_binary_words,
+                },
+                plan,
+            )
+            .unwrap();
+        assert_eq!(
+            built_binary_snapshot(&owner, slice.exported_root),
+            (bytes[16..96].to_vec(), true)
+        );
+        assert_eq!(
+            slice.replacement_young_binary_words,
+            original.replacement_young_binary_words + bytes.len() / BEAM_WORD_BYTES,
+        );
+        owner.close();
     }
 
     #[test]
