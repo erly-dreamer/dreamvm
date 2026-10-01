@@ -844,7 +844,8 @@ pub fn drain_connect_requests_on(
 ///
 /// The internal result remains in milliseconds; OTP's `net_kernel.beam`
 /// converts its public result to seconds.
-
+///
+/// stability: internal
 #[bif(
     module = "dreamvm_internal",
     name = "get_net_ticktime",
@@ -878,7 +879,8 @@ pub fn bif_dreamvm_internal_get_net_ticktime_selected<'call>(
 }
 
 /// Queue a validated ticktime mutation only after the selected trap is armed.
-
+///
+/// stability: internal
 #[bif(
     module = "dreamvm_internal",
     name = "set_net_ticktime",
@@ -987,11 +989,10 @@ impl ResumeRecipe for NetTicktimeResumeRecipe {
 /// OTP source: `lib/kernel/src/net_kernel.erl` `connect_node/1` -> `request/1`
 /// -> `handle_call({connect, _, Node}, ...)` -> `setup/5`.
 ///
-/// stability: internal -- VM plumbing behind the `net_kernel:connect_node/1`
+/// stability: internal, VM plumbing behind the `net_kernel:connect_node/1`
 /// surrogate, not an author-facing verb. Call `net_kernel:connect_node/1`.
 /// Queue a selected connection request after trap admission and retain its
 /// boolean answer until the caller's result can be published.
-
 #[bif(
     module = "dreamvm_internal",
     name = "connect_node",

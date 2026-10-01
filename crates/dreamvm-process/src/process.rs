@@ -2850,7 +2850,7 @@ pub enum SpawnIntent {
         /// Canonical cross-owner arguments in call order.
         ///
         /// An exact vector is used here because a valid MFA may have arity
-        /// zero, while [`OwnedTermCohort`] deliberately rejects an empty
+        /// zero, while [`dreamvm_term::OwnedTermCohort`] deliberately rejects an empty
         /// cohort. Producers still validate common backing before converting
         /// a nonempty cohort into this retained purpose holder.
         args: Vec<OwnedTerm>,
@@ -9181,7 +9181,7 @@ impl Process {
 
     /// Reset this process's active seq_trace token to `[]` (OTP
     /// `SEQ_TRACE_TOKEN(c_p) = NIL`). DREAM represents the empty token as
-    /// `None`. Applied by the receive path on a [`MsgToken::Nil`] message.
+    /// `None`. Applied by the receive path on a message with no trace token.
     pub fn reset_seq_trace_token(&mut self) {
         self.flags.seq_trace_token = None;
     }

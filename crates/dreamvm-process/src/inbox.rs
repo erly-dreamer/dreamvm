@@ -77,7 +77,6 @@ pub enum InboxEntry {
 }
 
 /// Exact identity of one selected message after mailbox publication.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub struct SelectedInboxMessageBookmark {
@@ -100,7 +99,6 @@ pub struct PreparedResidentMessageFlush {
 }
 
 /// Why a selected mailbox flush could not be prepared without mutation.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentMessageFlushPreparationFailure<E> {
@@ -123,7 +121,6 @@ fn message_gc_root_count(token: &ResidentInboxMsgToken) -> usize {
 /// The arbitrary label is deliberately absent. The owner-scoped heap install
 /// fills that label into the publication candidate's second word slot. This
 /// metadata cannot manufacture a resident value or inspect an installed word.
-
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct ResidentSeqTraceMetadata {
@@ -140,7 +137,6 @@ pub struct ResidentSeqTraceMetadata {
 }
 
 /// Scalar portion of a sequence-trace token awaiting mailbox publication.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct InboxSeqTraceTokenMetadata {
@@ -206,7 +202,6 @@ impl InboxSeqTraceTokenMetadata {
 }
 
 /// Exact sequence-token purpose for a scheduler-owned mailbox insertion.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum InboxMessageTokenPurpose {
@@ -456,7 +451,6 @@ impl ResidentSeqTraceMetadata {
 /// The arbitrary label remains an owned term. Distribution consumes it beside
 /// these scalar fields and builds the canonical five-tuple at the connection;
 /// no source resident tuple or legacy term is manufactured.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct OwnedSeqTraceToken {
@@ -561,7 +555,6 @@ impl OwnedSeqTraceToken {
 /// A local mailbox, process alias, channel alias, or distribution terminal
 /// consumes this carrier exactly once. No destination-specific resident word
 /// or heap authority is retained here.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "an owned send payload must publish or retire"]
@@ -830,7 +823,6 @@ pub enum ResidentInboxMsgToken {
 /// label and cannot remove an entry by itself. The active interpreter task is
 /// the sole long-lived owner; every inbox terminal revalidates the complete
 /// coordinate before changing a cursor or entry.
-
 #[derive(Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ResidentReceiveCandidate {
@@ -850,7 +842,6 @@ enum ResidentReceiveLane {
 /// These cursors never read or modify the BEAM receive save pointers. A
 /// mailbox removal changes the shared generation and conservatively restarts
 /// both lanes, while tail publication lets each lane continue incrementally.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ResidentMailboxAwaitCursor {
@@ -860,7 +851,6 @@ pub struct ResidentMailboxAwaitCursor {
 }
 
 /// Exact rootless coordinate selected by one native mailbox-await scan.
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ResidentMailboxAwaitCandidate {
     lane: ResidentReceiveLane,
@@ -878,7 +868,6 @@ impl ResidentReceiveCandidate {
 }
 
 /// Why an exact selected receive candidate no longer names the mailbox front.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentReceiveCandidateRejection {
@@ -899,7 +888,6 @@ struct ResidentMonitorDownMessage {
 /// Construction reserves exact backing fallibly before the inbox reservation
 /// can consume publication authority. The wrapper is private so no generic
 /// mailbox-purpose tag or resident token capability escapes this module.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct ResidentMonitorDownMessageBox(Box<[ResidentMonitorDownMessage; 1]>);
@@ -1035,7 +1023,6 @@ pub(crate) enum ResidentMessageTokenIntent {
 /// This move-only plan is the sole migration staging shape. Construction
 /// consumes the complete source batch and token together, so no caller can
 /// manufacture an independent live-label bit or retain the old label owner.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a staged resident message must stage, publish, or retire"]
@@ -1171,7 +1158,6 @@ impl ResidentStagedMessage {
 /// it into an allocation-complete [`PreparedResidentSignalPublication`]; the
 /// scheduler must then supply the exact ProcessTermScope and complete
 /// RootInventory transaction before publication becomes possible.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a resident signal recipe must prepare, stage, or retire"]
@@ -1218,7 +1204,6 @@ pub struct ResidentCallTraceRecipe {
 }
 
 /// One OTP process relationship event observed at its ordered publication.
-
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum ResidentRelationshipTraceOperation {
@@ -1241,7 +1226,6 @@ impl ResidentRelationshipTraceOperation {
 }
 
 /// An admitted relationship identity or the exact authored lexical argument.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentRelationshipTraceTarget {
@@ -1331,7 +1315,6 @@ pub struct ResidentExceptionFromTraceRecipe {
 /// used by sequential tracing: a registered name is authored as an atom or
 /// `{Name, Node}` while its successful sequential SEND event names the
 /// resolved process or port.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentSendTraceTarget {
@@ -1348,7 +1331,6 @@ pub enum ResidentSendTraceTarget {
 }
 
 /// Rootless resolved receiver reported by one selected sequential SEND event.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentSeqTraceSendReceiver {
@@ -1364,7 +1346,6 @@ pub enum ResidentSeqTraceSendReceiver {
 
 /// OTP operation selected by the target-liveness observation made before one
 /// ordinary send event is published.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentSendTraceOperation {
@@ -1383,6 +1364,15 @@ pub struct ResidentSendTraceRecipe {
     operation: ResidentSendTraceOperation,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
+
+type ResidentSendTracePreparedParts = (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            dreamvm_term::Pid,
+            Option<ResidentSendTraceTarget>,
+            ResidentSendTraceOperation,
+            dreamvm_trace::message::TraceTimestampSnapshot,
+        );
 
 impl ResidentSendTraceRecipe {
     /// The exact source process used for built-in tracer self suppression.
@@ -1679,14 +1669,7 @@ impl ResidentSendTraceRecipe {
     fn into_prepared_parts(
         self,
     ) -> Result<
-        (
-            Vec<OwnedTerm>,
-            PreparedTermBuildPlan,
-            dreamvm_term::Pid,
-            Option<ResidentSendTraceTarget>,
-            ResidentSendTraceOperation,
-            dreamvm_trace::message::TraceTimestampSnapshot,
-        ),
+        ResidentSendTracePreparedParts,
         ResidentSendTracePlanPreparationFailure,
     > {
         use dreamvm_trace::message::TraceTimestampSnapshot;
@@ -1862,6 +1845,16 @@ impl ResidentSendTraceRecipe {
     }
 }
 
+type ResidentSeqTraceSendPreparedParts = (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            i64,
+            i64,
+            dreamvm_term::Pid,
+            ResidentSeqTraceSendReceiver,
+            dreamvm_trace::message::TraceTimestampSnapshot,
+        );
+
 impl ResidentSeqTraceSendRecipe {
     /// Keep the token's immutable reset stamp through event retries.
     #[doc(hidden)]
@@ -1900,15 +1893,7 @@ impl ResidentSeqTraceSendRecipe {
     fn into_prepared_parts(
         self,
     ) -> Result<
-        (
-            Vec<OwnedTerm>,
-            PreparedTermBuildPlan,
-            i64,
-            i64,
-            dreamvm_term::Pid,
-            ResidentSeqTraceSendReceiver,
-            dreamvm_trace::message::TraceTimestampSnapshot,
-        ),
+        ResidentSeqTraceSendPreparedParts,
         ResidentSeqTraceSendPlanPreparationFailure,
     > {
         use dreamvm_trace::message::TraceTimestampSnapshot;
@@ -2099,6 +2084,16 @@ impl ResidentSeqTraceReceiveRecipeFailure {
     }
 }
 
+type ResidentSeqTraceReceivePreparedParts = (
+            Vec<OwnedTerm>,
+            PreparedTermBuildPlan,
+            i64,
+            i64,
+            Option<dreamvm_term::Pid>,
+            ResidentSeqTraceEventTarget,
+            dreamvm_trace::message::TraceTimestampSnapshot,
+        );
+
 impl ResidentSeqTraceReceiveRecipe {
     /// Keep the token's immutable reset stamp through event retries.
     #[doc(hidden)]
@@ -2159,15 +2154,7 @@ impl ResidentSeqTraceReceiveRecipe {
     fn into_prepared_parts(
         self,
     ) -> Result<
-        (
-            Vec<OwnedTerm>,
-            PreparedTermBuildPlan,
-            i64,
-            i64,
-            Option<dreamvm_term::Pid>,
-            ResidentSeqTraceEventTarget,
-            dreamvm_trace::message::TraceTimestampSnapshot,
-        ),
+        ResidentSeqTraceReceivePreparedParts,
         ResidentSeqTraceReceivePlanPreparationFailure,
     > {
         use dreamvm_trace::message::TraceTimestampSnapshot;
@@ -3195,7 +3182,6 @@ impl ResidentSystemTaskReplyRecipe {
 /// with the already frozen sequential-trace label without cloning or viewing
 /// either graph. Destination installation consumes that pair through the
 /// guarded multi-backing import transaction.
-
 #[derive(Debug)]
 enum ResidentSignalOwnedRoots {
     Cohort(OwnedTermCohort),
@@ -3216,7 +3202,6 @@ enum ResidentSignalExitKind {
 ///
 /// The sentinel variants carry no term owner. `Abnormal` requires the first
 /// role in the accompanying purpose batch to be the exact decoded reason.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedInboundDistExitReasonKind {
@@ -3365,7 +3350,7 @@ impl PreparedSignalTarget {
 
     fn install(self, outputs: [ExecutionWord; 2]) -> Box<Signal> {
         let [first, second] = outputs;
-        let storage = match self {
+        match self {
             Self::Zero {
                 mut storage,
                 signal,
@@ -3387,8 +3372,7 @@ impl PreparedSignalTarget {
                 *storage = purpose.install(first, second);
                 storage
             }
-        };
-        storage
+        }
     }
 
     fn into_recipe_kind(self) -> ResidentSignalRecipeKind {
@@ -4657,16 +4641,16 @@ impl ResidentSignalPublicationRecipe {
 }
 
 /// Complete unvalidated signal purpose retained across typed arity rejection.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct ResidentSignalPublicationDraft {
+    #[allow(dead_code, reason = "the unconsumed rejection draft owns root retirement")]
     roots: Option<ResidentSignalOwnedRoots>,
+    #[allow(dead_code, reason = "the rejection retains the complete original purpose metadata")]
     kind: ResidentSignalRecipeKind,
 }
 
 /// Typed mismatch between one purpose recipe and its detached root cohort.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentSignalRecipeRejection {
@@ -4692,7 +4676,6 @@ impl ResidentSignalRecipeRejection {
 }
 
 /// Failure to reserve one exclusive resident inbox publication epoch.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentInboxPublicationReservationRejection {
@@ -4703,7 +4686,6 @@ pub enum ResidentInboxPublicationReservationRejection {
 }
 
 /// Why a scheduler-built message could not reserve its exact mailbox shape.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum InboxMessageInsertionReservationRejection {
@@ -4743,7 +4725,6 @@ pub struct ResidentSignalFoldPublicationReservation {
 }
 
 /// Precommit rejection of an exact resident inbox publication credit.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentInboxPublicationCreditRejection {
@@ -4970,7 +4951,6 @@ impl Drop for InboxPublicationReservation {
 /// RootInventory, fill every slot, convert the typed recipe, and only then
 /// return a publishable signal. This process-only cut intentionally exposes no
 /// raw slot or panic fallback.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a prepared resident signal must install or retire"]
@@ -5164,7 +5144,6 @@ enum ResidentSignalPublicationLane {
 }
 
 /// Failure before one signal owns destination capacity or resident slots.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentSignalPublicationPreparationError {
@@ -5228,7 +5207,6 @@ impl ResidentIdentitySignalPublicationPreparationError {
 /// The destination owner mints both inert slots through [`crate::ResidentOps`].
 /// The only operation that can fill them consumes a prepared GC installer and
 /// the coupled detached source. No raw word or mutable slot is exposed.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a prepared resident mailbox publication must install or retire"]
@@ -5250,7 +5228,6 @@ struct ResidentInboxPublicationCredit {
 }
 
 /// Allocation-complete slot for one scheduler-built mailbox message.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a reserved mailbox insertion must publish or cancel"]
@@ -5274,7 +5251,6 @@ impl InboxMessageInsertionReservation {
 }
 
 /// Credit-validated resident message awaiting its exact scheduler heap install.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a prevalidated resident message must install in its exact scheduler terminal"]
@@ -5289,7 +5265,6 @@ pub struct PrevalidatedResidentInboxPublication {
 }
 
 /// Installed inbox payload owned only by the scheduler's mandatory terminal.
-
 #[derive(Debug)]
 enum SchedulerResidentInboxPostcommitKind {
     Message {
@@ -5312,7 +5287,6 @@ enum SchedulerResidentInboxPostcommitKind {
 /// active-resident terminal. It is not cloneable and exposes no payload. Drop
 /// before publication fails closed while retaining the active inbox epoch, so
 /// no later reservation can overtake an irreversible heap commit.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a committed resident inbox publication must publish before the scheduler terminal returns"]
@@ -5379,7 +5353,6 @@ impl PreparedSchedulerResidentInboxPostcommitPublication<'_> {
 }
 
 /// Temporary reason a guarded staged front could not enter its destination.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentInboxPublicationRetry<InventoryError> {
@@ -5390,7 +5363,6 @@ pub enum ResidentInboxPublicationRetry<InventoryError> {
 }
 
 /// One brand-validated selected staged entry awaiting its holder inventory.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum PrevalidatedResidentStagedPublication {
@@ -5438,7 +5410,6 @@ pub enum ResidentRootlessStagedPublicationPreparationFailure {
 }
 
 /// Precommit failure from the sole scheduler-owned resident inbox installer.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[allow(
@@ -7044,7 +7015,6 @@ impl PrevalidatedResidentSignalPublication {
 }
 
 /// Failure to make one resident mailbox publication allocation-complete.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentInboxPublicationPreparationError {
@@ -7071,7 +7041,6 @@ pub enum ResidentInboxPublicationPreparationError {
 
 impl ResidentInboxPublicationPreparationError {
     /// Recover the exact unconsumed staged owner.
-    #[must_use]
     #[doc(hidden)]
     pub fn into_message(self) -> ResidentStagedMessage {
         match self {
@@ -7208,6 +7177,7 @@ impl InboxFragmentRootAuthority {
 /// The overwhelming common case (`stage_message`, an ordinary cross-scheduler
 /// send) sets `priority: false`; only an `erlang:send(PrioAlias, Msg,
 /// [priority])` that resolves to a sibling scheduler stages `priority: true`.
+#[allow(clippy::large_enum_variant, reason = "the move-only staged protocol retains its complete admitted owner inline")]
 pub enum StagedEntry {
     /// One opaque migration message plan. Payload, optional label, token
     /// metadata, and priority intent have one move-only owner.
@@ -7344,7 +7314,6 @@ impl RetiredSelectedSystemTaskRequest {
 }
 
 /// Rootless queued relationship operation retained for selected owner exit.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SelectedQueuedExitRelationship {
     Link {
@@ -7388,7 +7357,6 @@ impl SelectedQueuedExitRelationship {
 }
 
 /// One queued selected system task visible to owner-exit preflight.
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SelectedQueuedExitSystemTask {
     pub(crate) request_id: ExecutionWord,
@@ -7397,7 +7365,6 @@ pub(crate) struct SelectedQueuedExitSystemTask {
 }
 
 /// Arrival-order publication recipe for queued owner-exit request failures.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedQueuedExitReplyOrder {
     /// One rooted public `SystemTask` failure occupies this position.
@@ -7647,9 +7614,9 @@ impl StagedSystemTaskKind {
 pub struct StagedSignal(StagedSignalKind);
 
 /// Selected receiving-owner disposition for one staged signal.
-
 #[derive(Debug)]
 #[doc(hidden)]
+#[allow(clippy::large_enum_variant, reason = "the move-only staged protocol retains its complete admitted owner inline")]
 pub enum ResidentStagedSignal {
     /// A term-bearing purpose requiring the complete heap transaction.
     Recipe(ResidentSignalPublicationRecipe),
@@ -7658,6 +7625,7 @@ pub enum ResidentStagedSignal {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant, reason = "the move-only staged protocol retains its complete admitted owner inline")]
 enum StagedSignalKind {
     Monitor {
         ref_id: Ref,
@@ -8226,6 +8194,7 @@ pub struct RoutedArrivalOwnerClaim {
 /// directly in the resident instead, so local delivery installs neither a
 /// shared route nor an `Arc<Mutex<_>>` producer.
 #[doc(hidden)]
+#[allow(clippy::large_enum_variant, reason = "the staged publication transfers its complete admitted owner without allocation")]
 enum ArrivalOwnerClaimKind {
     Routed(RoutedArrivalOwnerClaim),
     OwnerLocal {
@@ -8683,7 +8652,6 @@ pub struct PreparedResidentMessageBatch {
 
 /// Heap-independent reason retained while one selected port-exit publication
 /// reserves its stable destination.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum PreparedResidentPortExitReason<'reason> {
@@ -9335,9 +9303,7 @@ impl PreparedResidentSignalCommit<'_> {
 
     /// Publish the signal before consuming its wake claim into the notice.
     pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
-        let Some(batch) = self.batch.take() else {
-            return None;
-        };
+        let batch = self.batch.take()?;
         let Some(staged) = self.staged.as_mut() else {
             drop(batch);
             return None;
@@ -9399,9 +9365,7 @@ pub(crate) struct PreparedResidentSystemTaskReplyCommit<'producer> {
 
 impl PreparedResidentSystemTaskReplyCommit<'_> {
     pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
-        let Some(batch) = self.batch.take() else {
-            return None;
-        };
+        let batch = self.batch.take()?;
         let Some(staged) = self.staged.as_mut() else {
             drop(batch);
             return None;
@@ -9509,6 +9473,7 @@ pub struct GuardedResidentStagedPublication<'drain> {
 
 /// Result of prevalidating one rooted arrival front.
 #[doc(hidden)]
+#[allow(clippy::large_enum_variant, reason = "the move-only staged protocol retains its complete admitted owner inline")]
 pub enum ResidentStagedFrontPreparation<'drain> {
     Prepared(GuardedResidentStagedPublication<'drain>),
     Retry(GuardedResidentStagedFront<'drain>),
@@ -11272,6 +11237,7 @@ impl Inbox {
 
     /// Publish already installed scheduler message roots without allocation.
     #[doc(hidden)]
+    #[allow(clippy::boxed_local, reason = "this preallocated exact source slot transfers into inbox storage without resizing")]
     pub fn publish_reserved_messages(
         &mut self,
         reservation: InboxMessageInsertionReservation,

@@ -1296,7 +1296,11 @@ pub enum SelectedTimerAccessCompletion {
     /// The caller is parked and awaits one scalar wheel result.
     Sync(SelectedTimerAccessAck),
     /// The caller has returned `ok`; optionally enqueue the info result.
-    Async { info: bool },
+    Async {
+        /// Whether to deliver the read or cancellation result to the caller's
+        /// mailbox after its synchronous `ok` return.
+        info: bool,
+    },
 }
 
 #[derive(Default)]
@@ -1425,7 +1429,11 @@ impl std::future::Future for SelectedTimerAccessWait {
 #[derive(Clone, Debug)]
 pub enum IntrospectItems {
     /// Ordered per-session trace state, or matching session enumeration.
-    TraceInfo { session: Option<u64> },
+    TraceInfo {
+        /// Exact trace session to inspect, or `None` to enumerate sessions
+        /// associated with the target process.
+        session: Option<u64>,
+    },
     /// `process_info(Pid)` with OTP's fixed default key set.
     DefaultList,
     /// `process_info(Pid, current_stacktrace)`.

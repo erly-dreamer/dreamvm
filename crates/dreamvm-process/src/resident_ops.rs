@@ -8277,7 +8277,7 @@ impl<'a> ResidentOps<'a> {
     /// A port exit is its own signal kind, not a process exit: the drain reads
     /// the receiver's `trap_exit` at the point of observation and either
     /// delivers `{'EXIT', Port, Reason}` or terminates the receiver, keeping
-    /// signal/message arrival order intact either way. Both arms are needed --
+    /// signal/message arrival order intact either way. Both arms are needed:
     /// `erlang:exit(Port, Reason)` carries an arbitrary reason, so unlike the
     /// natural-EOF path it can be lethal to a non-trapping owner.
     ///
@@ -8286,8 +8286,8 @@ impl<'a> ResidentOps<'a> {
     ///
     /// `sender` is the process that raised the signal, so a process killing the
     /// port it owns drains the result before running on rather than outliving
-    /// its own death -- the same self-signal rule
-    /// [`Self::deliver_port_badsig`] applies.
+    /// its own death. The scheduler applies the self-signal rule before the
+    /// caller continues execution.
     ///
     /// Returns whether the signal was enqueued; a dead target takes nothing.
     ///

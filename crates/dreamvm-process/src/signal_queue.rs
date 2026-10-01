@@ -538,19 +538,10 @@ pub enum Signal {
     ///
     /// # Why this is a signal, not a committed mailbox message
     ///
-    /// DREAM previously resolved the alias SENDER-SIDE at
-    /// [`crate::ProcessTable::deliver_send_prio`]: on a live alias the message
-    /// was committed straight to the owner's mailbox; on a dead alias it was
-    /// dropped. That is benign single-stream, but it diverges from OTP under a
-    /// migration-driven reorder of a `gen:call` DOWN vs its reply: OTP keeps the
-    /// alias-active check RECEIVER-SIDE, so a monitor DOWN processed BEFORE the
-    /// reply deactivates the `{alias, demonitor}` alias (see
-    /// `alias_monitors_out` + `ProcessTable::remove_alias`, #173) and the later
-    /// reply signal is DROPPED at conversion -- it never becomes a mailbox
-    /// message. DREAM's sender-side commit had already delivered it, so the reply
-    /// orphaned into `handle_info` (the serving-core `{[alias|Ref], _}` misroute).
-    ///
-    /// This variant restores OTP's model. The sender resolves the alias only to
+    /// A monitor DOWN processed before the reply deactivates an
+    /// `{alias, demonitor}` alias. The later reply must therefore remain a
+    /// signal until the receiver checks that alias in arrival order.
+    /// The sender resolves the alias only to
     /// find the OWNER to route to (which inbox to enqueue into) and enqueues this
     /// signal; the owner's [`crate::inbox::Inbox`] drain re-checks the alias state
     /// (`resolve_alias`) at conversion time, in one arrival-ordered queue shared

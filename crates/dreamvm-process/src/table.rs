@@ -76,7 +76,6 @@ type RoutedCrossSchedSender = CrossSchedSenderT<crate::RoutedPidSignal>;
 type ArrivalCrossSchedSender = CrossSchedSenderT<crate::ArrivalWakeNotice>;
 
 /// Exact process-alias destination admitted for one selected inbound exit.
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedInboundAliasExitTarget {
     owner: Pid,
@@ -555,7 +554,6 @@ pub enum SendError {
 /// The scheduler queues this only after ordinary and sequential SEND trace
 /// events commit. The node driver later consumes the message and optional
 /// token directly into ETF without reconstructing a resident or legacy term.
-
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "an owned distribution send must route or retire"]
@@ -846,7 +844,6 @@ impl OffVmRemoteChannelTarget {
 }
 
 /// Work performed after an off-VM remote monitor is established.
-
 #[derive(Debug)]
 #[allow(
     clippy::large_enum_variant,
@@ -887,7 +884,6 @@ impl OffVmRemoteAction {
 ///
 /// The same `ref_` is the distribution monitor ref and, for a call action, the
 /// `[alias | Ref]` reply tag carried inside its request envelope.
-
 #[derive(Debug)]
 pub struct PendingOffVmRemoteChannelMonitor {
     /// Shared monitor and reply-alias reference.
@@ -2858,7 +2854,6 @@ impl SelectedOwnerExitDetachedTerms {
 }
 
 /// Supplemental move-only reason roles selected by scheduler-owned holders.
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct SelectedOwnerExitSupplementalRoles {
@@ -3047,7 +3042,6 @@ pub struct PreparedResidentPortExitDelivery {
 }
 
 /// Result of one selected port-exit publication.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct PreparedResidentPortExitCommit {
@@ -4429,7 +4423,6 @@ enum SelectedOwnerExitPrepareCause<DetachError> {
 }
 
 /// Typed selected owner-exit preparation failure before lifecycle mutation.
-
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum SelectedOwnerExitPrepareError<DetachError> {
@@ -5991,8 +5984,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 introspect_failures,
                 exit_traces: exit_trace_deliveries,
             };
-            if let Some(replacement) = preselection_replacement.take() {
-                if let Err(failure) = replace_selected_owner_exit_reason_owners(
+            if let Some(replacement) = preselection_replacement.take()
+                && let Err(failure) = replace_selected_owner_exit_reason_owners(
                     replacement,
                     &mut detached.external_reason,
                     detached.startup_close_reason.as_mut(),
@@ -6003,11 +5996,11 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     &mut detached.off_vm_reasons,
                     &mut detached.dist_spawn_replies,
                     &mut detached.exit_traces,
-                ) {
-                    let retryable = failure.is_retryable_storage();
-                    *preselection_replacement = Some(failure.into_replacement());
-                    return Err(SelectedOwnerExitPrepareCause::Replacement { retryable });
-                }
+                )
+            {
+                let retryable = failure.is_retryable_storage();
+                *preselection_replacement = Some(failure.into_replacement());
+                return Err(SelectedOwnerExitPrepareCause::Replacement { retryable });
             }
             let mut off_vm_callers = Vec::new();
             off_vm_callers
@@ -6433,10 +6426,10 @@ pub fn commit_selected_owner_exit(
         owner
             .state_mut()
             .commit_selected_owner_exit_dist_relationship_noprocs(dist_relationship_noprocs);
-        if let Some(pending) = dist_link_exit {
-            if let Err(pending) = dist_link_exit_batch.try_push_prepared(pending) {
-                drop(pending);
-            }
+        if let Some(pending) = dist_link_exit
+            && let Err(pending) = dist_link_exit_batch.try_push_prepared(pending)
+        {
+            drop(pending);
         }
         owner
             .state_mut()
@@ -6824,7 +6817,7 @@ impl ProcessState {
             .inbound_dist_name_monitors
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !registry.get(&key).is_some_and(|bound| bound == target) {
+        if registry.get(&key).is_none_or(|bound| bound != target) {
             return false;
         }
         registry.remove(&key);
@@ -7867,7 +7860,6 @@ impl ProcessState {
     /// Commit the sibling half of one prepared NIF send and post its paired
     /// exact-route wake.
     #[doc(hidden)]
-
     /// Construct scheduler state with exact VM-wide runtime limits and no
     /// resident owner.
     #[doc(hidden)]
@@ -7930,7 +7922,6 @@ impl ProcessState {
     /// Construct sibling scheduler state under one established PID directory.
     #[doc(hidden)]
     /// Construct sibling scheduler state under one exact term-domain lease.
-
     #[doc(hidden)]
     pub fn with_pid_directory_and_defaults_in_domain(
         pid_directory: Arc<PidDirectory>,
@@ -8462,7 +8453,6 @@ impl ProcessState {
     /// private until the scheduler's concrete ResidentStore transaction.
     #[doc(hidden)]
     /// Bind one migration admission seat to a fresh runtime reservation.
-
     #[doc(hidden)]
     pub fn bind_fresh_runtime_process(
         &mut self,
@@ -8578,7 +8568,6 @@ impl ProcessState {
 
     #[doc(hidden)]
     /// Reserve one selected distribution queue slot before trace publication.
-
     #[doc(hidden)]
     #[allow(
         clippy::result_unit_err,
@@ -8782,9 +8771,7 @@ impl ProcessState {
             Ok(batch) => batch,
             Err(_) => return Err(pending),
         };
-        if let Err(pending) = batch.try_push_prepared(pending) {
-            return Err(pending);
-        }
+        batch.try_push_prepared(pending)?;
         Ok(PreparedSelectedDistDemonitorAdmission(batch))
     }
 
@@ -8991,7 +8978,6 @@ impl ProcessState {
     /// Observe outbound sends awaiting distribution transport.
     #[doc(hidden)]
     /// Observe selected distribution routes without borrowing their roots.
-
     #[doc(hidden)]
     pub fn pending_owned_dist_sends(&self) -> &[PendingOwnedDistSend] {
         &self.pending_owned_dist_sends
@@ -9026,7 +9012,6 @@ impl ProcessState {
     /// Drain outbound sends awaiting distribution transport.
     #[doc(hidden)]
     /// Drain selected owned sends awaiting distribution transport.
-
     #[doc(hidden)]
     pub fn take_pending_owned_dist_sends(&mut self) -> Vec<PendingOwnedDistSend> {
         std::mem::take(&mut self.pending_owned_dist_sends)
@@ -9041,8 +9026,7 @@ impl ProcessState {
     /// Drain demonitor requests awaiting distribution transport.
     #[doc(hidden)]
     pub fn take_pending_dist_demonitors(&mut self) -> Vec<PendingDistDemonitor> {
-        let pending = self.pending_dist_demonitors.drain().collect();
-        pending
+        self.pending_dist_demonitors.drain().collect()
     }
 
     /// Drain exit requests awaiting distribution transport.
@@ -9152,8 +9136,7 @@ impl ProcessState {
     /// the entries. The local link half was already torn down by
     /// [`ProcessTable::exit_process`].
     pub fn take_pending_dist_link_exits(&mut self) -> PendingDistLinkExitDrain {
-        let pending = PendingDistLinkExitDrain::from_owned(self.pending_dist_link_exits.drain());
-        pending
+        PendingDistLinkExitDrain::from_owned(self.pending_dist_link_exits.drain())
     }
 
     /// Restore an unattempted reverse link-exit claim to the empty FIFO.
@@ -9184,8 +9167,7 @@ impl ProcessState {
     /// Drain queued inbound distribution relationships that must receive an
     /// exact `noproc` response before the ordinary local-exit fanout.
     pub fn take_pending_dist_relationship_noprocs(&mut self) -> Vec<PendingDistRelationshipNoproc> {
-        let pending = self.pending_dist_relationship_noprocs.drain().collect();
-        pending
+        self.pending_dist_relationship_noprocs.drain().collect()
     }
 
     /// Drain accumulated `PendingDistSpawnRequest` entries. Daemon-side
@@ -10407,7 +10389,6 @@ impl ProcessState {
     #[doc(hidden)]
     /// Remove the exact next due selected timer without overtaking a later
     /// deadline or equal-deadline insertion.
-
     #[doc(hidden)]
     pub fn take_next_expired_timer(&mut self, now: u64) -> Option<dreamvm_timer::FiredTimer> {
         self.timers.take_next_expired(now)
@@ -10509,7 +10490,6 @@ impl ProcessState {
     /// term that is neither a local pid nor an atom, so the caller can raise
     /// `badarg`.
     #[doc(hidden)]
-
     /// Arm a native one-shot timer keyed by a **caller-supplied** `timer_ref`,
     /// rather than a freshly-minted one. This is the scheduler-side operation
     /// used by Rust process timers and scheduler-owned fibers.
@@ -10530,17 +10510,14 @@ impl ProcessState {
     /// from the wheel), collapsed into the same opaque `SendError` rather
     /// than widening this function's error type for that one case.
     #[doc(hidden)]
-
     /// Validate and retain a caller-keyed timer without making it live.
     ///
     /// Async process homes use this as the prepare half of handle ownership
     /// transfer. [`Self::commit_prepared_native_timer`] publishes it only after
     /// the caller resumes and is ready to return the ref.
     #[doc(hidden)]
-
     /// Publish a prepared async timer to the live wheel.
     #[doc(hidden)]
-
     /// Read or cancel one native timer.
     #[doc(hidden)]
     pub fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
@@ -11263,7 +11240,6 @@ impl RuntimeResidentCandidate {
     /// A workspace source guard restricts this layer-boundary operation to the
     /// concrete scheduler resident transaction.
     #[doc(hidden)]
-
     /// Consume the physical process seat only when paired with its publication.
 
     #[doc(hidden)]
@@ -11299,15 +11275,13 @@ pub struct RuntimePidPublication {
 
 impl RuntimePidPublication {
     fn matches_candidate(&self, candidate: &RuntimeResidentCandidate) -> bool {
-        let matches = Arc::ptr_eq(&self.directory, &candidate.directory)
+        Arc::ptr_eq(&self.directory, &candidate.directory)
             && self.pid == stored_process(&candidate.process).pid
             && self.generation == candidate.generation
             && self.phase == candidate.phase
             && self.resident_home == candidate.resident_home
             && self.routed_home == candidate.routed_home
-            && self.route_epoch == candidate.route_epoch;
-
-        matches
+            && self.route_epoch == candidate.route_epoch
     }
 
     #[doc(hidden)]
@@ -12037,7 +12011,6 @@ impl ProcessState {
     /// posts the matching arrival notice. It returns the exact parent PID only
     /// after the sibling half is irrevocably admitted.
     #[doc(hidden)]
-
     pub fn stage_exact_ready_link(
         &self,
         child: &Pid,
@@ -12646,8 +12619,7 @@ impl ProcessTable {
     #[doc(hidden)]
     /// Drain transient apply runners abandoned by fibers that exited.
     pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
-        let pending = self.pending_fiber_apply_cancels.drain().collect();
-        pending
+        self.pending_fiber_apply_cancels.drain().collect()
     }
 
     /// Install the VM-owned OS-signal state used by this table shard.
@@ -13190,7 +13162,6 @@ impl ProcessTable {
     /// Rustler compatibility seam. This is intentionally distinct from both
     /// BEAM send and process-bound [`Self::prepare_nif_send`].
     #[doc(hidden)]
-
     /// Stage a prepared NIF send's process-trace event when its sibling target
     /// is also the process tracer.
     ///
@@ -13205,7 +13176,6 @@ impl ProcessTable {
     /// plumbing should stage this event; native callers should use ordinary
     /// send and trace paths.
     #[doc(hidden)]
-
     /// Publish and wake a previously admitted NIF send.
     ///
     /// This is infallible with respect to target liveness: resident ownership
@@ -13216,7 +13186,6 @@ impl ProcessTable {
     /// [`Self::deliver_send`] for BEAM send semantics or the public native
     /// process messaging APIs.
     #[doc(hidden)]
-
     /// The VM domain's current wire-visible node atom.
     pub fn local_node(&self) -> erly_symbols::Atom {
         process_services::local_node(&self.identity_domain)
@@ -13458,7 +13427,6 @@ impl ProcessTable {
     #[doc(hidden)]
     /// Install one migration process seat at an existing pid.
     #[doc(hidden)]
-
     pub fn try_install_process(
         &mut self,
         process: ProcessAdmission,
@@ -13480,7 +13448,6 @@ impl ProcessTable {
     #[doc(hidden)]
     /// Install one migration process seat under an existing reservation.
     #[doc(hidden)]
-
     pub fn install_reserved_process(
         &mut self,
         process: ProcessAdmission,
