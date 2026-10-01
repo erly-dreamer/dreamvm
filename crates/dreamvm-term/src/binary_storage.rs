@@ -199,7 +199,6 @@ pub(crate) enum RetainedBinaryRoot {
 }
 
 impl RetainedBinaryRoot {
-    #[cfg(test)]
     fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
         match self {
             Self::Ordinary(_) => None,
@@ -317,7 +316,6 @@ pub(crate) enum RetainedBinaryStorage {
 }
 
 impl RetainedBinaryStorage {
-    #[cfg(test)]
     fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
         match self {
             Self::NativeResource(lease) => Some(lease),
@@ -869,6 +867,16 @@ impl BinaryOwnerLease {
         }
     }
 
+    /// Borrow the exact native resource retained by an immutable backing.
+    /// Repacked bytes keep the original resource root; copied buffers do not.
+    pub(crate) fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
+        match &self.storage {
+            BinaryOwnerLeaseStorage::Existing(storage) => storage.native_resource_lease(),
+            BinaryOwnerLeaseStorage::Repacked(bytes) => bytes.header.header.native_resource_lease(),
+            BinaryOwnerLeaseStorage::Prepared(_) | BinaryOwnerLeaseStorage::IovecCopied(_) => None,
+        }
+    }
+
     /// Observe the immutable allocation retained by this lease.
     ///
     /// The returned scalar descriptor carries no storage capability. It is
@@ -1047,7 +1055,6 @@ const _: () = {
 };
 
 impl BinaryStorage {
-    #[cfg(test)]
     pub(crate) fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
         match self {
             Self::Ordinary(_) => None,
