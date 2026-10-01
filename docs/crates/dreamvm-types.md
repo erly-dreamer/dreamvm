@@ -4,21 +4,20 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose
 
-`dreamvm-types` provides the compact type lattice used by DREAM's JIT guards.
-It translates runtime `dreamvm_term::Term` values into flat, copyable
-descriptors and exposes four operations:
+`dreamvm-types` provides passive, compact type descriptors and pure lattice
+computation. It exposes two operations:
 
-- `classify(term)` returns the most precise descriptor this lattice can express;
-- `satisfies(term, ty)` tests membership;
 - `meet(a, b)` intersects two descriptors; and
 - `join(a, b)` returns the smallest descriptor in this lattice that contains
   both inputs.
 
 The representation is intentionally small. `Type` is `Copy + Eq + Hash`, so a
-compiled guard can hold it directly without an arena or lifetime. This differs
+descriptor can be stored directly without an arena or lifetime. This differs
 from `erly-types`, whose arena-backed set-theoretic representation is designed
 for richer static type analysis. DREAM does not duplicate canonical term
-identity here; this crate classifies values owned by `dreamvm-term`.
+identity here and does not inspect runtime values. No production runtime or JIT
+consumer currently uses these descriptors. Future execution guard integration
+belongs to the generated execution continuation, outside the current cut.
 
 ## Lattice
 
@@ -30,18 +29,10 @@ descriptors are:
 - tuples and functions, optionally pinned to an arity;
 - float, list, map, binary, pid, reference, port, and resource categories.
 
-Nil and cons cells both classify as `List`. Flat and HAMT maps both classify as
-`Map`. Byte-aligned binaries and sub-byte bitstrings share `Binary` because the
-lattice has no separate bitstring category. `NON_VALUE` and match contexts are
-interpreter sentinels rather than BEAM values and classify as `None`. Native
-records currently classify as `Any`, preserving correctness without claiming a
-shape the JIT cannot guard.
-
-The process-wide atom registry is append-only and never recycles indices. Terms
-constructed from a per-VM atom-table handle are canonicalized when they become
-immediate atoms, so the same atom name receives the same guard index across VMs
-in one host process. Canonical atom identity itself remains
-`erly_symbols::Atom`, following ADR 0004.
+The descriptors contain no runtime owners. Atom indices are passive numeric
+constraints, not a second atom registry. Canonical identity and runtime
+representation remain with `erly-symbols` and `dreamvm-term`. The lattice has no
+native-record, bitstring, or interpreter-sentinel classifier.
 
 ## Precision and fallback
 
@@ -51,9 +42,9 @@ returns `None`. Integer intervals retain their lower and upper bounds. Atom,
 tuple-arity, and function-arity constraints retain a specific value only when
 the operands agree.
 
-The JIT owns admission, guard placement, deoptimization, and generated code.
-This crate does not contain an MFA-to-signature table and does not decide when a
-specialized path is worthwhile.
+Execution engines own admission, guard placement, deoptimization, and generated
+code. This crate does not contain an MFA-to-signature table and does not decide
+when a specialized path is worthwhile.
 
 ## Boundaries
 
@@ -65,21 +56,11 @@ specialized path is worthwhile.
 - This crate is pure data and computation: no I/O, async runtime, scheduler, or
   VM-owned mutable state.
 
-Its only production dependency is `dreamvm-term`. Numeric and symbol crates
-used to construct test values are dev-dependencies.
+The crate has no production or development dependencies.
 
 ## Verification
 
-Unit tests exercise every descriptor and lattice law, including overlapping and
-disjoint integer ranges, specific atom and arity constraints, and the `Any` and
-`None` identities. A representative value for each runtime representation also
-checks the central invariant:
-
-```text
-satisfies(term, classify(term))
-```
-
-Native records take the conservative path: their classification is `Any`, which
-still satisfies the invariant. No OTP differential is needed
-because this lattice is an internal optimization and does not change
-BEAM-visible semantics.
+Unit tests preserve the pure intersection and union laws, including overlapping
+and disjoint integer ranges, tuple-arity constraints, incompatible categories,
+and the `Any` and `None` identities. No OTP differential is needed because these
+passive computations do not inspect or execute BEAM values.

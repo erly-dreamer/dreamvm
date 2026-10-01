@@ -4,15 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Type lattice for DREAM's JIT guards and specialization"
-
-[dependencies]
-dreamvm-term = { path = "../dreamvm-term" }
-
-[dev-dependencies]
-erly-symbols = { workspace = true }
-num-bigint = { workspace = true }
-num-traits = { workspace = true }
+description = "Passive type descriptors and lattice operations for DREAM"
 
 [lints]
 workspace = true
