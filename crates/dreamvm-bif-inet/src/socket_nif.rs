@@ -5136,6 +5136,10 @@ fn selected_structured_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     let Some(kind) = selected_structured_option(level, number) else {
         return selected_open_result(call, args, "invalid", "socket_option");
     };
+    #[cfg(target_os = "linux")]
+    if kind == ("ip", "pktoptions") {
+        return selected_pktoptions_get(call, args, slot, level, number);
+    }
     let value = if kind == ("socket", "linger") {
         selected_option_host(slot, crate::raw_sockopt::read_linger_ordinal)
             .map(|(onoff, seconds)| SelectedOptionValue::Linger(onoff, seconds))
@@ -5173,6 +5177,262 @@ fn selected_structured_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     match value {
         Ok(value) => selected_option_return(call, args, value),
         Err(reason) => selected_open_result(call, args, "error", reason),
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SelectedPacketOption {
+    level: i32,
+    kind: i32,
+    data: std::ops::Range<usize>,
+}
+
+#[cfg(target_os = "linux")]
+fn selected_pktoptions_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    slot: &Slot, level: i32, number: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) { return selected_open_result(call, args, "error", "closed"); }
+    let size = slot.otp.lock().expect("socket otp options poisoned").rctrlsz;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() { return selected_socket_raise(call, ExceptionSpec::SystemLimit); }
+    bytes.resize(size, 0);
+    let length = match crate::raw_sockopt::raw_getsockopt_into_ordinal(slot.primary_fd, level, number, &mut bytes) {
+        Ok(length) => length,
+        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+    };
+    drop(state);
+    bytes.truncate(length);
+    let mut messages = Vec::new();
+    let alignment = std::mem::size_of::<usize>();
+    let header_size = std::mem::size_of::<libc::cmsghdr>();
+    let data_offset = (header_size + alignment - 1) & !(alignment - 1);
+    let mut offset = 0usize;
+    while let Some(header) = bytes.get(offset..).filter(|header| header.len() >= header_size) {
+        let Some(length) = header.get(..alignment).and_then(|bytes| bytes.try_into().ok()).map(usize::from_ne_bytes) else { break; };
+        let Some(end) = offset.checked_add(length).filter(|end| *end <= bytes.len()) else { break; };
+        if length < data_offset { break; }
+        let level = i32::from_ne_bytes(header[alignment..alignment + 4].try_into().expect("checked Linux cmsghdr"));
+        let kind = i32::from_ne_bytes(header[alignment + 4..alignment + 8].try_into().expect("checked Linux cmsghdr"));
+        if messages.try_reserve(1).is_err() { return selected_socket_raise(call, ExceptionSpec::SystemLimit); }
+        messages.push(SelectedPacketOption { level, kind, data: offset + data_offset..end });
+        let Some(next) = end.checked_add(alignment - 1).map(|next| next & !(alignment - 1)) else { break; };
+        offset = next;
+    }
+    call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for message in messages.into_iter().rev() {
+            let data = &bytes[message.data];
+            let level = if message.level == libc::SOL_SOCKET { builder.atom(Atom::known("socket"))? }
+                else { builder.small(i64::from(message.level))? };
+            let name = selected_pktoption_name(message.level, message.kind);
+            let kind = match name {
+                Some(name) => builder.atom(Atom::known(name))?,
+                None => builder.small(i64::from(message.kind))?,
+            };
+            let value = selected_pktoption_value(builder, message.level, name, data)?;
+            let mut payload = Vec::new();
+            payload.try_reserve_exact(data.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            payload.extend_from_slice(data);
+            let data = builder.binary(payload)?;
+            let message = if let Some(value) = value {
+                builder.ordered_atom_map(&[(Atom::known("data"), data), (Atom::known("level"), level),
+                    (Atom::known("type"), kind), (Atom::known("value"), value)])?
+            } else {
+                builder.ordered_atom_map(&[(Atom::known("data"), data), (Atom::known("level"), level),
+                    (Atom::known("type"), kind)])?
+            };
+            list = builder.cons(message, list)?;
+        }
+        let ok = builder.atom(Atom::known("ok"))?;
+        let result = builder.tuple(&[ok, list])?;
+        builder.select(result)
+    }).unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(target_os = "linux")]
+fn selected_pktoption_name(level: i32, kind: i32) -> Option<&'static str> {
+    if level == libc::IPPROTO_IP {
+        match kind {
+            libc::IP_TOS => Some("tos"), libc::IP_TTL => Some("ttl"),
+            libc::IP_RECVTTL => Some("recvttl"), libc::IP_PKTINFO => Some("pktinfo"),
+            libc::IP_ORIGDSTADDR => Some("origdstaddr"), libc::IP_RECVTOS => Some("recvtos"),
+            libc::IP_RECVERR => Some("recverr"), _ => None,
+        }
+    } else if level == libc::IPPROTO_IPV6 {
+        match kind {
+            libc::IPV6_PKTINFO => Some("pktinfo"), libc::IPV6_HOPLIMIT => Some("hoplimit"),
+            libc::IPV6_TCLASS => Some("tclass"), libc::IPV6_RECVTCLASS => Some("recvtclass"),
+            libc::IPV6_RECVERR => Some("recverr"), 11 => Some("flowinfo"), _ => None,
+        }
+    } else if level == libc::SOL_SOCKET {
+        match kind {
+            libc::SCM_CREDENTIALS => Some("credentials"), libc::SCM_RIGHTS => Some("rights"),
+            libc::SCM_TIMESTAMP => Some("timestamp"), libc::SCM_TIMESTAMPNS => Some("timestampns"), _ => None,
+        }
+    } else { None }
+}
+
+#[cfg(target_os = "linux")]
+fn selected_pktoption_ipv4<'build>(builder: &mut NativeBuild<'_, 'build>, bytes: &[u8])
+    -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let a = builder.small(i64::from(bytes[0]))?;
+    let b = builder.small(i64::from(bytes[1]))?;
+    let c = builder.small(i64::from(bytes[2]))?;
+    let d = builder.small(i64::from(bytes[3]))?;
+    builder.tuple(&[a, b, c, d])
+}
+
+#[cfg(target_os = "linux")]
+fn selected_pktoption_value<'build>(builder: &mut NativeBuild<'_, 'build>, level: i32,
+    name: Option<&str>, data: &[u8],
+) -> Result<Option<NativeBuilt<'build>>, RegionSetTermBuildRejection> {
+    let value = match (level, name) {
+        (libc::IPPROTO_IP, Some("tos" | "recvtos")) if !data.is_empty() => {
+            let value = i32::from(data[0]);
+            let native = builder.small(i64::from(value))?;
+            let dscp = (value & 0xfc) >> 2;
+            let dscp = match ip_tos_name(IP_TOS_DSCP_CODES, dscp) {
+                Some(name) => builder.atom(Atom::known(name))?, None => builder.small(i64::from(dscp))?,
+            };
+            let precedence = builder.atom(Atom::known(ip_tos_name(IP_TOS_PRECEDENCE_CODES, (value & 0xe0) >> 2)
+                .expect("the three-bit precedence table is complete")))?;
+            let tos = (value & 0x1e) >> 1;
+            let tos = match ip_tos_name(IP_TOS_LEGACY_CODES, tos) {
+                Some(name) => builder.atom(Atom::known(name))?, None => builder.small(i64::from(tos))?,
+            };
+            let tos = builder.ordered_atom_map(&[(Atom::known("precedence"), precedence), (Atom::known("tos"), tos)])?;
+            builder.ordered_atom_map(&[(Atom::known("dscp"), dscp), (Atom::known("native"), native), (Atom::known("tos"), tos)])?
+        }
+        (libc::IPPROTO_IP, Some("recvttl")) if !data.is_empty() => builder.small(i64::from(data[0]))?,
+        (libc::IPPROTO_IP, Some("ttl")) | (libc::IPPROTO_IPV6, Some("hoplimit" | "tclass" | "recvtclass" | "flowinfo"))
+            if data.len() >= 4 => builder.small(i64::from(i32::from_ne_bytes(data[..4].try_into().expect("checked C int"))))?,
+        (libc::IPPROTO_IP, Some("pktinfo")) if data.len() >= 12 => {
+            let ifindex = builder.signed_integer(i64::from(u32::from_ne_bytes(data[..4].try_into().expect("checked pktinfo"))))?;
+            let spec_dst = selected_pktoption_ipv4(builder, &data[4..8])?;
+            let addr = selected_pktoption_ipv4(builder, &data[8..12])?;
+            builder.ordered_atom_map(&[(Atom::known("addr"), addr), (Atom::known("ifindex"), ifindex),
+                (Atom::known("spec_dst"), spec_dst)])?
+        }
+        (libc::IPPROTO_IPV6, Some("pktinfo")) if data.len() >= 20 => {
+            let mut segments = Vec::new();
+            segments.try_reserve_exact(8).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for segment in data[..16].chunks_exact(2) {
+                segments.push(builder.small(i64::from(u16::from_be_bytes([segment[0], segment[1]])))?);
+            }
+            let addr = builder.tuple(&segments)?;
+            let ifindex = builder.signed_integer(i64::from(u32::from_ne_bytes(data[16..20].try_into().expect("checked pktinfo"))))?;
+            builder.ordered_atom_map(&[(Atom::known("addr"), addr), (Atom::known("ifindex"), ifindex)])?
+        }
+        (libc::IPPROTO_IP, Some("origdstaddr")) => return selected_pktoption_sockaddr(builder, data).map(Some),
+        (libc::IPPROTO_IP | libc::IPPROTO_IPV6, Some("recverr")) if data.len() >= 16 =>
+            selected_pktoption_recverr(builder, data)?,
+        (libc::SOL_SOCKET, Some("timestamp" | "timestampns")) if data.len() >= 2 * std::mem::size_of::<libc::c_long>() => {
+            let width = std::mem::size_of::<libc::c_long>();
+            let seconds = libc::c_long::from_ne_bytes(data[..width].try_into().expect("checked time field"));
+            let fraction = libc::c_long::from_ne_bytes(data[width..2 * width].try_into().expect("checked time field"));
+            let seconds = builder.signed_integer(seconds as i64)?;
+            let fraction = builder.signed_integer(fraction as i64)?;
+            let key = if name == Some("timestamp") { "usec" } else { "nsec" };
+            if name == Some("timestamp") {
+                builder.ordered_atom_map(&[(Atom::known("sec"), seconds), (Atom::known(key), fraction)])?
+            } else {
+                builder.ordered_atom_map(&[(Atom::known(key), fraction), (Atom::known("sec"), seconds)])?
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+#[cfg(target_os = "linux")]
+fn selected_pktoption_binary<'build>(builder: &mut NativeBuild<'_, 'build>, bytes: &[u8])
+    -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    copy.extend_from_slice(bytes);
+    builder.binary(copy)
+}
+
+#[cfg(target_os = "linux")]
+fn selected_pktoption_sockaddr<'build>(builder: &mut NativeBuild<'_, 'build>, bytes: &[u8])
+    -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    if bytes.len() < 2 { return selected_pktoption_binary(builder, bytes); }
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    match i32::from(family) {
+        libc::AF_INET if bytes.len() >= 16 => {
+            let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let address = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+            selected_endpoint_map(builder, SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(address, port))))
+        }
+        libc::AF_INET6 if bytes.len() >= 28 => {
+            let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let flowinfo = u32::from_ne_bytes(bytes[4..8].try_into().expect("checked sockaddr"));
+            let address = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).expect("checked sockaddr"));
+            let scope = u32::from_ne_bytes(bytes[24..28].try_into().expect("checked sockaddr"));
+            selected_endpoint_map(builder, SocketEndpoint::Inet(SocketAddr::V6(SocketAddrV6::new(address, port, flowinfo, scope))))
+        }
+        libc::AF_INET | libc::AF_INET6 => {
+            let family = builder.atom(Atom::known(if i32::from(family) == libc::AF_INET { "inet" } else { "inet6" }))?;
+            let addr = selected_pktoption_binary(builder, &bytes[2..])?;
+            builder.ordered_atom_map(&[(Atom::known("addr"), addr), (Atom::known("family"), family)])
+        }
+        libc::AF_UNIX => {
+            let mut path = &bytes[2..];
+            if path.first() != Some(&0) { path = &path[..path.iter().position(|byte| *byte == 0).unwrap_or(path.len())]; }
+            let path = selected_pktoption_binary(builder, path)?;
+            let family = builder.atom(Atom::known("local"))?;
+            builder.ordered_atom_map(&[(Atom::known("family"), family), (Atom::known("path"), path)])
+        }
+        _ => {
+            let family = if i32::from(family) == libc::AF_UNSPEC { builder.atom(Atom::known("unspec"))? }
+                else { builder.small(i64::from(family))? };
+            let addr = selected_pktoption_binary(builder, &bytes[2..])?;
+            builder.ordered_atom_map(&[(Atom::known("addr"), addr), (Atom::known("family"), family)])
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn selected_pktoption_recverr<'build>(builder: &mut NativeBuild<'_, 'build>, data: &[u8])
+    -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let errno = u32::from_ne_bytes(data[..4].try_into().expect("checked extended error"));
+    let error = builder.atom(Atom::known(io_reason(&io::Error::from_raw_os_error(errno as i32))))?;
+    let origin_number = data[4];
+    let origin = match origin_number {
+        0 => Some("none"), 1 => Some("local"), 2 => Some("icmp"), 3 => Some("icmp6"),
+        4 => Some("txstatus"), 5 => Some("zerocopy"), 6 => Some("txtime"), _ => None,
+    };
+    let origin = match origin { Some(origin) => builder.atom(Atom::known(origin))?,
+        None => builder.small(i64::from(origin_number))? };
+    let type_number = data[5];
+    let code_number = data[6];
+    let kind = match (origin_number, type_number) {
+        (2, 3) | (3, 1) => Some("dest_unreach"), (2, 11) | (3, 3) => Some("time_exceeded"),
+        (3, 2) => Some("pkt_toobig"), _ => None,
+    };
+    let code = match (origin_number, type_number, code_number) {
+        (2, 3, 0) => Some("net_unreach"), (2, 3, 1) => Some("host_unreach"),
+        (2, 3, 3) => Some("port_unreach"), (2, 3, 4) => Some("frag_needed"),
+        (2, 3, 6) => Some("net_unknown"), (2, 3, 7) => Some("host_unknown"),
+        (3, 1, 0) => Some("noroute"), (3, 1, 1) => Some("adm_prohibited"),
+        (3, 1, 2) => Some("not_neighbour"), (3, 1, 3) => Some("addr_unreach"),
+        (3, 1, 4) => Some("port_unreach"), (3, 1, 5) => Some("policy_fail"),
+        (3, 1, 6) => Some("reject_route"), _ => None,
+    };
+    let kind = match kind { Some(kind) => builder.atom(Atom::known(kind))?, None => builder.small(i64::from(type_number))? };
+    let code = match code { Some(code) => builder.atom(Atom::known(code))?, None => builder.small(i64::from(code_number))? };
+    let info = builder.signed_integer(i64::from(u32::from_ne_bytes(data[8..12].try_into().expect("checked extended error"))))?;
+    let value = builder.signed_integer(i64::from(u32::from_ne_bytes(data[12..16].try_into().expect("checked extended error"))))?;
+    if data.len() > 16 {
+        let offender = selected_pktoption_sockaddr(builder, &data[16..])?;
+        builder.ordered_atom_map(&[(Atom::known("code"), code), (Atom::known("data"), value),
+            (Atom::known("error"), error), (Atom::known("info"), info), (Atom::known("offender"), offender),
+            (Atom::known("origin"), origin), (Atom::known("type"), kind)])
+    } else {
+        builder.ordered_atom_map(&[(Atom::known("code"), code), (Atom::known("data"), value),
+            (Atom::known("error"), error), (Atom::known("info"), info),
+            (Atom::known("origin"), origin), (Atom::known("type"), kind)])
     }
 }
 

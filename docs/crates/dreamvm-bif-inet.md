@@ -1312,6 +1312,14 @@ claims that the behavior is permanently out of scope.
   exact lexical map owner, and only validated address bytes are retained.
   Fallible scratch construction produces the initialized Linux variable-size
   filter ABI; `null` reaches the syscall as a null pointer with zero length.
+  The selected Linux `pktoptions` getter reads the Slot's primary descriptor
+  using its configured receive-control buffer size. Checked byte decoding
+  follows host control-message order and retains each raw payload. Known
+  ancillary types add OTP's decoded value, including TOS, packet information,
+  destination addresses, timestamps, and extended errors; unknown types retain
+  their numeric identity and raw data. Result maps and binaries are built only
+  in the destination heap after releasing the Slot state lock. The option
+  remains read-only, and host failures retain their errno.
 - Stream receive failures now report OTP's specific reason: an orderly peer
   shutdown is `{error, closed}`, while a read error carries the mapped errno
   (`econnreset`, `etimedout`, ...), and a `Length > 0` receive that got some
