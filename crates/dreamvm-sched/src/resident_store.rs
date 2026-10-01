@@ -5360,7 +5360,6 @@ impl<'store> RunLease<'store> {
                     _scope: PhantomData,
                 },
                 resident: ActiveBeamResidentScope {
-                    execution_kind: ResidentExecutionKind::Beam,
                     startup_child_kind,
                     terminal_attachment: ResidentTerminalAttachment::None,
                     startup_cleanup,
@@ -6777,7 +6776,6 @@ impl<'scope> ActiveBeamLeaseScope<'scope> {
 /// store, and saved queue origin. It deliberately cannot recover or replace
 /// the task lent beside it by [`ActiveBeamLeaseScope::into_parts`].
 pub(crate) struct ActiveBeamResidentScope<'scope> {
-    execution_kind: ResidentExecutionKind,
     #[cfg(feature = "beam")]
     startup_child_kind: Option<crate::spawn_child::ChildExecutionKind>,
     terminal_attachment: ResidentTerminalAttachment,

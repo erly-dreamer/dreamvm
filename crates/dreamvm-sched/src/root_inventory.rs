@@ -2376,6 +2376,9 @@ pub(crate) struct RustHostOwnedSendPreparationFailure {
 }
 
 /// One bounded Rust-host send source step under its process-owned slot.
+// The ready source cohort stays inline so completing detachment cannot require
+// another allocation after the source ownership transfer.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RustHostResidentSendDetachOutcome {
     Retry {
         work_charged: usize,
@@ -3009,6 +3012,9 @@ pub(crate) enum RunningResidentSendPreparationFailure {
 }
 
 /// One bounded ordinary-send source step under the complete running holder.
+// The ready source cohort stays inline so completing detachment cannot require
+// another allocation after the source ownership transfer.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningResidentSendDetachOutcome {
     Retry {
         work_charged: usize,
@@ -3690,7 +3696,8 @@ impl<'roots> RunningRootInventory<'roots> {
         );
         let detached =
             interp.detach_direct_process_bif_argument(call, heap_scope, term_lease, argument);
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         detached
     }
 
@@ -3733,7 +3740,8 @@ impl<'roots> RunningRootInventory<'roots> {
         let detached = interp.detach_direct_process_bif_seq_trace_print_roles(
             call, heap_scope, term_lease, process, prepared, argument,
         );
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         detached
     }
 
@@ -3775,7 +3783,8 @@ impl<'roots> RunningRootInventory<'roots> {
         let detached = interp.detach_direct_process_bif_tuple_element(
             call, heap_scope, term_lease, argument, element,
         );
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         detached
     }
 
@@ -3814,7 +3823,8 @@ impl<'roots> RunningRootInventory<'roots> {
             term_lease,
             option_index,
         );
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         detached
     }
 
@@ -3853,7 +3863,8 @@ impl<'roots> RunningRootInventory<'roots> {
             term_lease,
             option_index,
         );
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         detached
     }
 
@@ -3892,7 +3903,8 @@ impl<'roots> RunningRootInventory<'roots> {
             "a yielding detach retains its complete running root plan"
         );
         let detached = interp.take_resident_yielding_owned_roots(heap_scope, term_lease, roots);
-        drop((zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (zero, table);
         detached
     }
 
@@ -3958,7 +3970,8 @@ impl<'roots> RunningRootInventory<'roots> {
 
         // Keep every zero-root authority live through source prevalidation and
         // cohort detach. Neither authority can escape this purpose terminal.
-        drop((zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (zero, table);
         result
     }
 
@@ -4101,7 +4114,8 @@ impl<'roots> RunningRootInventory<'roots> {
         let result = term_context
             .prepare_exact_resident_send_sources(process, term_lease, message, ordinary_trace_count)
             .map_err(RunningResidentSendPreparationFailure::Source);
-        drop((zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (zero, table);
         result
     }
 
@@ -4180,7 +4194,8 @@ impl<'roots> RunningRootInventory<'roots> {
             interp
                 .install_selected_send_detach(request, detach)
                 .map_err(RunningResidentSendPreparationFailure::Request)?;
-            drop((zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (zero, table);
             return Ok(RunningResidentSendDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -4268,7 +4283,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (zero, table);
         Ok(outcome)
     }
 
@@ -4314,7 +4330,8 @@ impl<'roots> RunningRootInventory<'roots> {
             interp
                 .install_resident_nif_init_detach(request, detach)
                 .map_err(RunningResidentNifInitPreparationFailure::Request)?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningResidentNifInitDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -4398,7 +4415,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -4444,7 +4462,8 @@ impl<'roots> RunningRootInventory<'roots> {
                     failure,
                     work_charged: 0,
                 })?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningResidentRustlerCallDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -4547,7 +4566,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -4597,7 +4617,8 @@ impl<'roots> RunningRootInventory<'roots> {
                     failure,
                     work_charged: 0,
                 })?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningResidentConfigFdDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -4704,7 +4725,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -4754,7 +4776,8 @@ impl<'roots> RunningRootInventory<'roots> {
                         work_charged: 0,
                     },
                 )?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningResidentPersistentTermDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -4867,7 +4890,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -4917,7 +4941,8 @@ impl<'roots> RunningRootInventory<'roots> {
                         work_charged: 0,
                     },
                 )?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningResidentEtsDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -5029,7 +5054,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -5079,7 +5105,8 @@ impl<'roots> RunningRootInventory<'roots> {
                         work_charged: 0,
                     },
                 )?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningResidentDirectPortDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -5191,7 +5218,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -5239,7 +5267,8 @@ impl<'roots> RunningRootInventory<'roots> {
                         work_charged: 0,
                     },
                 )?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningResidentCompletedReturnDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -5351,7 +5380,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -5398,7 +5428,8 @@ impl<'roots> RunningRootInventory<'roots> {
                     failure,
                     work_charged: 0,
                 })?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningSelectedTracePatternDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -5499,7 +5530,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -5545,7 +5577,8 @@ impl<'roots> RunningRootInventory<'roots> {
                     failure,
                     work_charged: 0,
                 })?;
-            drop((process, zero, table));
+            // Consume the lexical proofs before resuming access to their owners.
+            let _ = (process, zero, table);
             return Ok(RunningSelectedTracePatternDetachOutcome::Retry { work_charged: 0 });
         }
 
@@ -5643,7 +5676,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 }
             }
         };
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         Ok(outcome)
     }
 
@@ -5687,7 +5721,8 @@ impl<'roots> RunningRootInventory<'roots> {
         let result = term_context
             .prepare_exact_resident_nif_send_sources(term_lease, message, ordinary_trace_count)
             .map_err(RunningResidentSendPreparationFailure::Source);
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         result
     }
 
@@ -5732,7 +5767,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 let (source, failure) = failure.into_parts();
                 RunningResidentOwnedSendPreparationFailure { source, failure }
             });
-        drop((zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (zero, table);
         result
     }
 
@@ -5772,7 +5808,8 @@ impl<'roots> RunningRootInventory<'roots> {
                 let (source, failure) = failure.into_parts();
                 RunningResidentOwnedSendPreparationFailure { source, failure }
             });
-        drop((process, zero, table));
+        // Consume the lexical proofs before resuming access to their owners.
+        let _ = (process, zero, table);
         result
     }
 
