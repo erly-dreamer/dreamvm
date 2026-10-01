@@ -7,18 +7,12 @@ use dreamvm_process::{ExitReason, RegName};
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
 
-
-
 use crate::RunResult;
 use crate::{CrossSchedSignal, Scheduler};
-
-
 
 type SchedulerExitValue = OwnedTerm;
 
 impl Scheduler {
-
-
     /// Reserve and commit selected port retirement before any other external
     /// owner cleanup becomes visible.
     ///
@@ -104,8 +98,6 @@ impl Scheduler {
         }
         Ok(())
     }
-
-
 
     /// Publish or discard selected busy-port system-monitor events from their
     /// guarded rootless FIFO.
@@ -298,7 +290,6 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancel_caller(pid);
-
     }
 
     /// Terminate a process from scheduler auxiliary work rather than from its
@@ -504,16 +495,15 @@ impl Scheduler {
         self.finish_selected_process_immediately_inner(selected, attempt, true);
     }
 
-
     fn finish_selected_process_immediately_inner(
         &mut self,
         mut selected: crate::process_kernel::SelectedResidentTerminal,
         attempt: u8,
         arm_retry_wake: bool,
     ) {
-        let prepared = loop {
+        let prepared = {
             match self.kernel.prepare_selected_resident_terminal(selected) {
-                Ok(Some(prepared)) => break prepared,
+                Ok(Some(prepared)) => prepared,
                 Ok(None) => return,
                 Err(failure) => {
                     let disposition = failure.disposition();
@@ -540,7 +530,7 @@ impl Scheduler {
                                 .kernel
                                 .prepare_selected_resident_terminal_containment(selected)
                             {
-                                Ok(Some(prepared)) => break prepared,
+                                Ok(Some(prepared)) => prepared,
                                 Ok(None) => return,
                                 Err(failure) => {
                                     let next_attempt = attempt.saturating_add(1);
@@ -847,8 +837,6 @@ impl Scheduler {
         active_completion
     }
 
-
-
     /// Publish one local node-teardown exit through the selected resident
     /// signal terminal, retaining the exact carrier at the scheduler FIFO
     /// head when destination preparation refuses capacity.
@@ -915,8 +903,6 @@ impl Scheduler {
     /// teardown clause fires) and the master is woken if parked. OTP:
     /// `application_controller:terminate/2` (`application_controller.erl:1263`).
     pub(crate) fn deliver_node_teardown(&mut self) {
-
-
         let shutdown = OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"));
         let controller_name = self
             .env
@@ -935,8 +921,6 @@ impl Scheduler {
             && let Some(RegName::Pid(controller)) =
                 self.kernel.services.whereis_name(&controller_name)
         {
-
-
             self.publish_selected_node_teardown_exit(controller, parent, shutdown);
             return;
         }
@@ -946,7 +930,10 @@ impl Scheduler {
         let masters = match self.running_application_masters() {
             Ok(masters) => masters,
             Err(error) => {
-                tracing::warn!(?error, "application master teardown observation is unavailable");
+                tracing::warn!(
+                    ?error,
+                    "application master teardown observation is unavailable"
+                );
                 return;
             }
         };
@@ -991,8 +978,6 @@ impl Scheduler {
                 }
             }
 
-
-
             let routed_reason = shutdown.clone();
             let routed_exit = CrossSchedSignal::Exit {
                 target: master.clone(),
@@ -1009,8 +994,6 @@ impl Scheduler {
             }
             // Wake the (parked, in its main_loop receive) master so it
             // drains the shutdown signal and tears its tree down.
-
-
 
             self.publish_selected_node_teardown_exit(master, from.clone(), shutdown.clone());
         }
@@ -1053,7 +1036,7 @@ mod selected_node_teardown_tests {
     }
 }
 
-#[cfg(all (test , feature = "fault-inject"))]
+#[cfg(all(test, feature = "fault-inject"))]
 mod selected_port_owner_close_retry_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;

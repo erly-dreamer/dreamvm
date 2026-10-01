@@ -24,6 +24,7 @@
 //! reason. Recognized BEAM failures retain detached, inspectable terms;
 //! interpreter failures and liveness bounds use diagnostic variants.
 
+#[cfg(test)]
 use std::sync::Arc;
 
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
@@ -35,7 +36,7 @@ use dreamvm_process::ProcessStatus;
 
 use erly_symbols::Atom;
 
-use crate::{EntryPoint, InterpError, RunResult, Scheduler};
+use crate::{InterpError, RunResult, Scheduler};
 
 struct BootReasonDisplay<'reason>(&'reason OwnedTerm);
 
@@ -567,9 +568,11 @@ pub fn ensure_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecEr
             let (key, value, rejection) = failure.into_parts();
             let retirement_incident = retire_selected_prim_loader_seed_owner(key)
                 | retire_selected_prim_loader_seed_owner(value);
-            let retirement = retirement_incident
-                .then_some("; candidate retirement incident contained")
-                .unwrap_or_default();
+            let retirement = if retirement_incident {
+                "; candidate retirement incident contained"
+            } else {
+                ""
+            };
             BootExecError::PrimLoaderConfigUnavailable {
                 reason: format!(
                     "selected persistent-term publication failed: {rejection:?}{retirement}"
@@ -2050,10 +2053,15 @@ mod tests {
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
             let woke = builder.atom(erly_symbols::Atom::known("woke"))?;
             builder.select_result(woke)
-        }).expect("the selected wake payload plan is valid");
-        assert!(sched.kernel.publish_selected_message_build_plan(&target, plan, false)
-            .expect("the actual mailbox owner publishes without nominating a wake")
-            .is_some());
+        })
+        .expect("the selected wake payload plan is valid");
+        assert!(
+            sched
+                .kernel
+                .publish_selected_message_build_plan(&target, plan, false)
+                .expect("the actual mailbox owner publishes without nominating a wake")
+                .is_some()
+        );
         sched
             .test_with_resident(&target, |process| {
                 assert_eq!(

@@ -37,13 +37,17 @@
 //! `write_schedulers_bind_change` likewise walks the sorted full topology,
 //! skipping CPUs the process may not use (`erts_is_cpu_available`).
 
+#[cfg(test)]
 use std::collections::HashSet;
 
-use dreamvm_interp::cpu_topology::{self, CpuTopology};
+use dreamvm_interp::cpu_topology;
+#[cfg(test)]
+use dreamvm_interp::cpu_topology::CpuTopology;
 
 /// Logical CPU ids available to this VM (after the cpuset / CPU-affinity mask),
 /// in ascending order. `None` when the platform exposes no affinity info (an
 /// unsupported target), in which case DREAM leaves every scheduler unbound.
+#[cfg(test)]
 fn available_cores() -> Option<Vec<u32>> {
     let mut ids: Vec<u32> = core_affinity::get_core_ids()?
         .into_iter()
@@ -58,6 +62,7 @@ fn available_cores() -> Option<Vec<u32>> {
 /// the cpuset-available `available` set (order preserved). Falls back to
 /// ascending `available` when no topology was detected, which is where every
 /// bind type collapses to ascending order.
+#[cfg(test)]
 fn spread_ordered_cores(
     bind_type: &str,
     topo: Option<&CpuTopology>,
@@ -102,6 +107,10 @@ pub enum BindingApplyFailure {
 }
 
 /// Probe and retain the original mask before this VM changes its thread affinity.
+/// # Errors
+///
+/// Returns `Unsupported` when mask probing is unavailable and `Owner`
+/// when retaining the mask cannot be admitted.
 pub fn capture_current_mask(
     owner: &dreamvm_process::SchedulerBindings,
     home: usize,
@@ -150,6 +159,11 @@ pub(crate) fn probe_binding_support(
 }
 
 /// Commit an actual current-generation OS result. Stale notifications do no work.
+/// # Errors
+///
+/// Returns `Unsupported` when affinity support is unavailable, `Os` when
+/// the OS rejects the mask, `Owner` on storage refusal, and `Stale` when
+/// the requested generation no longer matches.
 pub fn apply_current_binding(
     owner: &dreamvm_process::SchedulerBindings,
     home: usize,
@@ -284,6 +298,10 @@ fn bind_current_scheduler_thread(
 
 /// Seed the same owner before normal scheduler threads enter.
 /// Unsupported tolerant boot requests leave the default unbound policy intact.
+/// # Errors
+///
+/// Returns the affinity or owner admission failure for a strict request.
+/// Unsupported tolerant requests leave the unbound policy intact.
 pub fn configure_boot_binding(
     vm: &dreamvm_bif_erlang::VmRegistries,
     policy: &str,
@@ -355,6 +373,7 @@ pub(crate) fn prepare_bindings(
 /// runs, and every scheduler thread pins through it at start-up, so a single
 /// sysfs read backs all of them. `None` when sysfs is unavailable (the caller
 /// falls back to the flat cpuset order).
+#[cfg(test)]
 fn detected_topology() -> Option<&'static CpuTopology> {
     static TOPOLOGY: std::sync::OnceLock<Option<CpuTopology>> = std::sync::OnceLock::new();
     TOPOLOGY.get_or_init(cpu_topology::detect).as_ref()

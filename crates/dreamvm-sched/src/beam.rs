@@ -97,7 +97,7 @@ pub enum DynamicNodeNameKeyError {
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 type RoutedHostOpSender = dreamvm_node_substrate::HostOpSender;
@@ -127,9 +127,7 @@ use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
 
 use dreamvm_process::PendingOwnedDistSend;
-use dreamvm_process::{
-    DistMonitorTarget, ExitReason, NameRegError, ProcessStatus, RegName, ResidentOps,
-};
+use dreamvm_process::{DistMonitorTarget, ExitReason, NameRegError, ProcessStatus, RegName};
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
@@ -703,6 +701,9 @@ impl SchedulerExitReason {
 
 /// The outcome of a `Scheduler::run_one()` or `Scheduler::run()` call.
 #[derive(Debug)]
+// Carry the completed interpreter outcome inline: returning an exception
+// must not allocate after its process has retired.
+#[allow(clippy::large_enum_variant)]
 pub enum RunResult {
     /// No process is runnable *right now*.
     ///
@@ -2713,6 +2714,11 @@ impl Scheduler {
     ///
     /// `erts_internal:dynamic_node_name/{0,1}` are preloaded BEAM functions.
     /// Host startup and shutdown use this same key instead of a second flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AtomAdmission` when the key atoms cannot be interned, or
+    /// the key construction and persistent-term publication failure.
     pub fn set_dynamic_node_name_key(&self, enabled: bool) -> Result<(), DynamicNodeNameKeyError> {
         let module = self
             .atom_table()
@@ -5545,6 +5551,10 @@ impl Scheduler {
     ///
     /// Full OTP boot removes this helper-owned table before `logger_server`
     /// creates its own. The entire row enters an unpublished resident table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the VM atom table cannot admit the required logger atoms.
     pub fn init_otp_logger_ets(&mut self) {
         use dreamvm_ets::ResidentEtsTableLookup;
         use dreamvm_term::{CanonicalMapBuildBudget, OwnedTermRolePath, PreparedTermBuildPlan};
@@ -5663,6 +5673,10 @@ impl Scheduler {
     /// Publish the isolated-boot `ac_tab` through one unpublished resident
     /// table draft. OTP's application controller creates its own table during
     /// full boot, so an existing name is left untouched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the VM atom table cannot admit the required table atoms.
     pub fn init_otp_ac_tab_ets(&mut self) {
         use dreamvm_ets::ResidentEtsTableLookup;
         use dreamvm_term::{OwnedTermRolePath, PreparedTermBuildPlan};

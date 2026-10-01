@@ -8,7 +8,6 @@
 //!
 //! [`DistOutbox`] is that claim surface.
 
-
 use dreamvm_process::{
     PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExitDrain,
     PendingDistMonitor, PendingDistNameMonitorBind, PendingDistRelationshipNoproc,
@@ -22,7 +21,6 @@ use dreamvm_process::{
 
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Ref as DreamRef;
-
 
 use crate::ProcessKernel;
 
@@ -84,8 +82,6 @@ impl DistOutbox<'_> {
             || !self.kernel.state().pending_dist_unlinks().is_empty()
     }
 
-
-
     /// Claim selected canonical owned distribution sends.
     pub fn take_sends(&mut self) -> Vec<PendingOwnedDistSend> {
         self.kernel.state_mut().take_pending_owned_dist_sends()
@@ -134,6 +130,8 @@ impl DistOutbox<'_> {
     /// emptied queue. The scheduler drive calls it in the same exclusive turn
     /// as the claim, before allowing another process slice to run.
     #[doc(hidden)]
+    // Refusal retains the original claimed queue without allocating.
+    #[allow(clippy::result_large_err)]
     pub fn restore_link_exits(
         &mut self,
         pending: PendingDistLinkExitDrain,
@@ -156,8 +154,6 @@ impl DistOutbox<'_> {
     pub fn take_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
         self.kernel.state_mut().take_pending_dist_spawn_requests()
     }
-
-
 
     /// Claim the selected reply FIFO without copying or rebuilding its entries.
     pub fn take_spawn_replies(
@@ -236,8 +232,6 @@ impl DistOutbox<'_> {
             .state_mut()
             .commit_owned_dist_send(admission, payload);
     }
-
-
 
     /// Complete one selected channel call with an owned server-down reason.
     pub fn complete_channel_alias_server_down_owned(

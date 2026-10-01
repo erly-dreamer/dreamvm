@@ -37,6 +37,9 @@ pub(crate) enum OnLoadCoordinatorDestination {
 }
 
 /// Exact prepublication request retained while a runnable resident reparks.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentMaterialization {
     Operand(OperandMaterializationRequest),
     ListDeconstruction(ListDeconstructionRequest),
@@ -100,7 +103,6 @@ pub(crate) struct PendingResidentDistSpawn {
     publication: Option<dreamvm_process::SelectedDistSpawnPublication>,
 }
 
-
 impl PendingResidentDistSpawn {
     pub(crate) fn new(publication: dreamvm_process::SelectedDistSpawnPublication) -> Self {
         Self {
@@ -114,7 +116,6 @@ impl PendingResidentDistSpawn {
             .expect("a pending distributed spawn retains its exact publication")
     }
 }
-
 
 impl Drop for PendingResidentDistSpawn {
     fn drop(&mut self) {
@@ -136,7 +137,6 @@ pub(crate) struct PendingResidentFiberEval {
     current: Option<PendingNativeResidentSendSource>,
     arguments: Option<Vec<dreamvm_term::OwnedTerm>>,
 }
-
 
 impl PendingResidentFiberEval {
     pub(crate) fn new(
@@ -210,7 +210,6 @@ impl PendingResidentFiberEval {
     }
 }
 
-
 impl Drop for PendingResidentFiberEval {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -254,7 +253,6 @@ pub(crate) enum PendingResidentFiberResolverOperation {
         deadline_ms: Option<u64>,
     },
 }
-
 
 impl PendingResidentFiberResolver {
     pub(crate) fn send(
@@ -324,7 +322,6 @@ impl PendingResidentFiberResolver {
     }
 }
 
-
 impl Drop for PendingResidentFiberResolver {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -362,6 +359,9 @@ pub(crate) enum PreparedResidentFiberResolverOperation {
 /// remote queue admission exists. The prepared state contains only
 /// allocation-complete destination carriers, so publication can order the
 /// sequential SEND event before the exit signal without reopening the source.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentFiberExit {
     Unprepared {
         target: Pid,
@@ -378,7 +378,6 @@ pub(crate) enum PendingResidentFiberExit {
     },
 }
 
-
 impl PendingResidentFiberExit {
     pub(crate) fn new(target: Pid, recipe: dreamvm_nif::SelectedEncodeRecipe) -> Self {
         Self::Unprepared {
@@ -389,6 +388,9 @@ impl PendingResidentFiberExit {
 }
 
 /// Stable selected exit destination reserved before source construction.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentFiberExitDestination {
     Local {
         target: Pid,
@@ -401,6 +403,9 @@ pub(crate) enum PendingResidentFiberExitDestination {
 }
 
 /// Allocation-complete payload half of one selected fiber exit.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentFiberExitPayload {
     LocalRecipe {
         route: dreamvm_process::PreparedResidentDeliveryRoute,
@@ -413,7 +418,6 @@ pub(crate) enum PendingResidentFiberExitPayload {
     },
 }
 
-
 pub(crate) use crate::selected_timer_arm::{
     PendingResidentFiberTimerArm, PendingResidentFiberTimerSource,
 };
@@ -424,6 +428,9 @@ pub(crate) use crate::selected_timer_arm::{
 /// owns the process-issued rootless removal proof plus immutable message and
 /// receive-trace sources. The ready form is the sole postcommit handoff to the
 /// next fiber poll. No form contains a process word or resident borrow.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentFiberReceive {
     Waiting {
         refs: Vec<dreamvm_term::Ref>,
@@ -474,6 +481,9 @@ pub(crate) enum PendingResidentFiberReceivePurpose {
 }
 
 /// Preallocated target-half authority for one selected fiber monitor.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentFiberMonitorAdmission {
     Resident,
     Routed {
@@ -499,7 +509,6 @@ pub(crate) struct PendingResidentMailboxAwaitSeed {
     timeout_ref: Option<dreamvm_term::Ref>,
     timeout_deadline: Option<u64>,
 }
-
 
 impl PendingResidentMailboxAwaitSeed {
     #[allow(clippy::too_many_arguments)]
@@ -556,7 +565,6 @@ impl PendingResidentMailboxAwaitSeed {
     }
 }
 
-
 impl Drop for PendingResidentMailboxAwaitSeed {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -570,6 +578,9 @@ impl Drop for PendingResidentMailboxAwaitSeed {
 }
 
 /// Monitor publication retained by one selected BEAM mailbox-await start.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentMailboxAwaitMonitor {
     Resident {
         noproc: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -618,14 +629,11 @@ pub(crate) struct PendingResidentFiberMultiCallMonitors(
     Option<Vec<PendingResidentFiberMultiCallMonitor>>,
 );
 
-
 impl PendingResidentFiberMultiCallMonitors {
     pub(crate) fn new(monitors: Vec<PendingResidentFiberMultiCallMonitor>) -> Self {
         Self(Some(monitors))
     }
-
 }
-
 
 impl std::ops::Deref for PendingResidentFiberMultiCallMonitors {
     type Target = Vec<PendingResidentFiberMultiCallMonitor>;
@@ -637,7 +645,6 @@ impl std::ops::Deref for PendingResidentFiberMultiCallMonitors {
     }
 }
 
-
 impl std::ops::DerefMut for PendingResidentFiberMultiCallMonitors {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.0
@@ -645,7 +652,6 @@ impl std::ops::DerefMut for PendingResidentFiberMultiCallMonitors {
             .expect("a selected multi-call monitor holder remains installed")
     }
 }
-
 
 impl Drop for PendingResidentFiberMultiCallMonitors {
     fn drop(&mut self) {
@@ -666,7 +672,6 @@ pub(crate) struct PendingResidentFiberMultiCallOutcomes(
         )>,
     >,
 );
-
 
 impl PendingResidentFiberMultiCallOutcomes {
     pub(crate) fn new(
@@ -690,7 +695,6 @@ impl PendingResidentFiberMultiCallOutcomes {
     }
 }
 
-
 impl std::ops::Deref for PendingResidentFiberMultiCallOutcomes {
     type Target = Vec<(
         dreamvm_term::Pid,
@@ -704,7 +708,6 @@ impl std::ops::Deref for PendingResidentFiberMultiCallOutcomes {
     }
 }
 
-
 impl std::ops::DerefMut for PendingResidentFiberMultiCallOutcomes {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.0
@@ -712,7 +715,6 @@ impl std::ops::DerefMut for PendingResidentFiberMultiCallOutcomes {
             .expect("a selected multi-call result holder remains installed")
     }
 }
-
 
 impl Drop for PendingResidentFiberMultiCallOutcomes {
     fn drop(&mut self) {
@@ -723,7 +725,6 @@ impl Drop for PendingResidentFiberMultiCallOutcomes {
         }
     }
 }
-
 
 impl PendingResidentFiberMultiCallMonitor {
     pub(crate) fn try_paths() -> Result<
@@ -769,7 +770,6 @@ pub(crate) struct PendingResidentFiberMultiCallUnprepared {
     deadline_abs: Option<u64>,
 }
 
-
 impl PendingResidentFiberMultiCallUnprepared {
     pub(crate) fn new(
         servers: Vec<dreamvm_messaging::Dest>,
@@ -802,7 +802,6 @@ impl PendingResidentFiberMultiCallUnprepared {
     }
 }
 
-
 impl Drop for PendingResidentFiberMultiCallUnprepared {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -829,7 +828,6 @@ pub(crate) struct PendingResidentFiberMultiCallScatter {
 /// Contained canonical request source shared by every scatter target.
 pub(crate) struct PendingResidentFiberMultiCallRequest(Option<PendingNativeResidentSendSource>);
 
-
 impl PendingResidentFiberMultiCallRequest {
     pub(crate) fn new(request: PendingNativeResidentSendSource) -> Self {
         Self(Some(request))
@@ -848,7 +846,6 @@ impl PendingResidentFiberMultiCallRequest {
     }
 }
 
-
 impl Drop for PendingResidentFiberMultiCallRequest {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -858,7 +855,6 @@ impl Drop for PendingResidentFiberMultiCallRequest {
         }
     }
 }
-
 
 impl PendingResidentFiberMultiCall {
     pub(crate) fn new(
@@ -873,7 +869,6 @@ impl PendingResidentFiberMultiCall {
         ))
     }
 }
-
 
 impl PendingResidentFiberReceive {
     pub(crate) fn waiting_message(refs: Vec<dreamvm_term::Ref>, deadline_abs: Option<u64>) -> Self {
@@ -946,7 +941,6 @@ impl PendingResidentFiberReceive {
 /// Contained immutable application message held behind receive publication.
 pub(crate) struct PendingFiberReceiveMessage(Option<dreamvm_term::OwnedTerm>);
 
-
 impl PendingFiberReceiveMessage {
     pub(crate) fn new(message: dreamvm_term::OwnedTerm) -> Self {
         Self(Some(message))
@@ -958,7 +952,6 @@ impl PendingFiberReceiveMessage {
             .expect("a pending fiber receive retains its exact message")
     }
 }
-
 
 impl Drop for PendingFiberReceiveMessage {
     fn drop(&mut self) {
@@ -973,7 +966,6 @@ impl Drop for PendingFiberReceiveMessage {
 /// Contained postcommit payload installed for exactly one later fiber poll.
 pub(crate) struct PendingFiberReceiveResume(Option<dreamvm_fiber::Resume>);
 
-
 impl PendingFiberReceiveResume {
     pub(crate) fn new(resume: dreamvm_fiber::Resume) -> Self {
         Self(Some(resume))
@@ -985,7 +977,6 @@ impl PendingFiberReceiveResume {
             .expect("a ready fiber receive retains its exact resume payload")
     }
 }
-
 
 impl Drop for PendingFiberReceiveResume {
     fn drop(&mut self) {
@@ -1025,7 +1016,6 @@ pub(crate) struct PendingResidentFiberGenCall {
     reply_ref: Option<dreamvm_term::Ref>,
     deadline_abs: Option<u64>,
 }
-
 
 impl PendingResidentFiberGenCall {
     pub(crate) fn new(
@@ -1082,7 +1072,6 @@ impl PendingResidentFiberGenCall {
     }
 }
 
-
 impl Drop for PendingResidentFiberGenCall {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1101,6 +1090,9 @@ impl Drop for PendingResidentFiberGenCall {
 /// of the exception value. The prepared form has consumed both into the
 /// destination-neutral process recipe. Neither form retains a process word,
 /// resident owner, registry borrow, or destination route.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentExceptionFromEvent {
     Unprepared {
         mark: dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark,
@@ -1151,7 +1143,6 @@ pub(crate) struct CompletedResidentExceptionFromSequence {
     pub(crate) continuation: PendingResidentExceptionContinuation,
     pub(crate) first_incident: Option<crate::host_attachment::HostPanic>,
 }
-
 
 impl PendingResidentExceptionFromSequence {
     pub(crate) fn caught(
@@ -1242,6 +1233,9 @@ impl PendingResidentExceptionFromSequence {
 /// state. Once every destination accepts its allocation-complete batch, the
 /// scheduler commits ordinary trace, sequential trace, and payload in one
 /// uninterrupted terminal pass.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentSend {
     BeamUnprepared {
         request: SelectedSendRequest,
@@ -1298,7 +1292,6 @@ pub(crate) enum PendingResidentSend {
         payload: PendingResidentSendPayload,
     },
 }
-
 
 impl PendingResidentSend {
     /// Retain one source-free Rustler NIF message and its synchronous result
@@ -1508,7 +1501,6 @@ pub(crate) struct PendingResidentSendPreflight {
     pub(crate) ordinary: Vec<PendingResidentOrdinarySendTrace>,
 }
 
-
 impl PendingResidentSendPreflight {
     /// Exact number of immutable ordinary-trace payload roles the source
     /// inventory must prepare beside the delivery payload.
@@ -1553,7 +1545,6 @@ pub(crate) enum PendingResidentSendTarget {
     },
 }
 
-
 impl From<dreamvm_interp::SelectedSendTarget> for PendingResidentSendTarget {
     fn from(target: dreamvm_interp::SelectedSendTarget) -> Self {
         match target {
@@ -1591,7 +1582,6 @@ impl From<dreamvm_interp::SelectedSendTarget> for PendingResidentSendTarget {
     }
 }
 
-
 impl From<dreamvm_messaging::runtime::ReplyTarget> for PendingResidentSendTarget {
     fn from(target: dreamvm_messaging::runtime::ReplyTarget) -> Self {
         match target {
@@ -1600,7 +1590,6 @@ impl From<dreamvm_messaging::runtime::ReplyTarget> for PendingResidentSendTarget
         }
     }
 }
-
 
 impl PendingResidentSendTarget {
     pub(crate) fn ordinary_trace_target(&self) -> dreamvm_process::ResidentSendTraceTarget {
@@ -1698,7 +1687,6 @@ pub(crate) enum PendingResidentSendDestination {
     Dead,
 }
 
-
 impl PendingResidentSendDestination {
     pub(crate) fn bind_payload(
         self,
@@ -1772,10 +1760,11 @@ impl PendingResidentSendDestination {
     }
 }
 
-
 pub(crate) use crate::selected_timer_arm::PendingNativeResidentSendSource;
 
-
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentSendCompletion {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
@@ -1792,7 +1781,6 @@ pub(crate) enum PendingResidentSendCompletion {
     InetControl(Box<PendingResidentInetControl>),
     MailboxAwait(Box<PendingResidentMailboxAwaitStart>),
 }
-
 
 impl PendingResidentSendCompletion {
     pub(crate) fn take_nif_init(
@@ -1837,9 +1825,7 @@ impl PendingResidentSendCompletion {
     }
 }
 
-
 pub(crate) struct PendingRustlerNifReply(Option<std::sync::mpsc::Sender<bool>>);
-
 
 impl PendingRustlerNifReply {
     fn complete(&mut self, delivered: bool) {
@@ -1848,7 +1834,6 @@ impl PendingRustlerNifReply {
         }
     }
 }
-
 
 impl Drop for PendingRustlerNifReply {
     fn drop(&mut self) {
@@ -1874,6 +1859,9 @@ pub(crate) enum PendingNativeFiberSendContinuation {
 }
 
 /// Body-order continuation selected after one send terminal commits.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentSendOutcome {
     BeamContinue,
     MailboxAwaitStarted,
@@ -1902,7 +1890,6 @@ pub(crate) struct PendingResidentInetControl {
     pub(crate) forward: Option<PendingResidentInetControlForward>,
 }
 
-
 impl PendingResidentInetControl {
     pub(crate) fn new(
         new_owner: Pid,
@@ -1929,6 +1916,9 @@ pub(crate) struct PendingResidentInetControlForward {
 }
 
 /// Postcommit native-fiber outcome installed exactly once by the scheduler.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingNativeFiberSendSuccess {
     EffectDone,
     Deliver(dreamvm_process::FiberDeliver),
@@ -1939,7 +1929,9 @@ pub(crate) enum PendingNativeFiberSendSuccess {
     },
 }
 
-
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentOrdinarySendTrace {
     Recipe {
         tracer: dreamvm_trace::registry::SelectedTraceDestination,
@@ -1965,7 +1957,9 @@ pub(crate) struct PendingResidentNameRegistry {
     pub(crate) port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
 }
 
-
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentNameRegistryTrace {
     Process(dreamvm_process::PreparedResidentSignalDelivery),
     Port(PendingSelectedPortTrace),
@@ -1977,7 +1971,6 @@ pub(crate) struct PendingResidentCallTrace {
     pub(crate) port: Option<PendingSelectedPortTrace>,
     pub(crate) provider_generation: Option<u64>,
 }
-
 
 impl PendingResidentCallTrace {
     pub(crate) fn new(request: SelectedCallTraceEmissionRequest) -> Self {
@@ -2002,7 +1995,6 @@ pub(crate) struct PendingSelectedPortTrace {
     pub(crate) ready: Option<Vec<u8>>,
 }
 
-
 pub(crate) struct PendingSelectedPortTraceFlatten {
     pub(crate) segments: Vec<SelectedPortTraceWireSegment>,
     pub(crate) segment_index: usize,
@@ -2010,13 +2002,11 @@ pub(crate) struct PendingSelectedPortTraceFlatten {
     pub(crate) output: Vec<u8>,
 }
 
-
 pub(crate) enum SelectedPortTraceWireSegment {
     Header(Box<[u8]>),
     FirstOwned(usize),
     SecondOwned(usize),
 }
-
 
 impl PendingSelectedPortTrace {
     pub(crate) fn new(
@@ -2106,22 +2096,35 @@ impl PendingSelectedPortTrace {
     /// remains on the unpublished side of the relationship transaction.
     pub(crate) fn prepare_relationship_before_publication(&mut self) -> Result<usize, ()> {
         use dreamvm_etf::SelectedOwnedEtfEncodeProgress as Progress;
-        debug_assert!(matches!(self.parts, dreamvm_process::inbox::ResidentTracePortParts::Relationship { .. }));
+        debug_assert!(matches!(
+            self.parts,
+            dreamvm_process::inbox::ResidentTracePortParts::Relationship { .. }
+        ));
         let mut charged = 0usize;
         if let Some(source) = self.role(0) {
             let mut session = dreamvm_etf::SelectedOwnedEtfEncodeSession::new(source.clone());
             loop {
                 match session.resume(4_096) {
-                    Progress::Pending { session: next, work_charged } => {
+                    Progress::Pending {
+                        session: next,
+                        work_charged,
+                    } => {
                         charged = charged.saturating_add(work_charged);
                         session = next;
                     }
-                    Progress::NeedCapacity { session: mut next, work_charged, required } => {
+                    Progress::NeedCapacity {
+                        session: mut next,
+                        work_charged,
+                        required,
+                    } => {
                         charged = charged.saturating_add(work_charged);
                         next.reserve_work_capacity(required).map_err(|_| ())?;
                         session = next;
                     }
-                    Progress::Ready { encoded, work_charged } => {
+                    Progress::Ready {
+                        encoded,
+                        work_charged,
+                    } => {
                         charged = charged.saturating_add(work_charged);
                         self.first = Some(encoded);
                         break;
@@ -2134,7 +2137,9 @@ impl PendingSelectedPortTrace {
             SelectedPortTraceAdvance::Ready { work_charged } => {
                 Ok(charged.saturating_add(work_charged))
             }
-            SelectedPortTraceAdvance::Pending { .. } | SelectedPortTraceAdvance::Fatal { .. } => Err(()),
+            SelectedPortTraceAdvance::Pending { .. } | SelectedPortTraceAdvance::Fatal { .. } => {
+                Err(())
+            }
         }
     }
 
@@ -2167,7 +2172,10 @@ impl PendingSelectedPortTrace {
                     work_charged,
                 } => {
                     self.encoding = Some(session);
-                    SelectedPortTraceAdvance::Pending { work_charged, disposition: SelectedPortTracePending::Work }
+                    SelectedPortTraceAdvance::Pending {
+                        work_charged,
+                        disposition: SelectedPortTracePending::Work,
+                    }
                 }
                 Progress::NeedCapacity {
                     mut session,
@@ -2180,7 +2188,10 @@ impl PendingSelectedPortTrace {
                         SelectedPortTracePending::ResourceRefusal
                     };
                     self.encoding = Some(session);
-                    SelectedPortTraceAdvance::Pending { work_charged, disposition }
+                    SelectedPortTraceAdvance::Pending {
+                        work_charged,
+                        disposition,
+                    }
                 }
                 Progress::Ready {
                     encoded,
@@ -2191,7 +2202,10 @@ impl PendingSelectedPortTrace {
                     } else {
                         self.second = Some(encoded);
                     }
-                    SelectedPortTraceAdvance::Pending { work_charged, disposition: SelectedPortTracePending::Work }
+                    SelectedPortTraceAdvance::Pending {
+                        work_charged,
+                        disposition: SelectedPortTracePending::Work,
+                    }
                 }
                 Progress::Failed {
                     source,
@@ -2210,7 +2224,10 @@ impl PendingSelectedPortTrace {
             match self.prepare_flatten() {
                 Ok(flatten) => self.flatten = Some(flatten),
                 Err(dreamvm_etf::SelectedEtfEncodeFailure::Capacity) => {
-                    return SelectedPortTraceAdvance::Pending { work_charged: 0, disposition: SelectedPortTracePending::ResourceRefusal };
+                    return SelectedPortTraceAdvance::Pending {
+                        work_charged: 0,
+                        disposition: SelectedPortTracePending::ResourceRefusal,
+                    };
                 }
                 Err(error) => {
                     return SelectedPortTraceAdvance::Fatal {
@@ -2257,7 +2274,10 @@ impl PendingSelectedPortTrace {
             self.flatten = None;
             SelectedPortTraceAdvance::Ready { work_charged }
         } else {
-            SelectedPortTraceAdvance::Pending { work_charged, disposition: SelectedPortTracePending::Work }
+            SelectedPortTraceAdvance::Pending {
+                work_charged,
+                disposition: SelectedPortTracePending::Work,
+            }
         }
     }
 
@@ -2533,14 +2553,12 @@ impl PendingSelectedPortTrace {
     }
 }
 
-
 pub(crate) enum SelectedPortTracePending {
     /// Bounded encoding or flattening work advanced the retained event.
     Work,
     /// Storage admission refused before any event publication.
     ResourceRefusal,
 }
-
 
 pub(crate) enum SelectedPortTraceAdvance {
     Pending {
@@ -2555,7 +2573,6 @@ pub(crate) enum SelectedPortTraceAdvance {
         work_charged: usize,
     },
 }
-
 
 fn push_port_trace_header(
     segments: &mut Vec<SelectedPortTraceWireSegment>,
@@ -2575,7 +2592,6 @@ fn push_port_trace_header(
     Ok(())
 }
 
-
 fn push_port_trace_tuple(
     segments: &mut Vec<SelectedPortTraceWireSegment>,
     arity: usize,
@@ -2583,7 +2599,6 @@ fn push_port_trace_tuple(
     let arity = u8::try_from(arity).expect("selected trace tuple arity is at most six");
     push_port_trace_header(segments, &[104, arity])
 }
-
 
 fn push_port_trace_scalar(
     segments: &mut Vec<SelectedPortTraceWireSegment>,
@@ -2596,7 +2611,6 @@ fn push_port_trace_scalar(
     segments.extend(chunks.into_iter().map(SelectedPortTraceWireSegment::Header));
     Ok(())
 }
-
 
 fn push_port_trace_owned(
     segments: &mut Vec<SelectedPortTraceWireSegment>,
@@ -2617,7 +2631,9 @@ fn push_port_trace_owned(
     Ok(())
 }
 
-
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentSeqTraceSend {
     Recipe {
         tracer: Pid,
@@ -2625,7 +2641,6 @@ pub(crate) enum PendingResidentSeqTraceSend {
     },
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
 }
-
 
 pub(crate) enum PendingResidentSendPayload {
     LocalMessage {
@@ -2661,6 +2676,9 @@ pub(crate) enum PendingResidentSendPayload {
 /// root. This scheduler holder contains only a request generation, a rootless
 /// allocation-complete removal proof, and an optional destination-owned trace
 /// recipe. It can neither inspect nor remove a mailbox entry by itself.
+// Keep the move-only transaction inline: advancing a prepared effect or
+// retaining its refusal must not add a new allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingResidentReceiveRemoval {
     Unprepared {
         request: ResidentReceiveRemovalRequest,
@@ -2681,7 +2699,6 @@ pub(crate) struct PendingResidentReceiveTrace {
     tracer: Option<Pid>,
     recipe: Option<dreamvm_process::ResidentSeqTraceReceiveRecipe>,
 }
-
 
 impl PendingResidentReceiveTrace {
     pub(crate) fn new(tracer: Pid, recipe: dreamvm_process::ResidentSeqTraceReceiveRecipe) -> Self {
@@ -2709,7 +2726,6 @@ impl PendingResidentReceiveTrace {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((tracer, recipe)))).err()
     }
 }
-
 
 impl Drop for PendingResidentReceiveTrace {
     fn drop(&mut self) {
@@ -2824,7 +2840,6 @@ pub struct Task<P: SchedulingPolicy> {
     /// scheduler atomically publishes the request queue and reply state.
     pub(crate) pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
 
-
     /// One selected fiber monitor or demonitor ahead of its later-pass poll.
     pub(crate) pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
 
@@ -2843,10 +2858,8 @@ pub struct Task<P: SchedulingPolicy> {
     /// pointer while retaining fallible exact-box construction. Publication
     /// stamps and activated qualification capabilities revalidate every
     /// bounded continuation before any row can become ready.
-
     lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
 }
-
 
 const _: [(); core::mem::size_of::<usize>()] =
     [(); core::mem::size_of::<Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>>()];
@@ -3059,7 +3072,6 @@ impl<P: SchedulingPolicy> Task<P> {
 mod tests {
     use super::*;
 
-
     #[test]
     fn rustler_nif_reply_drop_rejects_exactly_once() {
         let (reply, result) = std::sync::mpsc::channel();
@@ -3067,7 +3079,6 @@ mod tests {
         assert_eq!(result.recv().expect("drop completion"), false);
         assert!(result.recv().is_err());
     }
-
 
     #[test]
     fn rustler_nif_reply_terminal_wins_over_drop() {

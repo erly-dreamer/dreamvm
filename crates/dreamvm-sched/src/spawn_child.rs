@@ -1196,6 +1196,11 @@ impl ChildRequestSender {
     ///
     /// Returns the exact request when the scheduler has sealed or disconnected
     /// the lane.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shutdown gate invokes its one-shot enqueue repeatedly
+    /// or a rejected enqueue loses its retained request.
     pub fn send(&self, request: SpawnChildRequest) -> Result<(), ChildRequestEnqueueError> {
         {
             let mut pending = Some(request);
@@ -1238,15 +1243,6 @@ pub(crate) enum ChildCloseReason {
     Owned(dreamvm_process::SelectedStartupCloseReason),
 
     Source(dreamvm_node_substrate::SelectedNativeExitSource),
-}
-
-impl ChildCloseReason {
-    pub(crate) fn into_exit_reason(self) -> Option<dreamvm_process::ExitReason> {
-        match self {
-            Self::Kill => Some(dreamvm_process::ExitReason::Kill),
-            Self::Owned(_) | Self::Source(_) => None,
-        }
-    }
 }
 
 /// Generation-bound child-request lane for one seated resident.
@@ -1655,6 +1651,8 @@ impl<'a> ChildAdmission<'a> {
     /// named. Any preparation, allocation, build, or publication rejection
     /// leaves admission private and returns `Err` so the caller can report a
     /// portable `system_limit` reason without opening another delivery lane.
+    // Every admission refusal has the same portable system_limit disposition.
+    #[allow(clippy::result_unit_err)]
     #[doc(hidden)]
     pub fn materialize_selected_child_admission_reason(
         &mut self,
@@ -2600,6 +2598,14 @@ impl StartupCloseClaim {
     }
 
     /// Wait for selected cleanup and return the exact scheduler-built reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StartupCloseInterrupted` when shutdown interrupts cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if cleanup completes without publishing its selected result.
     pub async fn wait_reason(self) -> Result<OwnedTerm, StartupCloseInterrupted> {
         self.ticket.wait_completed().await;
         self.ticket
@@ -2611,6 +2617,14 @@ impl StartupCloseClaim {
     }
 
     /// Blocking counterpart to [`Self::wait_reason`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `StartupCloseInterrupted` when shutdown interrupts cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if cleanup completes without publishing its selected result.
     pub fn wait_reason_blocking(self) -> Result<OwnedTerm, StartupCloseInterrupted> {
         self.ticket.wait_completed_blocking();
         self.ticket
@@ -2763,11 +2777,6 @@ pub(crate) enum StartupTerminalSelection {
     ReadyWon,
 }
 
-enum RuntimeTerminalSelection {
-    CloseSelected(Option<Arc<ResidentRuntime>>),
-    ReadyWon,
-}
-
 enum SelectedRuntimeTerminalSelection {
     CloseSelected(Option<Arc<ResidentRuntime>>),
     ReadyWon(ChildCloseReason),
@@ -2838,11 +2847,16 @@ impl ExactChildCleanup {
     /// Shutdown keeps the resident cleanup baton until physical close. It
     /// does not replace the reason which won the startup close race.
     pub(crate) fn terminal_is_selected(&self) -> bool {
-        let binding = self.ticket.runtime_binding.lock()
+        let binding = self
+            .ticket
+            .runtime_binding
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match binding.slot.as_ref().and_then(std::sync::Weak::upgrade) {
             Some(slot) => {
-                let slot = slot.state.lock()
+                let slot = slot
+                    .state
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 matches!(&slot.terminal, StartupTerminalState::Closing(selected)
                     if Arc::ptr_eq(&selected.ticket, &self.ticket))
@@ -2888,7 +2902,13 @@ impl ExactChildCleanup {
     pub(crate) fn select_fanout_runtime_terminal(
         &mut self,
         reason: dreamvm_process::SelectedStartupCloseReason,
-    ) -> Result<(StartupTerminalSelection, Option<crate::host_attachment::HostPanic>), ()> {
+    ) -> Result<
+        (
+            StartupTerminalSelection,
+            Option<crate::host_attachment::HostPanic>,
+        ),
+        (),
+    > {
         self.select_selected_runtime_terminal_inner(reason, true)
     }
 
@@ -2896,7 +2916,13 @@ impl ExactChildCleanup {
         &mut self,
         reason: dreamvm_process::SelectedStartupCloseReason,
         accept_existing: bool,
-    ) -> Result<(StartupTerminalSelection, Option<crate::host_attachment::HostPanic>), ()> {
+    ) -> Result<
+        (
+            StartupTerminalSelection,
+            Option<crate::host_attachment::HostPanic>,
+        ),
+        (),
+    > {
         let selected = ChildCloseReason::Owned(reason);
         let mut binding = self
             .ticket
@@ -2911,9 +2937,13 @@ impl ExactChildCleanup {
                     return Ok((StartupTerminalSelection::CloseSelected, None));
                 }
                 SelectedStartupBindingTerminal::Closing(_)
-                | SelectedStartupBindingTerminal::Completed if accept_existing => {
+                | SelectedStartupBindingTerminal::Completed
+                    if accept_existing =>
+                {
                     drop(binding);
-                    let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(selected))).err();
+                    let incident =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(selected)))
+                            .err();
                     return Ok((StartupTerminalSelection::CloseSelected, incident));
                 }
                 SelectedStartupBindingTerminal::Closing(_)
@@ -2927,12 +2957,14 @@ impl ExactChildCleanup {
             }
             SelectedRuntimeTerminalSelection::ReadyWon(unused) => {
                 drop(binding);
-                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused))).err();
+                let incident =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused))).err();
                 Ok((StartupTerminalSelection::ReadyWon, incident))
             }
             SelectedRuntimeTerminalSelection::AlreadySelected(unused) if accept_existing => {
                 drop(binding);
-                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused))).err();
+                let incident =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused))).err();
                 Ok((StartupTerminalSelection::CloseSelected, incident))
             }
             SelectedRuntimeTerminalSelection::AlreadySelected(_unused) => Err(()),
@@ -3081,56 +3113,6 @@ impl ResidentRuntimeSlot {
                 .cleanup
                 .as_ref()
                 .is_some_and(|cleanup| Arc::ptr_eq(&cleanup.ticket, ticket))
-    }
-
-    /// Take this slot's half of the one-shot startup terminal for `ticket`.
-    ///
-    /// The resident owner calls this before its PID close claim. A slot that
-    /// already reached `Ready` wins, and the resident keeps the process alive
-    /// through the ordinary exit path instead.
-    fn select_exact_cleanup_terminal(
-        &self,
-        ticket: &Arc<StartupCloseTicket>,
-        reason: ChildCloseReason,
-    ) -> Result<RuntimeTerminalSelection, ()> {
-        let mut slot = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let StartupTerminalState::Closing(selected) = &slot.terminal {
-            return Arc::ptr_eq(&selected.ticket, ticket)
-                .then_some(RuntimeTerminalSelection::CloseSelected(None))
-                .ok_or(());
-        }
-        if matches!(slot.terminal, StartupTerminalState::Ready) {
-            return Ok(RuntimeTerminalSelection::ReadyWon);
-        }
-        if !slot.is_armed()
-            || slot
-                .cleanup
-                .as_ref()
-                .is_none_or(|cleanup| !Arc::ptr_eq(&cleanup.ticket, ticket))
-        {
-            return Err(());
-        }
-        let runtime = match std::mem::replace(&mut slot.phase, ResidentRuntimePhase::Closed) {
-            ResidentRuntimePhase::Installed { runtime, .. }
-            | ResidentRuntimePhase::Released { runtime } => Some(runtime),
-            ResidentRuntimePhase::Waiting
-            | ResidentRuntimePhase::Taken
-            | ResidentRuntimePhase::Closed => None,
-        };
-        let cleanup = slot
-            .cleanup
-            .take()
-            .expect("an exact runtime terminal retains its request handle");
-        slot.terminal = StartupTerminalState::Closing(SelectedChildClose {
-            reason: Some(reason),
-            ticket: Arc::clone(ticket),
-        });
-        drop(slot);
-        drop(cleanup);
-        Ok(RuntimeTerminalSelection::CloseSelected(runtime))
     }
 
     fn select_exact_cleanup_terminal_selected(

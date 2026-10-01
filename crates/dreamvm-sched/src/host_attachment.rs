@@ -58,6 +58,9 @@ impl PendingSelectedRustHostSendSource {
 
 /// One exact Rust-host send retained behind the ordered HostOp cutoff.
 #[cfg(feature = "beam")]
+// Prepared sends stay inline so a host effect can retain its exact ownership
+// on refusal without allocating another holder.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingSelectedRustHostSendState {
     Unprepared {
         target: crate::task::PendingResidentSendTarget,
@@ -569,9 +572,14 @@ impl RustHostAttachmentRootAuthority<'_> {
         } = self.entry;
         assert!(
             match self.purpose {
-                RustHostEffectPurpose::Live => matches!(phase, HostAttachmentPhase::Active(_))
-                    || (self.retained_send && matches!(phase,
-                        HostAttachmentPhase::Pending { .. } | HostAttachmentPhase::ActiveGated { .. })),
+                RustHostEffectPurpose::Live =>
+                    matches!(phase, HostAttachmentPhase::Active(_))
+                        || (self.retained_send
+                            && matches!(
+                                phase,
+                                HostAttachmentPhase::Pending { .. }
+                                    | HostAttachmentPhase::ActiveGated { .. }
+                            )),
                 RustHostEffectPurpose::TerminalCallback => matches!(
                     phase,
                     HostAttachmentPhase::TerminalPending { .. }
@@ -1004,9 +1012,16 @@ impl HostAttachmentStore {
         if self.key_for(pid, directory) != Some(key) {
             return None;
         }
-        let entry = self.entries.iter().find(|entry| Self::entry_matches(entry, pid, key))?;
-        if !matches!(entry.phase, HostAttachmentPhase::Pending { .. }
-            | HostAttachmentPhase::ActiveGated { .. } | HostAttachmentPhase::Active(_)) {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| Self::entry_matches(entry, pid, key))?;
+        if !matches!(
+            entry.phase,
+            HostAttachmentPhase::Pending { .. }
+                | HostAttachmentPhase::ActiveGated { .. }
+                | HostAttachmentPhase::Active(_)
+        ) {
             return None;
         }
         Some(RustHostAttachmentRootAuthority {
@@ -1308,6 +1323,8 @@ impl HostAttachmentStore {
 
     /// Install one exact-generation reply before later HostOps may advance.
     #[cfg(feature = "beam")]
+    // Refusal returns the original move-only operation without allocating.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn install_selected_send(
         &mut self,
         pid: &Pid,
@@ -1351,6 +1368,8 @@ impl HostAttachmentStore {
 
     /// Install one callback-requested hosted exit before later HostOps may
     /// advance.
+    // Refusal returns the original move-only operation without allocating.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn install_selected_hosted_exit(
         &mut self,
         pid: &Pid,
@@ -1405,6 +1424,8 @@ impl HostAttachmentStore {
     }
 
     /// Restore one exact hosted-exit pass without accepting a later HostOp.
+    // Refusal returns the original move-only operation without allocating.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn restore_selected_hosted_exit(
         &mut self,
         pid: &Pid,
@@ -1524,6 +1545,8 @@ impl HostAttachmentStore {
 
     /// Restore one exact retry without accepting a later HostOp.
     #[cfg(feature = "beam")]
+    // Refusal returns the original move-only operation without allocating.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn restore_selected_send(
         &mut self,
         pid: &Pid,
@@ -2026,34 +2049,54 @@ mod selected_tests {
             ..
         } = fixture();
         let gate = ChildDriveGate::closed();
-        let entry = store.entries.iter_mut().find(|entry| entry.pid == pid).unwrap();
+        let entry = store
+            .entries
+            .iter_mut()
+            .find(|entry| entry.pid == pid)
+            .unwrap();
         let phase = std::mem::replace(
             &mut entry.phase,
-            HostAttachmentPhase::Closing { reason: None, drop_panic: None },
+            HostAttachmentPhase::Closing {
+                reason: None,
+                drop_panic: None,
+            },
         );
         let HostAttachmentPhase::Active(host) = phase else {
             panic!("the fixture starts with one live host");
         };
-        entry.phase = HostAttachmentPhase::Pending { host, gate: gate.clone() };
+        entry.phase = HostAttachmentPhase::Pending {
+            host,
+            gate: gate.clone(),
+        };
         let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed(17_u64);
         store
             .install_selected_send(
                 &pid,
                 directory,
                 PendingSelectedRustHostSend::unprepared_host(
-                    crate::task::PendingResidentSendTarget::Pid(pid.clone()), source,
+                    crate::task::PendingResidentSendTarget::Pid(pid.clone()),
+                    source,
                 ),
             )
             .unwrap_or_else(|_| panic!("the exact startup attachment retains one send head"));
 
-        let (_, _, _, pending) = store.take_selected_send().expect("withdraw the startup FIFO head");
-        store.restore_selected_send(&pid, directory, key, pending)
+        let (_, _, _, pending) = store
+            .take_selected_send()
+            .expect("withdraw the startup FIFO head");
+        store
+            .restore_selected_send(&pid, directory, key, pending)
             .unwrap_or_else(|_| panic!("the exact pending attachment retains its retry source"));
         assert!(store.exact_active_root_authority(&pid, directory).is_none());
-        store.exact_retained_send_root_authority(&pid, directory, key).unwrap().retain();
+        store
+            .exact_retained_send_root_authority(&pid, directory, key)
+            .unwrap()
+            .retain();
         store.mark_active_gated(&pid, key, &gate);
         assert!(store.exact_active_root_authority(&pid, directory).is_none());
-        store.exact_retained_send_root_authority(&pid, directory, key).unwrap().retain();
+        store
+            .exact_retained_send_root_authority(&pid, directory, key)
+            .unwrap()
+            .retain();
         let (progressed, exits) = store.drive_selected_with(
             |_, _| panic!("a gated retained source cannot dispatch a host callback"),
             |_, _, _| {},
@@ -2061,10 +2104,16 @@ mod selected_tests {
         assert!(!progressed);
         assert!(exits.is_empty());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
-        let (_, _, _, pending) = store.take_selected_send().expect("withdraw the gated FIFO head");
-        store.restore_selected_send(&pid, directory, key, pending)
+        let (_, _, _, pending) = store
+            .take_selected_send()
+            .expect("withdraw the gated FIFO head");
+        store
+            .restore_selected_send(&pid, directory, key, pending)
             .unwrap_or_else(|_| panic!("the exact gated attachment retains its retry source"));
-        assert_eq!(store.selected_send_identity(), Some((pid.clone(), directory, key)));
+        assert_eq!(
+            store.selected_send_identity(),
+            Some((pid.clone(), directory, key))
+        );
         assert!(!store.release(&pid, directory, key, &gate));
         gate.release();
         assert!(store.release(&pid, directory, key, &gate));

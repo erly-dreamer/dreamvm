@@ -30,8 +30,7 @@ use dreamvm_ir::{
 };
 use dreamvm_process::{DirectoryGeneration, ProcessStatus, SpawnOpts};
 
-
-use crate::{EntryPoint, Scheduler, Task};
+use crate::{Scheduler, Task};
 
 /// The synthetic module + BIF module name (Erlang-visible: `dreamvm_fiber`).
 pub const FIBER_MODULE: &str = "dreamvm_fiber";
@@ -44,7 +43,6 @@ pub const FIBER_BOOT_TRAP_FN: &str = "boot_trap";
 /// `BifTable` handed to [`Scheduler::new`] (the table is consumed by
 /// construction, so this cannot be deferred).
 pub fn register_fiber_bif(bif_table: &mut BifTable) {
-
     bif_table.extend_entries(std::iter::once(dreamvm_bif_traits::BifRegistration {
         module: FIBER_MODULE,
         function: FIBER_BOOT_TRAP_FN,
@@ -143,7 +141,7 @@ fn build_fiber_module() -> DreamModule {
 /// more than once.
 pub fn install_fiber_module(sched: &mut Scheduler) {
     let module = Arc::new(build_fiber_module());
-    #[cfg(not (target_pointer_width = "64"))]
+    #[cfg(not(target_pointer_width = "64"))]
     let activated = {
         let mut code_server = sched
             .env
@@ -241,7 +239,6 @@ pub fn spawn_fiber_with_opts(
         .intern(FIBER_BOOT_FN)
         .expect("atom table cap: fiber boot");
 
-
     let pid = sched.spawn_selected_beam_fiber_entry(module, boot_fn, token, {
         opts.message_queue_data_off_heap = Some(true);
         opts
@@ -293,7 +290,6 @@ impl Scheduler {
                 }
             };
         let token = dreamvm_fiber::deposit_pending_fiber(fiber);
-
 
         let mut interp = match lease.with_pending_beam_fiber_bootstrap_term_scope(
             pid,
@@ -348,7 +344,8 @@ impl Scheduler {
             // The startup body can already have queued a retained send or
             // resolver. Opening its drive gate must preserve that exact lane
             // membership instead of withdrawing the accepted operation.
-            lease.restore_origin()
+            lease
+                .restore_origin()
                 .expect("startup release restores the exact runnable fiber");
             return true;
         }
@@ -383,7 +380,8 @@ impl Scheduler {
             lease.finish_parked();
             self.kernel.publish_pending_trap(pid);
         } else {
-            lease.restore_origin()
+            lease
+                .restore_origin()
                 .expect("a refused startup wake restores the exact fiber membership");
         }
         released
@@ -531,14 +529,16 @@ mod startup_wait_tests {
 
         let module = installed_fiber_module(&scheduler);
         let boot = scheduler.atom_table().intern(FIBER_BOOT_FN).unwrap();
-        let runnable = scheduler.spawn_selected_beam_fiber_entry(
-            module, boot, 0, SpawnOpts::default(),
-        );
+        let runnable =
+            scheduler.spawn_selected_beam_fiber_entry(module, boot, 0, SpawnOpts::default());
         let generation = scheduler.test_resident_generation(&runnable).unwrap();
         let queued = scheduler.kernel.runnable_resident_count();
         assert!(queued > 0, "the BEAM fiber entry owns a run-lane receipt");
         assert!(!scheduler.release_pending_child_startup_wait(&runnable, generation));
-        assert_eq!(scheduler.kernel.runnable_resident_count(), queued,
-            "a refused startup wake preserves the existing run-lane receipt");
+        assert_eq!(
+            scheduler.kernel.runnable_resident_count(),
+            queued,
+            "a refused startup wake preserves the existing run-lane receipt"
+        );
     }
 }

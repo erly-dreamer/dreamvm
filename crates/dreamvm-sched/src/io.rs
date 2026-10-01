@@ -828,7 +828,7 @@ pub struct SchedulerIo {
     /// exact owned outcome until destination-owned publication succeeds or the
     /// device is gone. Empty for every scheduler that serves neither, so the
     /// per-exit lookup is a single `is_empty` short-circuit.
-    pub apply_result_routes: HashMap<(u32, u32), ApplyResultRoute>,
+    pub(crate) apply_result_routes: HashMap<(u32, u32), ApplyResultRoute>,
 
     /// Head of the selected file-device result retry FIFO.
     ///
@@ -909,7 +909,7 @@ pub struct SchedulerIo {
 /// A one-shot route recorded when a transient applier is spawned: on the
 /// applier's exit, its outcome (return value, or `{'EXIT', Reason}` on a raise)
 /// is delivered to the route's sink.
-pub enum ApplyResultRoute {
+pub(crate) enum ApplyResultRoute {
     /// KA-3 file-device `get_until`: deliver `{'$file_io_apply_result', token,
     /// Result}` into `device_pid`'s mailbox; the `FileDeviceDriver` picks it up
     /// next slot and resumes the suspended device loop.
@@ -974,6 +974,9 @@ impl SelectedNativeApplyResultKind {
 }
 
 /// One exact bounded stage in a selected native callback result.
+// Retain the exact admitted operation inline; phase transition or refusal
+// must not require allocating a replacement owner.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SelectedNativeApplyResultState {
     Awaiting,
     Encoding {
@@ -1077,6 +1080,9 @@ pub(crate) enum SelectedDeviceApplyPublicationFault {
 
 /// One scheduler-owned operation whose exact continuation waits for module
 /// autoload. Terms are detached because the operation can span process slots.
+// Retain the exact admitted operation inline; phase transition or refusal
+// must not require allocating a replacement owner.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingModuleLoadOperation {
     HostApply(PendingHostApply),
     SpawnIntent {
@@ -1375,11 +1381,15 @@ impl SchedulerIo {
     /// pass. Tokens arriving after the begin hook remain queued for a later
     /// slot and can never acknowledge inline with their origin BIF.
     pub(crate) fn finish_trace_delivered_ingress_pass(&mut self) {
-        let Some(participants) = self.active_trace_delivered_participants.as_ref() else {
+        if self.active_trace_delivered_participants.is_none() {
             return;
-        };
+        }
         #[cfg(feature = "test-observability")]
-        if !participants.is_empty()
+        if !self
+            .active_trace_delivered_participants
+            .as_ref()
+            .expect("the active batch was observed")
+            .is_empty()
             && std::mem::take(&mut self.delay_trace_delivered_participant_once)
         {
             return;
