@@ -579,10 +579,6 @@ enum RustlerSchedule {
 }
 
 impl RustlerSchedule {
-    fn is_dirty(&self) -> bool {
-        !matches!(self, Self::Normal)
-    }
-
     fn dream_schedule(&self) -> Option<LitStr> {
         match self {
             Self::Normal => None,

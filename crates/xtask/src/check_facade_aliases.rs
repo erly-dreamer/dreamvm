@@ -125,31 +125,12 @@ const EXCLUDED: &[Excluded] = &[
     },
     Excluded {
         alias: "nif",
-        item: "DecodeRef",
-        reason: "the borrowed typed-argument arm; the `#[nif]` lowering \
-                 rewrites every normal parameter to `&Term` (which decodes by \
-                 borrow, not by codec) and every dirty parameter to \
-                 `OwnedTerm` (which is owned, so it takes `Decode`)",
-        pin: "&::rustler::__private::term::Term",
-        pin_present: true,
-    },
-    Excluded {
-        alias: "nif",
         item: "native_argument_decode_exception",
         reason: "detailed decode diagnostics, gated on `authoring_surface == \
                  DreamBif`; the `#[nif]` lowering pins the Rustler authoring \
                  surface, which keeps upstream's own error shape",
         pin: "__dreamvm_authoring = \"rustler\"",
         pin_present: true,
-    },
-    Excluded {
-        alias: "process",
-        item: "ProcessBifRegistration",
-        reason: "the `wants_process = true` registration pole; the `#[nif]` \
-                 lowering never requests the process, and the shim has no \
-                 `process` alias module at all",
-        pin: "wants_process",
-        pin_present: false,
     },
 ];
 

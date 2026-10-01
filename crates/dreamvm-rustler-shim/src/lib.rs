@@ -2042,8 +2042,10 @@ pub mod __private {
     pub mod bif_traits {
 
         pub use dreamvm_bif_traits::{
-            BifArgs, BifCostFn, BifCostModel, BifRegistration, ExceptionSpec, NativeCall,
-            NativeCallInstallRejection, NativeOutcome, bif_cost_arg_len,
+            BifArgs, BifCostFn, BifCostMetadata, BifCostModel, BifDeclaration, BifRegistration,
+            BifSchedule, BifVisibility, DeclaredBifCostKind, DeclaredBifCostProvenance, ExceptionSpec,
+            NativeAuthoringSurface, NativeCall, NativeCallInstallRejection, NativeOutcome,
+            ReductionChargeOwner, bif_cost_arg_len,
         };
         pub use dreamvm_bif_traits::{
             NifCallTermDocument, NifLoadProcessEnv, NifLoadTermDocument, NifResourceCallbackEnv,

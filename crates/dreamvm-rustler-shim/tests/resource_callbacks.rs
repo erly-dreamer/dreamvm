@@ -95,7 +95,13 @@ struct CallbackBinary(Vec<u8>);
 #[rustler::resource_impl(register = false)]
 impl rustler::Resource for CallbackBinary {}
 
-struct CallbackMonitor;
+struct CallbackMonitor(Arc<Mutex<Vec<&'static str>>>);
+
+impl Drop for CallbackMonitor {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("monitor_drop");
+    }
+}
 
 #[rustler::resource_impl(register = false)]
 impl rustler::Resource for CallbackMonitor {
@@ -129,7 +135,7 @@ impl rustler::Resource for AutomaticDown {
         let resource_binary =
             rustler::ResourceArc::new(CallbackBinary(b"callback-binary".to_vec()))
                 .make_binary(env, |value| &value.0[9..]);
-        let monitor_resource = rustler::ResourceArc::new(CallbackMonitor);
+        let monitor_resource = rustler::ResourceArc::new(CallbackMonitor(Arc::clone(&self.0)));
         let callback_monitor = monitor_resource
             .monitor(None, &receiver)
             .expect("a no-caller callback may monitor a live local process");
@@ -595,7 +601,7 @@ fn resource_down_runs_in_the_same_selected_document_arena_without_a_caller() {
         2,
         "the down callback and its no-caller monitor resource retire in one batch"
     );
-    assert_eq!(&*events.lock().unwrap(), &["down"]);
+    assert_eq!(&*events.lock().unwrap(), &["down", "monitor_drop"]);
     assert_eq!(callback_env.sends, 1);
     {
         let message = &callback_env.selected_sends[0];
@@ -1163,7 +1169,9 @@ impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
 }
 
 fn nil_load_info() -> dreamvm_bif_traits::NifLoadTermDocument {
-    use dreamvm_bif_traits::{NifLoadTermDocumentProgress, NifLoadTermDocumentSession};
+    use dreamvm_bif_traits::{
+        NifLoadTermDocumentCapacityRequest, NifLoadTermDocumentProgress, NifLoadTermDocumentSession,
+    };
 
     let mut session = NifLoadTermDocumentSession::new(dreamvm_term::OwnedTerm::portable_nil());
     loop {
@@ -1171,9 +1179,19 @@ fn nil_load_info() -> dreamvm_bif_traits::NifLoadTermDocument {
             NifLoadTermDocumentProgress::Pending {
                 session: pending, ..
             } => session = pending,
-            NifLoadTermDocumentProgress::NeedCapacity { .. } => {
-                panic!("nil document needs no capacity retry")
+            NifLoadTermDocumentProgress::NeedCapacity {
+                session: pending,
+                request: NifLoadTermDocumentCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                session = pending
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|_| panic!("nil document cursor capacity admission failed"));
             }
+            NifLoadTermDocumentProgress::NeedCapacity {
+                request: NifLoadTermDocumentCapacityRequest::DocumentWork(required),
+                ..
+            } => panic!("nil document storage admission failed for {required} work units"),
             NifLoadTermDocumentProgress::Ready { document, .. } => return document,
             NifLoadTermDocumentProgress::Failed { rejection, .. } => {
                 panic!("nil document rejected: {rejection:?}")
