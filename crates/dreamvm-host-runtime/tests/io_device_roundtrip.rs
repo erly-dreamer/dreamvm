@@ -31,7 +31,8 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{IoRequest, IoSink, SubstrateWiring, SupervisedIoHost};
 use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, Pid as DreamPid};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::runtime::Runtime;
 
@@ -41,8 +42,8 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn atom_term(s: &str) -> DreamTerm {
-    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+fn atom_term(s: &str) -> EtfTerm {
+    EtfTerm::Atom(atom(s))
 }
 
 /// A multi-thread runtime so the drive task makes progress while the test
@@ -133,17 +134,25 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
         .vm_identity_domain()
         .mint_ref([7, 0, 0])
         .expect("valid test ref");
-    let chars = "Ahoy".chars().rev().fold(DreamTerm::nil(), |tail, c| {
-        DreamTerm::cons(DreamTerm::int(c as i64), tail)
-    });
-    let request = DreamTerm::tuple(vec![
+    let chars = EtfTerm::List {
+        elements: "Ahoy".chars().map(|c| EtfTerm::SmallInteger(c as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let request = EtfTerm::Tuple(vec![
         atom_term("io_request"),
-        DreamTerm::pid(caller_pid.clone()),
-        DreamTerm::reference(mref.clone()),
-        DreamTerm::tuple(vec![atom_term("put_chars"), atom_term("unicode"), chars]),
+        EtfTerm::Pid(caller_pid.to_erly()),
+        EtfTerm::Reference(mref.to_erly()),
+        EtfTerm::Tuple(vec![atom_term("put_chars"), atom_term("unicode"), chars]),
     ]);
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &request, sched.vm_identity_domain(),
+    ).expect("classify io request in the caller VM");
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(&device_pid, request)),
+        sched.host_op_sender().send_selected_host_source(
+            device_pid.clone(),
+            dreamvm_node_substrate::SendDest::LocalPid(device_pid.clone()),
+            source,
+        ).is_ok(),
         "io_request must enqueue into the device's mailbox"
     );
 
@@ -155,21 +164,21 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
     let reply_term = poll_for_reply(&mut sched, &caller_pid, 200);
 
     // The reply is {io_reply, MRef, ok}.
-    let ReprView::Tuple(els) = reply_term.view() else {
+    let EtfTerm::Tuple(els) = &reply_term else {
         panic!("reply must be a 3-tuple {{io_reply, MRef, ok}}, got {reply_term:?}");
     };
     assert_eq!(els.len(), 3, "io_reply tuple arity: {els:?}");
     assert!(
-        matches!(els[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_reply"),
+        matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "io_reply"),
         "reply tag must be the io_reply atom, got {:?}",
         els[0]
     );
-    match els[1].view() {
-        ReprView::Ref(r) => assert_eq!(r, &mref, "io_reply tag must be the caller's MRef"),
+    match &els[1] {
+        EtfTerm::Reference(r) => assert_eq!(r, &mref.to_erly(), "io_reply tag must be the caller's MRef"),
         other => panic!("io_reply MRef must be the caller's ref, got {other:?}"),
     }
     assert!(
-        matches!(els[2].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        matches!(&els[2], EtfTerm::Atom(a) if a.as_str() == "ok"),
         "put_chars io_reply result must be ok, got {:?}",
         els[2]
     );
@@ -184,16 +193,16 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
 }
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning it.
-fn poll_for_reply(sched: &mut Scheduler, caller: &DreamPid, tries: usize) -> DreamTerm {
+fn poll_for_reply(sched: &mut Scheduler, caller: &DreamPid, tries: usize) -> EtfTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(caller, |process| {
-                process.inbox.try_receive(|_| true)
-            })
-            .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
-            return msg;
+        match sched.test_take_mailbox_message(caller) {
+            Ok(Some(message)) => return dreamvm_etf::owned_to_etf(message).expect("project io reply ETF"),
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {},
+            Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));
     }
