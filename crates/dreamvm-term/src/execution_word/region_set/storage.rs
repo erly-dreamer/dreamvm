@@ -19090,6 +19090,19 @@ struct PreparedFragmentHeapCopy {
     retirement: B5RetirementPlan,
 }
 
+enum PreparedMultiFragmentHeapCopy {
+    Replacement(PreparedFragmentHeapCopy),
+    EmptyMapAppend(PreparedEmptyMapAppend),
+}
+
+struct PreparedEmptyMapAppend {
+    tail: PreparedTermBuildTail<'static>,
+    plan: FragmentCopyPlan,
+    existing_roots: Box<[ExecutionWord]>,
+    exported_roots: Box<[ExecutionWord]>,
+    binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+}
+
 struct MultiFragmentHeapCopySuccess {
     owner: RegionSetOwner,
     existing_roots: Box<[ExecutionWord]>,
@@ -28161,24 +28174,69 @@ impl RegionSetOwner {
             arm_fragment_heap_copy_retire_panic_for_test();
         }
 
-        let mut candidate = prepared.candidate;
-        let retirement_incident = self.commit_stopped_replacement(
-            &mut candidate,
-            prepared.retirement,
-            "a validated multi-source Fragment copy publishes one handle",
-        );
+        let (
+            existing_roots,
+            exported_roots,
+            imported_binary_vheap,
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+            retirement_incident,
+        ) = match prepared {
+            PreparedMultiFragmentHeapCopy::Replacement(prepared) => {
+                let mut candidate = prepared.candidate;
+                let incident = self.commit_stopped_replacement(
+                    &mut candidate,
+                    prepared.retirement,
+                    "a validated multi-source Fragment copy publishes one handle",
+                );
+                (
+                    prepared.existing_roots,
+                    prepared.exported_roots,
+                    prepared.imported_binary_vheap,
+                    prepared.replacement_young_binary_words,
+                    prepared.replacement_old_binary_words,
+                    incident,
+                )
+            }
+            PreparedMultiFragmentHeapCopy::EmptyMapAppend(mut prepared) => {
+                // All allocation, shape, extent, root, fault and binding
+                // checks are complete. Move only the qualified empty map
+                // into the checked record hole, then use the sole writer.
+                let Some(PreparedFragmentDescriptor::FlatMap(map)) =
+                    prepared.plan.descriptor_inputs[0].take()
+                else {
+                    unreachable!("the prepared empty map remains present until commit")
+                };
+                let record = ResidentFlatMapDescriptor::new(
+                    0,
+                    FlatMapPhysicalOrder::CanonicalAtBuild,
+                    map.destination_children.into_boxed_slice(),
+                )
+                .expect("the checked empty map has no destination children");
+                prepared.tail.records[0].1 = Some(ResidentDescriptorInput::FlatMap(record));
+                self.commit_prepared_term_tail(prepared.tail);
+                (
+                    prepared.existing_roots,
+                    prepared.exported_roots,
+                    B5BinaryVHeapScan::default(),
+                    prepared.binary_vheap_base.young_binary_words,
+                    prepared.binary_vheap_base.old_binary_words,
+                    None,
+                )
+            }
+        };
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
         let source_incident =
             retire_sources(sources).then_some(B5RetirementIncident::FragmentSource);
         Ok(MultiFragmentHeapCopySuccess {
             owner: self,
-            existing_roots: prepared.existing_roots,
-            exported_roots: prepared.exported_roots,
+            existing_roots,
+            exported_roots,
             source_root_counts,
-            imported_binary_vheap: prepared.imported_binary_vheap,
-            replacement_young_binary_words: prepared.replacement_young_binary_words,
-            replacement_old_binary_words: prepared.replacement_old_binary_words,
+            imported_binary_vheap,
+            replacement_young_binary_words,
+            replacement_old_binary_words,
             retirement_incident: retirement_incident.or(source_incident),
         })
     }
@@ -36050,7 +36108,7 @@ impl RegionSetOwner {
         output_plan: &mut MultiFragmentOutputPlan,
         copy_faults: &FragmentHeapCopyFaultSelector,
         import_faults: &OwnedTermImportBatchFaultSelector,
-    ) -> Result<(PreparedFragmentHeapCopy, Box<[usize]>), FragmentHeapCopyRejection> {
+    ) -> Result<(PreparedMultiFragmentHeapCopy, Box<[usize]>), FragmentHeapCopyRejection> {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
         if fragments.is_empty()
             && matches!(
@@ -36327,6 +36385,113 @@ impl RegionSetOwner {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         if !has_exact_capacity(&exported_roots, output_root_count) {
             return Err(FragmentHeapCopyRejection::Allocation);
+        }
+        // The qualified module-literal planner above proves lineage and the
+        // empty map's canonical shape. No child or lease needs relocation.
+        // Preserve its prepared input until the final destination check.
+        if fragments.len() == 1
+            && fragments[0].module_literal_hamt_states().is_some()
+            && matches!(
+                output_plan,
+                MultiFragmentOutputPlan::ExportSelectedRoots { .. }
+            )
+            && plans[0].objects().len() == 1
+            && plans[0].objects()[0].root.shape() == FragmentObjectShape::HamtMap
+            && plans[0].direct_words == 0
+            && plans[0].direct_starts.is_empty()
+            && plans[0].descriptor_inputs.len() == 1
+            && plans[0].binary_inputs.iter().all(Option::is_none)
+            && matches!(plans[0].descriptor_inputs[0].as_ref(),
+                Some(PreparedFragmentDescriptor::FlatMap(map))
+                if map.pair_count == 0 && map.source_children.is_empty()
+                    && map.destination_children.is_empty()
+                    && map.destination_children.capacity() == 0)
+            && matches!(plans[0].objects()[0].placement,
+                FragmentCopyPlacement::Cold { zero_based_slot }
+                if zero_based_slot == source.descriptor.cold_len)
+            && plans[0].objects()[0].binary_lease_slot.is_none()
+            && plans[0].exported().iter().all(|index| *index == 0)
+            && !plans[0].exported().is_empty()
+            && descriptor.cold_len <= source.descriptor.cold_capacity
+        {
+            let record = layout.records[source.descriptor.cold_len];
+            if record.kind != DescriptorRecordKind::ResidentFlatMap {
+                return Err(FragmentHeapCopyRejection::Destination);
+            }
+            if validate_record_extent(
+                record.offset,
+                record.kind.layout(),
+                source.allocation.size(),
+            )
+            .is_ok()
+                && source.allocation.align() >= record.kind.layout().align()
+            {
+                let slot = ColdDescriptorSlot {
+                    generation: DescriptorSlotGeneration::INITIAL,
+                    locator: PackedDescriptorRecordLocator::new(record.kind, record.offset)
+                        .map_err(map_fragment_build_rejection)?,
+                };
+                // Validate the entire retained cohort before preparing any
+                // live writes. The sole added object has no children or leases.
+                trace_b5_reachability(&source, existing_roots)
+                    .map_err(map_fragment_import_scan_rejection)?;
+                let mut retained_roots = Vec::new();
+                retained_roots
+                    .try_reserve_exact(existing_roots.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                retained_roots.extend_from_slice(existing_roots);
+                let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for index in plans[0].exported() {
+                    let object = &plans[0].objects()[*index];
+                    exported_roots.push(fragment_root_word(
+                        &plans[0],
+                        object.root,
+                        source.base,
+                        &source.direct,
+                    )?);
+                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
+                        exported_roots.len(),
+                    ))?;
+                }
+                let exported_roots = finish_exact_box(exported_roots, output_root_count)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let source_root_counts = finish_exact_box(root_counts, source_count)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let mut records = Vec::new();
+                records
+                    .try_reserve_exact(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                records.push((record, None, slot));
+                copy_faults.check_allocation(
+                    FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+                )?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(1))?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(1))?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(1))?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
+                let tail = PreparedTermBuildTail {
+                    base: source.base,
+                    allocation: source.allocation,
+                    direct: source.direct,
+                    descriptor: source.descriptor,
+                    young_end: source.descriptor.young_len,
+                    cold_end: descriptor.cold_len,
+                    words: Vec::new(),
+                    starts: &[],
+                    records,
+                };
+                return Ok((
+                    PreparedMultiFragmentHeapCopy::EmptyMapAppend(PreparedEmptyMapAppend {
+                        tail,
+                        plan: plans.pop().expect("one qualified empty-map plan"),
+                        existing_roots: retained_roots,
+                        exported_roots,
+                        binary_vheap_base,
+                    }),
+                    source_root_counts,
+                ));
+            }
         }
         let faults = copy_faults.relocation();
         let (mut draft, direct) =
@@ -36875,7 +37040,7 @@ impl RegionSetOwner {
         let replacement_old_binary_words = binary_vheap_base.old_binary_words;
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
         Ok((
-            PreparedFragmentHeapCopy {
+            PreparedMultiFragmentHeapCopy::Replacement(PreparedFragmentHeapCopy {
                 candidate,
                 existing_roots: rewritten_existing_roots,
                 exported_roots,
@@ -36883,7 +37048,7 @@ impl RegionSetOwner {
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement: source.retirement_plan(),
-            },
+            }),
             finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
         ))
@@ -59305,6 +59470,121 @@ mod tests {
         let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
         assert_eq!(retired.live_registrations, before.live_registrations);
         assert_eq!(retired.retirements, before.retirements + 1);
+    }
+
+    #[test]
+    fn activated_empty_map_import_appends_one_fresh_aliased_descriptor() {
+        let domain = Domain::new();
+        let literal = EtfTerm::Map(Vec::new());
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let fixture = binary_graph_fixture(&domain);
+        let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+        let grown = match fixture.owner.grow_stopped(
+            fixture.roots,
+            B5Growth {
+                young_capacity: descriptor.young_capacity,
+                old_capacity: descriptor.old_capacity,
+                cold_capacity: descriptor.cold_capacity + 4,
+            },
+        ) {
+            Ok(grown) => grown,
+            Err(failure) => panic!("fixture growth refused: {:?}", failure.rejection),
+        };
+        let mut owner = grown.owner;
+        let roots = grown.roots;
+        let base = owner.scan_binary_vheap(&roots).unwrap();
+        let before = owner_projection_state(&owner);
+        for fault in [
+            FragmentHeapCopyFaultPoint::AfterPlanning,
+            FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+            FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+            FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
+            FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+            FragmentHeapCopyFaultPoint::BeforeSwap,
+        ] {
+            assert!(
+                owner
+                    .install_prepared_same_vm_module_literal_batch_with_fault(
+                        &domain.lease,
+                        roots.clone(),
+                        prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+                        RegionSetFragmentInstallVHeapBase {
+                            young_binary_words: base.young_words,
+                            old_binary_words: base.old_words
+                        },
+                        OwnedTermImportBatchFaultPoint::Copy(fault),
+                    )
+                    .is_err(),
+                "empty-map import must refuse at {fault:?}"
+            );
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+        let commit = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                roots.clone(),
+                prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                },
+            )
+            .unwrap();
+        let after = owner_projection_state(&owner);
+        assert_eq!(after.base_address, before.base_address);
+        assert_eq!(after.requested_bytes, before.requested_bytes);
+        assert_eq!(after.direct_words, before.direct_words);
+        assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 1);
+        assert_eq!(
+            &after.descriptors[..before.descriptors.len()],
+            before.descriptors.as_ref()
+        );
+        assert_eq!(
+            commit.rewritten_existing_roots.as_deref(),
+            Some(roots.as_ref())
+        );
+        assert_eq!(commit.exported_roots.len(), 2);
+        assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+        assert_eq!(
+            commit.report.replacement_young_binary_words,
+            base.young_words
+        );
+        assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
+        assert_eq!(commit.report.imported_young_binary_words, 0);
+        assert!(
+            matches!(after.descriptors.last(), Some(DescriptorProjectionState::FlatMap {
+            pair_count: 0, order: FlatMapPhysicalOrder::CanonicalAtBuild, children, ..
+        }) if children.is_empty())
+        );
+        let next = owner
+            .install_prepared_same_vm_module_literal_batch_with_fault(
+                &domain.lease,
+                roots,
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                },
+                OwnedTermImportBatchFaultPoint::Copy(
+                    FragmentHeapCopyFaultPoint::PanicOnSourceRetirement,
+                ),
+            )
+            .unwrap();
+        assert_ne!(next.exported_roots[0], commit.exported_roots[0]);
+        assert!(next.retirement_incident);
+        drop(cohort);
+        for root in [commit.exported_roots[0], next.exported_roots[0]] {
+            owner.with_owner_term_ref(root, |_| ()).unwrap();
+        }
+        owner.close();
     }
 
     #[test]

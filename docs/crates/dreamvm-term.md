@@ -59,6 +59,13 @@ and hibernate keeps only its initialized records.
 Resident single and batch imports preserve the unused record tail already
 allocated by their source, after consuming added records against it. They do
 not create backing for vacant directory slots or change detached layouts.
+A qualified module-literal batch containing one empty map can fill one
+vacant descriptor slot when its record fits the existing native tail. Every
+exported alias names that fresh slot. Planning retains the exact module lineage
+proof and validates the complete resident roots before final destination
+binding. The prepared map moves only after all refusal and fault checks; the
+existing tail writer publishes the initialized length last. Source retirement
+remains contained after publication, and capacity misses use replacement.
 
 Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
