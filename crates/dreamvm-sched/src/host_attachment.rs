@@ -557,6 +557,7 @@ struct HostAttachmentEntry {
 pub(crate) struct RustHostAttachmentRootAuthority<'scope> {
     entry: &'scope HostAttachmentEntry,
     purpose: RustHostEffectPurpose,
+    retained_send: bool,
 }
 
 impl RustHostAttachmentRootAuthority<'_> {
@@ -577,7 +578,9 @@ impl RustHostAttachmentRootAuthority<'_> {
         } = self.entry;
         assert!(
             match self.purpose {
-                RustHostEffectPurpose::Live => matches!(phase, HostAttachmentPhase::Active(_)),
+                RustHostEffectPurpose::Live => matches!(phase, HostAttachmentPhase::Active(_))
+                    || (self.retained_send && matches!(phase,
+                        HostAttachmentPhase::Pending { .. } | HostAttachmentPhase::ActiveGated { .. })),
                 RustHostEffectPurpose::TerminalCallback => matches!(
                     phase,
                     HostAttachmentPhase::TerminalPending { .. }
@@ -596,6 +599,7 @@ impl RustHostAttachmentRootAuthority<'_> {
         RustHostAttachmentRootAuthority {
             entry: self.entry,
             purpose: self.purpose,
+            retained_send: self.retained_send,
         }
     }
 
@@ -995,6 +999,30 @@ impl HostAttachmentStore {
         Some(RustHostAttachmentRootAuthority {
             entry,
             purpose: RustHostEffectPurpose::Live,
+            retained_send: false,
+        })
+    }
+
+    /// Retain startup ownership for one already withdrawn exact send source.
+    #[cfg(feature = "beam")]
+    pub(crate) fn exact_retained_send_root_authority(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+    ) -> Option<RustHostAttachmentRootAuthority<'_>> {
+        if self.key_for(pid, directory) != Some(key) {
+            return None;
+        }
+        let entry = self.entries.iter().find(|entry| Self::entry_matches(entry, pid, key))?;
+        if !matches!(entry.phase, HostAttachmentPhase::Pending { .. }
+            | HostAttachmentPhase::ActiveGated { .. } | HostAttachmentPhase::Active(_)) {
+            return None;
+        }
+        Some(RustHostAttachmentRootAuthority {
+            entry,
+            purpose: RustHostEffectPurpose::Live,
+            retained_send: true,
         })
     }
 
@@ -1018,6 +1046,7 @@ impl HostAttachmentStore {
         Some(RustHostAttachmentRootAuthority {
             entry,
             purpose: RustHostEffectPurpose::TerminalCallback,
+            retained_send: false,
         })
     }
 
@@ -1258,26 +1287,6 @@ impl HostAttachmentStore {
             entry.key.directory_generation(),
             entry.key,
         ))
-    }
-
-    /// Keep an admitted FIFO source unprepared until its exact startup gate opens.
-    #[cfg(feature = "beam")]
-    pub(crate) fn selected_send_startup_pending(
-        &self,
-        pid: &Pid,
-        directory: DirectoryGeneration,
-        key: HostAttachmentKey,
-    ) -> bool {
-        self.key_for(pid, directory) == Some(key)
-            && self.entries.iter().any(|entry| {
-                Self::entry_matches(entry, pid, key)
-                    && entry.pending_send.is_some()
-                    && matches!(
-                        entry.phase,
-                        HostAttachmentPhase::Pending { .. }
-                            | HostAttachmentPhase::ActiveGated { .. }
-                    )
-            })
     }
 
     /// Return one active host's exact root-scope identity without exposing its
@@ -2061,13 +2070,22 @@ mod selected_tests {
             )
             .unwrap_or_else(|_| panic!("the exact startup attachment retains one send head"));
 
-        assert!(store.selected_send_startup_pending(&pid, directory, key));
+        assert!(store.exact_active_root_authority(&pid, directory).is_none());
+        store.exact_retained_send_root_authority(&pid, directory, key).unwrap().retain();
         store.mark_active_gated(&pid, key, &gate);
-        assert!(store.selected_send_startup_pending(&pid, directory, key));
+        assert!(store.exact_active_root_authority(&pid, directory).is_none());
+        store.exact_retained_send_root_authority(&pid, directory, key).unwrap().retain();
+        let (progressed, exits) = store.drive_selected_with(
+            |_, _| panic!("a gated retained source cannot dispatch a host callback"),
+            |_, _, _| {},
+        );
+        assert!(!progressed);
+        assert!(exits.is_empty());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert!(!store.release(&pid, directory, key, &gate));
         gate.release();
         assert!(store.release(&pid, directory, key, &gate));
-        assert!(!store.selected_send_startup_pending(&pid, directory, key));
+        assert!(store.exact_active_root_authority(&pid, directory).is_some());
 
         let (progressed, exits) = store.drive_selected_with(
             |_pid, work| match work {

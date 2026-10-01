@@ -43583,6 +43583,24 @@ impl ProcessKernel {
         ),
         RustHostGcBlock,
     > {
+        self.split_rust_host_gc_owner_for_source(pid, directory, purpose, None)
+    }
+
+    #[cfg(feature = "beam")]
+    fn split_rust_host_gc_owner_for_source<'scope>(
+        &'scope mut self,
+        pid: &'scope DreamPid,
+        directory: DirectoryGeneration,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+        retained_send: Option<HostAttachmentKey>,
+    ) -> Result<
+        (
+            &'scope mut ProcessState,
+            &'scope mut ResidentStore,
+            RustHostNativeOwnerAuthority<'scope>,
+        ),
+        RustHostGcBlock,
+    > {
         let Self {
             state,
             residents,
@@ -43635,7 +43653,10 @@ impl ProcessKernel {
         }
         let attachment = match purpose {
             crate::host_attachment::RustHostEffectPurpose::Live => {
-                host_attachments.exact_active_root_authority(pid, directory)
+                match retained_send {
+                    Some(key) => host_attachments.exact_retained_send_root_authority(pid, directory, key),
+                    None => host_attachments.exact_active_root_authority(pid, directory),
+                }
             }
             crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
                 host_attachments.exact_callback_root_authority(pid, directory)
@@ -43729,7 +43750,7 @@ impl ProcessKernel {
         let ordinary_trace_count = preflight.ordinary_trace_count();
         let atom_table = Arc::clone(&self.atom_table);
         let (state_owner, residents, native_owner) =
-            match self.split_rust_host_gc_owner(pid, directory, purpose) {
+            match self.split_rust_host_gc_owner_for_source(pid, directory, purpose, Some(key)) {
                 Ok(parts) => parts,
                 Err(_) => {
                     if let Some(request) = installed_detach {
@@ -57433,17 +57454,6 @@ impl ProcessKernel {
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
         use dreamvm_messaging::SelectedNodeReplyPreparation;
-
-        // A thread can enqueue an effect before its startup acknowledgement
-        // releases the host drive gate. Keep that source at the FIFO head;
-        // the independent child-request drain publishes its exact activation.
-        if self.host_attachments.selected_send_startup_pending(
-            expected_pid,
-            expected_directory,
-            expected_key,
-        ) {
-            return RustHostSelectedSendDrive::Retry;
-        }
 
         let Some((pid, directory, key, pending)) = self.host_attachments.take_selected_send()
         else {
