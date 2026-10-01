@@ -1399,6 +1399,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-gc",
+ "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-timer",
