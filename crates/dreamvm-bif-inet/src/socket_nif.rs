@@ -9790,50 +9790,11 @@ mod tests {
         }
     }
 
-    fn ok_value(result: &Term) -> Term {
-        match result.view() {
-            ReprView::Tuple(elements)
-                if elements.len() == 2 && atom_name(&elements[0]) == Some("ok") =>
-            {
-                elements[1].clone()
-            }
-            _ => panic!("expected {{ok, Value}}, got {result:?}"),
-        }
-    }
-
     fn returned_term(result: Result<NativeOutcome, Exception>) -> Term {
         match result.expect("BIF outcome") {
             NativeOutcome::Return(term) => term,
             NativeOutcome::Trap(_) => panic!("off-slot option call unexpectedly trapped"),
             other => panic!("off-slot option call returned {other:?}"),
-        }
-    }
-
-    fn assert_socket_abort_message(
-        message: &dreamvm_resources::PidMessage,
-        socket: &Term,
-        handle: &Term,
-    ) {
-        let expected_socket = socket_ref_identity(socket).expect("socket reference");
-        let ReprView::Ref(expected_handle) = handle.view() else {
-            panic!("select handle is a reference")
-        };
-        let (payload, token, priority) = message.message.clone().into_parts();
-        assert!(matches!(token, StagedToken::Preserve));
-        assert!(!priority);
-        let OwnedMessagePayload::Recipe(recipe) = payload else {
-            panic!("socket notification is a destination recipe")
-        };
-        match recipe.as_ref() {
-            OwnedMessageBuildRecipe::SocketSelect {
-                socket,
-                event: SocketSelectEvent::Abort { handle, reason },
-            } => {
-                assert_eq!(socket, &expected_socket);
-                assert_eq!(handle, expected_handle);
-                assert_eq!(reason.as_str(), "closed");
-            }
-            other => panic!("expected socket abort recipe, got {other:?}"),
         }
     }
 
@@ -9864,168 +9825,6 @@ mod tests {
         socket
     }
 
-    fn listening_socket_for_select_test() -> (Term, SocketAddr) {
-        let opts = Term::map_from_pairs(vec![(atom("use_registry"), atom("false"))]);
-        let socket = opened_ref(
-            &open_for_test(atom("inet"), atom("stream"), atom("tcp"), opts).expect("open listener"),
-        );
-        let bind = Term::map_from_pairs(vec![
-            (atom("family"), atom("inet")),
-            (atom("addr"), atom("loopback")),
-            (atom("port"), Term::from(0i64)),
-        ]);
-        assert_eq!(
-            bif_ps_bind_2_inner(socket.clone(), bind).expect("bind listener"),
-            ok()
-        );
-        assert_eq!(
-            bif_ps_listen_2_inner(socket.clone(), Term::from(8i64)).expect("listen"),
-            ok()
-        );
-        let address = {
-            let slot = get_slot(&socket).expect("listener slot");
-            let state = slot.state.lock().expect("listener state");
-            match &*state {
-                SockState::Listener(listener) => listener.local_addr().expect("listener address"),
-                _ => panic!("expected listener socket"),
-            }
-        };
-        (socket, address)
-    }
-
-    fn stream_socket_for_select_test() -> Term {
-        let opts = Term::map_from_pairs(vec![(atom("use_registry"), atom("false"))]);
-        opened_ref(
-            &open_for_test(atom("inet"), atom("stream"), atom("tcp"), opts)
-                .expect("open stream socket"),
-        )
-    }
-
-    fn connect_return(socket: Term, handle: Term, address: SocketAddr) -> Term {
-        returned_term(bif_ps_connect_3_inner(
-            socket,
-            handle,
-            sockaddr_term(&address),
-        ))
-    }
-
-    fn accept_return(socket: Term, handle: Term) -> Term {
-        returned_term(bif_ps_accept_2_inner(socket, handle))
-    }
-
-    fn assert_accepted(result: &Term) -> Term {
-        assert!(
-            matches!(result.view(), ReprView::Tuple(elements)
-                if elements.len() == 2
-                    && atom_name(&elements[0]) == Some("ok")
-                    && matches!(elements[1].view(), ReprView::Ref(_))),
-            "expected accepted socket, got {result:?}"
-        );
-        opened_ref(result)
-    }
-
-    fn recvfrom_return(socket: Term, handle: Term) -> Term {
-        returned_term(bif_ps_recvfrom_4_inner(
-            socket,
-            Term::from(4i64),
-            Term::nil(),
-            handle,
-        ))
-    }
-
-    fn connected_stream_for_select_test(
-        registry: &Arc<PrimSocketRegistry>,
-        inbox: &Arc<NativeMessageInbox>,
-        owner: &Pid,
-    ) -> (Term, std::net::TcpStream) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let peer = std::net::TcpStream::connect(listener.local_addr().expect("listener address"))
-            .expect("connect peer");
-        let accepted = listener.accept().expect("accept stream").0;
-        accepted.set_nonblocking(true).expect("nonblocking stream");
-        socket2::SockRef::from(&accepted)
-            .set_send_buffer_size(4 * 1024)
-            .expect("small send buffer");
-        let stream = TcpStream::from_std(accepted).expect("tokio stream");
-        let socket = register_accepted(
-            registry,
-            inbox,
-            stream,
-            SockIdentity {
-                domain: SockDomain::Inet,
-                typ: SockType::Stream,
-                protocol: libc::IPPROTO_TCP,
-            },
-            Some(owner.clone()),
-            false,
-        );
-        (socket, peer)
-    }
-
-    /// Fill the host send buffer until Tokio observes `WouldBlock`, returning
-    /// the exact number of bytes the peer can drain to make it writable again.
-    fn fill_stream_send_buffer(socket: &Term) -> usize {
-        let slot = get_slot(socket).expect("live stream slot");
-        let wr = {
-            let state = slot.state.lock().expect("slot state");
-            match &*state {
-                SockState::Stream(stream) => Arc::clone(&stream.wr),
-                _ => panic!("expected stream socket"),
-            }
-        };
-        let chunk = [0x5au8; 64 * 1024];
-        let mut written = 0;
-        for _ in 0..512 {
-            match try_write_now(&wr, &chunk, 0) {
-                WriteNow::Complete(count) | WriteNow::Partial(count) => {
-                    assert!(count > 0, "host reported a zero-byte stream write");
-                    written += count;
-                }
-                WriteNow::WouldBlock => return written,
-                WriteNow::Error(error) => panic!("fill send buffer: {error}"),
-            }
-        }
-        panic!("stream send buffer accepted more than 32 MiB without blocking")
-    }
-
-    fn send_return(socket: Term, handle: Term) -> Term {
-        returned_term(bif_ps_send_4_inner(
-            socket,
-            Term::binary(b"data".to_vec()),
-            Term::nil(),
-            handle,
-        ))
-    }
-
-    fn recv_return(socket: Term, length: usize, handle: Term) -> Term {
-        returned_term(bif_ps_recv_4_inner(
-            socket,
-            Term::from(length as i64),
-            Term::nil(),
-            handle,
-        ))
-    }
-
-    fn assert_recv_data(result: &Term, expected: &[u8]) {
-        assert!(
-            matches!(result.view(), ReprView::Tuple(elements)
-                if elements.len() == 2
-                    && atom_name(&elements[0]) == Some("ok")
-                    && matches!(elements[1].view(), ReprView::Binary(data) if data == expected)),
-            "expected receive data {expected:?}, got {result:?}"
-        );
-    }
-
-    fn assert_blocked_send(result: &Term) {
-        assert!(
-            matches!(result.view(), ReprView::Tuple(elements)
-                if elements.len() == 2
-                    && atom_name(&elements[0]) == Some("select")
-                    && matches!(elements[1].view(), ReprView::Int(0))),
-            "expected {{select, 0}}, got {result:?}"
-        );
-    }
-
     /// Receive one datagram on an inet test descriptor.
     async fn test_udp_recv_from(
         socket: &ModernDatagram,
@@ -10047,18 +9846,6 @@ mod tests {
             },
             _ => panic!("expected bound UDP socket"),
         }
-    }
-
-    fn arm_sendto_select_for_test(socket: &Term, handle: &Term, owner: Pid) {
-        let slot = get_slot(socket).expect("live UDP slot");
-        let udp = {
-            let state = slot.state.lock().expect("slot");
-            match &*state {
-                SockState::Udp(udp) => Arc::clone(udp),
-                _ => panic!("expected bound UDP socket"),
-            }
-        };
-        arm_sendto_ready(&slot, socket, handle, owner, udp);
     }
 
     fn sendto_continuation(address: SocketAddr) -> Term {
