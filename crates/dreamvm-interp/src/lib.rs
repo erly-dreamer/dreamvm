@@ -4290,6 +4290,16 @@ enum ResidentEtsDeleteRoute {
     },
 }
 
+/// Source role retained by one bounded ETS detach transaction.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ResidentEtsDetachSource {
+    MatchPattern,
+    HeirData,
+    InsertKey,
+    InsertObject,
+}
+
 struct ResidentEtsHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
@@ -4316,6 +4326,7 @@ struct ResidentEtsHolder {
     match_binding_count: usize,
     match_row_count: usize,
     match_result_steps: Vec<ResidentEtsMatchResultStep>,
+    source_detach: Option<(ResidentEtsDetachSource, dreamvm_gc::ProcessOwnedTermCohortDetachSession)>,
     insert_batch: Option<selected_ets_insert::Batch>,
     select_delete_table: Option<Arc<ResidentEtsTable>>,
     select_delete: Option<selected_ets_delete::Publication>,
@@ -19312,6 +19323,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             match_binding_count: 0,
             match_row_count: 0,
             match_result_steps: Vec::new(),
+            source_detach: None,
             insert_batch: None,
             select_delete_table: None,
             select_delete: None,
@@ -21301,9 +21313,71 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Retain the complete source graph across bounded ETS detach steps.
+    #[doc(hidden)]
+    pub fn ets_source_detach_installed(&self, request: &ResidentEtsRequest, source: ResidentEtsDetachSource) -> Result<bool, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        match self.resident_ets.as_ref().expect("validated holder").source_detach.as_ref() {
+            Some((retained, _)) if *retained != source => Err(ResidentEtsFailure::StaleRequest),
+            retained => Ok(retained.is_some()),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn start_ets_source_detach(
+        &mut self, request: &ResidentEtsRequest, source: ResidentEtsDetachSource,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>, lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>, ResidentEtsFailure> {
+        if self.ets_source_detach_installed(request, source)? { return Err(ResidentEtsFailure::StaleRequest); }
+        let word = match source {
+            ResidentEtsDetachSource::MatchPattern => self.ets_match_pattern_source_word(request)?,
+            ResidentEtsDetachSource::HeirData => self.ets_heir_data_source(request)?,
+            ResidentEtsDetachSource::InsertKey => self.ets_insert_source_word(request, true)?,
+            ResidentEtsDetachSource::InsertObject => self.ets_insert_source_word(request, false)?,
+        };
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[word]) {
+            Ok(detach) => detach, Err(failure) => return Ok(Err(failure)),
+        };
+        self.resident_ets.as_mut().expect("validated holder").source_detach = Some((source, detach));
+        Ok(Ok(()))
+    }
+
+    #[doc(hidden)]
+    pub fn with_ets_source_detach_mut<R>(&mut self, request: &ResidentEtsRequest,
+        use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
+    ) -> Result<R, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let (_, detach) = self.resident_ets.as_mut().expect("validated holder").source_detach.as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        Ok(use_detach(detach))
+    }
+
+    #[doc(hidden)]
+    pub fn take_ets_source_detach(&mut self, request: &ResidentEtsRequest)
+        -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        Ok(self.resident_ets.as_mut().expect("validated holder").source_detach.take()
+            .ok_or(ResidentEtsFailure::StaleRequest)?.1)
+    }
+
+    #[doc(hidden)]
+    pub fn finish_ets_source_detach(&mut self, request: &ResidentEtsRequest,
+        source: ResidentEtsDetachSource, cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), ResidentEtsFailure> {
+        if let Err(failure) = self.validate_ets_request(request) { return Err(failure); }
+        if cohort.len() != 1 { return Err(ResidentEtsFailure::StaleRequest); }
+        let owned = cohort.into_terms().next().expect("single source cohort");
+        let result = match source {
+            ResidentEtsDetachSource::MatchPattern => self.install_ets_match_pattern_source(request, owned),
+            ResidentEtsDetachSource::HeirData => self.finish_ets_heir_data_detach(request, owned),
+            ResidentEtsDetachSource::InsertKey => self.install_ets_insert_source(request, true, owned),
+            ResidentEtsDetachSource::InsertObject => self.install_ets_insert_source(request, false, owned),
+        };
+        result.map_err(|(failure, owned)| { drop(owned); failure })
+    }
+
     /// Return the still-inventoried pattern before its table-independent
     /// bounded compilation starts.
-
     #[doc(hidden)]
     pub fn ets_match_pattern_source_word(
         &self,
@@ -43417,6 +43491,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .iter_mut()
                     .chain(self.parked_resident_ets_folds.iter_mut())
                 {
+                    if let Some((_, detach)) = holder.source_detach.as_mut() {
+                        detach.visit_roots_mut(|root| visit(InterpreterExecutionRootRole::ResidentEts, root));
+                    }
                     if let Some(batch) = holder.insert_batch.as_mut() {
                         batch.visit_roots_mut(|root| {
                             visit(InterpreterExecutionRootRole::ResidentEts, root)
@@ -43780,6 +43857,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .insert_batch
                                 .as_ref()
                                 .map_or(0, selected_ets_insert::Batch::root_count)
+                                + holder.source_detach.as_ref().map_or(0, |(_, detach)| detach.root_count())
                                 + usize::from(holder.key_root.is_some())
                                 + usize::from(holder.candidate_root.is_some())
                                 + usize::from(holder.default_root.is_some())

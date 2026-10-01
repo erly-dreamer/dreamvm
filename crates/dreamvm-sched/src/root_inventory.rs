@@ -3104,6 +3104,20 @@ pub(crate) enum RunningResidentPersistentTermDetachOutcome {
     SourcesReady { work_charged: usize },
 }
 
+pub(crate) enum RunningResidentEtsDetachFailure {
+    Request(dreamvm_interp::ResidentEtsFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
+}
+
+pub(crate) enum RunningResidentEtsDetachOutcome {
+    Retry { work_charged: usize },
+    SourcesReady { work_charged: usize },
+}
+
 /// Failure while detaching the exact Rustler call argument cohort.
 
 pub(crate) enum RunningResidentRustlerCallDetachFailure {
@@ -4872,6 +4886,169 @@ impl<'roots> RunningRootInventory<'roots> {
                     return Err(RunningResidentPersistentTermDetachFailure::Request(failure));
                 }
                 RunningResidentPersistentTermDetachOutcome::SourcesReady {
+                    work_charged: charged(work_charged),
+                }
+            }
+        };
+        drop((process, zero, table));
+        Ok(outcome)
+    }
+
+    pub(crate) fn advance_resident_ets_source_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentEtsRequest,
+        source: dreamvm_interp::ResidentEtsDetachSource,
+    ) -> Result<
+        RunningResidentEtsDetachOutcome,
+        RunningResidentEtsDetachFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a ETS detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a ETS detach retains its complete running root plan"
+        );
+
+        if !interp
+            .ets_source_detach_installed(request, source)
+            .map_err(RunningResidentEtsDetachFailure::Request)?
+        {
+            interp
+                .start_ets_source_detach(request, source, heap_scope, term_lease)
+                .map_err(RunningResidentEtsDetachFailure::Request)?
+                .map_err(
+                    |failure| RunningResidentEtsDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: 0,
+                    },
+                )?;
+            drop((process, zero, table));
+            return Ok(RunningResidentEtsDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_ets_source_detach_mut(request, |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningResidentEtsDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentEtsDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                },
+            )?;
+        let progress = interp
+            .with_ets_source_detach_mut(request, |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningResidentEtsDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentEtsDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: refresh_work,
+                },
+            )?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("ETS detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningResidentEtsDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_ets_source_detach_mut(request, |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningResidentEtsDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentEtsDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentEtsDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_ets_source_detach_mut(request, |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningResidentEtsDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentEtsDetachFailure::Source {
+                            retry_safe: cohort_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentEtsDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_ets_source_detach(request)
+                    .map_err(RunningResidentEtsDetachFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(
+                        |failure| RunningResidentEtsDetachFailure::Source {
+                            // The lower finish consumes its session. Its receipt
+                            // proves that every allocation need was already
+                            // satisfied, so any failure here is terminal.
+                            retry_safe: false,
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                if let Err(failure) =
+                    interp.finish_ets_source_detach(request, source, cohort)
+                {
+                    return Err(RunningResidentEtsDetachFailure::Request(failure));
+                }
+                RunningResidentEtsDetachOutcome::SourcesReady {
                     work_charged: charged(work_charged),
                 }
             }

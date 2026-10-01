@@ -1769,3 +1769,10 @@ Selected `ets:whereis/1` validates an atom name against the VM's resident
 registry and freezes its table identity before result construction. It uses
 the existing ETS metadata-result holder and root transaction, returning the
 magic table identity for a live name or `undefined` for an absent name.
+
+Selected ETS source detachment retains the existing bounded process cohort
+session in its request holder. Heir data, match patterns, insertion keys, and
+insertion objects use the complete running root inventory for each advance,
+including resident map semantic roots and refresh after collection. Allocation
+refusal preserves the transaction for retry; immutable publication consumes the
+ready session before advancing the original ETS stage.

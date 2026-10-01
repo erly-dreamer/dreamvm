@@ -25420,12 +25420,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Err(failure) => return RunningResidentMaterialization::Fatal(failure),
         };
-        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, request, failure| match task
-            .interp
-            .abort_ets_settlement(request)
-        {
-            Ok(()) => RunningResidentMaterialization::Fatal(failure),
-            Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, request, failure| {
+            match task.interp.abort_ets_settlement(request) {
+                Ok(()) => RunningResidentMaterialization::Fatal(failure),
+                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+            }
         };
         match action {
             Action::BuildInfo => {
@@ -25756,26 +25755,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => abort(task, request, failure),
                 }
             }
-            Action::DetachHeirData => {
-                let source = match task.interp.ets_heir_data_source(&request) {
-                    Ok(source) => source,
-                    Err(failure) => return abort(task, request, failure),
+            action @ (Action::DetachHeirData | Action::DetachMatchPattern | Action::DetachInsertKey | Action::DetachInsertObject) => {
+                use crate::root_inventory::{RunningResidentEtsDetachFailure as DetachFailure, RunningResidentEtsDetachOutcome as DetachOutcome};
+                use dreamvm_interp::ResidentEtsDetachSource as Source;
+                let source = match action {
+                    Action::DetachHeirData => Source::HeirData,
+                    Action::DetachMatchPattern => Source::MatchPattern,
+                    Action::DetachInsertKey => Source::InsertKey,
+                    Action::DetachInsertObject => Source::InsertObject,
+                    _ => unreachable!("ETS source detach action"),
                 };
-                let owned = match self.detach_running_owned_term(task, heap_scope, source) {
-                    Ok(owned) => owned,
-                    Err(RunningOwnedTermDetachFailure::RootInventory) => {
-                        return RunningResidentMaterialization::Retry(request);
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let progress = self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
+                    |term_lease, inventory| inventory.advance_resident_ets_source_detach(heap_scope, term_lease, &request, source));
+                match progress {
+                    Ok(Ok(DetachOutcome::Retry { work_charged })) => {
+                        task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        RunningResidentMaterialization::Retry(request)
                     }
-                    Err(RunningOwnedTermDetachFailure::Detach(_)) => {
-                        return abort(task, request, Failure::HeapInstall);
+                    Ok(Ok(DetachOutcome::SourcesReady { work_charged })) => {
+                        task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        RunningResidentMaterialization::Installed
                     }
-                };
-                match task.interp.finish_ets_heir_data_detach(&request, owned) {
-                    Ok(()) => RunningResidentMaterialization::Installed,
-                    Err((failure, owned)) => {
-                        drop(owned);
-                        abort(task, request, failure)
+                    Ok(Err(DetachFailure::Request(failure))) => abort(task, request, failure),
+                    Ok(Err(DetachFailure::Source { failure, work_charged, retry_safe })) => {
+                        task.interp.charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        if retry_safe { RunningResidentMaterialization::Retry(request) }
+                        else { drop(failure); abort(task, request, Failure::HeapInstall) }
                     }
+                    Err(_) => RunningResidentMaterialization::Retry(request),
                 }
             }
             Action::PrepareCreate => match task.interp.prepare_ets_create(&request) {
@@ -25900,31 +25909,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(failure) => abort(task, request, failure),
             },
-            Action::DetachMatchPattern => {
-                let source = match task.interp.ets_match_pattern_source_word(&request) {
-                    Ok(source) => source,
-                    Err(failure) => return abort(task, request, failure),
-                };
-                let owned = match self.detach_running_owned_term(task, heap_scope, source) {
-                    Ok(owned) => owned,
-                    Err(RunningOwnedTermDetachFailure::RootInventory) => {
-                        return RunningResidentMaterialization::Retry(request);
-                    }
-                    Err(RunningOwnedTermDetachFailure::Detach(_)) => {
-                        return abort(task, request, Failure::HeapInstall);
-                    }
-                };
-                match task
-                    .interp
-                    .install_ets_match_pattern_source(&request, owned)
-                {
-                    Ok(()) => RunningResidentMaterialization::Installed,
-                    Err((failure, owned)) => {
-                        drop(owned);
-                        abort(task, request, failure)
-                    }
-                }
-            }
             Action::AdvanceMatchPatternCompile => {
                 match task.interp.advance_ets_match_pattern_compile(&request) {
                     Ok(()) => RunningResidentMaterialization::Installed,
@@ -26054,29 +26038,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 {
                     Ok(()) => RunningResidentMaterialization::Installed,
                     Err(failure) => abort(task, request, failure),
-                }
-            }
-            action @ (Action::DetachInsertKey | Action::DetachInsertObject) => {
-                let key = matches!(action, Action::DetachInsertKey);
-                let source = match task.interp.ets_insert_source_word(&request, key) {
-                    Ok(source) => source,
-                    Err(failure) => return abort(task, request, failure),
-                };
-                let owned = match self.detach_running_owned_term(task, heap_scope, source) {
-                    Ok(owned) => owned,
-                    Err(RunningOwnedTermDetachFailure::RootInventory) => {
-                        return RunningResidentMaterialization::Retry(request);
-                    }
-                    Err(RunningOwnedTermDetachFailure::Detach(_)) => {
-                        return abort(task, request, Failure::HeapInstall);
-                    }
-                };
-                match task.interp.install_ets_insert_source(&request, key, owned) {
-                    Ok(()) => RunningResidentMaterialization::Installed,
-                    Err((failure, owned)) => {
-                        drop(owned);
-                        abort(task, request, failure)
-                    }
                 }
             }
             Action::CommitInsert => {
@@ -26223,9 +26184,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     Failure::Projection
                                 });
                             }
-                            Err(PreparationFailure::TermDomain(_)) => {
-                                return Err(Failure::HeapInstall);
-                            }
+                            Err(PreparationFailure::TermDomain(_)) => return Err(Failure::HeapInstall),
                         };
                         let retained_zero_roots = retained_zero_roots
                             .expect("an ETS import admitted every running root");
