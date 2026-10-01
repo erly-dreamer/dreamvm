@@ -464,6 +464,32 @@ fn sync_init_panic_before_ack_is_a_typed_init_failure() {
         ),
         other => panic!("a pre-ack panic must be InitFailed, got {other:?}"),
     }
+
+    let target = node.spawn_process_blocking(ProcessSpec::fiber(|fiber| {
+        let _ = fiber.try_recv::<u8>();
+        let _ = fiber.recv::<u8>();
+        panic!("kaboom after fiber startup receive");
+    })).expect("spawn fiber which has acknowledged startup");
+    let target_pid = target.pid().clone();
+    let (armed_tx, armed_rx) = channel();
+    let (reason_tx, reason_rx) = channel();
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        let _monitor = ctx.monitor(target_pid).await.expect("monitor startup fiber");
+        ctx.ready();
+        armed_tx.send(()).expect("report panic monitor armed");
+        while let Some(delivery) = ctx.recv::<u8>().await {
+            if let Delivery::Down { reason, .. } = delivery {
+                reason_tx.send(decode_owned::<RustPanic>(reason))
+                    .expect("report post-startup panic reason");
+                break;
+            }
+        }
+        Ok(())
+    })).expect("spawn post-startup panic observer");
+    armed_rx.recv_timeout(Duration::from_secs(1)).expect("monitor is armed before panic");
+    target.send_blocking(1_u8).expect("release post-startup panic");
+    assert_eq!(reason_rx.recv_timeout(Duration::from_secs(1)).expect("receive panic DOWN"),
+        Ok(RustPanic { message: Bytes::from(b"kaboom after fiber startup receive".to_vec()) }));
     drop(vm);
 }
 

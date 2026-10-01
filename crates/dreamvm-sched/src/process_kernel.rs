@@ -9733,13 +9733,22 @@ impl PreparedSelectedResidentTerminal {
         if self.prepared.startup_selected {
             debug_assert!(self.owner_exit.take_startup_close_reason().is_none());
         } else if let Some(reason) = self.owner_exit.take_startup_close_reason() {
-            if !lease.select_owned_startup_terminal(reason) {
+            let (selected, incident) = lease.select_owned_startup_fanout_terminal(reason);
+            if let Some(incident) = incident {
+                retain_first_panic(Err(incident), &mut self.prepared.holder_drop_panic);
+                self.mark_contained();
+            }
+            if !selected {
                 return Err(ResidentTerminalPrepareError::StartupTerminalChanged);
             }
         } else if lease.body().startup_cleanup.is_some() {
             return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
         }
         self.prepared.startup_selected = true;
+
+        if self.containment {
+            return Ok(ResidentTerminalSelection::Continue);
+        }
 
         let PreparedTerminalAttachment::RustHost(host) = &self.prepared.attachment else {
             return Ok(ResidentTerminalSelection::Continue);

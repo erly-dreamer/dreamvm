@@ -2884,6 +2884,28 @@ impl ExactChildCleanup {
         &mut self,
         reason: dreamvm_process::SelectedStartupCloseReason,
     ) -> Result<StartupTerminalSelection, ()> {
+        self.select_selected_runtime_terminal_inner(reason, false)
+            .map(|(selection, incident)| {
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                selection
+            })
+    }
+
+    /// Settle a fanout role while preserving an exact previously selected close.
+    pub(crate) fn select_fanout_runtime_terminal(
+        &mut self,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+    ) -> Result<(StartupTerminalSelection, Option<crate::host_attachment::HostPanic>), ()> {
+        self.select_selected_runtime_terminal_inner(reason, true)
+    }
+
+    fn select_selected_runtime_terminal_inner(
+        &mut self,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+        accept_existing: bool,
+    ) -> Result<(StartupTerminalSelection, Option<crate::host_attachment::HostPanic>), ()> {
         let selected = ChildCloseReason::Owned(reason);
         let mut binding = self
             .ticket
@@ -2895,7 +2917,13 @@ impl ExactChildCleanup {
             match &mut binding.terminal {
                 SelectedStartupBindingTerminal::Armed => {
                     binding.terminal = SelectedStartupBindingTerminal::Closing(Some(selected));
-                    return Ok(StartupTerminalSelection::CloseSelected);
+                    return Ok((StartupTerminalSelection::CloseSelected, None));
+                }
+                SelectedStartupBindingTerminal::Closing(_)
+                | SelectedStartupBindingTerminal::Completed if accept_existing => {
+                    drop(binding);
+                    let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(selected))).err();
+                    return Ok((StartupTerminalSelection::CloseSelected, incident));
                 }
                 SelectedStartupBindingTerminal::Closing(_)
                 | SelectedStartupBindingTerminal::Completed => return Err(()),
@@ -2904,10 +2932,17 @@ impl ExactChildCleanup {
         match slot.select_exact_cleanup_terminal_selected(&self.ticket, selected)? {
             SelectedRuntimeTerminalSelection::CloseSelected(runtime) => {
                 self.runtime = runtime;
-                Ok(StartupTerminalSelection::CloseSelected)
+                Ok((StartupTerminalSelection::CloseSelected, None))
             }
-            SelectedRuntimeTerminalSelection::ReadyWon(_unused) => {
-                Ok(StartupTerminalSelection::ReadyWon)
+            SelectedRuntimeTerminalSelection::ReadyWon(unused) => {
+                drop(binding);
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused))).err();
+                Ok((StartupTerminalSelection::ReadyWon, incident))
+            }
+            SelectedRuntimeTerminalSelection::AlreadySelected(unused) if accept_existing => {
+                drop(binding);
+                let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused))).err();
+                Ok((StartupTerminalSelection::CloseSelected, incident))
             }
             SelectedRuntimeTerminalSelection::AlreadySelected(_unused) => Err(()),
         }

@@ -5988,6 +5988,24 @@ impl<'store> RunLease<'store> {
         true
     }
 
+    /// Select the fanout role or retire it behind the exact existing winner.
+    pub(crate) fn select_owned_startup_fanout_terminal(
+        &mut self,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+    ) -> (bool, Option<crate::host_attachment::HostPanic>) {
+        let Some(cleanup) = self.body_mut().startup_cleanup.as_mut() else {
+            return (false, None);
+        };
+        match cleanup.select_fanout_runtime_terminal(reason) {
+            Ok((StartupTerminalSelection::CloseSelected, incident)) => (true, incident),
+            Ok((StartupTerminalSelection::ReadyWon, incident)) => {
+                self.body_mut().startup_cleanup.take();
+                (true, incident)
+            }
+            Err(()) => (false, None),
+        }
+    }
+
     /// Keep an exact selected startup close armed for physical halt cleanup.
     pub(crate) fn startup_terminal_is_selected(&self) -> bool {
         self.body().startup_cleanup.as_ref()
