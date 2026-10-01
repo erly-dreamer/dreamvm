@@ -19038,6 +19038,7 @@ struct B5Reachability {
     young_object_starts: Vec<u8>,
     old_object_starts: Vec<u8>,
     descriptors: Vec<u8>,
+    binary_charge_descriptor_start: usize,
     binary_vheap: B5BinaryVHeapScan,
 }
 
@@ -36470,8 +36471,23 @@ impl RegionSetOwner {
                     rejection,
                 ))
             })?;
-        let reachability = trace_b5_reachability(&candidate_source, &exported_roots)
-            .map_err(map_fragment_import_scan_rejection)?;
+        // The source descriptor prefix retains its existing binary charges.
+        // Traverse it for validity and aliases, but charge only new edges,
+        // including both imported and enclosing-builder binary descriptors.
+        let first_charged_descriptor = if matches!(
+            output_plan,
+            MultiFragmentOutputPlan::ImportedTermBuild { .. }
+        ) {
+            source.descriptor.cold_len
+        } else {
+            0
+        };
+        let reachability = trace_b5_reachability_charging_descriptor_suffix(
+            &candidate_source,
+            &exported_roots,
+            first_charged_descriptor,
+        )
+        .map_err(map_fragment_import_scan_rejection)?;
         for plan in &plans {
             for object in plan.objects() {
                 match object.placement {
@@ -48313,8 +48329,17 @@ fn trace_b5_reachability(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
 ) -> Result<B5Reachability, B5RelocationRejection> {
+    trace_b5_reachability_charging_descriptor_suffix(source, roots, 0)
+}
+
+fn trace_b5_reachability_charging_descriptor_suffix(
+    source: &LiveB5Source<'_>,
+    roots: &[ExecutionWord],
+    first_charged_descriptor: usize,
+) -> Result<B5Reachability, B5RelocationRejection> {
     let (mut reachability, mut pending, mut origin_allocations, traversal_bound) =
         new_b5_reachability_trace(source, roots.len())?;
+    reachability.binary_charge_descriptor_start = first_charged_descriptor;
     let mut cursor = 0;
     extend_b5_reachability(
         source,
@@ -48352,6 +48377,7 @@ fn new_b5_reachability_trace(
         young_object_starts: zeroed_trace_marks(source.descriptor.young_len)?,
         old_object_starts: zeroed_trace_marks(source.descriptor.old_len)?,
         descriptors: zeroed_trace_marks(source.descriptor.cold_len)?,
+        binary_charge_descriptor_start: 0,
         binary_vheap: B5BinaryVHeapScan::default(),
     };
     Ok((
@@ -48513,11 +48539,18 @@ fn extend_b5_reachability(
                             B5FamilyAdmission::DirectBinaryWindow => {
                                 let window = source.validate_binary_window(space, index, header)?;
                                 if let Some(lease) = window.lease {
-                                    mark_reachable_binary_lease(
-                                        lease,
-                                        &mut reachability.descriptors,
-                                        &mut reachability.binary_vheap,
-                                    )?;
+                                    if lease.slot_index
+                                        >= reachability.binary_charge_descriptor_start
+                                    {
+                                        mark_reachable_binary_lease(
+                                            lease,
+                                            &mut reachability.descriptors,
+                                            &mut reachability.binary_vheap,
+                                        )?;
+                                    } else {
+                                        // Preserved leases still participate in reachability.
+                                        reachability.descriptors[lease.slot_index] = 1;
+                                    }
                                 }
                             }
                             B5FamilyAdmission::ResidentDescriptor(descriptor) => {
@@ -48647,12 +48680,14 @@ fn extend_b5_reachability(
                             .external_lease_census()
                             .map_err(B5RelocationRejection::PersistentMap)?
                             .observation;
-                        fold_binary_lease_charge(
-                            descriptor.generation,
-                            observation.retained_words,
-                            observation.lease_count,
-                            &mut reachability.binary_vheap,
-                        )?;
+                        if index >= reachability.binary_charge_descriptor_start {
+                            fold_binary_lease_charge(
+                                descriptor.generation,
+                                observation.retained_words,
+                                observation.lease_count,
+                                &mut reachability.binary_vheap,
+                            )?;
+                        }
                         let mut events = descriptor.origins.map.physical_events();
                         while let Some(event) = events.next() {
                             let Some(identity) = event.allocation_identity() else {
@@ -57181,6 +57216,100 @@ mod tests {
             })
             .unwrap();
         owner.close();
+    }
+
+    #[test]
+    fn fused_tuple_update_charges_only_new_binary_descriptors() {
+        for build_binary in [false, true] {
+            let domain = Domain::new();
+            let fixture = binary_graph_fixture(&domain);
+            let mut owner = fixture.owner;
+            let base = owner.scan_binary_vheap(&fixture.roots).unwrap();
+            assert_eq!(base.young_words, 128);
+            assert_eq!(base.old_words, 128);
+            let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+                let source = builder.existing(roots.get(0).unwrap())?;
+                let old_binary = builder.existing(roots.get(1).unwrap())?;
+                let updated = builder.tuple_update(source, 4, &[(3, old_binary)])?;
+                let result = if build_binary {
+                    let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x73; 128]))?;
+                    builder.tuple(&[updated, binary])?
+                } else {
+                    updated
+                };
+                builder.select_result(result)
+            })
+            .unwrap()
+            .prepare_same_vm_native_record_term_build(
+                crate::PreparedModuleLiteralValueBatch::empty(),
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(
+                    fixture.roots.len(),
+                    Box::new([0, 3]),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let commit = owner
+                .install_prepared_same_vm_module_literal_term_build(
+                    &domain.lease,
+                    fixture.roots,
+                    plan,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: base.young_words,
+                        old_binary_words: base.old_words,
+                    },
+                )
+                .unwrap();
+            let added = if build_binary { 16 } else { 0 };
+            assert_eq!(
+                commit.report.replacement_young_binary_words,
+                base.young_words + added
+            );
+            assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
+            assert_eq!(commit.report.imported_young_binary_words, 0);
+            let reachable = owner.scan_binary_vheap(&[commit.exported_root]).unwrap();
+            assert_eq!(reachable.young_words, base.young_words + added);
+            assert_eq!(reachable.old_words, base.old_words);
+            assert_eq!(reachable.young_leases, 1 + usize::from(build_binary));
+            assert_eq!(reachable.old_leases, 1);
+            owner
+                .with_owner_term_ref(commit.exported_root, |result| {
+                    if build_binary {
+                        result
+                            .with_tuple_element(1, |binary| {
+                                assert_eq!(
+                                    binary.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                                    vec![0x73; 128]
+                                );
+                            })
+                            .unwrap()
+                            .unwrap();
+                    } else {
+                        assert_eq!(result.tuple_arity().unwrap(), Some(4));
+                        result
+                            .with_tuple_element(0, |binary| {
+                                assert_eq!(
+                                    binary.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                                    vec![0x5a; 128]
+                                );
+                            })
+                            .unwrap()
+                            .unwrap();
+                        result
+                            .with_tuple_element(3, |binary| {
+                                assert_eq!(
+                                    binary.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                                    vec![0x5a; 256]
+                                );
+                            })
+                            .unwrap()
+                            .unwrap();
+                    }
+                })
+                .unwrap();
+            owner.close();
+        }
     }
 
     #[test]

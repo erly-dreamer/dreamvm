@@ -63,6 +63,10 @@ not create backing for vacant directory slots or change detached layouts.
 Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
 resident selections retain their existing generation and base accounting.
+Fused imported builds traverse the complete result for validity and aliases,
+but add binary charges only for reachable descriptors after the preserved
+source prefix. This includes imported and newly built binary leases and HAMT
+external leases. Shallow tuple copies retain their existing lease charges.
 
 Binary range projection retains the same backing with its immutable pinned
 charge. An active accumulator keeps its allocation-capacity charge in the
