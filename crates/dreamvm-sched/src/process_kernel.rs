@@ -70874,8 +70874,6 @@ mod tests {
         peer_lease.finish_parked();
     }
 
-    struct TwoSliceDeferredBuilder(bool);
-
     struct EffectDropProbe(Arc<AtomicUsize>);
 
     struct RootAdmissionProbe {
@@ -71458,18 +71456,6 @@ mod tests {
         })
     }
 
-    impl dreamvm_error::DeferredMessageBuilder for TwoSliceDeferredBuilder {
-        fn execution_word_roots_mut(
-            &mut self,
-        ) -> Box<dyn Iterator<Item = &mut dreamvm_term::ExecutionWord> + '_> {
-            Box::new(std::iter::empty())
-        }
-
-        fn term_root_count(&self) -> usize {
-            0
-        }
-    }
-
     #[cfg(feature = "beam")]
     #[test]
     fn taskless_collection_requires_absent_native_owners() {
@@ -71753,6 +71739,7 @@ mod tests {
                     .insert(peer_snapshot.clone(), 1);
                 host_proc.push_signal(dreamvm_process::Signal::Exit {
                     from: peer_snapshot,
+                    origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
                     reason: ExitReason::Kill,
                     link_exit: true,
                     normal_kills: false,
@@ -71777,40 +71764,60 @@ mod tests {
             .expect("the unlinker must survive");
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn taskless_signal_drain_builds_deferred_message_in_bounded_turns() {
         let mut kernel = claimed_kernel();
         let pid = kernel.spawn_resident(SpawnOpts::default());
-        kernel
-            .with_resident_mut(&pid, |process| {
-                process.push_with_nil_token(Term::int(1));
-                process.push_deferred_message_builder(Box::new(TwoSliceDeferredBuilder(false)));
-                process.push_with_nil_token(Term::int(2));
-            })
-            .expect("spawned process");
-
-        assert!(kernel.drain_native_process_signals(&pid));
+        let publish_scalar = |kernel: &mut ProcessKernel, value| {
+            let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                assert!(roots.is_empty());
+                let value = builder.small(value)?;
+                builder.select_result(value)
+            }).unwrap();
+            assert!(kernel.publish_selected_message_build_plan(&pid, plan, false)
+                .expect("ordinary delivery installs").is_some());
+        };
+        publish_scalar(&mut kernel, 1);
+        let drops = Arc::new(AtomicUsize::new(0));
+        assert!(matches!(kernel.install_selected_http_delivery(
+            &pid,
+            dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+            ResourceRef::from_erased(Arc::new(EffectDropProbe(Arc::clone(&drops))), "http_fifo_probe"),
+            dreamvm_resources::socket_delivery::SocketKind::Tcp,
+            true,
+        ), SelectedSocketDataAdmission::Installed));
+        publish_scalar(&mut kernel, 2);
+        assert!(matches!(kernel.drive_selected_deferred_message(&pid),
+            DeferredMessageSliceOutcome::Yielded { retirement_incident: false }));
         kernel
             .with_resident(&pid, |process| {
                 assert!(process.has_deferred_message_builders());
                 assert_eq!(process.reductions, 256);
             })
             .expect("live process");
-
-        assert!(kernel.drain_native_process_signals(&pid));
+        assert_eq!(kernel.test_take_mailbox_message(&pid).unwrap().unwrap().as_portable_small(), Some(1));
+        assert!(kernel.test_take_mailbox_message(&pid).unwrap().is_none(),
+            "later traffic cannot overtake the unfinished placeholder");
+        assert!(matches!(kernel.drive_selected_deferred_message(&pid),
+            DeferredMessageSliceOutcome::Installed { retirement_incident: false }));
         kernel
-            .with_resident_mut(&pid, |process| {
+            .with_resident(&pid, |process| {
                 assert!(!process.has_deferred_message_builders());
-                assert_eq!(process.reductions, 257);
-                assert_eq!(
-                    std::mem::take(&mut process.inbox)
-                        .drain_messages()
-                        .collect::<Vec<_>>(),
-                    vec![Term::int(1), Term::int(100), Term::int(101), Term::int(2)],
-                    "taskless DATA and PASSIVE replace the placeholder without overtaking"
-                );
+                assert_eq!(process.reductions, 300);
             })
             .expect("live process");
+        for expected in ["http", "tcp_passive"] {
+            let message = kernel.test_take_mailbox_message(&pid).unwrap().unwrap();
+            let path = dreamvm_term::OwnedTermRolePath::root().tuple_field(0).unwrap();
+            let mut roles = message.select_same_backing_roles(vec![path].into_boxed_slice())
+                .expect("the delivered message retains its tuple tag").into_roles();
+            assert_eq!(roles.pop().unwrap().as_portable_atom().map(|atom| atom.as_str()), Some(expected));
+        }
+        assert_eq!(kernel.test_take_mailbox_message(&pid).unwrap().unwrap().as_portable_small(), Some(2));
+        assert!(kernel.test_take_mailbox_message(&pid).unwrap().is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1,
+            "consuming both socket messages retires their sole external owner");
     }
 
     #[cfg(feature = "beam")]
