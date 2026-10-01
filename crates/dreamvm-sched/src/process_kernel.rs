@@ -42113,11 +42113,17 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         {
             return Ok(());
         }
-        self.install_exception_plan(
-            plan,
-            local_roots,
-            dreamvm_error::ResidentExceptionInstallMetadata::yielding_error(),
-        )
+        // `raise_error` selects the raw reason graph, not a tuple of
+        // exception roles. Publish it whole into the single value role;
+        // compound reasons must not be unpacked as the role envelope.
+        let built = self.build_plan(plan, local_roots)?;
+        let owner_nil = self.heap_scope.nil();
+        let mut installed = [owner_nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+        built.publish_into(&mut installed[0]);
+        let exception = dreamvm_error::ResidentExceptionInstallMetadata::yielding_error()
+            .finish_installed(installed, owner_nil);
+        self.task.interp.install_resident_exception(exception);
+        Ok(())
     }
 
     fn install_crypto_hash_nif_error(

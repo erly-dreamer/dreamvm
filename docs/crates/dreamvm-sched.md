@@ -1254,6 +1254,10 @@ publishes map steps, builds, returns, guard branches, or exceptions through the
 existing resident partitions. One continuation slice runs per entry. Its
 reported reductions are charged once, a yielded continuation is restored and
 requeued, and a completed continuation is retired before dispatcher replay.
+The generic `raise_error` destination publishes the selected raw reason graph
+as one exception value role. It does not unpack a compound reason as an
+exception-role envelope; purpose-specific multi-role transactions retain their
+separate envelope contract.
 Single and paired binary visitors stay inside this destination scope. The
 paired operation validates both roots before lending either window, including
 when both IDs name the same root.
