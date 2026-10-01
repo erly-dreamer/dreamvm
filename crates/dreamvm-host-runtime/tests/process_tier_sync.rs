@@ -18,16 +18,17 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 #[cfg(not(feature = "beam"))]
 use dreamvm_fiber::EvalError as FiberEvalError;
-use dreamvm_host_runtime::{ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnError};
+use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, SelectedNativeExitSource, SpawnError};
 #[cfg(feature = "beam")]
 use dreamvm_messaging::Dest;
 use dreamvm_messaging::{Delivery, Request};
-#[cfg(feature = "beam")]
-use dreamvm_nif::OwnedTerm;
-use dreamvm_nif::{Bytes, Decode, Encode};
+use dreamvm_nif::{
+    Bytes, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    OwnedTerm,
+};
 use dreamvm_sched::Scheduler;
 #[cfg(feature = "beam")]
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::Pid as DreamPid;
 use erly_symbols::{Atom, NodeName};
 
 #[cfg(feature = "beam")]
@@ -40,6 +41,25 @@ const NODE: &str = "nonode@nohost";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, String> {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .map_err(|_| "reserve exact reason cursor".to_owned())?,
+            OwnedDecodeProgress::Ready { value, .. } => return Ok(value),
+            OwnedDecodeProgress::Failed { rejection, .. } => return Err(format!("{rejection:?}")),
+            _ => return Err("unsupported owned decode capacity".to_owned()),
+        };
+    }
 }
 
 fn booted_vm() -> SchedulerRuntime {
@@ -81,7 +101,7 @@ fn fiber_pending_limit_exits_owner_with_typed_reason() {
         while let Some(delivery) = ctx.recv::<i64>().await {
             if let Delivery::Down { reason, .. } = delivery {
                 reason_tx
-                    .send(reason.decode::<(Atom, i64)>())
+                    .send(decode_owned::<(Atom, i64)>(reason))
                     .expect("report overflow reason");
                 break;
             }
@@ -115,11 +135,8 @@ fn install_resolver_fixture(sched: &mut Scheduler, module: &str) {
 }
 
 #[cfg(feature = "beam")]
-fn resolver_name(pid: DreamPid) -> OwnedTerm {
-    OwnedTerm::from_raw(&Term::tuple2(
-        Term::pid(pid),
-        Term::atom(atom("resolver_probe")),
-    ))
+fn resolver_name(pid: DreamPid) -> (DreamPid, Atom) {
+    (pid, atom("resolver_probe"))
 }
 
 /// `{A, B}` -> `A + B` (the codec `#[term(tuple)]` tagged form). A native
@@ -313,12 +330,14 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
             let _ = fiber.try_recv::<u8>();
             fiber
                 .send(
-                    Dest::Global(resolver_name(target_pid.clone())),
+                    Dest::global(resolver_name(target_pid.clone()))
+                        .expect("prepare global resolver name"),
                     AddReq { a: 10, b: 11 },
                 )
                 .expect("global send resolves");
             let reply = fiber.call(
-                Dest::Via(atom("fiber_via_registry"), resolver_name(target_pid)),
+                Dest::via(atom("fiber_via_registry"), resolver_name(target_pid))
+                    .expect("prepare via resolver name"),
                 AddReq { a: 20, b: 22 },
                 Duration::from_millis(1_000),
             );
@@ -405,12 +424,13 @@ fn sync_init_err_before_ack_is_a_typed_init_failure() {
     let vm = booted_vm();
     let node = vm.node().clone();
 
-    let spec = ProcessSpec::fiber(|_fib| Err(ExitReason::shutdown("boom".to_owned())))
-        .registered(atom("bad_init"));
+    let spec =
+        ProcessSpec::fiber(|_fib| Err(SelectedNativeExitSource::shutdown("boom".to_owned())))
+            .registered(atom("bad_init"));
 
     match node.spawn_process_blocking(spec) {
         Err(SpawnError::InitFailed { reason }) => assert_eq!(
-            reason.decode::<Shutdown>(),
+            decode_owned::<Shutdown>(reason),
             Ok(Shutdown {
                 reason: "boom".to_owned()
             })
@@ -437,7 +457,7 @@ fn sync_init_panic_before_ack_is_a_typed_init_failure() {
     let outcome = node.spawn_process_blocking(spec);
     match outcome {
         Err(SpawnError::InitFailed { reason }) => assert_eq!(
-            reason.decode::<RustPanic>(),
+            decode_owned::<RustPanic>(reason),
             Ok(RustPanic {
                 message: Bytes::from(b"kaboom in fiber init".to_vec())
             })
@@ -505,7 +525,9 @@ fn trapping_fiber_receives_a_linked_native_process_exit() {
         ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
             release_rx.recv().expect("release linked worker");
-            Err(ExitReason::shutdown("worker_failed".to_owned()))
+            Err(SelectedNativeExitSource::shutdown(
+                "worker_failed".to_owned(),
+            ))
         })
         .registered(atom("failing_linked_task"))
         .link_to_parent(observer),
@@ -528,7 +550,7 @@ fn fiber_context_links_monitors_and_demonitors_live_processes() {
             ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 cancel_release_rx.recv().ok();
-                Err(ExitReason::shutdown("cancelled".to_owned()))
+                Err(SelectedNativeExitSource::shutdown("cancelled".to_owned()))
             })
             .registered(atom("fiber_cancel_target")),
         )
@@ -539,7 +561,7 @@ fn fiber_context_links_monitors_and_demonitors_live_processes() {
             ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 watched_release_rx.recv().ok();
-                Err(ExitReason::shutdown("watched".to_owned()))
+                Err(SelectedNativeExitSource::shutdown("watched".to_owned()))
             })
             .registered(atom("fiber_watch_target")),
         )
@@ -603,7 +625,7 @@ fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
             ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 release_rx.recv().ok();
-                Err(ExitReason::shutdown("unlinked".to_owned()))
+                Err(SelectedNativeExitSource::shutdown("unlinked".to_owned()))
             })
             .registered(atom("fiber_unlink_target")),
         )
@@ -611,7 +633,12 @@ fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
 
     let target_pid = target.pid().clone();
     let absent = node
-        .try_assume_pid_scope(erly_symbols::Pid::new(atom(NODE), (1 << 28) - 1 - 13, 0, 0))
+        .try_assume_pid_scope(erly_symbols::Pid::new(
+            target_pid.node_atom(),
+            (1 << 28) - 1 - 13,
+            0,
+            target_pid.creation(),
+        ))
         .expect("the absent PID is valid in this VM's local identity range")
         .pid()
         .clone();
