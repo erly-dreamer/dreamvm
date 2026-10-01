@@ -860,7 +860,14 @@ protocol to that VM's real `socket_registry` process, so
 `socket:which_sockets/0,1`, arbitrary function filters, `socket:monitor/1`, and
 `socket:cancel_monitor/1` retain their standard Erlang implementation.
 `socket:info/1` reports the socket's identity, owner, lifecycle state,
-creation type, and successful I/O counters. `ctype` distinguishes the three
+creation type, and successful I/O counters. Its private `nif_info/1` leaf
+captures host metadata from the VM's live slot or retained closed snapshot,
+then builds the result in the destination owner. The public OTP wrapper maps
+the numeric protocol to its protocol name. Readiness selection history stays
+on the same slot and survives cancellation and close for state reporting.
+`prim_socket:use_registry/1` changes only this VM's default for subsequent
+opens after installing `ok`; malformed data retains the lexical value for
+OTP's `{invalid, {data, Value}}` exception. `ctype` distinguishes the three
 ways a descriptor can exist: `normal` for one the runtime created (including an
 accepted one, whose listener's origin it does not inherit), `{fromfd, FD}` for
 an adoption that duplicated the caller's descriptor, and a bare `fromfd` for
