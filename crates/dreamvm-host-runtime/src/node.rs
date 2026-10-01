@@ -63,11 +63,13 @@ use dreamvm_nif::{BeamException, ConvError, Decode, Encode, OwnedTerm};
 
 use dreamvm_nif::{
     OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession,
-    SelectedDecodeProgress, SelectedEncodeContext, SelectedEncodeSource, SelectedNodeId,
-    SelectedNodeKind, SelectedTermDocument,
+    SelectedDecodeProgress, SelectedEncodeContext, SelectedNodeId, SelectedNodeKind,
+    SelectedTermDocument,
 };
 #[cfg(feature = "beam")]
-use dreamvm_nif::{SelectedSemanticTermDocument, SelectedSemanticTermDocumentSource};
+use dreamvm_nif::{
+    SelectedEncodeSource, SelectedSemanticTermDocument, SelectedSemanticTermDocumentSource,
+};
 
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
 
