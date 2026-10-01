@@ -82,6 +82,10 @@ its separate refresh receipt, so each committed rewrite refreshes once.
 Upper scheduler publication and native-only integration remain part of the
 workspace cutover.
 
+Off-VM recoverable construction retires foreign owned sources and invalid
+semantic plans at a permanent failure terminal. Allocation and capacity
+refusals retain the unchanged source and plan for retry.
+
 The lower transaction boundary is current for these typed inputs:
 
 - sealed Fragment root batches and detached mailbox cohorts;

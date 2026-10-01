@@ -4662,11 +4662,12 @@ impl<T: Encode + Send + 'static> SelectedOffVmCallRecipe for SelectedGenCallEnve
     )]
     fn try_seal(
         self: Box<Self>,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<
         (Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan),
         SelectedOffVmCallRecipeSealFailure,
     > {
-        seal_selected_call_recipe(*self)
+        seal_selected_call_recipe(*self, identity_domain)
     }
 }
 
@@ -4677,11 +4678,12 @@ impl<T: Encode + Send + 'static> SelectedOffVmCallRecipe for SelectedCallRequest
     )]
     fn try_seal(
         self: Box<Self>,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<
         (Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan),
         SelectedOffVmCallRecipeSealFailure,
     > {
-        seal_selected_call_recipe(*self)
+        seal_selected_call_recipe(*self, identity_domain)
     }
 }
 
@@ -4691,10 +4693,11 @@ impl<T: Encode + Send + 'static> SelectedOffVmCallRecipe for SelectedCallRequest
 )]
 fn seal_selected_call_recipe<T: Encode + SelectedOffVmCallRecipe>(
     source: T,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
 ) -> Result<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan), SelectedOffVmCallRecipeSealFailure>
 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dreamvm_nif::SelectedEncodeRecipe::try_from_owned(source)
+        dreamvm_nif::SelectedEncodeRecipe::try_from_owned_in(source, identity_domain)
     }));
     match result {
         Ok(Ok(recipe)) => Ok(recipe.into_parts()),

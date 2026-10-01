@@ -643,6 +643,22 @@ impl SelectedHostSendSource {
     /// on recoverable allocation pressure.
     #[doc(hidden)]
     pub fn prepare(&mut self) -> SelectedHostSendPreparation {
+        self.prepare_in_optional_domain(None)
+    }
+
+    /// Prepare typed identities for the receiving VM.
+    #[doc(hidden)]
+    pub fn prepare_in(
+        &mut self,
+        identity_domain: &VmIdentityDomain,
+    ) -> SelectedHostSendPreparation {
+        self.prepare_in_optional_domain(Some(identity_domain))
+    }
+
+    fn prepare_in_optional_domain(
+        &mut self,
+        identity_domain: Option<&VmIdentityDomain>,
+    ) -> SelectedHostSendPreparation {
         match &mut self.source {
             SelectedHostSendSourceKind::Etf(recipe) => match recipe.prepare_plan() {
                 Ok(plan) => SelectedHostSendPreparation::Ready {
@@ -655,7 +671,10 @@ impl SelectedHostSendSource {
                 }
                 Err(_) => SelectedHostSendPreparation::Fatal { incident: None },
             },
-            SelectedHostSendSourceKind::Typed(source) => match source.prepare() {
+            SelectedHostSendSourceKind::Typed(source) => match match identity_domain {
+                Some(domain) => source.prepare_in(domain),
+                None => source.prepare(),
+            } {
                 SelectedNodeReplyPreparation::Ready {
                     recipe,
                     retirement_incident,
@@ -673,7 +692,10 @@ impl SelectedHostSendSource {
                     incident,
                 } => SelectedHostSendPreparation::Fatal { incident },
             },
-            SelectedHostSendSourceKind::Reply(source) => match source.prepare() {
+            SelectedHostSendSourceKind::Reply(source) => match match identity_domain {
+                Some(domain) => source.prepare_in(domain),
+                None => source.prepare(),
+            } {
                 SelectedNodeReplyPreparation::Ready {
                     recipe,
                     retirement_incident,
@@ -700,7 +722,10 @@ impl SelectedHostSendSource {
                     Atom::known("rust_panic"),
                     dreamvm_nif::Bytes::from(bytes),
                 ));
-                match source.prepare() {
+                match match identity_domain {
+                    Some(domain) => source.prepare_in(domain),
+                    None => source.prepare(),
+                } {
                     SelectedNodeReplyPreparation::Ready {
                         recipe,
                         retirement_incident,
@@ -777,6 +802,7 @@ pub trait SelectedOffVmCallRecipe: Send + 'static {
     /// Consume this exact source into canonical roles and one lexical plan.
     fn try_seal(
         self: Box<Self>,
+        identity_domain: &VmIdentityDomain,
     ) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), SelectedOffVmCallRecipeSealFailure>;
 }
 
@@ -823,12 +849,13 @@ impl OffVmCallSource {
     #[doc(hidden)]
     pub fn try_seal(
         mut self,
+        identity_domain: &VmIdentityDomain,
     ) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), SelectedOffVmCallSealFailure> {
         let recipe = self
             .recipe
             .take()
             .expect("call source seals its recipe once");
-        match recipe.try_seal() {
+        match recipe.try_seal(identity_domain) {
             Ok(parts) => Ok(parts),
             Err(SelectedOffVmCallRecipeSealFailure::Retry(recipe)) => {
                 Err(SelectedOffVmCallSealFailure::Retry(Self {
@@ -3561,6 +3588,7 @@ mod tests {
         impl super::SelectedOffVmCallRecipe for CancelledEncoder {
             fn try_seal(
                 self: Box<Self>,
+                identity_domain: &dreamvm_term::VmIdentityDomain,
             ) -> Result<
                 (
                     Vec<dreamvm_term::OwnedTerm>,
@@ -3568,7 +3596,10 @@ mod tests {
                 ),
                 super::SelectedOffVmCallRecipeSealFailure,
             > {
-                match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(self.as_ref()) {
+                match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed_in(
+                    self.as_ref(),
+                    identity_domain,
+                ) {
                     Ok(recipe) => Ok(recipe.into_parts()),
                     Err(_) => Err(super::SelectedOffVmCallRecipeSealFailure::Retry(self)),
                 }

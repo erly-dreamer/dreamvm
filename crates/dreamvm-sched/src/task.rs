@@ -1321,11 +1321,13 @@ impl PendingResidentSend {
         source: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
         request: ResidentNifInitRequest,
         code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<Self, ResidentNifInitRequest> {
-        let recipe = match dreamvm_nif::SelectedEncodeSource::from_owned(source).seal() {
-            Ok(recipe) => recipe,
-            Err(_) => return Err(request),
-        };
+        let recipe =
+            match dreamvm_nif::SelectedEncodeSource::from_owned(source).seal_in(identity_domain) {
+                Ok(recipe) => recipe,
+                Err(_) => return Err(request),
+            };
         Ok(Self::NativeUnprepared {
             target: PendingResidentSendTarget::Pid(target),
             source: PendingNativeResidentSendSource::Encode(recipe),
@@ -1727,8 +1729,13 @@ impl PendingResidentSendDestination {
                 reservation,
                 payload,
             },
-            Self::DeferredCallerAlias { alias, generation } =>
-                PendingResidentSendPayload::DeferredCallerAlias { alias, generation, payload },
+            Self::DeferredCallerAlias { alias, generation } => {
+                PendingResidentSendPayload::DeferredCallerAlias {
+                    alias,
+                    generation,
+                    payload,
+                }
+            }
             Self::Remote { admission } => PendingResidentSendPayload::Remote { admission, payload },
             Self::Port { .. } => {
                 unreachable!("a port send binds its projected data and return roles together")

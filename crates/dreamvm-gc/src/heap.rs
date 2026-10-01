@@ -8053,12 +8053,15 @@ impl ProcessHeap {
                     plan,
                     failure,
                 }) => {
-                    if failure.rejection
-                        == dreamvm_term::RegionSetFragmentInstallRejection::SourceVmMismatch
-                    {
-                        // Retrying the unchanged foreign source cannot change its
-                        // VM provenance. Retire the original roles only at this
-                        // consuming terminal, with destructor panic containment.
+                    if matches!(
+                        failure.rejection,
+                        dreamvm_term::RegionSetFragmentInstallRejection::SourceVmMismatch
+                            | dreamvm_term::RegionSetFragmentInstallRejection::InvalidSource
+                    ) {
+                        // Retrying an unchanged foreign or invalid source cannot
+                        // repair its provenance or semantic plan. Retire the
+                        // original roles only at this consuming terminal, with
+                        // destructor panic containment.
                         let mut retirement_incident = failure.retirement_incident;
                         for owner in owned {
                             if let Err(incident) =

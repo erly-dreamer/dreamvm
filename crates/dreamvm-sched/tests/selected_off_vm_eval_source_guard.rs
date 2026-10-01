@@ -97,7 +97,7 @@ fn selected_eval_fifo_seals_after_admission_and_restores_exact_sources() {
     assert!(!accept.contains(".seal()"));
     let drive = rust_item(&kernel, "pub(crate) fn drive_selected_off_vm_eval(");
     assert!(drive.contains("if !self.has_pending_eval(&pending.alias)"));
-    assert!(drive.contains("let recipe = match source.seal()"));
+    assert!(drive.contains("let recipe = match source.seal_in(self.state().identity_domain())"));
     assert!(drive.contains("OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }"));
     assert!(drive.contains("SelectedEvalCompletion::SystemLimit"));
 

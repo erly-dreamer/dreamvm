@@ -54148,7 +54148,7 @@ impl ProcessKernel {
                     undef_stacktrace: None,
                 });
             };
-            let recipe = match source.seal() {
+            let recipe = match source.seal_in(self.state().identity_domain()) {
                 Ok(recipe) => recipe,
                 Err(failure) => {
                     let (source, formed_roles) = failure.into_parts();
@@ -54569,46 +54569,48 @@ impl ProcessKernel {
             return true;
         }
         pending.state = match pending.state {
-            PendingSelectedOffVmSendState::Semantic(mut source) => match source.prepare() {
-                dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
-                    owned,
-                    plan,
-                    retirement_incident,
-                } => {
-                    if let Some(incident) = source.retire_with_incident() {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                    PendingSelectedOffVmSendState::Build {
+            PendingSelectedOffVmSendState::Semantic(mut source) => {
+                match source.prepare_in(self.state().identity_domain()) {
+                    dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
                         owned,
                         plan,
                         retirement_incident,
-                        wrap_native_timer: matches!(
-                            &pending.purpose,
-                            PendingSelectedHostPublicationPurpose::NativeTimer {
-                                kind: dreamvm_timer::DeliveryKind::Wrapped,
-                                ..
-                            }
-                        ),
+                    } => {
+                        if let Some(incident) = source.retire_with_incident() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        PendingSelectedOffVmSendState::Build {
+                            owned,
+                            plan,
+                            retirement_incident,
+                            wrap_native_timer: matches!(
+                                &pending.purpose,
+                                PendingSelectedHostPublicationPurpose::NativeTimer {
+                                    kind: dreamvm_timer::DeliveryKind::Wrapped,
+                                    ..
+                                }
+                            ),
+                        }
+                    }
+                    dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
+                        PendingSelectedOffVmSendState::Semantic(source)
+                    }
+                    dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
+                        if let Some(incident) = incident {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        if let Some(incident) = source.retire_with_incident() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        self.complete_selected_host_publication_failure(
+                            pending.from,
+                            pending.purpose,
+                            ProcessEffectError::EncodingUnavailable,
+                        );
+                        return true;
                     }
                 }
-                dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
-                    PendingSelectedOffVmSendState::Semantic(source)
-                }
-                dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
-                    if let Some(incident) = incident {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                    if let Some(incident) = source.retire_with_incident() {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                    self.complete_selected_host_publication_failure(
-                        pending.from,
-                        pending.purpose,
-                        ProcessEffectError::EncodingUnavailable,
-                    );
-                    return true;
-                }
-            },
+            }
             PendingSelectedOffVmSendState::Build {
                 owned,
                 plan,
@@ -55958,16 +55960,18 @@ impl ProcessKernel {
             return true;
         }
         pending.state = match pending.state {
-            PendingSelectedOffVmCallState::Semantic(source) => match source.try_seal() {
-                Ok((owned, plan)) => PendingSelectedOffVmCallState::Build { owned, plan },
-                Err(SelectedOffVmCallSealFailure::Retry(source)) => {
-                    PendingSelectedOffVmCallState::Semantic(source)
+            PendingSelectedOffVmCallState::Semantic(source) => {
+                match source.try_seal(self.state().identity_domain()) {
+                    Ok((owned, plan)) => PendingSelectedOffVmCallState::Build { owned, plan },
+                    Err(SelectedOffVmCallSealFailure::Retry(source)) => {
+                        PendingSelectedOffVmCallState::Semantic(source)
+                    }
+                    Err(SelectedOffVmCallSealFailure::Fatal) => {
+                        self.fail_selected_off_vm_call(&pending.alias, "system_limit");
+                        return true;
+                    }
                 }
-                Err(SelectedOffVmCallSealFailure::Fatal) => {
-                    self.fail_selected_off_vm_call(&pending.alias, "system_limit");
-                    return true;
-                }
-            },
+            }
             PendingSelectedOffVmCallState::Build { owned, plan } => {
                 let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_qualified_recoverable(
                     self.state.term_domain_lease(),
@@ -57431,7 +57435,7 @@ impl ProcessKernel {
                             unreachable!("the owned hosted-exit source was split above")
                         }
                     };
-                    match source.prepare() {
+                    match source.prepare_in(self.state().identity_domain()) {
                         dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
                             owned,
                             plan,
@@ -58833,7 +58837,7 @@ impl ProcessKernel {
             return false;
         }
 
-        let recipe = match source.seal() {
+        let recipe = match source.seal_in(&local) {
             Ok(recipe) => recipe,
             Err(failure) => {
                 drop(failure);

@@ -64,7 +64,7 @@ fn selected_rustler_send_never_materializes_a_raw_term_source() {
     let source = selected
         .find("SelectedEncodeSource::from_owned(msg)")
         .expect("callback selected source");
-    let seal = selected.find(".seal()").expect("callback source sealing");
+    let seal = selected.find(".seal_in(").expect("callback source sealing");
     let build = selected
         .find("build_off_vm_owned_plan_recoverable")
         .expect("callback resident build");
@@ -102,7 +102,7 @@ fn selected_query_enters_one_parked_caller_transaction() {
         "ProcessStatus::TrapWaiting",
         "process.pending_trap.is_some()",
         "task.pending_resident_materialization.is_none()",
-        "source.seal()",
+        "source.seal_in(",
         "PendingResidentSend::rustler_nif",
         "task.pending_resident_materialization =",
         "with_rescheduled_resident_mut",
@@ -123,7 +123,7 @@ fn selected_query_enters_one_parked_caller_transaction() {
         .find("let parked =")
         .expect("the caller state is validated first");
     let seal = admit
-        .find("let recipe = match source.seal()")
+        .find("let recipe = match source.seal_in(")
         .expect("the selected source seals before holder mutation");
     let install = admit
         .find("task.pending_resident_materialization =")

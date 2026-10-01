@@ -84,7 +84,10 @@ pub enum ReplyError {
 pub type SelectedNodeReplyPanic = Box<dyn Any + Send + 'static>;
 
 trait PrepareSelectedNodeReply: Send {
-    fn prepare(&mut self) -> SelectedNodeReplyPreparation;
+    fn prepare(
+        &mut self,
+        identity_domain: Option<&dreamvm_term::VmIdentityDomain>,
+    ) -> SelectedNodeReplyPreparation;
 
     fn retire(self: Box<Self>) -> Option<SelectedNodeReplyPanic>;
 }
@@ -94,12 +97,19 @@ struct TypedSelectedNodeReply<T> {
 }
 
 impl<T: Encode + Send + 'static> PrepareSelectedNodeReply for TypedSelectedNodeReply<T> {
-    fn prepare(&mut self) -> SelectedNodeReplyPreparation {
+    fn prepare(
+        &mut self,
+        identity_domain: Option<&dreamvm_term::VmIdentityDomain>,
+    ) -> SelectedNodeReplyPreparation {
         let source = self
             .source
             .as_ref()
             .expect("a selected node reply source prepares at most once");
-        match SelectedEncodeRecipe::try_from_borrowed(source) {
+        let recipe = match identity_domain {
+            Some(domain) => SelectedEncodeRecipe::try_from_borrowed_in(source, domain),
+            None => SelectedEncodeRecipe::try_from_borrowed(source),
+        };
+        match recipe {
             Ok(recipe) => {
                 let source = self
                     .source
@@ -221,10 +231,26 @@ impl SelectedNodeReplySource {
     /// Panics if called after a previous attempt returned Ready or Fatal.
     /// A Retry outcome retains the source for another attempt.
     pub fn prepare(&mut self) -> SelectedNodeReplyPreparation {
+        self.prepare_in_optional_domain(None)
+    }
+
+    /// Prepare typed identities for the receiving VM without importing foreign roots.
+    #[doc(hidden)]
+    pub fn prepare_in(
+        &mut self,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> SelectedNodeReplyPreparation {
+        self.prepare_in_optional_domain(Some(identity_domain))
+    }
+
+    fn prepare_in_optional_domain(
+        &mut self,
+        identity_domain: Option<&dreamvm_term::VmIdentityDomain>,
+    ) -> SelectedNodeReplyPreparation {
         self.source
             .as_mut()
             .expect("a selected node reply source prepares at most once")
-            .prepare()
+            .prepare(identity_domain)
     }
 
     /// Retire the exact source while returning its first destructor incident.
@@ -264,10 +290,26 @@ impl SelectedNodeMessageSource {
     /// Panics if called after a previous attempt returned Ready or Fatal.
     /// A Retry outcome retains the source for another attempt.
     pub fn prepare(&mut self) -> SelectedNodeReplyPreparation {
+        self.prepare_in_optional_domain(None)
+    }
+
+    /// Prepare typed identities for the receiving VM without importing foreign roots.
+    #[doc(hidden)]
+    pub fn prepare_in(
+        &mut self,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> SelectedNodeReplyPreparation {
+        self.prepare_in_optional_domain(Some(identity_domain))
+    }
+
+    fn prepare_in_optional_domain(
+        &mut self,
+        identity_domain: Option<&dreamvm_term::VmIdentityDomain>,
+    ) -> SelectedNodeReplyPreparation {
         self.source
             .as_mut()
             .expect("a selected node message source prepares at most once")
-            .prepare()
+            .prepare(identity_domain)
     }
 
     /// Retire the exact source while returning its first destructor incident.

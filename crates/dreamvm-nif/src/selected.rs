@@ -8,7 +8,7 @@ use dreamvm_term::{
     BuiltTerm, MagicPayload, OwnedBinaryBytes, OwnedBitstringBytes, OwnedTermBoundedVisitEvent,
     OwnedTermBoundedVisitor, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, PreparedTermBuildPlan,
-    RegionSetTermBuildRejection, TermBuildRootCohort, TermBuilder,
+    RegionSetTermBuildRejection, TermBuildRootCohort, TermBuilder, VmIdentityDomain,
 };
 use erly_symbols::Atom;
 
@@ -95,6 +95,7 @@ pub struct SelectedEncodeContext<'build, 'roles> {
     builder: &'roles mut TermBuilder<'build>,
     roots: TermBuildRootCohort<'build>,
     owned_roles: &'roles mut Vec<OwnedTerm>,
+    identity_domain: Option<&'roles VmIdentityDomain>,
 }
 
 impl<'build> SelectedEncodeContext<'build, '_> {
@@ -184,6 +185,27 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     ///
     /// Returns the builder rejection if identity storage cannot be admitted.
     pub fn pid(&mut self, value: Pid) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let value = match self.identity_domain {
+            Some(domain) if value.is_internal() && value.local_parts(domain).is_none() => {
+                Pid::external(value.to_erly())
+                    .retained_in(domain)
+                    .map_err(|error| match error {
+                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                            RegionSetTermBuildRejection::Capacity
+                        }
+                        _ => RegionSetTermBuildRejection::PidIdentity,
+                    })?
+            }
+            Some(domain) => value
+                .retained_in(domain)
+                .map_err(|error| match error {
+                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                            RegionSetTermBuildRejection::Capacity
+                        }
+                        _ => RegionSetTermBuildRejection::PidIdentity,
+                    })?,
+            None => value,
+        };
         self.builder.pid(value)
     }
 
@@ -196,6 +218,27 @@ impl<'build> SelectedEncodeContext<'build, '_> {
         &mut self,
         value: Ref,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let value = match self.identity_domain {
+            Some(domain) if value.is_internal() && value.local_parts(domain).is_none() => {
+                Ref::external(value.to_erly())
+                    .retained_in(domain)
+                    .map_err(|error| match error {
+                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                            RegionSetTermBuildRejection::Capacity
+                        }
+                        _ => RegionSetTermBuildRejection::RefIdentity,
+                    })?
+            }
+            Some(domain) => value
+                .retained_in(domain)
+                .map_err(|error| match error {
+                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                            RegionSetTermBuildRejection::Capacity
+                        }
+                        _ => RegionSetTermBuildRejection::RefIdentity,
+                    })?,
+            None => value,
+        };
         self.builder.reference(value)
     }
 
@@ -220,6 +263,27 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     ///
     /// Returns the builder rejection if identity storage cannot be admitted.
     pub fn port(&mut self, value: Port) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let value = match self.identity_domain {
+            Some(domain) if value.is_internal() && value.local_parts(domain).is_none() => {
+                Port::external(value.to_erly())
+                    .retained_in(domain)
+                    .map_err(|error| match error {
+                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                            RegionSetTermBuildRejection::Capacity
+                        }
+                        _ => RegionSetTermBuildRejection::PortIdentity,
+                    })?
+            }
+            Some(domain) => value
+                .retained_in(domain)
+                .map_err(|error| match error {
+                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                            RegionSetTermBuildRejection::Capacity
+                        }
+                        _ => RegionSetTermBuildRejection::PortIdentity,
+                    })?,
+            None => value,
+        };
         self.builder.port(value)
     }
 
@@ -1270,7 +1334,10 @@ pub struct SelectedEncodeSource {
 }
 
 trait SelectedEncodeSourceValue: Send {
-    fn seal(self: Box<Self>) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure>;
+    fn seal(
+        self: Box<Self>,
+        identity_domain: Option<&VmIdentityDomain>,
+    ) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure>;
 }
 
 struct TypedSelectedEncodeSource<T>(T);
@@ -1279,9 +1346,12 @@ impl<T> SelectedEncodeSourceValue for TypedSelectedEncodeSource<T>
 where
     T: Encode + Send + 'static,
 {
-    fn seal(self: Box<Self>) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure> {
+    fn seal(
+        self: Box<Self>,
+        identity_domain: Option<&VmIdentityDomain>,
+    ) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure> {
         let source = self.0;
-        match SelectedEncodeRecipe::try_from_borrowed(&source) {
+        match SelectedEncodeRecipe::try_from_borrowed_in_optional_domain(&source, identity_domain) {
             Ok(recipe) => {
                 drop(source);
                 Ok(recipe)
@@ -1316,7 +1386,17 @@ impl SelectedEncodeSource {
     /// Seal this source into the scheduler-local semantic build recipe.
     #[doc(hidden)]
     pub fn seal(self) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure> {
-        self.source.seal()
+        self.source.seal(None)
+    }
+
+    /// Seal a typed source for its receiving VM.
+    /// Foreign local identities become external values without transferring authority.
+    #[doc(hidden)]
+    pub fn seal_in(
+        self,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<SelectedEncodeRecipe, SelectedEncodeSourceFailure> {
+        self.source.seal(Some(identity_domain))
     }
 }
 
@@ -1366,6 +1446,22 @@ impl SelectedEncodeRecipe {
     pub fn try_from_borrowed<T: Encode + ?Sized>(
         value: &T,
     ) -> Result<Self, SelectedEncodeBorrowFailure> {
+        Self::try_from_borrowed_in_optional_domain(value, None)
+    }
+
+    /// Encode a typed value for its receiving VM, preserving owned graph scope.
+    #[doc(hidden)]
+    pub fn try_from_borrowed_in<T: Encode + ?Sized>(
+        value: &T,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<Self, SelectedEncodeBorrowFailure> {
+        Self::try_from_borrowed_in_optional_domain(value, Some(identity_domain))
+    }
+
+    fn try_from_borrowed_in_optional_domain<T: Encode + ?Sized>(
+        value: &T,
+        identity_domain: Option<&VmIdentityDomain>,
+    ) -> Result<Self, SelectedEncodeBorrowFailure> {
         let role_count = value.selected_owned_role_count();
         let mut owned_roles = Vec::new();
         if owned_roles.try_reserve_exact(role_count).is_err() {
@@ -1376,7 +1472,7 @@ impl SelectedEncodeRecipe {
             ));
         }
         let plan = catch_unwind(AssertUnwindSafe(|| {
-            Self::build_borrowed_plan(value, role_count, &mut owned_roles)
+            Self::build_borrowed_plan(value, role_count, &mut owned_roles, identity_domain)
         }));
         match plan {
             Err(incident) => Err(SelectedEncodeBorrowFailure::new(
@@ -1407,6 +1503,22 @@ impl SelectedEncodeRecipe {
     /// Returns the original value and formed roles if storage admission,
     /// declared role arity, or semantic plan construction fails.
     pub fn try_from_owned<T: Encode>(value: T) -> Result<Self, SelectedEncodeFailure<T>> {
+        Self::try_from_owned_in_optional_domain(value, None)
+    }
+
+    /// Encode an owned typed value for its receiving VM.
+    #[doc(hidden)]
+    pub fn try_from_owned_in<T: Encode>(
+        value: T,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<Self, SelectedEncodeFailure<T>> {
+        Self::try_from_owned_in_optional_domain(value, Some(identity_domain))
+    }
+
+    fn try_from_owned_in_optional_domain<T: Encode>(
+        value: T,
+        identity_domain: Option<&VmIdentityDomain>,
+    ) -> Result<Self, SelectedEncodeFailure<T>> {
         let role_count = value.selected_owned_role_count();
         let mut owned_roles = Vec::new();
         if owned_roles.try_reserve_exact(role_count).is_err() {
@@ -1416,7 +1528,7 @@ impl SelectedEncodeRecipe {
                 rejection: SelectedEncodeRejection::Storage,
             });
         }
-        match Self::build_borrowed_plan(&value, role_count, &mut owned_roles) {
+        match Self::build_borrowed_plan(&value, role_count, &mut owned_roles, identity_domain) {
             Ok(plan) if owned_roles.len() == role_count => Ok(Self { owned_roles, plan }),
             Ok(_) => Err(SelectedEncodeFailure {
                 source: value,
@@ -1435,12 +1547,14 @@ impl SelectedEncodeRecipe {
         value: &T,
         role_count: usize,
         owned_roles: &mut Vec<OwnedTerm>,
+        identity_domain: Option<&VmIdentityDomain>,
     ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
         PreparedTermBuildPlan::build(role_count, |builder, roots| {
             let mut context = SelectedEncodeContext {
                 builder,
                 roots,
                 owned_roles,
+                identity_domain,
             };
             let root = value.encode_selected(&mut context)?;
             context.builder.select_result(root)

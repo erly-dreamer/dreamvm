@@ -49,6 +49,10 @@ to read a process heap outside its destination scope.
 `SelectedEncodeSource` owns one Rust value and has no destination-local plan.
 The scheduler turns it into canonical roles only after bounded admission.
 Preparation failure returns the source and all roles already formed.
+Destination-aware sealing preserves local PID, reference, and port authority
+only in the receiving VM. Foreign typed identities become external canonical
+values retained by that VM. This conversion does not import foreign owned
+roots or reclassify an external value as local from matching node fields.
 `SelectedEncodeRecipe` is move-only; the destination owner installs it in one
 term scope. Neither public path exposes an execution word, root identifier, or
 resident borrow. The Rustler call-document encoder installs constructed lists

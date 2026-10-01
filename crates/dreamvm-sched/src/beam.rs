@@ -260,7 +260,9 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
             Ok(Some(route)) => route,
             Ok(None) | Err(()) => return false,
         };
-        let recipe = match dreamvm_nif::SelectedEncodeSource::from_owned(msg).seal() {
+        let recipe = match dreamvm_nif::SelectedEncodeSource::from_owned(msg)
+            .seal_in(self.kernel.state().identity_domain())
+        {
             Ok(recipe) => recipe,
             Err(_) => return false,
         };
@@ -10188,6 +10190,7 @@ mod tests {
         impl dreamvm_node_substrate::SelectedOffVmCallRecipe for Request {
             fn try_seal(
                 self: Box<Self>,
+                _identity_domain: &dreamvm_term::VmIdentityDomain,
             ) -> Result<
                 (
                     Vec<dreamvm_term::OwnedTerm>,
