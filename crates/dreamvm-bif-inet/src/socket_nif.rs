@@ -4954,6 +4954,7 @@ enum SelectedOptionValue {
     Atom(&'static str),
     Linger(bool, i32),
     Tos(i32),
+    Ipv4([u8; 4]),
 }
 
 fn selected_option_string(value: TermRef<'_>, max: usize) -> Result<Option<Vec<u8>>, ExceptionSpec> {
@@ -5067,6 +5068,13 @@ fn selected_option_return<'call>(call: &mut NativeCall<'call>, args: BifArgs<'ca
             SelectedOptionValue::Integer(value) => builder.signed_integer(value)?,
             SelectedOptionValue::Binary(bytes) => builder.binary(bytes)?,
             SelectedOptionValue::Atom(value) => builder.atom(Atom::known(value))?,
+            SelectedOptionValue::Ipv4(address) => {
+                let a = builder.small(i64::from(address[0]))?;
+                let b = builder.small(i64::from(address[1]))?;
+                let c = builder.small(i64::from(address[2]))?;
+                let d = builder.small(i64::from(address[3]))?;
+                builder.tuple(&[a, b, c, d])?
+            }
             SelectedOptionValue::Tos(value) => {
                 let native = builder.signed_integer(i64::from(value))?;
                 let dscp = (value & 0xfc) >> 2;
@@ -5141,6 +5149,12 @@ fn selected_structured_get<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     let value = if kind == ("socket", "linger") {
         selected_option_host(slot, crate::raw_sockopt::read_linger_ordinal)
             .map(|(onoff, seconds)| SelectedOptionValue::Linger(onoff, seconds))
+    } else if kind == ("ip", "multicast_if") {
+        selected_option_host(slot, |fd| {
+            let mut address = [0u8; 4];
+            crate::raw_sockopt::raw_getsockopt_into_ordinal(fd, level, number, &mut address)?;
+            Ok(SelectedOptionValue::Ipv4(address))
+        })
     } else {
         let supported = matches!(kind, ("socket", "domain" | "type" | "protocol")
             | ("ip" | "ipv6", "mtu_discover")
@@ -5190,6 +5204,30 @@ fn selected_linger_payload(value: TermRef<'_>) -> Result<Option<(bool, i32)>, Ex
     Ok((seconds >= 0).then_some((onoff, seconds)))
 }
 
+fn selected_ipv4_option_address(value: TermRef<'_>) -> Result<Option<[u8; 4]>, ExceptionSpec> {
+    if let Some(atom) = value.as_atom().map_err(selected_option_projection_failure)? {
+        return Ok(match atom.as_str() {
+            "any" => Some([0, 0, 0, 0]),
+            "loopback" => Some([127, 0, 0, 1]),
+            "broadcast" => Some([255, 255, 255, 255]),
+            _ => None,
+        });
+    }
+    if value.tuple_arity().map_err(selected_option_projection_failure)? != Some(4) {
+        return Ok(None);
+    }
+    let mut address = [0u8; 4];
+    for (index, byte) in address.iter_mut().enumerate() {
+        let Some(integer) = value.with_tuple_element(index, |field| field.integer_sign_magnitude())
+            .map_err(selected_option_projection_failure)? else { return Ok(None); };
+        let TermIntegerSignMagnitude::Nonnegative(integer) = integer
+            .map_err(selected_option_projection_failure)? else { return Ok(None); };
+        let Ok(integer) = u8::try_from(integer) else { return Ok(None); };
+        *byte = integer;
+    }
+    Ok(Some(address))
+}
+
 fn selected_named_int_payload(value: TermRef<'_>, kind: (&str, &str)) -> Result<Option<i32>, ExceptionSpec> {
     if kind == ("ip", "tos") && matches!(value.class().map_err(selected_option_projection_failure)?,
         dreamvm_term::LexicalTermClass::Map { .. }) {
@@ -5237,6 +5275,7 @@ fn selected_structured_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
     };
     if !matches!(kind, ("socket", "linger") | ("ip" | "ipv6", "mtu_discover")
         | ("ip", "tos")
+        | ("ip", "multicast_if")
         | ("ipv6", "multicast_hops" | "unicast_hops")) {
         return selected_open_result(call, args, "invalid", "socket_option");
     }
@@ -5246,6 +5285,9 @@ fn selected_structured_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'c
         if kind == ("socket", "linger") {
             Ok(selected_linger_payload(value)?.map(|(onoff, seconds)|
                 crate::raw_sockopt::write_linger_ordinal(slot.primary_fd, onoff, seconds)))
+        } else if kind == ("ip", "multicast_if") {
+            Ok(selected_ipv4_option_address(value)?.map(|address|
+                crate::raw_sockopt::raw_setsockopt_ordinal(slot.primary_fd, level, number, &address)))
         } else {
             Ok(selected_named_int_payload(value, kind)?.map(|value|
                 crate::raw_sockopt::raw_setsockopt_ordinal(slot.primary_fd, level, number, &value.to_ne_bytes())))

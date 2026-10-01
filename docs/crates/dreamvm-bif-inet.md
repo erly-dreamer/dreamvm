@@ -1297,6 +1297,11 @@ claims that the behavior is permanently out of scope.
   binary's own bytes; the pinned OTP scans past the binary instead, so its
   answer for the same value is not stable, which is recorded in the
   [upstream issue register](../process/upstream-issues.md#otp-esock-setopt-str-opt-binary-overread).
+  The selected IPv4 `multicast_if` producer projects `any`, `loopback`,
+  `broadcast`, or a four-byte address tuple into the kernel's `in_addr`
+  payload. Its getter builds the returned address tuple in the destination
+  heap. Both syscalls use the same Slot primary descriptor under its state
+  lock, including nonowning adopted descriptors.
 - Stream receive failures now report OTP's specific reason: an orderly peer
   shutdown is `{error, closed}`, while a read error carries the mapped errno
   (`econnreset`, `etimedout`, ...), and a `Length > 0` receive that got some
