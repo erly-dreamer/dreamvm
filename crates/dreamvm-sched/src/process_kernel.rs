@@ -68569,7 +68569,7 @@ mod tests {
                 SelectedInboundMonitorExitPublication::Settled { incident: None, .. }));
             kernel.drain_native_process_signals(&observer);
             let message = kernel.test_take_mailbox_message(&observer).unwrap().expect("the observer receives its DOWN");
-            let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(message).unwrap() else {
+            let erly_etf::Term::Tuple(ref fields) = dreamvm_etf::owned_to_etf(message).unwrap() else {
                 panic!("DOWN is a tuple");
             };
             assert_eq!(fields.len(), 5);
@@ -68592,7 +68592,7 @@ mod tests {
         let peer = kernel.spawn_resident(SpawnOpts::default());
         let observer = kernel.spawn_resident(SpawnOpts::default());
         let reference = kernel.state.mint_ref();
-        let name = kernel.atom_table.intern("dying");
+        let name = kernel.atom_table.intern("dying").unwrap();
         {
             let mut context = ResidentCallbackContext {
                 state: &mut kernel.state,
@@ -68629,7 +68629,7 @@ mod tests {
         kernel.drain_native_process_signals(&observer);
         assert_eq!(kernel.test_take_mailbox_message(&observer).unwrap().expect("the earlier message remains first").as_portable_small(), Some(71));
         let down = kernel.test_take_mailbox_message(&observer).unwrap().expect("named monitor receives terminal DOWN");
-        let erly_etf::Term::Tuple(fields) = dreamvm_etf::owned_to_etf(down).unwrap() else {
+        let erly_etf::Term::Tuple(ref fields) = dreamvm_etf::owned_to_etf(down).unwrap() else {
             panic!("DOWN is a tuple");
         };
         assert_eq!(fields.len(), 5);
