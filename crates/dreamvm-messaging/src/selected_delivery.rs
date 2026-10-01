@@ -934,19 +934,19 @@ impl EnvelopeProbe {
                 _ => SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign()),
             });
         }
-        if arity == 2 && tag.as_ref().is_some_and(|tag| tag.as_str() == "notify") {
-            if let EnvelopeHeader::Atom(atom) = self.get(root.tuple_field(1).map_err(storage)?)? {
-                if let Some(signal) = Sig::from_atom_name(atom.as_str()) {
-                    return Ok(if mask.contains(KernelMask::SIGNALS) {
-                        SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
-                            roles,
-                            DraftKind::Signal(signal),
-                        ))
-                    } else {
-                        info()
-                    });
-                }
-            }
+        if arity == 2
+            && tag.as_ref().is_some_and(|tag| tag.as_str() == "notify")
+            && let EnvelopeHeader::Atom(atom) = self.get(root.tuple_field(1).map_err(storage)?)?
+            && let Some(signal) = Sig::from_atom_name(atom.as_str())
+        {
+            return Ok(if mask.contains(KernelMask::SIGNALS) {
+                SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
+                    roles,
+                    DraftKind::Signal(signal),
+                ))
+            } else {
+                info()
+            });
         }
         if (arity == 2 || arity == 3)
             && tag
@@ -1117,10 +1117,10 @@ impl SelectedMetadata {
         if self.tasks.try_reserve(2).is_err() || self.roles.try_reserve(1).is_err() {
             return Ok(MetadataStep::Storage);
         }
-        if let MetadataKind::Pg { pids, .. } = &mut self.kind {
-            if pids.try_reserve(1).is_err() {
-                return Ok(MetadataStep::Storage);
-            }
+        if let MetadataKind::Pg { pids, .. } = &mut self.kind
+            && pids.try_reserve(1).is_err()
+        {
+            return Ok(MetadataStep::Storage);
         }
         let path = match &task {
             MetadataTask::NodeStart(path)
@@ -1190,13 +1190,13 @@ impl SelectedMetadata {
                 }
             }
             MetadataTask::NodeKey { value, .. } => {
-                if let EnvelopeHeader::Atom(key) = header.unwrap() {
-                    if matches!(
+                if let EnvelopeHeader::Atom(key) = header.unwrap()
+                    && matches!(
                         key.as_str(),
                         "connection_id" | "node_type" | "nodedown_reason"
-                    ) {
-                        next.push(MetadataTask::NodeValue { key, value });
-                    }
+                    )
+                {
+                    next.push(MetadataTask::NodeValue { key, value });
                 }
             }
             MetadataTask::NodeValue { key, value } => {
@@ -1333,6 +1333,10 @@ fn read_metadata_header(
     visitor.0.map(Some).ok_or(())
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline decoder state keeps suspension and exact-source recovery free of extra allocation"
+)]
 enum SelectedDeliveryPhase<T: Decode> {
     Metadata {
         source: OwnedTerm,
@@ -1721,10 +1725,10 @@ impl<T: Decode> SelectedDeliverySession<T> {
                                     }
                                 }
                                 probe.headers.retain(|(known, _)| *known != path);
-                            } else if !deferred_magic.is_empty() {
-                                if let EnvelopeHeader::Ref(reference) = header {
-                                    header = EnvelopeHeader::MagicRef(reference);
-                                }
+                            } else if !deferred_magic.is_empty()
+                                && let EnvelopeHeader::Ref(reference) = header
+                            {
+                                header = EnvelopeHeader::MagicRef(reference);
                             }
                             probe.headers.push((path, header));
                             charged += 1;
