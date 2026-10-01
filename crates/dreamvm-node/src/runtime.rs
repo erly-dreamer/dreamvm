@@ -157,6 +157,9 @@ impl DistributionWorkerSender {
 }
 
 impl DistributionWorkerCoordinator {
+    // Queue refusal returns the original owned operation for restoration.
+    // Boxing that refusal would add allocation after its batch was withdrawn.
+    #[allow(clippy::result_large_err)]
     fn try_send(&self, op: WorkerDistOp) -> Result<(), WorkerDistOp> {
         let mut queued = match self.queued.try_lock() {
             Ok(queued) => queued,

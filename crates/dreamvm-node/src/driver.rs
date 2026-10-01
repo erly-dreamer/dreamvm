@@ -86,7 +86,6 @@ impl PeerReadPolicy {
 }
 
 /// Scheduler-independent selected distribution send.
-
 pub(crate) struct DetachedOwnedDistSend {
     target: dreamvm_process::DistSendTarget,
     from: DreamPid,
@@ -170,7 +169,6 @@ enum SelectedDistSendStage {
 }
 
 /// One durable selected distribution FIFO head.
-
 pub(crate) struct SelectedDistSendHead {
     token_generation: Option<dreamvm_process::SeqTraceGenerationStamp>,
     from: DreamPid,
@@ -235,7 +233,6 @@ enum SelectedDistSpawnStage {
 }
 
 /// One durable selected distributed-spawn FIFO head.
-
 pub(crate) struct SelectedDistSpawnHead {
     requester: DreamPid,
     request_ref: dreamvm_term::Ref,
@@ -243,7 +240,6 @@ pub(crate) struct SelectedDistSpawnHead {
 }
 
 /// Remaining selected spawn requests retained behind the sole active head.
-
 pub(crate) struct SelectedDistSpawnIngress {
     pending: std::vec::IntoIter<PendingDistSpawnRequest>,
 }
@@ -270,7 +266,7 @@ impl Iterator for SelectedDistSpawnIngress {
 
 impl Drop for SelectedDistSpawnIngress {
     fn drop(&mut self) {
-        while let Some(request) = self.pending.next() {
+        for request in self.pending.by_ref() {
             retire_selected_dist_spawn_request(request);
         }
     }
@@ -292,13 +288,11 @@ enum SelectedDistSpawnReplyStage {
 }
 
 /// Sole selected spawn-reply FIFO head.
-
 pub(crate) struct SelectedDistSpawnReplyHead {
     stage: Option<SelectedDistSpawnReplyStage>,
 }
 
 /// Durable suffix behind the sole selected spawn-reply head.
-
 pub(crate) struct SelectedDistSpawnReplyIngress {
     pending: OwnedBatchDrain<PendingDistSpawnReply>,
 }
@@ -1512,16 +1506,23 @@ fn publish_selected_spawn_reply_lost(entry: PendingDistSpawnReply, scheduler: &m
     scheduler.dist_inbox_notify().notify_one();
 }
 
+// A pending pass returns the withdrawn FIFO head inline, so restoring it
+// cannot fail allocation after publication preparation.
+#[allow(clippy::large_enum_variant)]
 enum SelectedDistSpawnReplyDrive {
     Pending(SelectedDistSpawnReplyHead),
     Complete,
 }
 
+// Preserve the exact withdrawn spawn head without allocating on retry.
+#[allow(clippy::large_enum_variant)]
 enum SelectedDistSpawnDrive {
     Pending(SelectedDistSpawnHead),
     Complete,
 }
 
+// Preserve the exact withdrawn send head without allocating on retry.
+#[allow(clippy::large_enum_variant)]
 enum SelectedDistHeadDrive {
     Pending(SelectedDistSendHead),
     Complete,
@@ -2046,7 +2047,6 @@ impl DreamNode {
     ///
     /// Installation occurs before this method returns. The ready future keeps
     /// the common caller shape without retaining the batch across a yield.
-
     pub fn flush_dist_send_batch(&mut self, batch: PendingDistSendBatch) -> std::future::Ready<()> {
         flush_dist_sends(self, batch.sends, &batch.atom_table)
     }
@@ -2132,14 +2132,14 @@ impl DreamNode {
         for peer_name in
             dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&scheduler.vm_registries())
         {
-            if let Ok(peer_name) = NodeName::parse(&peer_name) {
-                if let Err(error) = self.disconnect_and_fanout(&peer_name, &inbox).await {
-                    tracing::warn!(
-                        peer = %peer_name,
-                        %error,
-                        "dist: requested disconnect retains teardown for admission retry",
-                    );
-                }
+            if let Ok(peer_name) = NodeName::parse(&peer_name)
+                && let Err(error) = self.disconnect_and_fanout(&peer_name, &inbox).await
+            {
+                tracing::warn!(
+                    peer = %peer_name,
+                    %error,
+                    "dist: requested disconnect retains teardown for admission retry",
+                );
             }
         }
 
@@ -2682,7 +2682,6 @@ impl DreamNode {
 }
 
 /// Install one selected batch as durable FIFO ingress.
-
 pub(crate) fn flush_dist_sends(
     node: &mut DreamNode,
     pending: Vec<DetachedOwnedDistSend>,
@@ -2700,7 +2699,6 @@ pub(crate) fn flush_dist_sends(
 }
 
 /// Install one selected distributed-spawn batch as durable FIFO ingress.
-
 fn install_selected_dist_spawn_requests(
     node: &mut DreamNode,
     pending: Vec<PendingDistSpawnRequest>,
@@ -2953,7 +2951,6 @@ fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler
 /// The issuing process has already reserved its identity-only queue entry and
 /// exact automatic-connect admission. This batch survives the bounded worker
 /// channel transfer; transport failure retires the uncertain peer once.
-
 pub(crate) fn flush_dist_group_leaders(
     node: &mut DreamNode,
     pending: Vec<dreamvm_process::PendingDistGroupLeader>,
@@ -3307,7 +3304,6 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
 }
 
 /// Retain selected distributed-spawn requests as one durable FIFO ingress.
-
 pub(crate) async fn flush_dist_spawn_requests(
     node: &mut DreamNode,
     pending: Vec<PendingDistSpawnRequest>,
@@ -3382,7 +3378,6 @@ async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &
 }
 
 /// Retain selected spawn replies as one source-conserving FIFO ingress.
-
 pub(crate) async fn flush_dist_spawn_replies(
     node: &mut DreamNode,
     pending: OwnedBatchDrain<PendingDistSpawnReply>,
