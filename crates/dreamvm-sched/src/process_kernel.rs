@@ -21754,91 +21754,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     deadline_abs,
                     mut purpose,
                 } => {
-                    if deadline_abs.is_some_and(|deadline| now_ms >= deadline) {
-                        let timer = self.process_mut().take_fiber_wake_timer();
-                        if let Some(timer) = timer {
-                            self.with_resident_ops(heap_scope, |residents| {
-                                residents.cancel_receive_timer_ref(&timer);
-                            });
-                        }
-                        let cleanup_incident = match &mut purpose {
-                            PendingResidentFiberReceivePurpose::GenCall {
-                                reply_ref,
-                                server,
-                                monitor,
-                                ..
-                            }
-                            | PendingResidentFiberReceivePurpose::GenCallReady {
-                                reply_ref,
-                                server,
-                                monitor,
-                            } => self.cleanup_selected_fiber_gen_call_monitor(
-                                reply_ref, server, monitor,
-                            ),
-                            PendingResidentFiberReceivePurpose::MultiCall {
-                                monitors,
-                                outcomes,
-                            }
-                            | PendingResidentFiberReceivePurpose::MultiCallReady {
-                                monitors,
-                                outcomes,
-                                ..
-                            } => {
-                                let mut incident = None;
-                                for monitor in monitors.iter_mut() {
-                                    if let Some(later) = self
-                                        .cleanup_selected_fiber_gen_call_monitor(
-                                            &monitor.reply_ref,
-                                            &monitor.server,
-                                            &mut monitor.monitor,
-                                        )
-                                    {
-                                        if incident.is_none() {
-                                            incident = Some(later);
-                                        } else {
-                                            crate::host_attachment::retire_panic_contained(later);
-                                        }
-                                    }
-                                }
-                                for (_, outcome) in outcomes.iter_mut() {
-                                    if matches!(
-                                        outcome,
-                                        dreamvm_fiber::channel::MultiCallCompletion::Pending
-                                    ) {
-                                        *outcome =
-                                            dreamvm_fiber::channel::MultiCallCompletion::Timeout;
-                                    }
-                                }
-                                incident
-                            }
-                            PendingResidentFiberReceivePurpose::Message => None,
-                        };
-                        self.process_mut().trap_wants_mailbox = false;
-                        let resume = match purpose {
-                            PendingResidentFiberReceivePurpose::MultiCall { outcomes, .. }
-                            | PendingResidentFiberReceivePurpose::MultiCallReady {
-                                outcomes, ..
-                            } => Resume::MultiCallDone {
-                                outcomes: outcomes.into_inner(),
-                            },
-                            PendingResidentFiberReceivePurpose::Message
-                            | PendingResidentFiberReceivePurpose::GenCall { .. }
-                            | PendingResidentFiberReceivePurpose::GenCallReady { .. } => {
-                                Resume::TimedOut
-                            }
-                        };
-                        task.pending_fiber_receive = Some(PendingResidentFiberReceive::Ready {
-                            resume: PendingFiberReceiveResume::new(resume),
-                        });
-                        self.complete_receive_removal_service();
-                        return match cleanup_incident {
-                            Some(incident) => SelectedFiberReceiveDrive::Fatal {
-                                incident: Some(incident),
-                            },
-                            None => SelectedFiberReceiveDrive::Installed,
-                        };
-                    }
-
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let root_plan =
                         RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -21890,6 +21805,92 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     };
                     match prepared {
                         Preparation::Empty => {
+                            // Like BEAM receive after 0, inspect all queued candidates
+                            // before allowing the unchanged deadline to win.
+                            if deadline_abs.is_some_and(|deadline| now_ms >= deadline) {
+                                let timer = self.process_mut().take_fiber_wake_timer();
+                                if let Some(timer) = timer {
+                                    self.with_resident_ops(heap_scope, |residents| {
+                                        residents.cancel_receive_timer_ref(&timer);
+                                    });
+                                }
+                                let cleanup_incident = match &mut purpose {
+                                    PendingResidentFiberReceivePurpose::GenCall {
+                                        reply_ref,
+                                        server,
+                                        monitor,
+                                        ..
+                                    }
+                                    | PendingResidentFiberReceivePurpose::GenCallReady {
+                                        reply_ref,
+                                        server,
+                                        monitor,
+                                    } => self.cleanup_selected_fiber_gen_call_monitor(
+                                        reply_ref, server, monitor,
+                                    ),
+                                    PendingResidentFiberReceivePurpose::MultiCall {
+                                        monitors,
+                                        outcomes,
+                                    }
+                                    | PendingResidentFiberReceivePurpose::MultiCallReady {
+                                        monitors,
+                                        outcomes,
+                                        ..
+                                    } => {
+                                        let mut incident = None;
+                                        for monitor in monitors.iter_mut() {
+                                            if let Some(later) = self
+                                                .cleanup_selected_fiber_gen_call_monitor(
+                                                    &monitor.reply_ref,
+                                                    &monitor.server,
+                                                    &mut monitor.monitor,
+                                                )
+                                            {
+                                                if incident.is_none() {
+                                                    incident = Some(later);
+                                                } else {
+                                                    crate::host_attachment::retire_panic_contained(later);
+                                                }
+                                            }
+                                        }
+                                        for (_, outcome) in outcomes.iter_mut() {
+                                            if matches!(
+                                                outcome,
+                                                dreamvm_fiber::channel::MultiCallCompletion::Pending
+                                            ) {
+                                                *outcome =
+                                                    dreamvm_fiber::channel::MultiCallCompletion::Timeout;
+                                            }
+                                        }
+                                        incident
+                                    }
+                                    PendingResidentFiberReceivePurpose::Message => None,
+                                };
+                                self.process_mut().trap_wants_mailbox = false;
+                                let resume = match purpose {
+                                    PendingResidentFiberReceivePurpose::MultiCall { outcomes, .. }
+                                    | PendingResidentFiberReceivePurpose::MultiCallReady {
+                                        outcomes, ..
+                                    } => Resume::MultiCallDone {
+                                        outcomes: outcomes.into_inner(),
+                                    },
+                                    PendingResidentFiberReceivePurpose::Message
+                                    | PendingResidentFiberReceivePurpose::GenCall { .. }
+                                    | PendingResidentFiberReceivePurpose::GenCallReady { .. } => {
+                                        Resume::TimedOut
+                                    }
+                                };
+                                task.pending_fiber_receive = Some(PendingResidentFiberReceive::Ready {
+                                    resume: PendingFiberReceiveResume::new(resume),
+                                });
+                                self.complete_receive_removal_service();
+                                return match cleanup_incident {
+                                    Some(incident) => SelectedFiberReceiveDrive::Fatal {
+                                        incident: Some(incident),
+                                    },
+                                    None => SelectedFiberReceiveDrive::Installed,
+                                };
+                            }
                             task.pending_fiber_receive =
                                 Some(PendingResidentFiberReceive::Waiting {
                                     refs,
