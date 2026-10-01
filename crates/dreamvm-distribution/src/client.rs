@@ -229,7 +229,6 @@ pub struct PeerConnection {
 }
 
 /// Admission failure for an identity-only group-leader control.
-
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum GroupLeaderControlFailure {
@@ -260,7 +259,6 @@ impl GroupLeaderControlFailure {
 }
 
 /// Failure to commit one selected prepared send to its exact live peer.
-
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum SelectedPreparedSendCommitFailure<PublicationError> {
@@ -286,7 +284,6 @@ pub enum SelectedPreparedSendCommitFailure<PublicationError> {
 
 /// Failure to commit one prepared spawn reply and its connection
 /// relationships as a single publication.
-
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum SelectedPreparedSpawnReplyCommitFailure<PublicationError> {
@@ -320,14 +317,12 @@ impl PeerConnection {
 
     /// Validate the exact peer before a caller moves segmented ETF terms into
     /// the prepared-send source.
-
     #[doc(hidden)]
     pub fn preflight_selected_preencoded_send(&self) -> Result<(), DistError> {
         self.ensure_routable()
     }
 
     /// Compute the exact combined ETF term allowance for one selected send.
-
     #[doc(hidden)]
     pub fn selected_preencoded_send_term_budget(
         &self,
@@ -339,7 +334,6 @@ impl PeerConnection {
     }
 
     /// Compute the exact combined ETF allowance for one selected spawn request.
-
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn selected_preencoded_spawn_request_term_budget(
@@ -362,7 +356,6 @@ impl PeerConnection {
     }
 
     /// Frame one segmented ETF send through this exact negotiated peer.
-
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_selected_preencoded_send(
@@ -373,7 +366,6 @@ impl PeerConnection {
     }
 
     /// Frame one selected spawn request through this exact negotiated peer.
-
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_selected_preencoded_spawn_request(
@@ -384,7 +376,6 @@ impl PeerConnection {
     }
 
     /// Frame one spawn reply through this exact negotiated peer.
-
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_selected_preencoded_spawn_reply(
@@ -401,7 +392,6 @@ impl PeerConnection {
     /// admission invokes `publish`. The closure itself only pushes into the
     /// reserved tables, so link/monitor visibility and frame installation
     /// share one irreversible boundary.
-
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     pub fn commit_selected_prepared_spawn_reply<PublicationError>(
@@ -480,7 +470,6 @@ impl PeerConnection {
 
     /// Admit one prepared FIFO head, run its irreversible publication exactly
     /// once, install it, and advance at most one bounded transport segment.
-
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn commit_selected_prepared_send<PublicationError>(
@@ -636,7 +625,6 @@ impl PeerConnection {
     }
 
     /// Whether one selected segmented send still owns this peer's adapter head.
-
     #[doc(hidden)]
     pub fn has_pending_selected_prepared_write(&self) -> bool {
         self.conn.has_pending_prepared_write()
@@ -1180,10 +1168,8 @@ impl PeerConnection {
                     } => monitors.insert_named_prepared(reference, name, watcher),
                     InboundRelationship::Demonitor(reference) => monitors.remove(&reference),
                 }
-                if pushed {
-                    if let Some(reference) = monitor_exit {
-                        retired_monitor = local_monitors.remove_entry(&reference);
-                    }
+                if pushed && let Some(reference) = monitor_exit {
+                    retired_monitor = local_monitors.remove_entry(&reference);
                 }
             })
             .map_err(|_| DistError::InboundStorageCapacity)?;
@@ -1192,14 +1178,14 @@ impl PeerConnection {
         drop(retired_monitor);
         self.retained_projection = None;
         self.retained_head = None;
-        if let Some((id, from, to)) = acknowledgement {
-            if let Err(error) = self.dispatch_control(DistMessage::UnlinkIdAck { id, from, to }) {
-                match error {
-                    DistError::Connection(_) | DistError::Tls(_) => {
-                        return Ok((pushed, Some(NodeDownCause::ConnectionClosed)));
-                    }
-                    other => return Err(other),
+        if let Some((id, from, to)) = acknowledgement
+            && let Err(error) = self.dispatch_control(DistMessage::UnlinkIdAck { id, from, to })
+        {
+            match error {
+                DistError::Connection(_) | DistError::Tls(_) => {
+                    return Ok((pushed, Some(NodeDownCause::ConnectionClosed)));
                 }
+                other => return Err(other),
             }
         }
         Ok((pushed, None))
@@ -1562,7 +1548,6 @@ impl PeerConnection {
     /// # Errors
     ///
     /// Returns routing, conversion, and transport errors before publication.
-
     #[doc(hidden)]
     pub async fn send_spawn_link_exit_owned(
         &mut self,
@@ -1590,7 +1575,6 @@ impl PeerConnection {
     ///
     /// Returns a routing, owned-projection, unsupported-wire-shape, or
     /// transport error before reporting delivery.
-
     #[doc(hidden)]
     pub async fn send_exit2_owned(
         &mut self,
@@ -1608,7 +1592,6 @@ impl PeerConnection {
     /// The leader and target are identity handles; this operation needs no
     /// detached term conversion. Connection quarantine, frame admission, and
     /// output accounting share the ordinary control-message transaction.
-
     #[doc(hidden)]
     pub fn send_group_leader(
         &mut self,
@@ -1647,7 +1630,6 @@ impl PeerConnection {
     /// The node coordinator uses this after converting the reason and optional
     /// sequential token as one source-owned preparation. No term traversal or
     /// source ownership remains at this destination terminal.
-
     #[doc(hidden)]
     pub async fn send_exit2_preencoded(
         &mut self,
@@ -1662,7 +1644,6 @@ impl PeerConnection {
 
     /// Preserve requested priority in the exact peer's alternative-action PID exit.
     /// Fall back to ordinary EXIT2 when the peer does not support that opcode.
-
     #[doc(hidden)]
     pub async fn send_exit2_preencoded_priority(
         &mut self,
@@ -1700,7 +1681,6 @@ impl PeerConnection {
     ///
     /// Returns a routing, owned-projection, unsupported-wire-shape, or
     /// transport error before reporting delivery.
-
     #[doc(hidden)]
     pub async fn send_exit2_alias_owned(
         &mut self,
@@ -1719,7 +1699,6 @@ impl PeerConnection {
     }
 
     /// Whether this exact routed peer admits an alternative-action exit.
-
     #[doc(hidden)]
     pub fn admits_selected_alias_exit(&self) -> Result<bool, DistError> {
         self.ensure_routable()?;
@@ -1727,7 +1706,6 @@ impl PeerConnection {
     }
 
     /// Publish one already encoded selected alias exit and optional token.
-
     #[doc(hidden)]
     pub async fn send_exit2_alias_preencoded(
         &mut self,

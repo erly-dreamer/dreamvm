@@ -133,7 +133,6 @@ impl DistLinkTable {
     /// A duplicate needs no seat. Callers invoke this immediately before the
     /// irreversible publication which calls [`Self::insert_prepared`], while
     /// retaining the same exclusive connection borrow.
-
     pub(crate) fn try_reserve_insert(
         &mut self,
         local_pid: &DreamPid,
@@ -146,7 +145,6 @@ impl DistLinkTable {
     }
 
     /// Publish one link after [`Self::try_reserve_insert`] succeeded.
-
     pub(crate) fn insert_prepared(&mut self, local_pid: DreamPid, remote_pid: ErlPid) {
         if self.contains(&local_pid, &remote_pid) {
             return;
@@ -273,7 +271,6 @@ impl DistLinkTable {
     /// `(local_pid, remote_pid)`
     /// pairs; the node coordinator turns each into a `Signal::Exit { from:
     /// remote, reason }` for the local pid.
-
     pub fn links_on_nodedown(&self) -> Vec<(DreamPid, ErlPid)> {
         self.links.clone()
     }
@@ -340,7 +337,6 @@ impl DistMonitorTable {
     /// Reserve the exact storage needed to insert one monitor without
     /// allocating. An already-recorded reference is idempotent and needs no
     /// additional seat.
-
     pub(crate) fn try_reserve_insert(
         &mut self,
         ref_: &ErlRef,
@@ -352,7 +348,6 @@ impl DistMonitorTable {
     }
 
     /// Publish one monitor after [`Self::try_reserve_insert`] succeeded.
-
     pub(crate) fn insert_prepared(
         &mut self,
         ref_: ErlRef,
@@ -372,7 +367,6 @@ impl DistMonitorTable {
     }
 
     /// Reserve one registered-name monitor request without changing its order.
-
     pub(crate) fn try_reserve_named_insert(
         &mut self,
     ) -> Result<(), std::collections::TryReserveError> {
@@ -380,7 +374,6 @@ impl DistMonitorTable {
     }
 
     /// Commit one name monitor after reserving its reference seat.
-
     pub(crate) fn insert_named_prepared(
         &mut self,
         ref_: ErlRef,
@@ -522,7 +515,6 @@ impl DistMonitorTable {
     /// connection is gone, but the watched local processes must still forget
     /// those watchers. Otherwise `process_info(Pid, monitored_by)` remains
     /// stale and a later local exit tries to notify a dead connection.
-
     pub fn local_cleanup_on_nodedown(&self) -> Vec<(DreamPid, ErlRef)> {
         self.monitors
             .iter()

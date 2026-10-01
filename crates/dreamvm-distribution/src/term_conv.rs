@@ -84,7 +84,6 @@ impl From<dreamvm_etf::EtfError> for DistError {
 /// Returns a typed distribution conversion error for unsupported wire shapes,
 /// MagicRef publication failures, or a rejected sealed semantic projection.
 #[doc(hidden)]
-
 pub fn owned_to_etf(term: OwnedTerm) -> Result<EtfTerm, DistError> {
     Ok(dreamvm_etf::owned_to_etf(term)?)
 }

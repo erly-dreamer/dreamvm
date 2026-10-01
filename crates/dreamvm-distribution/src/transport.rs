@@ -152,7 +152,6 @@ impl DistTransport {
     }
 
     /// Frame one segmented ETF send through this exact negotiated connection.
-
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_preencoded_send(
@@ -167,7 +166,6 @@ impl DistTransport {
 
     /// Frame one spawn request with segmented options and arguments through
     /// this exact negotiated connection.
-
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_preencoded_spawn_request(
@@ -182,7 +180,6 @@ impl DistTransport {
 
     /// Frame one control-only spawn reply through this exact negotiated
     /// connection.
-
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_preencoded_spawn_reply(
@@ -197,7 +194,6 @@ impl DistTransport {
 
     /// Compute the exact combined ETF token and payload allowance for one
     /// prepared send on this live adapter.
-
     #[doc(hidden)]
     pub fn prepared_send_term_budget(
         &self,
@@ -213,7 +209,6 @@ impl DistTransport {
 
     /// Compute the exact combined options and arguments allowance for one
     /// prepared spawn request on this live adapter.
-
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn prepared_spawn_request_term_budget(
@@ -246,7 +241,6 @@ impl DistTransport {
     }
 
     /// Admit, publish, and install one exact prepared FIFO head.
-
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn enqueue_prepared_with<PublicationError>(
@@ -289,7 +283,6 @@ impl DistTransport {
     }
 
     /// Whether one admitted segmented frame still owns the adapter FIFO head.
-
     #[doc(hidden)]
     pub fn has_pending_prepared_write(&self) -> bool {
         match self {

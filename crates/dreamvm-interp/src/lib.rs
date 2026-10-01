@@ -64012,7 +64012,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        { self.selected_start_binary_match(*mode, src, *dst) }
+        self.selected_start_binary_match(*mode, src, *dst)
     }
 
     /// Opcode helper for [`Instruction::BsStartMatch4`].
@@ -64025,7 +64025,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        { self.selected_start_binary_match(*mode, src, *dst) }
+        self.selected_start_binary_match(*mode, src, *dst)
     }
 
     /// bs_get_tail {src, dst, live}

@@ -280,7 +280,6 @@ impl DistOutQueue {
     /// The prepared-send commit path calls this before its irreversible caller
     /// publication. Later queue accounting is then allocation-free even when
     /// this frame opens and immediately closes a busy interval.
-
     pub(crate) fn reserve_prepared_frame_notifications(
         &mut self,
         from: Option<&DreamPid>,
@@ -340,7 +339,6 @@ impl DistOutQueue {
     /// The current admission reserves the park, monitor, and resume storage
     /// before this callback-free terminal. OTP's group-leader control uses
     /// `no_suspend = 0`, so every caller of a busy queue joins its park list.
-
     pub(crate) fn note_group_leader_control_queued(&mut self, from: &DreamPid, len: u64) {
         self.shared.enqueue(len);
         if !self.shared.is_busy() {
