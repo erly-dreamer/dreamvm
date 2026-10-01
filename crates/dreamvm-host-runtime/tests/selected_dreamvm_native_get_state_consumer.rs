@@ -50,9 +50,7 @@ fn load_get_state_probe(scheduler: &mut Scheduler) {
 }
 
 fn scheduler(node: &str) -> Scheduler {
-    let scheduler =
-        common::scheduler_on_node(AtomTable::default(), get_state_bif_table(), Some(node));
-    scheduler
+    common::scheduler_on_node(AtomTable::default(), get_state_bif_table(), Some(node))
 }
 
 struct InspectableService;

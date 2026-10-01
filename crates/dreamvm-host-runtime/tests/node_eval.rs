@@ -530,7 +530,7 @@ fn native_info_joins_real_owner_and_metadata_through_beam_eval() {
         .eval_blocking(
             "native_spawn_contract",
             "native_info_contract",
-            &[pid.clone()],
+            std::slice::from_ref(&pid),
             Duration::from_secs(5),
         )
         .expect("real BEAM diagnostic contract");
@@ -542,7 +542,7 @@ fn native_info_joins_real_owner_and_metadata_through_beam_eval() {
         .eval_blocking(
             "native_spawn_contract",
             "native_info_undefined",
-            &[pid.clone()],
+            std::slice::from_ref(&pid),
             Duration::from_secs(5),
         )
         .expect("foreign VM lookup is a legitimate query");
