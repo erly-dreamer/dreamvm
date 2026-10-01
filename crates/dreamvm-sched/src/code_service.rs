@@ -4366,7 +4366,6 @@ impl Scheduler {
             let delivered = if let Some(initial_reply) = initial_reply {
                 initial_reply.send(reply).is_ok()
             } else if let Some(control) = load_binary_purge {
-
                 control.complete(reply.completion, reply.reductions);
                 true
             } else {
@@ -4386,7 +4385,6 @@ impl Scheduler {
         if let Some(initial_reply) = initial_reply {
             let _ = initial_reply.send(reply);
         } else if let Some(control) = load_binary_purge {
-
             control.complete(reply.completion, reply.reductions);
         }
         origin_notify.notify_one();

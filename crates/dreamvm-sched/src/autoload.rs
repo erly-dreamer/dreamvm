@@ -41,7 +41,6 @@ impl ModuleLoadIntentId {
 pub(crate) enum BeginFlight {
     Leader(FlightId),
     Waiting,
-
 }
 
 #[derive(Debug, Clone)]
@@ -415,8 +414,6 @@ impl AutoloadCoordinator {
             );
         }
     }
-
-
 }
 
 #[cfg(test)]
@@ -578,10 +575,6 @@ mod tests {
         ));
         assert!(coordinator.waiter_flights.is_empty());
     }
-
-
-
-
 
     #[test]
     fn early_waiter_exit_removes_only_its_indexed_flight_membership() {

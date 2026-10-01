@@ -7,21 +7,16 @@ use dreamvm_code_server::ActivatedExecutionModule;
 
 use dreamvm_nif::{Encode, SelectedEncodeContext};
 
-use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 use dreamvm_term::Pid as DreamPid;
-
+use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 
 // ---------------------------------------------------------------------------
 // Chain B: emit exit trace event before resident retirement
 // ---------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------
 // Scheduler `running` / `exiting` trace hook (observability O2)
 // ---------------------------------------------------------------------------
-
-
 
 // ---------------------------------------------------------------------------
 // max_heap_size enforcement helpers
@@ -59,26 +54,10 @@ pub(super) fn max_heap_size_do_kill(
 
 // Distribution-event helpers.
 
-
-
 // ---------------------------------------------------------------------------
 // system_monitor message helpers (sm-1: large_heap, sm-2: long_gc,
 //                                  sm-3: long_schedule)
 // ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /// Canonical function identity retained by one selected long-schedule event.
 #[derive(Clone)]
@@ -116,7 +95,6 @@ pub(super) enum SelectedSystemMonitorEvent {
         high: bool,
     },
 }
-
 
 impl SelectedSystemMonitorEvent {
     fn encode_property<'build>(
@@ -163,7 +141,6 @@ impl SelectedSystemMonitorEvent {
         context.tuple(&[module, function, arity])
     }
 }
-
 
 impl Encode for SelectedSystemMonitorEvent {
     fn encode_selected<'build>(
@@ -291,7 +268,6 @@ pub(super) struct SelectedEtsOwnerTransferEvent {
     data: dreamvm_term::OwnedTerm,
 }
 
-
 impl Encode for SelectedEtsOwnerTransferEvent {
     fn selected_owned_role_count(&self) -> usize {
         1
@@ -349,8 +325,6 @@ pub(crate) fn queue_selected_ets_owner_transfer(
     }
 }
 
-
-
 /// Advance the rootless low-armed state for every active trace session.
 ///
 /// A session's configuration version invalidates a prior low edge after the
@@ -402,18 +376,6 @@ pub(super) fn check_long_msgq_edges(
     }
     Ok(())
 }
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[cfg(test)]
 mod selected_ets_owner_transfer_tests {

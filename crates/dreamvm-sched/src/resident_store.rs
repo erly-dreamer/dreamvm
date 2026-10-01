@@ -1860,14 +1860,14 @@ impl ResidentStore {
         self.wake_observation.take()
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn resident_authority_observation(
         &self,
     ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
         self.resident_observation.snapshot()
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn take_resident_authority_observation(
         &self,
     ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {

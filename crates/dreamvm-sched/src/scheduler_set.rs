@@ -614,7 +614,6 @@ mod tests {
         assert_eq!(set.primary().scheduler_count(), 4);
     }
 
-
     #[test]
     fn term_domain_lease_cardinality_matches_constructed_schedulers() {
         let one = SchedulerSet::build(primary(), 1);
@@ -641,7 +640,6 @@ mod tests {
         assert_eq!(four_terminal.leases_released, 4);
         assert_eq!(four_terminal.terminalizations, 1);
     }
-
 
     #[test]
     fn sibling_drop_releases_only_its_fresh_lease() {
@@ -671,7 +669,6 @@ mod tests {
         assert_eq!(terminal.terminalizations, 1);
         assert!(!identity.accepts_local_identity());
     }
-
 
     #[test]
     fn vm_shutdown_seal_is_concurrent_idempotent_and_worker_drain_is_local() {
@@ -710,7 +707,6 @@ mod tests {
         assert_eq!(terminal.terminalizations, 1);
     }
 
-
     #[test]
     fn global_halt_publication_enters_the_same_shutdown_authority() {
         let scheduler = primary();
@@ -730,7 +726,6 @@ mod tests {
             TermPublicationPhase::Terminal
         );
     }
-
 
     #[test]
     fn scheduler_set_startup_failures_release_every_acquired_lease() {
@@ -764,7 +759,6 @@ mod tests {
         assert_eq!(partial_terminal.terminalizations, 1);
         assert!(!partial_identity.accepts_local_identity());
     }
-
 
     #[test]
     fn final_term_lease_terminalizes_before_identity_runtime_ownership() {
@@ -890,7 +884,25 @@ mod tests {
         }));
 
         for scheduler in set.schedulers.iter_mut().take(2) {
-            scheduler.dist_inbox_sender().push(dreamvm_resources::DistEvent::NodeDown {
+            scheduler
+                .dist_inbox_sender()
+                .push(dreamvm_resources::DistEvent::NodeDown {
+                    node: peer.clone(),
+                    cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+                    is_hidden: false,
+                    notify_node_observers: false,
+                    link_pairs: vec![],
+                    local_monitors: vec![],
+                });
+            let _ = scheduler.run_one();
+            assert!(
+                scheduler.dist_spawn_cleanup_peer_quarantined(&peer),
+                "a fresh connection must wait for the remaining scheduler shard"
+            );
+        }
+        set.schedulers[2]
+            .dist_inbox_sender()
+            .push(dreamvm_resources::DistEvent::NodeDown {
                 node: peer.clone(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                 is_hidden: false,
@@ -898,20 +910,6 @@ mod tests {
                 link_pairs: vec![],
                 local_monitors: vec![],
             });
-            let _ = scheduler.run_one();
-            assert!(
-                scheduler.dist_spawn_cleanup_peer_quarantined(&peer),
-                "a fresh connection must wait for the remaining scheduler shard"
-            );
-        }
-        set.schedulers[2].dist_inbox_sender().push(dreamvm_resources::DistEvent::NodeDown {
-            node: peer.clone(),
-            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
-            is_hidden: false,
-            notify_node_observers: false,
-            link_pairs: vec![],
-            local_monitors: vec![],
-        });
         let _ = set.schedulers[2].run_one();
         assert!(!set.schedulers[0].dist_spawn_cleanup_peer_quarantined(&peer));
     }

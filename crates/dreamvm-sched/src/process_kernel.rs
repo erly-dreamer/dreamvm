@@ -16528,6 +16528,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             source,
                             request,
                             std::sync::Arc::clone(code_server),
+                            self.context.state.identity_domain(),
                         ) {
                             Ok(pending) => RunningResidentNifInitSettlement::Send(pending),
                             Err(request) => Self::rollback_running_resident_nif_init(
@@ -19309,15 +19310,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return fatal(Failure::Publication, true, Some(incident));
                 }
             }
-            PendingResidentSendPayload::DeferredCallerAlias { alias, generation, payload } => {
+            PendingResidentSendPayload::DeferredCallerAlias {
+                alias,
+                generation,
+                payload,
+            } => {
                 let directory = context.state.pid_directory_handle();
                 let completion = match &mut context.residents {
                     ResidentAccess::Unleased(residents) => {
                         claim_deferred_selected_owner_exit(residents, sender)
-                            .ok().flatten().and_then(|mut claim| {
-                                let prepared = claim.prepared.as_mut().expect("callback retains its close");
+                            .ok()
+                            .flatten()
+                            .and_then(|mut claim| {
+                                let prepared =
+                                    claim.prepared.as_mut().expect("callback retains its close");
                                 if prepared.prepared.directory != generation
-                                    || !prepared.owner_exit.matches_resident_close(&directory, sender, generation) {
+                                    || !prepared
+                                        .owner_exit
+                                        .matches_resident_close(&directory, sender, generation)
+                                {
                                     return None;
                                 }
                                 prepared.owner_exit.take_closed_caller_alias(&alias)
@@ -21934,7 +21945,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                                 if incident.is_none() {
                                                     incident = Some(later);
                                                 } else {
-                                                    crate::host_attachment::retire_panic_contained(later);
+                                                    crate::host_attachment::retire_panic_contained(
+                                                        later,
+                                                    );
                                                 }
                                             }
                                         }
@@ -21953,9 +21966,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 };
                                 self.process_mut().trap_wants_mailbox = false;
                                 let resume = match purpose {
-                                    PendingResidentFiberReceivePurpose::MultiCall { outcomes, .. }
+                                    PendingResidentFiberReceivePurpose::MultiCall {
+                                        outcomes,
+                                        ..
+                                    }
                                     | PendingResidentFiberReceivePurpose::MultiCallReady {
-                                        outcomes, ..
+                                        outcomes,
+                                        ..
                                     } => Resume::MultiCallDone {
                                         outcomes: outcomes.into_inner(),
                                     },
@@ -21965,9 +21982,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         Resume::TimedOut
                                     }
                                 };
-                                task.pending_fiber_receive = Some(PendingResidentFiberReceive::Ready {
-                                    resume: PendingFiberReceiveResume::new(resume),
-                                });
+                                task.pending_fiber_receive =
+                                    Some(PendingResidentFiberReceive::Ready {
+                                        resume: PendingFiberReceiveResume::new(resume),
+                                    });
                                 self.complete_receive_removal_service();
                                 return match cleanup_incident {
                                     Some(incident) => SelectedFiberReceiveDrive::Fatal {
@@ -42898,14 +42916,14 @@ impl ProcessKernel {
 
     /// Fail the next selected owner-exit monitor-tag reservation before its
     /// resident close is published.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_force_next_selected_owner_exit_monitor_tag_reservation_failure(&self) {
         self.state
             .test_force_next_selected_owner_exit_monitor_tag_reservation_failure();
     }
 
     /// Whether the current scheduler thread still holds the injected failure.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_selected_owner_exit_monitor_tag_reservation_failure_pending(&self) -> bool {
         self.state
             .test_selected_owner_exit_monitor_tag_reservation_failure_pending()
@@ -53159,7 +53177,7 @@ impl ProcessKernel {
             owner_exit,
             closing,
             #[cfg(any(feature = "beam", test))]
-            was_application_controller: _,
+                was_application_controller: _,
             containment: _,
             retry,
             retry_attempt: _,
@@ -53252,7 +53270,7 @@ impl ProcessKernel {
             owner_exit,
             closing,
             #[cfg(any(feature = "beam", test))]
-            was_application_controller: _,
+                was_application_controller: _,
             containment: _,
             retry,
             retry_attempt: _,
@@ -55438,23 +55456,32 @@ impl ProcessKernel {
         // A protected terminal reply consumes that same sender before DOWN.
         if purpose == RustHostEffectPurpose::TerminalCallback
             && let Some(generation) = generation
-            && let (SendDest::LocalAliasRef { alias_ref } | SendDest::AliasRef { alias_ref }) = &dest
-            && alias_ref.local_parts(self.state().identity_domain()).is_some()
+            && let SendDest::LocalAliasRef { alias_ref } | SendDest::AliasRef { alias_ref } = &dest
+            && alias_ref
+                .local_parts(self.state().identity_domain())
+                .is_some()
         {
             let directory = self.state().pid_directory_handle();
             let completion = claim_deferred_selected_owner_exit(&mut self.residents, &from)
-                .ok().flatten().and_then(|mut claim| {
+                .ok()
+                .flatten()
+                .and_then(|mut claim| {
                     let prepared = claim.prepared.as_mut().expect("callback retains its close");
                     if prepared.prepared.directory != generation
-                        || !prepared.owner_exit.matches_resident_close(&directory, &from, generation) {
+                        || !prepared
+                            .owner_exit
+                            .matches_resident_close(&directory, &from, generation)
+                    {
                         return None;
                     }
                     prepared.owner_exit.take_closed_caller_alias(alias_ref)
                 });
             if let Some(completion) = completion {
-                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    completion.send_owned(message);
-                })) {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        completion.send_owned(message);
+                    }))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
                 return true;
@@ -57323,16 +57350,26 @@ impl ProcessKernel {
         }
         // A parked close owns the channel sender after alias registry removal.
         // Retain only correlation here; the final commit takes the sole sender.
-        let deferred_alias = if purpose == crate::host_attachment::RustHostEffectPurpose::TerminalCallback {
+        let deferred_alias = if purpose
+            == crate::host_attachment::RustHostEffectPurpose::TerminalCallback
+        {
             if let crate::task::PendingResidentSendTarget::Alias(alias) = &target {
                 claim_deferred_selected_owner_exit(&mut self.residents, pid)
-                    .ok().flatten().and_then(|claim| {
+                    .ok()
+                    .flatten()
+                    .and_then(|claim| {
                         let prepared = claim.prepared.as_ref().expect("callback retains its close");
-                        prepared.owner_exit.has_closed_caller_alias(alias)
+                        prepared
+                            .owner_exit
+                            .has_closed_caller_alias(alias)
                             .then(|| (alias.clone(), prepared.prepared.directory))
                     })
-            } else { None }
-        } else { None };
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let prepared = match prepare_selected_send_destination_in(
             &mut self.state,
             &sender,
@@ -57343,8 +57380,17 @@ impl ProcessKernel {
             Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target),
         };
         let destination = match deferred_alias {
-            Some((alias, generation)) if matches!(&prepared.destination, crate::task::PendingResidentSendDestination::Dead) =>
-                crate::task::PendingResidentSendDestination::DeferredCallerAlias { alias, generation },
+            Some((alias, generation))
+                if matches!(
+                    &prepared.destination,
+                    crate::task::PendingResidentSendDestination::Dead
+                ) =>
+            {
+                crate::task::PendingResidentSendDestination::DeferredCallerAlias {
+                    alias,
+                    generation,
+                }
+            }
             _ => prepared.destination,
         };
         RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
@@ -57669,7 +57715,7 @@ impl ProcessKernel {
             }
             PendingSelectedRustHostSendState::Preflight { preflight, source } => match source {
                 crate::host_attachment::PendingSelectedRustHostSendSource::Reply(mut reply) => {
-                    match reply.prepare() {
+                    match reply.prepare_in(self.state().identity_domain()) {
                         SelectedNodeReplyPreparation::Ready {
                             recipe,
                             retirement_incident,
@@ -57713,7 +57759,7 @@ impl ProcessKernel {
                     }
                 }
                 crate::host_attachment::PendingSelectedRustHostSendSource::Host(mut host) => {
-                    match host.prepare() {
+                    match host.prepare_in(self.state().identity_domain()) {
                         dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
                             owned,
                             plan,
@@ -62762,7 +62808,7 @@ impl ProcessKernel {
     }
 
     /// Observe only the scalar heap state of one selected resident.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_selected_process_heap_observation(
         &self,
         pid: &DreamPid,
@@ -64492,7 +64538,7 @@ impl ProcessKernel {
     }
 
     /// Snapshot this stopped owner's physical lookup and route-authority work.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn resident_authority_observation(
         &self,
     ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
@@ -64502,7 +64548,7 @@ impl ProcessKernel {
     }
 
     /// Take and reset this stopped owner's physical authority counters.
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn take_resident_authority_observation(
         &mut self,
     ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
@@ -64511,7 +64557,7 @@ impl ProcessKernel {
         snapshot
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn resident_message_observation(
         &self,
     ) -> dreamvm_process::message_observation::MessageSnapshot {

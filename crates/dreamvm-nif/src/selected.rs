@@ -196,14 +196,12 @@ impl<'build> SelectedEncodeContext<'build, '_> {
                         _ => RegionSetTermBuildRejection::PidIdentity,
                     })?
             }
-            Some(domain) => value
-                .retained_in(domain)
-                .map_err(|error| match error {
-                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                            RegionSetTermBuildRejection::Capacity
-                        }
-                        _ => RegionSetTermBuildRejection::PidIdentity,
-                    })?,
+            Some(domain) => value.retained_in(domain).map_err(|error| match error {
+                dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                    RegionSetTermBuildRejection::Capacity
+                }
+                _ => RegionSetTermBuildRejection::PidIdentity,
+            })?,
             None => value,
         };
         self.builder.pid(value)
@@ -229,14 +227,12 @@ impl<'build> SelectedEncodeContext<'build, '_> {
                         _ => RegionSetTermBuildRejection::RefIdentity,
                     })?
             }
-            Some(domain) => value
-                .retained_in(domain)
-                .map_err(|error| match error {
-                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                            RegionSetTermBuildRejection::Capacity
-                        }
-                        _ => RegionSetTermBuildRejection::RefIdentity,
-                    })?,
+            Some(domain) => value.retained_in(domain).map_err(|error| match error {
+                dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                    RegionSetTermBuildRejection::Capacity
+                }
+                _ => RegionSetTermBuildRejection::RefIdentity,
+            })?,
             None => value,
         };
         self.builder.reference(value)
@@ -274,14 +270,12 @@ impl<'build> SelectedEncodeContext<'build, '_> {
                         _ => RegionSetTermBuildRejection::PortIdentity,
                     })?
             }
-            Some(domain) => value
-                .retained_in(domain)
-                .map_err(|error| match error {
-                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                            RegionSetTermBuildRejection::Capacity
-                        }
-                        _ => RegionSetTermBuildRejection::PortIdentity,
-                    })?,
+            Some(domain) => value.retained_in(domain).map_err(|error| match error {
+                dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+                    RegionSetTermBuildRejection::Capacity
+                }
+                _ => RegionSetTermBuildRejection::PortIdentity,
+            })?,
             None => value,
         };
         self.builder.port(value)

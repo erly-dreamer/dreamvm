@@ -687,7 +687,6 @@ pub struct Environment {
     /// lease retains that storage lifetime independently, so a retained
     /// `Arc<Environment>` cannot keep the domain nonterminal after the final
     /// scheduler lease retires.
-
     term_domain_owner: dreamvm_term::TermDomainOwner,
 
     /// Exact number of live scheduler owners joined to this environment.
@@ -979,13 +978,7 @@ impl Environment {
             code_operation_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-observability")]
             code_service_observation,
-            persistent_term_table: Arc::new({
-
-                {
-                    PtTable::new_in_domain(identity_domain.clone())
-                }
-
-            }),
+            persistent_term_table: Arc::new(PtTable::new_in_domain(identity_domain.clone())),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,
             logging_backend,

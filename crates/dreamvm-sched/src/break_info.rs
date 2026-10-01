@@ -34,7 +34,6 @@ use dreamvm_node_substrate::{
 
 use crate::Scheduler;
 
-
 fn render_selected_port_data(
     data: dreamvm_term::OwnedTerm,
     local_node: &str,
@@ -43,7 +42,6 @@ fn render_selected_port_data(
     let term = dreamvm_etf::owned_to_etf(data).ok()?;
     render_selected_port_data_etf(term, local_node, atom_table)
 }
-
 
 fn render_selected_port_data_etf(
     term: erly_etf::Term,
@@ -392,26 +390,21 @@ impl Scheduler {
             return false;
         }
         match self.kernel.resident_execution_kind(pid) {
-            Some(crate::resident_store::ResidentExecutionKind::Beam) => {
-
-
-                {
-                    self.kernel
-                        .with_rescheduled_resident_mut(pid, |process| {
-                            process.push_signal(Signal::Exit {
-                                from: pid.clone(),
-                                origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
-                                reason: ExitReason::Kill,
-                                link_exit: false,
-                                normal_kills: false,
-                                trace_token: None,
-                                priority: false,
-                            });
-                            process.status = dreamvm_process::ProcessStatus::Runnable;
-                        })
-                        .is_some()
-                }
-            }
+            Some(crate::resident_store::ResidentExecutionKind::Beam) => self
+                .kernel
+                .with_rescheduled_resident_mut(pid, |process| {
+                    process.push_signal(Signal::Exit {
+                        from: pid.clone(),
+                        origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
+                        reason: ExitReason::Kill,
+                        link_exit: false,
+                        normal_kills: false,
+                        trace_token: None,
+                        priority: false,
+                    });
+                    process.status = dreamvm_process::ProcessStatus::Runnable;
+                })
+                .is_some(),
             Some(
                 crate::resident_store::ResidentExecutionKind::PendingSpawn
                 | crate::resident_store::ResidentExecutionKind::Taskless
@@ -489,7 +482,6 @@ impl Scheduler {
             // `undefined`. The selected table returns its immutable owner and
             // formats its semantic ETF projection directly, without rebuilding
             // a legacy `Term` or exposing a Fragment root.
-
 
             if let Ok(Some(dreamvm_port::SelectedPortDataSnapshot::Value(data))) =
                 table.get_port_data_owned(&id)
@@ -874,7 +866,6 @@ mod tests {
         // Close the port so the reader task tears down cleanly.
         let _ = sched.port_table_mut().remove_port(&port_id);
     }
-
 
     #[test]
     fn port_info_formats_selected_owned_data_without_rebuilding_a_term() {
