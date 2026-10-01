@@ -34,6 +34,18 @@ fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
 }
 
+fn trace_enable_failed(error: dreamvm_host_runtime::EvalError) -> ! {
+    if let dreamvm_host_runtime::EvalError::Raised(exception) = &error {
+        panic!(
+            "erlang:trace/3 raised {:?}, reason {:?}, stack {:?}",
+            exception.class,
+            dreamvm_etf::owned_to_etf(exception.reason.clone()),
+            dreamvm_etf::owned_to_etf(exception.stacktrace.clone()),
+        );
+    }
+    panic!("erlang:trace/3 failed: {error:?}");
+}
+
 fn scheduler_with_trace_fixture() -> Scheduler {
     let mut scheduler =
         common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
@@ -89,7 +101,7 @@ fn enable_receive_trace(
             ],
             Duration::from_secs(2),
         )
-        .expect("erlang:trace/3 succeeds");
+        .unwrap_or_else(|error| trace_enable_failed(error));
     assert_eq!(
         dreamvm_etf::owned_to_etf(result).expect("project trace result"),
         EtfTerm::SmallInteger(1)
@@ -111,7 +123,7 @@ fn enable_send_trace(
             ],
             Duration::from_secs(2),
         )
-        .expect("erlang:trace/3 succeeds");
+        .unwrap_or_else(|error| trace_enable_failed(error));
     assert_eq!(
         dreamvm_etf::owned_to_etf(result).expect("project trace result"),
         EtfTerm::SmallInteger(1)
