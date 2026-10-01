@@ -8371,8 +8371,24 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             .and_then(|semantic| semantic.operation.as_ref())
                             .map(|operation| operation.purpose)
                             .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        // Lookup visits the outer map in checkpoint order. A
+                        // composite key's own maps still need canonical order
+                        // for exact structural comparison.
+                        let outer_lookup_map = self
+                            .semantic_for_target(target)
+                            .and_then(|semantic| semantic.map_membership)
+                            .is_some_and(|membership| {
+                                membership.map
+                                    == PreparedLexicalSemanticObjectLocus::RootedResident(parent_role)
+                            });
                         let mode = match purpose {
                             PreparedLexicalSemanticPurpose::ExactHash => {
+                                PreparedMapUpdateHybridScheduleMode::UnorderedHash
+                            }
+                            PreparedLexicalSemanticPurpose::MapMembership
+                            | PreparedLexicalSemanticPurpose::GetMapElements
+                                if outer_lookup_map =>
+                            {
                                 PreparedMapUpdateHybridScheduleMode::UnorderedHash
                             }
                             PreparedLexicalSemanticPurpose::ExactEquality
@@ -37682,7 +37698,11 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     .filter(|schedule| {
                         schedule.parent_role == role
                             && schedule.version.matches(descriptor)
-                            && schedule.state == PreparedMapUpdateHybridScheduleState::ReadyOrdered
+                            && matches!(
+                                schedule.state,
+                                PreparedMapUpdateHybridScheduleState::ReadyOrdered
+                                    | PreparedMapUpdateHybridScheduleState::ReadyUnordered
+                            )
                             && schedule.entries.len() == pair_count
                     })
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
@@ -79526,7 +79546,11 @@ mod tests {
                 None,
             )
             .unwrap(),
-            PreparedLexicalSemanticResult::Membership(Some(0))
+            PreparedLexicalSemanticResult::Membership(Some(1))
+        );
+        assert_eq!(
+            workspace.hybrid_schedules[0].state,
+            PreparedMapUpdateHybridScheduleState::ReadyUnordered
         );
 
         workspace.clear();
@@ -79547,7 +79571,11 @@ mod tests {
                 None,
             )
             .unwrap(),
-            PreparedLexicalSemanticResult::Membership(Some(0))
+            PreparedLexicalSemanticResult::Membership(Some(1))
+        );
+        assert_eq!(
+            workspace.hybrid_schedules[0].state,
+            PreparedMapUpdateHybridScheduleState::ReadyUnordered
         );
         owner
             .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
@@ -79593,7 +79621,7 @@ mod tests {
                 None,
             )
             .unwrap(),
-            PreparedLexicalSemanticResult::Membership(Some(1))
+            PreparedLexicalSemanticResult::Membership(Some(0))
         );
         let base = owner
             .finish_map_update_get_map_elements_selection(
