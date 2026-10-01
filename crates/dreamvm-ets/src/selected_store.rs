@@ -886,6 +886,7 @@ impl ResidentEtsHashCommitFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::ResidentEtsHashSnapshotStep;
 
     fn small(value: i64) -> OwnedTerm {
         OwnedTerm::portable_small(value).unwrap()
