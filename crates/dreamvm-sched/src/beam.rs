@@ -10211,7 +10211,6 @@ mod tests {
 
     #[test]
     fn direct_dist_monitor_routes_to_sibling_owner_via_directory() {
-        use dreamvm_process::signal_queue::Signal;
 
         let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
@@ -10225,27 +10224,22 @@ mod tests {
         // Exercise the direct event arm rather than the initial dist-inbox
         // owner selection. The process directory remains authoritative.
         primary.io.dist_inbox_routes = None;
-        primary.apply_dist_events(vec![DistEvent::MonitorP {
+        primary.dist_inbox_sender().push(DistEvent::MonitorP {
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             to: resident_target.clone(),
             ref_: ref_.clone(),
             by: watcher.clone(),
-        }]);
-
-        sibling.test_with_resident_ops(|residents| residents.ingest(&resident_target));
-        let signal = sibling
-            .test_with_resident_mut_preserving_membership(&resident_target, |process| {
-                process
-                    .next_signal()
-                    .expect("monitor routed through the target producer")
-            })
-            .expect("sibling monitor target");
-        assert!(matches!(
-            signal,
-            Signal::Monitor { ref_id, by, .. } if ref_id == ref_ && by == watcher
-        ));
+        });
+        let _ = primary.run_one();
+        assert!(sibling.test_with_resident(&target, |process| process.rare_opt()
+            .is_some_and(|rare| rare.monitors_in.contains_key(&ref_))).is_some_and(|present| !present),
+            "the receiving scheduler cannot fold the sibling's monitor");
+        let _ = sibling.run_one();
+        sibling.test_with_resident(&target, |process| {
+            assert_eq!(process.rare_opt().unwrap().monitors_in.get(&ref_), Some(&watcher));
+        }).unwrap();
         assert!(
-            primary.take_pending_dist_replies().is_empty(),
+            primary.dist_outbox().take_relationship_noprocs().is_empty(),
             "a live sibling target must not produce noproc"
         );
     }
@@ -10412,7 +10406,6 @@ mod tests {
 
     #[test]
     fn direct_dist_link_routes_to_sibling_owner_via_directory() {
-        use dreamvm_process::signal_queue::Signal;
 
         let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
@@ -10423,20 +10416,16 @@ mod tests {
         let linker = DreamPid::external(make_erl_pid_remote("linker@host"));
 
         primary.io.dist_inbox_routes = None;
-        primary.apply_dist_events(vec![DistEvent::Link {
+        primary.dist_inbox_sender().push(DistEvent::Link {
             to: resident_target.clone(),
             from: linker.clone(),
-        }]);
-
-        sibling.test_with_resident_ops(|residents| residents.ingest(&resident_target));
-        let signal = sibling
-            .test_with_resident_mut_preserving_membership(&resident_target, |process| {
-                process
-                    .next_signal()
-                    .expect("link routed through the target producer")
-            })
-            .expect("sibling link target");
-        assert!(matches!(signal, Signal::Link { from, .. } if from == linker));
+        });
+        let _ = primary.run_one();
+        assert_eq!(sibling.test_with_resident(&target, |process| process.selected_process_link_state(&linker)),
+            Some((false, false)), "the receiving scheduler cannot fold the sibling's link");
+        let _ = sibling.run_one();
+        assert_eq!(sibling.test_with_resident(&target, |process| process.selected_process_link_state(&linker)),
+            Some((true, false)));
         assert!(
             primary.dist_outbox().take_relationship_noprocs().is_empty(),
             "a live sibling target must not produce noproc"
@@ -10445,7 +10434,6 @@ mod tests {
 
     #[test]
     fn direct_dist_demonitor_routes_to_sibling_owner_via_directory() {
-        use dreamvm_process::signal_queue::Signal;
 
         let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
         let mut schedulers = set.into_schedulers();
@@ -10456,20 +10444,29 @@ mod tests {
         let ref_ = make_local_ref(&primary, 87);
 
         primary.io.dist_inbox_routes = None;
-        primary.apply_dist_events(vec![DistEvent::DemonitorP {
+        let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
+        primary.dist_inbox_sender().push(DistEvent::MonitorP {
+            peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
+            to: resident_target.clone(), ref_: ref_.clone(), by: watcher.clone(),
+        });
+        let _ = primary.run_one();
+        let _ = sibling.run_one();
+        sibling.test_with_resident(&target, |process| {
+            assert_eq!(process.rare_opt().unwrap().monitors_in.get(&ref_), Some(&watcher));
+        }).unwrap();
+        primary.dist_inbox_sender().push(DistEvent::DemonitorP {
             to: resident_target.clone(),
             ref_: ref_.clone(),
-        }]);
-
-        sibling.test_with_resident_ops(|residents| residents.ingest(&resident_target));
-        let signal = sibling
-            .test_with_resident_mut_preserving_membership(&resident_target, |process| {
-                process
-                    .next_signal()
-                    .expect("demonitor routed through the target producer")
-            })
-            .expect("sibling demonitor target");
-        assert!(matches!(signal, Signal::Demonitor { ref_id } if ref_id == ref_));
+        });
+        let _ = primary.run_one();
+        sibling.test_with_resident(&target, |process| {
+            assert!(process.rare_opt().unwrap().monitors_in.contains_key(&ref_),
+                "the original binding remains until its owner drains");
+        }).unwrap();
+        let _ = sibling.run_one();
+        sibling.test_with_resident(&target, |process| {
+            assert!(!process.rare_opt().unwrap().monitors_in.contains_key(&ref_));
+        }).unwrap();
     }
 
     /// A distribution monitor exit folds into the subscribed watcher's DOWN
@@ -10772,41 +10769,38 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with `DistEvent::Unlink` (id != 0) pushes a
-    /// `Signal::Unlink` onto the live target's signal queue and records a wakeup.
+    /// A distribution unlink with a nonzero id removes the live target's
+    /// existing link and wakes its scheduler task.
     ///
-    /// The `UNLINK_ID_ACK` reply is generated by the host-runtime
-    /// `apply_events_to_table`; the scheduler path silently omits the reply.
+    /// The connection generates `UNLINK_ID_ACK` before admitting this event.
     #[test]
     fn apply_unlink_live_target_pushes_signal() {
-        use dreamvm_process::signal_queue::Signal;
         use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let pid = spawn_waiting_pid(&mut sched);
+        let pid = spawn_waiting_dist_beam(&mut sched);
         let from = make_erl_pid_remote("remote@host");
+        let remote = DreamPid::external(from);
+        sched.test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.try_reserve_selected_process_link().unwrap();
+            process.commit_selected_process_link(remote.clone());
+            assert_eq!(process.selected_process_link_state(&remote), (true, false));
+        }).unwrap();
 
-        sched.apply_dist_events(vec![DistEvent::Unlink {
+        sched.dist_inbox_sender().push(DistEvent::Unlink {
             to: resident_pid(&sched, &pid),
-            from: DreamPid::external(from),
+            from: remote.clone(),
             id: 42,
-        }]);
+        });
+        let _ = sched.run_one();
 
-        let sig = sched
-            .test_with_resident_mut_preserving_membership(&pid, |process| {
-                process.next_signal().expect("Unlink signal must be queued")
-            })
-            .unwrap();
-        assert!(
-            matches!(sig, Signal::Unlink { .. }),
-            "DistEvent::Unlink must push Signal::Unlink; got {sig:?}"
-        );
-        assert!(
-            !sched.test_pending_wakeup_nominations().is_empty(),
-            "Unlink to Waiting process must record a wakeup"
-        );
+        sched.test_with_resident(&pid, |process| {
+            assert_eq!(process.selected_process_link_state(&remote), (false, false));
+            assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
+        }).unwrap();
+        assert!(sched.has_runnable_work());
     }
 
     /// `apply_dist_events` with `DistEvent::Unlink` to a dead pid is a silent
@@ -10821,19 +10815,18 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let from = make_erl_pid_remote("remote@host");
 
-        // Drain any init-time wakeups before the test event.
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::Unlink {
+        let count = sched.test_resident_count();
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::Unlink {
             to: absent_local_pid(&sched, &dead),
             from: DreamPid::external(from),
             id: 7,
-        }]);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
-        assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "Unlink to dead pid must not record a wakeup"
-        );
+        assert_eq!(sched.test_resident_count(), count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
+        assert!(!sched.has_runnable_work());
     }
 
     /// `apply_dist_events` with `DistEvent::NodeUp` delivers `{nodeup, Node}`
