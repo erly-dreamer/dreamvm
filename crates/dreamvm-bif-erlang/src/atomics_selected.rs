@@ -94,7 +94,7 @@ fn with_atomics<R>(
     args: BifArgs<'_>,
     read: impl for<'resource> FnOnce(&'resource AtomicsResource) -> Result<R, ExceptionSpec>,
 ) -> Result<R, ExceptionSpec> {
-    let result = args
+    args
         .with_term_ref(0, |value| {
             value.with_resource(|resource| {
                 resource
@@ -104,8 +104,7 @@ fn with_atomics<R>(
         })
         .map_err(access_exception)?
         .map_err(projection_exception)?
-        .ok_or(ExceptionSpec::Badarg)?;
-    result
+        .ok_or(ExceptionSpec::Badarg)?
 }
 
 fn cell_index(value: TermIntegerSignMagnitude, len: usize) -> Result<usize, ExceptionSpec> {

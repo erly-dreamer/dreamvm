@@ -30,7 +30,6 @@ use dreamvm_error::{
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
     YieldingTrace4Request, YieldingTrace4Settlement, YieldingTraceDestination,
 };
-use dreamvm_process::GcInfoSnapshot;
 
 use dreamvm_process::ProcessBifContext;
 
@@ -44,11 +43,11 @@ use dreamvm_term::Pid as DreamPid;
 
 use dreamvm_term::RegionSetTermRef;
 
-use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
+use dreamvm_trace::flags as trace_flags;
 use dreamvm_trace::message::SystemMonitorSnapshot;
 
 use dreamvm_trace::registry::{
-    CallMemoryFrame, CallTimeFrame, EventTracing, MatchSpecValue, MetaPattern, MetaTracer, MfaKey,
+    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MetaTracer, MfaKey,
     OnLoadPattern, ProfilePatternState, SESSION_DEFAULT, SessionMap, TraceRegistry,
     monotonic_micros,
 };
@@ -79,82 +78,6 @@ use erly_symbols::Atom;
 // pointer (`ERTS_PAT_META_FLAGS` in `beam_bp.h`); DREAM uses VM-level
 // counters because DREAM does not embed breakpoint bits in the code layout.
 // OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_generic_breakpoint`.
-
-/// Notify that a session's call-count patterns gained or lost all active
-/// coverage.
-///
-/// Writes through to the current VM's `sessions_with_call_count` counter.
-fn call_count_session_delta(delta: i64) {
-    let vm = trace_vm();
-    if delta > 0 {
-        vm.sessions_with_call_count
-            .fetch_add(delta as u64, Ordering::Relaxed);
-    } else {
-        let _ =
-            vm.sessions_with_call_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub((-delta) as u64))
-                });
-    }
-}
-
-/// Notify that a session's call-time patterns gained or lost all active
-/// coverage.
-///
-/// Writes through to the current VM's `sessions_with_call_time` counter. The
-/// `call_time` analogue of [`call_count_session_delta`].
-fn call_time_session_delta(delta: i64) {
-    let vm = trace_vm();
-    if delta > 0 {
-        vm.sessions_with_call_time
-            .fetch_add(delta as u64, Ordering::Relaxed);
-    } else {
-        let _ =
-            vm.sessions_with_call_time
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub((-delta) as u64))
-                });
-    }
-}
-
-/// Notify that a session's call-memory patterns gained or lost all active
-/// coverage.
-///
-/// Writes through to the current VM's `sessions_with_call_memory` counter. The
-/// `call_memory` analogue of [`call_time_session_delta`].
-fn call_memory_session_delta(delta: i64) {
-    let vm = trace_vm();
-    if delta > 0 {
-        vm.sessions_with_call_memory
-            .fetch_add(delta as u64, Ordering::Relaxed);
-    } else {
-        let _ =
-            vm.sessions_with_call_memory
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub((-delta) as u64))
-                });
-    }
-}
-
-/// Notify that a session's `on_load` pattern was installed (or removed).
-///
-/// Writes through to the current VM's `sessions_with_on_load` counter, which
-/// is what keeps `forget_module_breakpoints` free for a VM that traces nothing:
-/// an on-load pattern installs no breakpoint anywhere until a module loads, so
-/// none of the other four counters can stand in for it.
-fn on_load_session_delta(delta: i64) {
-    let vm = trace_vm();
-    if delta > 0 {
-        vm.sessions_with_on_load
-            .fetch_add(delta as u64, Ordering::Relaxed);
-    } else {
-        let _ = vm
-            .sessions_with_on_load
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub((-delta) as u64))
-            });
-    }
-}
 
 /// Notify that a session just got its first pattern (or its last was removed).
 ///
@@ -2002,61 +1925,6 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
 // Match-spec parsing
 // ---------------------------------------------------------------------------
 
-/// The breakpoint operation a `trace_pattern/3` call performs on a
-/// call-profile class (`call_count` / `call_time` / `call_memory`).
-///
-/// OTP source: `erts/emulator/beam/beam_bp.c::set_function_break` +
-/// `erts_clear_count_break`, reached through
-/// `erl_bif_trace.c::erts_bif_trace_pattern_helper`. The second argument of
-/// `erlang:trace_pattern/3` selects the operation: `true` / a match spec is
-/// `ERTS_BREAK_SET`, `restart` is `ERTS_BREAK_RESTART`, `pause` is
-/// `ERTS_BREAK_PAUSE`, and `false` routes to the clear path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProfileBreakpointOp {
-    /// `true` / match spec: arm the breakpoint and ZERO its accumulator.
-    Set,
-    /// `restart`: zero and re-activate; on a function that already carries
-    /// another breakpoint class it materializes this one active instead.
-    Restart,
-    /// `pause`: stop accumulating; the accumulator stays readable. On a
-    /// function that already carries another breakpoint class it materializes
-    /// this one ACTIVE (the OTP quirk), never paused.
-    Pause,
-    /// `false`: remove the breakpoint and drop its accumulator.
-    Clear,
-}
-
-/// Whether the pattern key `pattern` selects every function the key `other`
-/// selects, treating `$all$` / [`u32::MAX`] as the wildcard sentinels the
-/// pattern-key encoding uses.
-///
-/// `{'_','_','_'}` covers everything, `{M,'_','_'}` covers every key in `M`,
-/// `{M,F,'_'}` covers every arity of `M:F`, and a fully concrete key covers
-/// only itself. This is the same relation [`covering_call_count_keys`] walks
-/// from the concrete side; expressing it as a predicate lets a pattern
-/// operation reach the narrower patterns and the concrete accumulators it
-/// subsumes, which is what OTP's per-function breakpoints do for free.
-fn pattern_key_covers(pattern: &MfaKey, other: &MfaKey) -> bool {
-    (pattern.module == "$all$" || pattern.module == other.module)
-        && (pattern.function == "$all$" || pattern.function == other.function)
-        && (pattern.arity == u32::MAX || pattern.arity == other.arity)
-}
-
-/// Replace the part of one independently stored ordinary pattern surface
-/// selected by `key`.
-///
-/// A wildcard operation subsumes narrower stored keys. A narrow `Disable`
-/// stays as a tombstone so it can shadow a broader active wildcard on the
-/// same surface without affecting the other ordinary surface.
-fn replace_pattern_coverage(
-    patterns: &mut std::collections::HashMap<MfaKey, MatchSpecValue>,
-    key: &MfaKey,
-    value: MatchSpecValue,
-) {
-    patterns.retain(|other, _| !pattern_key_covers(key, other));
-    patterns.insert(key.clone(), value);
-}
-
 /// Resolve the most specific call-profile pattern covering `key`.
 ///
 /// A `Disabled` entry is authoritative for its coverage and shadows broader
@@ -2169,175 +2037,6 @@ fn forget_module_in_ordinary_surface(
     if shadowed {
         patterns.insert(module_scope_key(module), MatchSpecValue::Disable);
     }
-}
-
-/// Number of wildcard components in a pattern key: 3 for `{'_','_','_'}`, 0
-/// for a concrete `{M,F,A}`. Because pattern keys are strictly prefix-shaped,
-/// a key with more wildcards is never covered by one with fewer.
-fn pattern_key_breadth(key: &MfaKey) -> u8 {
-    u8::from(key.module == "$all$")
-        + u8::from(key.function == "$all$")
-        + u8::from(key.arity == u32::MAX)
-}
-
-/// Apply one breakpoint operation to a call-profile class's registry state.
-///
-/// OTP installs a breakpoint on each function the pattern matches, so a
-/// pattern operation is really a bulk operation over the matched *functions*.
-/// DREAM stores the pattern itself (so a wildcard need not enumerate every
-/// loaded function at install time) and resolves coverage at count time.
-/// Narrow state entries act as exclusions or overrides under broader patterns:
-///
-/// - `Set` arms `key` and zeroes every accumulator it covers. OTP zeroes on
-///   *every* set, not only on `restart`: `set_function_break`'s
-///   `common & ERTS_BPF_COUNT` arm runs `erts_atomic_set_nob(&bp->count->acount, 0)`
-///   for any `count_op` other than `ERTS_BREAK_PAUSE`, and a freshly allocated
-///   breakpoint starts at zero. Without this a second `cprof:start/0` in the
-///   same VM reported the first run's calls plus the second run's.
-/// - `Restart` re-arms and zeroes the class where it is installed.
-/// - `Pause` changes the selected active coverage to `Paused`; the
-///   accumulators stay readable, which is what `cprof:pause/0`,
-///   `eprof:stop_profiling/0` and `tprof`'s pause-then-read sequence rely on.
-/// - `Clear` installs a `Disabled` tombstone and drops selected accumulators
-///   (`erts_clear_count_break` frees the whole breakpoint). The tombstone is
-///   required when a narrow MFA is cleared under a broader active wildcard.
-///
-/// `Pause` and `Restart` share OTP's `GenericBp` rule, supplied as `shared`
-/// (see [`shared_breakpoint_view`]): where this class is absent they install
-/// nothing on a function with no breakpoint at all
-/// (`set_function_break`'s "Do not insert a new breakpoint" early return),
-/// but on a function that already carries another class they fall through to
-/// "Initialize the new breakpoint data" and OR in the ACTIVE flag that
-/// `erts_set_count_break` / `erts_set_time_break` / `erts_set_memory_break`
-/// always pass. A `pause` on an absent class therefore materializes an ACTIVE
-/// zeroed accumulator, never a paused one (verified on OTP 29.0.5).
-///
-/// Returns nothing; the caller compares the map's active-state presence before
-/// and after to maintain the VM-level fast-path session counters.
-fn apply_profile_breakpoint_op<V>(
-    key: &MfaKey,
-    op: ProfileBreakpointOp,
-    shared: &[(MfaKey, bool)],
-    patterns: &mut std::collections::HashMap<MfaKey, ProfilePatternState>,
-    accumulators: &mut std::collections::HashMap<MfaKey, V>,
-) {
-    match op {
-        ProfileBreakpointOp::Set => {
-            patterns.retain(|other, _| !pattern_key_covers(key, other));
-            patterns.insert(key.clone(), ProfilePatternState::Active);
-            accumulators.retain(|k, _| !pattern_key_covers(key, k));
-        }
-        ProfileBreakpointOp::Restart | ProfileBreakpointOp::Pause => {
-            let installed_becomes = if op == ProfileBreakpointOp::Pause {
-                ProfilePatternState::Paused
-            } else {
-                ProfilePatternState::Active
-            };
-            // Decide every cell against the state before this operation, then
-            // write coarsest first so a finer cell can shadow a coarser one.
-            let decided: Vec<(&MfaKey, Option<ProfilePatternState>)> = shared
-                .iter()
-                .map(|(refinement, breakpoint_exists)| {
-                    let state = match profile_pattern_state(patterns, refinement) {
-                        Some(ProfilePatternState::Active | ProfilePatternState::Paused) => {
-                            Some(installed_becomes)
-                        }
-                        Some(ProfilePatternState::Disabled) | None if *breakpoint_exists => {
-                            Some(ProfilePatternState::Active)
-                        }
-                        Some(ProfilePatternState::Disabled) | None => None,
-                    };
-                    (refinement, state)
-                })
-                .collect();
-            for (refinement, state) in decided {
-                match state {
-                    Some(state) => {
-                        patterns.insert(refinement.clone(), state);
-                    }
-                    None if profile_pattern_is_installed(patterns, refinement) => {
-                        patterns.insert(refinement.clone(), ProfilePatternState::Disabled);
-                    }
-                    None => {}
-                }
-            }
-            if op == ProfileBreakpointOp::Restart {
-                accumulators.retain(|k, _| !pattern_key_covers(key, k));
-            }
-        }
-        ProfileBreakpointOp::Clear => {
-            patterns.retain(|other, _| !pattern_key_covers(key, other));
-            if matches!(
-                profile_pattern_state(patterns, key),
-                Some(ProfilePatternState::Active | ProfilePatternState::Paused)
-            ) {
-                patterns.insert(key.clone(), ProfilePatternState::Disabled);
-            }
-            accumulators.retain(|k, _| !pattern_key_covers(key, k));
-        }
-    }
-}
-
-/// Count the functions a `trace_pattern/3` MFA-spec matches, the integer the
-/// BIF returns. Cold path: runs once at pattern-INSTALL time, never per call.
-///
-/// - Fully concrete `{M,F,A}`: 1 when the function is loaded (in the right
-///   scope), else 0.
-/// - `{M,F,'_'}`: every arity of `F` in `M`.
-/// - `{M,'_','_'}`: every function in `M`.
-/// - `{'_','_','_'}`: every function across all loaded modules (bounded note
-///   below).
-///
-/// `include_locals` selects the scope: `false` (default `global`) counts only
-/// exports; `true` (`[local]` / breakpoint flags) counts all functions.
-///
-/// When the export lookup is unavailable (the legacy no-process callers below),
-/// falls back to 1 -- the prior behaviour -- so those paths do not regress to 0.
-fn compute_trace_pattern_count(
-    exports: Option<&std::sync::Arc<dyn dreamvm_bif_traits::ExportLookup>>,
-    module: Option<&str>,
-    function: Option<&str>,
-    arity: Option<u32>,
-    include_locals: bool,
-) -> usize {
-    let Some(exports) = exports else {
-        // No process-table seam (legacy `erts_internal:trace_pattern/3,4` body
-        // callers): keep the pre-enumeration return of 1 rather than report a
-        // misleading 0. The public `erlang:*` + cprof/dbg paths thread the
-        // lookup and get the true count.
-        return 1;
-    };
-
-    // `{'_','_','_'}` (module = None) is the global wildcard every OTP profiler
-    // installs -- `cprof:start/0`, `eprof`'s `?default_pattern`, `fprof`'s
-    // `[local]` pattern and `tprof`'s `enable_pattern('_','_','_')`. OTP returns
-    // the total function count across every loaded module, and Mix's
-    // `profile.*` tasks print it verbatim as "Profile done over N matching
-    // functions", so reporting 0 here is directly user-visible.
-    //
-    // The registry's tables are flat `(Module, Function, Arity)` sets, so the
-    // global count is the table's length rather than a per-module enumeration.
-    let module_atom = match module {
-        Some(m) => match erly_symbols::Atom::from_utf8(m.as_bytes()) {
-            Ok(a) => Some(a),
-            Err(_) => return 0,
-        },
-        None => None,
-    };
-    let f_atom = match function {
-        Some(f) => match erly_symbols::Atom::from_utf8(f.as_bytes()) {
-            Ok(a) => Some(a),
-            Err(_) => return 0,
-        },
-        None => None,
-    };
-
-    // One unified count over the scope-appropriate function table:
-    //   `{M,F,A}`     -> arity-filtered, 0 or 1.
-    //   `{M,F,'_'}`   -> every arity of F.
-    //   `{M,'_','_'}` -> every function in M.
-    //   `{'_','_','_'}` -> every function in every loaded module.
-    exports.count_matching_functions(module_atom.as_ref(), f_atom.as_ref(), arity, include_locals)
 }
 
 // ---------------------------------------------------------------------------
@@ -4815,37 +4514,9 @@ pub fn system_monitor_gc_on(vm: &crate::vm_registries::VmRegistries) -> bool {
     system_monitor_features_on(vm) & (SYSMON_LARGE_HEAP | SYSMON_LONG_GC) != 0
 }
 
-/// The threshold limits + flags + watermark a `system_monitor` option list
-/// resolves to, in OTP's `struct system_monitor` shape. A limit of `0` means
-/// the option is OFF (not emitted by the canonical read-back), matching OTP's
-/// `term_to_limit(false) -> 0` and `make_list`'s `limit != 0` guard.
-#[derive(Default)]
-struct SysmonWant {
-    long_gc: u64,
-    long_schedule: u64,
-    large_heap: u64,
-    busy_port: bool,
-    busy_dist_port: bool,
-    /// `Some((off, on))` when `long_message_queue` is armed; `None` when off.
-    long_msgq: Option<(u64, u64)>,
-}
-
 // ---------------------------------------------------------------------------
 // Trace timestamps (observability O2)
 // ---------------------------------------------------------------------------
-
-/// Read the timestamp-type bits from a tracee's PCB `trace_flags`.
-///
-/// Returns `0` (no timestamp) when the process is absent from the table. Every
-/// emit helper calls this so the timestamp form is sourced from one place --
-/// the PCB flags union, which carries the TS bits set by `erlang:trace/3`.
-#[inline]
-fn tracee_ts_type(table: &dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) -> u32 {
-    table
-        .process_trace_flags(tracee)
-        .map(trace_flags::ts_type)
-        .unwrap_or(0)
-}
 
 // ---------------------------------------------------------------------------
 // emit_call_event -- called by the interpreter's call hook

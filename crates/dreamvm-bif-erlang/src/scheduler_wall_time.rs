@@ -146,7 +146,7 @@ pub fn set_enabled_on(vm: &VmRegistries, enable: bool) -> bool {
     if enable && !prev {
         // Enabling transition: reset per-scheduler active + global mirrors and
         // stamp a fresh wall epoch.
-        reset_counters(&vm);
+        reset_counters(vm);
     }
     vm.wall_time_enabled.store(enable, Ordering::Relaxed);
     prev

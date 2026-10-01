@@ -50,7 +50,7 @@ fn selected_error_info_row(row: TermRef<'_>) -> Result<bool, RegionSetTermProjec
         .with_tuple_element(0, |value| value.as_atom())?
         .transpose()?
         .flatten();
-    if !tag.is_some_and(|tag| tag.as_str() == "error_info") {
+    if tag.is_none_or(|tag| tag.as_str() != "error_info") {
         return Ok(false);
     }
     let value = row
@@ -111,7 +111,7 @@ pub fn bif_error_3_selected<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let display_args = match args.with_term_ref(1, |value| value.class()) {
         Ok(Ok(class)) => matches!(class, LexicalTermClass::ListCell | LexicalTermClass::Nil),
-        Ok(Err(failure)) if matches!(failure, RegionSetTermProjectionRejection::Allocation) => {
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
             return selected_raise_read_failure(call, true);
         }
         Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {

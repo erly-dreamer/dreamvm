@@ -282,11 +282,13 @@ pub enum HaltAction {
 }
 
 /// OTP's selected halt argument failure, before any VM-wide effect is armed.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectedHaltParseError {
+    /// The option list or one option violates OTP's accepted grammar.
     BadOptions,
+    /// The status is neither an accepted exit code, abort atom, nor slogan.
     BadStatus,
+    /// The retained argument cannot be projected from its current owner.
     Projection,
 }
 
@@ -295,6 +297,10 @@ pub enum SelectedHaltParseError {
 /// `bif.c::halt_2` accepts `flush_timeout` through `term_to_Uint32`. On
 /// 64-bit OTP that accepts every nonnegative small, truncating to 32 bits,
 /// and rejects bignums and `infinity`.
+///
+/// # Errors
+///
+/// Returns `BadOptions` for invalid options or `Projection` for an invalid owner view.
 pub fn parse_selected_halt_options(
     options: RegionSetTermRef<'_>,
 ) -> Result<bool, SelectedHaltParseError> {
@@ -384,6 +390,10 @@ pub fn parse_selected_halt_options(
 }
 
 /// Parse OTP's nonnegative status, `abort`, or bounded Unicode slogan.
+///
+/// # Errors
+///
+/// Returns `BadStatus` for an invalid status or `Projection` for an invalid owner view.
 pub fn parse_selected_halt_status(
     status: RegionSetTermRef<'_>,
 ) -> Result<HaltAction, SelectedHaltParseError> {
