@@ -79,6 +79,7 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalBoundedMapField, NativeBuild,
     NativeBuilt, NativeCall, NativeCallInstallRejection, RegionSetBoundedMapProjection,
     TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
+    TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
 };
 
 #[cfg(test)]
@@ -5423,13 +5424,61 @@ fn selected_native_invalid_value<'call>(call: &mut NativeCall<'call>, args: BifA
 }
 
 fn selected_native_payload(value: TermRef<'_>) -> Result<Option<Vec<u8>>, ExceptionSpec> {
-    if let Some(binary) = value.as_binary_bytes().map_err(selected_option_projection_failure)? {
-        return Ok(Some(binary));
-    }
+    if let Some(binary) = selected_native_binary(value)? { return Ok(Some(binary)); }
     if let Some(integer) = selected_option_payload(value, OptShape::Int)? {
         return Ok(Some(integer));
     }
     selected_option_payload(value, OptShape::Bool)
+}
+
+fn selected_native_binary(value: TermRef<'_>) -> Result<Option<Vec<u8>>, ExceptionSpec> {
+    if let Some(binary) = value.as_binary_bytes().map_err(selected_option_projection_failure)? {
+        return Ok(Some(binary));
+    }
+    // OTP's GET_BIN also accepts nested iolists and binary improper tails.
+    // Walk under the lexical owner; only initialized bytes leave this call.
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let mut invalid = false;
+    let visit = value.walk_selected(|event| {
+        let TermRefWalkEvent::Enter { edge, value } = event else {
+            return TermRefWalkControl::Skip;
+        };
+        let binary = value.with_binary_bytes(|part| {
+            bytes.try_reserve(part.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
+            bytes.extend_from_slice(part);
+            Ok::<(), ExceptionSpec>(())
+        });
+        match binary {
+            Ok(Some(Ok(()))) => return TermRefWalkControl::Skip,
+            Ok(Some(Err(error))) => failure = Some(error),
+            Err(error) => failure = Some(selected_option_projection_failure(error)),
+            Ok(None) => {
+                if value.is_nil() { return TermRefWalkControl::Skip; }
+                if let Some(byte) = value.as_small() {
+                    if matches!(edge, TermRefWalkEdge::ListHead)
+                        && let Ok(byte) = u8::try_from(byte) {
+                        if bytes.try_reserve(1).is_err() {
+                            failure = Some(ExceptionSpec::SystemLimit);
+                        } else {
+                            bytes.push(byte);
+                            return TermRefWalkControl::Skip;
+                        }
+                    } else { invalid = true; }
+                } else {
+                    match value.with_cons(|_, _| ()) {
+                        Ok(Some(())) => return TermRefWalkControl::ListCell,
+                        Ok(None) => invalid = true,
+                        Err(error) => failure = Some(selected_option_projection_failure(error)),
+                    }
+                }
+            }
+        }
+        TermRefWalkControl::Stop
+    }).map_err(selected_option_projection_failure)?;
+    if let Some(error) = failure { return Err(error); }
+    if invalid || !matches!(visit, TermRefWalkVisit::Complete { .. }) { return Ok(None); }
+    Ok(Some(bytes))
 }
 
 fn selected_native_set<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>,
