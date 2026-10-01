@@ -32,7 +32,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::LazyLock;
 
 use dreamvm_bif_macro::bif;
 
@@ -63,8 +63,6 @@ use dreamvm_process::{
     SelectedIntrospectRequest, SelectedProcessBifFn, SelectedProcessBifRegistration,
     SelectedProcessFlag,
 };
-#[cfg(test)]
-use dreamvm_process::{ProcessTable, Signal};
 
 use dreamvm_term::LexicalTermClass;
 
@@ -72,12 +70,6 @@ use dreamvm_term::{AtomIndex, LocalTextRefKind, Pid, Port, Ref};
 
 use erly_symbols::Atom;
 use erly_symbols::NodeName;
-#[cfg(test)]
-use erly_symbols::Pid as ErlPid;
-#[cfg(test)]
-use erly_symbols::Port as ErlPort;
-#[cfg(test)]
-use erly_symbols::Ref as ErlRef;
 use rustc_hash::FxHashMap as HashMap;
 
 // ---------------------------------------------------------------------------
@@ -96,46 +88,6 @@ use rustc_hash::FxHashMap as HashMap;
 // `erts_this_node`. Exact-current VM-bound decode restores Internal provenance;
 // stale and foreign wire refs remain External.
 // ---------------------------------------------------------------------------
-
-/// Non-distributed node atom used by source-erased test fixtures.
-///
-/// Runtime ref minting uses `VmIdentityDomain`; this helper names only the
-/// canonical projection expected before distribution starts.
-#[cfg(test)]
-fn nonode_atom() -> &'static Atom {
-    static NODE: OnceLock<Atom> = OnceLock::new();
-    NODE.get_or_init(|| {
-        "nonode@nohost"
-            .parse::<Atom>()
-            .expect("static node name is valid")
-    })
-}
-
-/// Issue a fresh unique `erly_symbols::Ref` for a monitor / `spawn_monitor`.
-///
-/// Draws from the single node-wide ref counter in `dreamvm-term`
-/// ([`dreamvm_term::next_ref_counter`]) shared with `make_ref/0` and timer
-/// refs, so a monitor ref can never be byte-identical to a `make_ref/0` call
-/// tag flowing through the same mailbox -- the silent-corruption hazard on
-/// the `gen_server` path. The 64-bit counter is mapped into OTP's three id
-/// words, so distinct counters stay distinct across both the 18-bit first-word
-/// limit and the `u32::MAX` boundary.
-///
-/// OTP uses a per-scheduler counter (`erl_process.h` `make_ref_` macro);
-/// DREAM uses one global atomic since the node-drive loop is single-threaded.
-///
-/// The returned Internal ref retains the table's identity domain. Refs minted
-/// on either side of a naming transition therefore keep the same local
-/// monitor, alias, timer, and device authority while their boundary projection
-/// follows the domain's current wire identity.
-fn fresh_ref(table: &dreamvm_process::ResidentOps<'_>) -> Ref {
-    let counter = dreamvm_term::next_ref_counter();
-    let words = dreamvm_term::ref_counter_words(counter);
-    table
-        .identity_domain()
-        .mint_ref(words)
-        .expect("fresh_ref: three reference words are valid")
-}
 
 // ---------------------------------------------------------------------------
 // Reduction costs
@@ -191,29 +143,6 @@ pub const READ_TIMER_COST: u32 = 1;
 // List helpers
 // ---------------------------------------------------------------------------
 
-/// Intern an atom from a static byte string using a `OnceLock` cache.
-///
-/// Skips the per-init `AtomTable` allocation dance that the original
-/// shape used (interning into a throwaway `AtomTable::default()` then
-/// dropping it). `AtomIndex` equality is on the canonical
-/// `erly_symbols::Atom`, not on the packed table index, so a synthetic
-/// pack with `(index=0, generation=0)` is interchangeable with one
-/// produced by a real intern -- the comparison still resolves to
-/// canonical-atom equality (see `dreamvm-term::atom_index::PartialEq`).
-macro_rules! cached_atom {
-    ($name:expr) => {{
-        use dreamvm_term::{AtomIndex, Term};
-        use std::sync::OnceLock;
-        static IDX: OnceLock<AtomIndex> = OnceLock::new();
-        let idx = IDX.get_or_init(|| {
-            let atom = erly_symbols::Atom::from_utf8($name.as_bytes())
-                .expect(concat!($name, " is a valid atom"));
-            AtomIndex::pack(atom, 0, 0)
-        });
-        Term::atom_indexed(idx.clone())
-    }};
-}
-
 // ---------------------------------------------------------------------------
 // erlang:self/0
 // ---------------------------------------------------------------------------
@@ -222,7 +151,6 @@ macro_rules! cached_atom {
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `self_0` returns
 /// `BIF_P->common.id`.
-
 #[bif(
     module = "erlang",
     name = "self",
@@ -271,7 +199,6 @@ fn bif_self_selected<'call>(
 /// `scheduler_bind_type` reads the configured CPU binding policy, while
 /// `scheduler_bindings` reports actual per-scheduler OS results. Policy changes
 /// notify scheduler threads asynchronously, so those results may settle later.
-
 #[bif(
     module = "erlang",
     name = "system_info",
@@ -458,7 +385,6 @@ fn bif_system_info_selected<'call>(
 /// The current VM's existing accounting owners supply both observations.
 /// Terminal, file, and modern socket NIF traffic bypasses port accounting,
 /// matching OTP 29's `io.c` and `erl_bif_info.c::statistics_1`.
-
 #[bif(
     module = "erlang",
     name = "statistics",
@@ -535,7 +461,6 @@ fn bif_statistics_selected<'call>(
 /// A scheduler starts node-neutral. Distribution activation publishes the
 /// configured node through the shared identity domain. OTP source:
 /// `erts/emulator/beam/bif.c` `node_0` / `erts_this_node`.
-
 #[bif(
     module = "erlang",
     name = "node",
@@ -849,7 +774,6 @@ fn selected_parse_identity<'call>(
 }
 
 /// Canonical OTP textual identity conversion through the lexical resident call.
-
 #[bif(
     module = "erlang",
     name = "ref_to_list",
@@ -867,7 +791,6 @@ fn bif_ref_to_list_selected<'call>(
 }
 
 /// Canonical OTP textual identity conversion through the lexical resident call.
-
 #[bif(
     module = "erlang",
     name = "pid_to_list",
@@ -885,7 +808,6 @@ fn bif_pid_to_list_selected<'call>(
 }
 
 /// Canonical OTP textual identity conversion through the lexical resident call.
-
 #[bif(
     module = "erlang",
     name = "port_to_list",
@@ -903,7 +825,6 @@ fn bif_port_to_list_selected<'call>(
 }
 
 /// Canonical OTP textual identity conversion through the lexical resident call.
-
 #[bif(
     module = "erlang",
     name = "list_to_ref",
@@ -921,7 +842,6 @@ fn bif_list_to_ref_selected<'call>(
 }
 
 /// Canonical OTP textual identity conversion through the lexical resident call.
-
 #[bif(
     module = "erlang",
     name = "list_to_pid",
@@ -939,7 +859,6 @@ fn bif_list_to_pid_selected<'call>(
 }
 
 /// Canonical OTP textual identity conversion through the lexical resident call.
-
 #[bif(
     module = "erlang",
     name = "list_to_port",
@@ -971,7 +890,6 @@ fn bif_list_to_port_selected<'call>(
 ///
 /// Dead and stale local PIDs return false. Foreign PIDs and non-PIDs raise
 /// badarg, matching OTP `erl_bif_info.c::erts_internal_is_system_process_1`.
-
 #[bif(
     module = "erts_internal",
     name = "is_system_process",
@@ -1306,7 +1224,6 @@ fn selected_spawn_option(
 ///
 /// OTP `bif.c::spawn_3` uses the default spawn options.
 /// The scheduler publishes the caller PID result and child together.
-
 #[bif(
     module = "erlang",
     name = "spawn",
@@ -1327,7 +1244,6 @@ fn bif_spawn_3_selected<'call>(
 ///
 /// OTP `bif.c::spawn_link_3` uses the default spawn options with SPO_LINK.
 /// The scheduler publishes the caller PID result and child together.
-
 #[bif(
     module = "erlang",
     name = "spawn_link",
@@ -1348,7 +1264,6 @@ fn bif_spawn_link_3_selected<'call>(
 ///
 /// OTP `erl_init.c::erts_internal_spawn_system_process_3` uses default spawn
 /// options and `erl_spawn_system_process` classifies the new private process.
-
 #[bif(
     module = "erts_internal",
     name = "spawn_system_process",
@@ -1368,7 +1283,6 @@ fn bif_spawn_system_process_3_selected<'call>(
 /// Select one local child admission while the lexical argument cohort still
 /// roots its exact MFA arguments and option terms. The scheduler replaces the
 /// private placeholder with the PID terminal before publishing the child.
-
 #[bif(
     module = "erlang",
     name = "spawn_opt",
@@ -1539,7 +1453,6 @@ fn selected_spawn_mfa<'call>(
 pub const IS_PROCESS_ALIVE_COST: u32 = 1;
 
 /// The selected lexical row is the native provider for this MFA.
-
 #[bif(
     module = "erlang",
     name = "is_process_alive",
@@ -1666,7 +1579,6 @@ fn selected_relationship<'call>(
 }
 
 /// Link to a process with ordered target admission and OTP process tracing.
-
 #[bif(
     module = "erlang",
     name = "link",
@@ -1684,7 +1596,6 @@ fn bif_link_1_selected<'call>(
 }
 
 /// Link with OTP's priority option and exact `badopt` validation.
-
 #[bif(
     module = "erlang",
     name = "link",
@@ -1702,7 +1613,6 @@ fn bif_link_2_selected<'call>(
 }
 
 /// Begin an ordered unlink, retaining correlation until its acknowledgement.
-
 #[bif(
     module = "erlang",
     name = "unlink",
@@ -1834,7 +1744,6 @@ fn selected_exit_signal<'call>(
 
 /// Send a direct exit, retaining OTP's self-suicide behavior.
 /// OTP source: bif.c::send_exit_signal_bif and exit_2.
-
 #[bif(
     module = "erlang",
     name = "exit",
@@ -1852,7 +1761,6 @@ fn bif_exit_2_selected<'call>(
 }
 
 /// Send a direct exit with priority options validated before the target.
-
 #[bif(
     module = "erlang",
     name = "exit",
@@ -1870,7 +1778,6 @@ fn bif_exit_3_selected<'call>(
 }
 
 /// Send a direct exit without exit/2's self-suicide behavior.
-
 #[bif(
     module = "erlang",
     name = "exit_signal",
@@ -1888,7 +1795,6 @@ fn bif_exit_signal_2_selected<'call>(
 }
 
 /// Send a direct exit without self-suicide, with validated priority options.
-
 #[bif(
     module = "erlang",
     name = "exit_signal",
@@ -1927,7 +1833,6 @@ fn bif_exit_signal_3_selected<'call>(
 ///
 /// Immediate failures enter the caller's ordered signal queue with the exact
 /// monitor reference and target identity.
-
 fn selected_monitor_target(
     target: TermRef<'_>,
     local_node: &Atom,
@@ -1970,7 +1875,6 @@ fn selected_monitor_target(
 
 /// Lexical process-monitor producer. The scheduler commits the relation only
 /// after the reference build and exact source roots have passed validation.
-
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -1996,7 +1900,6 @@ fn bif_monitor_2_selected<'call>(
 /// A reply alias withdraws the monitor after its first delivered reply;
 /// an explicit alias survives DOWN until `unalias/1`. Invalid options raise
 /// `badarg`. This selected producer implements process targets.
-
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -2206,7 +2109,6 @@ fn selected_demonitor<'call>(
 /// OTP `bif.c::demonitor` accepts internal references, including magic
 /// references, and stale external references from this node. References from
 /// another node and non-references raise `badarg`.
-
 #[bif(
     module = "erlang",
     name = "demonitor",
@@ -2232,7 +2134,6 @@ fn bif_demonitor_1_selected<'call>(
 /// `info` reports whether the monitor is active. `flush` on an inactive
 /// reference enters OTP's `erts_internal:flush_monitor_messages/3` receive
 /// body, retaining the original reference and the prepared boolean result.
-
 #[bif(
     module = "erlang",
     name = "demonitor",
@@ -2391,7 +2292,6 @@ fn selected_monitor_node<'call>(
 /// attempt delivers `nodedown` through the ordinary selected mailbox path.
 ///
 /// OTP source: `erts/emulator/beam/dist.c::monitor_node`.
-
 #[bif(
     module = "erlang",
     name = "monitor_node",
@@ -2416,7 +2316,6 @@ fn bif_monitor_node_2_selected<'call>(
 /// options and improper lists raise `badarg` with the `badopt` error-info cause.
 ///
 /// OTP source: `dist.c::monitor_node` and preloaded `erlang:dmonitor_node/3`.
-
 #[bif(
     module = "erlang",
     name = "monitor_node",
@@ -2726,7 +2625,6 @@ fn selected_process_flag_plan(
 }
 
 /// Selected current-process authority for `erlang:process_flag/2`.
-
 #[bif(
     module = "erlang",
     name = "process_flag",
@@ -2920,7 +2818,6 @@ fn selected_process_info_trap<'call>(
 /// Keys are validated before checking whether a local target still exists.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif`.
-
 #[bif(
     module = "erlang",
     name = "process_info",
@@ -3001,7 +2898,6 @@ fn bif_process_info_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_1` --
 ///   `process_info_bif(BIF_P, BIF_ARG_1, pi_1_keys_list, 0, 0)`.
-
 #[bif(
     module = "erlang",
     name = "process_info",
@@ -3062,7 +2958,6 @@ fn bif_process_info_1_selected<'call>(
 /// loading an absent module. Every small arity is narrowed through the same
 /// 32-bit coordinate as OTP's C BIF, including its wrapping behavior.
 /// OTP source: `erts/emulator/beam/bif.c::function_exported_3`.
-
 #[bif(
     module = "erlang",
     name = "function_exported",
@@ -3189,7 +3084,6 @@ pub(crate) fn is_builtin_atoms(
 /// A wheel-local access remains in the caller's current scheduler slot. A
 /// sibling-home access parks through a typed result cell; the owner scheduler
 /// performs the wheel operation once after that trap is installed.
-
 fn selected_timer_access_sync<'call>(
     caller: &Pid,
     call: &mut NativeCall<'call>,
@@ -3264,7 +3158,6 @@ fn selected_timer_access_sync<'call>(
 
 /// Classify OTP references without exporting a resident term. A MagicRef is
 /// still a reference, but cannot name an ordinary timer-wheel entry.
-
 fn selected_timer_reference(value: TermRef<'_>) -> Result<Option<Ref>, ExceptionSpec> {
     let class = value.class().map_err(|_| ExceptionSpec::RustPanic)?;
     if class != LexicalTermClass::Reference {
@@ -3336,7 +3229,6 @@ fn selected_timer_access_async<'call>(
 
 /// OTP `parse_bif_timer_options` validates the whole option list before the
 /// timer reference. Repeated recognized options overwrite the previous value.
-
 fn selected_timer_access_options(
     options: TermRef<'_>,
     allow_info: bool,
@@ -3395,7 +3287,6 @@ fn selected_timer_access_options(
 }
 
 /// Selected synchronous `erlang:cancel_timer/1`.
-
 #[bif(
     module = "erlang",
     name = "cancel_timer",
@@ -3413,7 +3304,6 @@ fn bif_cancel_timer_1_selected<'call>(
 }
 
 /// Selected synchronous `erlang:read_timer/1`.
-
 #[bif(
     module = "erlang",
     name = "read_timer",
@@ -3459,7 +3349,6 @@ fn selected_timer_access_2<'call>(
 }
 
 /// Selected OTP `cancel_timer/2` options and info-message contract.
-
 #[bif(
     module = "erlang",
     name = "cancel_timer",
@@ -3477,7 +3366,6 @@ fn bif_cancel_timer_2_selected<'call>(
 }
 
 /// Selected OTP `read_timer/2`; `{info, Bool}` is invalid here.
-
 #[bif(
     module = "erlang",
     name = "read_timer",
@@ -3498,7 +3386,6 @@ fn bif_read_timer_2_selected<'call>(
 /// `{info, Bool}`; `read_timer/2` accepts only `{async, Bool}`. OTP defaults:
 /// `async=false`, `info=true`
 /// (`erl_hl_timer.c` `parse_bif_timer_options`).
-
 struct TimerInfoOpts {
     async_mode: bool,
     info: bool,
@@ -3549,7 +3436,7 @@ fn selected_timer_options(
                         .map_err(crate::arith::selected_projection_exception)?
                         .ok_or(ExceptionSpec::RustPanic)?
                         .map_err(crate::arith::selected_projection_exception)?;
-                    if !key.is_some_and(|key| key.as_str() == "abs") {
+                    if key.is_none_or(|key| key.as_str() != "abs") {
                         return Err(ExceptionSpec::BadOption);
                     }
                     let value = option
@@ -3700,7 +3587,6 @@ fn selected_arm_timer<'call>(
 /// reference identifies the timer for `read_timer` and `cancel_timer`.
 /// `Msg` remains rooted until the scheduler gives its detached payload to
 /// the timer wheel. Names are resolved when the timer fires.
-
 #[bif(
     module = "erlang",
     name = "start_timer",
@@ -3732,7 +3618,6 @@ fn bif_start_timer_3_selected<'call>(
 /// immediately. Otherwise `Time` is a nonnegative relative delay.
 /// Invalid options and time raise `badarg` with `badopt` and `time` error-info
 /// causes respectively. Options are validated before time and destination.
-
 #[bif(
     module = "erlang",
     name = "start_timer",
@@ -3761,7 +3646,6 @@ fn bif_start_timer_4_selected<'call>(
 /// The delay and destination have the same contracts as `start_timer/3`.
 /// The returned reference supports `read_timer` and `cancel_timer`; the
 /// delivered message contains no timer wrapper.
-
 #[bif(
     module = "erlang",
     name = "send_after",
@@ -3789,7 +3673,6 @@ fn bif_send_after_3_selected<'call>(
 ///
 /// The last option wins. Signed absolute deadlines, relative delays,
 /// validation order, and error-info causes follow `start_timer/4`.
-
 #[bif(
     module = "erlang",
     name = "send_after",
@@ -3830,7 +3713,6 @@ pub const REGISTERED_COST: u32 = 2;
 ///
 /// OTP `register.c::erts_register_name` owns the validation causes and emits
 /// the process event on the process gaining its name.
-
 #[bif(
     module = "erlang",
     name = "register",
@@ -3893,7 +3775,6 @@ fn bif_register_selected<'call>(
 ///
 /// OTP `register.c::erts_unregister_name` emits the process event on the
 /// process losing its name. A missing registration raises `badarg`.
-
 #[bif(
     module = "erlang",
     name = "unregister",
@@ -3940,7 +3821,6 @@ fn bif_unregister_selected<'call>(
 /// (a pid) or `rp->pt->common.id` (a port), or `am_undefined` when not found
 /// (`register.c::erts_whereis_name_to_id` initialises `res = am_undefined`).
 /// The selected lexical row is the native provider for this MFA.
-
 #[bif(
     module = "erlang",
     name = "whereis",
@@ -3984,7 +3864,6 @@ fn bif_whereis_selected<'call>(
 /// OTP source: `erts/emulator/beam/register.c::registered_0` -- walks
 /// the `process_reg` hash table and collects all atom names.
 /// Return the canonical registered names in the caller's destination heap.
-
 #[bif(
     module = "erlang",
     name = "registered",
@@ -4024,7 +3903,6 @@ fn bif_registered_selected<'call>(
 /// One fallible snapshot of the canonical VM live set supplies the destination
 /// list. Ordering is unspecified; no scheduler-local list substitutes for it.
 /// OTP source: `erts/emulator/beam/bif.c::processes_0` / `erts_ptab_list`.
-
 #[bif(
     module = "erlang",
     name = "processes",
@@ -4067,7 +3945,6 @@ fn bif_processes_selected<'call>(
 /// Install the initial `{0, []}` process iterator in the caller's destination.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::processes_iterator/0`.
-
 #[bif(module = "erlang", name = "processes_iterator", arity = 0, cost = 1)]
 pub fn bif_processes_iterator_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -4102,7 +3979,6 @@ pub const GROUP_LEADER2_COST: u32 = 1;
 /// without an explicit leader is its own group leader.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::group_leader_0`.
-
 #[bif(
     module = "erlang",
     name = "group_leader",
@@ -4157,7 +4033,6 @@ fn bif_group_leader_0_selected<'call>(
 /// The body selects only a rootless post-call effect. The scheduler first
 /// commits the `true` terminal, then arms the requested collection and ends
 /// the slot so GC runs before the caller executes its next instruction.
-
 #[bif(
     module = "erts_internal",
     name = "garbage_collect",
@@ -4227,7 +4102,6 @@ fn bif_erts_internal_garbage_collect_1_selected<'call>(
 /// Try changing a process's group leader without waiting for its owner.
 /// A busy local owner returns `false`; the Erlang wrapper uses the reference
 /// correlated signal form and waits for its exact completion in that case.
-
 #[bif(
     module = "erts_internal",
     name = "group_leader",
@@ -4247,7 +4121,6 @@ fn bif_internal_group_leader_selected<'call>(
 /// Request a local group-leader change and receive `{Reference, Status}`.
 /// The signal carries a prepared reply; successful acknowledgement follows
 /// mutation by the target's resident owner.
-
 #[bif(
     module = "erts_internal",
     name = "group_leader",
@@ -4357,7 +4230,6 @@ fn selected_group_leader_request<'call>(
 /// `erts_internal_dist_spawn_request_4` (line 5826) -- the `ok_result = ref`
 /// (bare ref) vs `ok_result = TUPLE2(hp, ref, spawns_monitor)` branch on
 /// `BIF_ARG_4 == am_spawn_request` (line 6070).
-
 #[bif(
     module = "erts_internal",
     name = "dist_spawn_request",
@@ -5022,7 +4894,6 @@ impl YieldingBifContinuation for SelectedDistSpawnContinuation {
 /// (~11451 doc, 11497 stub); `erts/emulator/beam/dist.c`
 /// `spawn_request_abandon_1` removing the pending `ERTS_MON_TYPE_DIST_PROC`
 /// monitor.
-
 #[bif(
     module = "erlang",
     name = "spawn_request_abandon",
@@ -5233,7 +5104,6 @@ fn selected_suspension<'call>(
 /// raise `badarg`; exhausted admission or count capacity raises `system_limit`.
 /// Mailbox delivery continues while ordinary receive execution is held.
 /// Receive timer deadlines currently continue while the process is held.
-
 #[bif(
     module = "erlang",
     name = "suspend_process",
@@ -5251,7 +5121,6 @@ fn bif_suspend_process_1_selected<'call>(
 }
 
 /// Release one matching caller-owned hold, rejecting a missing hold with badarg.
-
 #[bif(
     module = "erlang",
     name = "resume_process",
@@ -5274,7 +5143,6 @@ fn bif_resume_process_1_selected<'call>(
 /// `{asynchronous, Tag}`. The final tagged tuple supplies the message tag,
 /// whose value may be any Erlang term. Synchronous calls wait for owner
 /// completion; asynchronous calls return after admitting the ordered request.
-
 #[bif(
     module = "erts_internal",
     name = "suspend_process",
@@ -5389,7 +5257,6 @@ fn selected_system_task_pid(args: BifArgs<'_>, index: usize) -> Result<Pid, ()> 
 }
 
 /// Selected lexical `erts_internal:request_system_task/3` implementation.
-
 #[bif(
     module = "erts_internal",
     name = "request_system_task",
@@ -5444,7 +5311,6 @@ fn bif_erts_internal_request_system_task_3_selected<'call>(
 }
 
 /// Selected lexical `erts_internal:request_system_task/4` implementation.
-
 #[bif(
     module = "erts_internal",
     name = "request_system_task",
@@ -5532,7 +5398,6 @@ fn bif_erts_internal_request_system_task_4_selected<'call>(
 //             `erts/emulator/beam/bif.c` `alias_1`.
 
 /// Validate alias options in source order. OTP's last explicit mode wins.
-
 fn selected_alias_options(args: BifArgs<'_>) -> Result<(bool, bool), ExceptionSpec> {
     let mut priority = false;
     let mut reply = false;
@@ -5609,7 +5474,6 @@ fn selected_alias<'call>(
 }
 
 /// Create an explicit process alias using the calling VM's canonical registry.
-
 #[bif(
     module = "erlang",
     name = "alias",
@@ -5627,7 +5491,6 @@ fn bif_alias_0_selected<'call>(
 }
 
 /// Create an alias whose final mode and priority follow OTP bif.c::alias_1.
-
 #[bif(
     module = "erlang",
     name = "alias",
@@ -5645,7 +5508,6 @@ fn bif_alias_1_selected<'call>(
 }
 
 /// Deactivate a caller-owned alias after preparing its exact Boolean return.
-
 #[bif(
     module = "erlang",
     name = "unalias",
@@ -5759,31 +5621,6 @@ pub const ERTS_INTERNAL_PROCESS_FLAG_3_COST: u32 = 2;
 /// Reduction cost for `erts_internal:process_display/2`.
 pub const ERTS_INTERNAL_PROCESS_DISPLAY_2_COST: u32 = 2;
 
-/// Resolves an `AtomIndex` to its name for the human-readable `process_display`
-/// dump. The AtomIndex carries the canonical name; read it directly. A
-/// by_index table lookup would miss post the immediate-atom flip: a Term-atom's
-/// index is a process-global registry index, not this table's.
-fn process_display_atom_name(
-    _table: &dreamvm_process::ResidentOps<'_>,
-    idx: &dreamvm_term::AtomIndex,
-) -> String {
-    idx.atom().as_str().to_string()
-}
-
-/// Formats one `{Module, Function, Arity}` triple OTP-shaped (`Mod:Fun/Arity`).
-fn process_display_format_mfa(
-    table: &dreamvm_process::ResidentOps<'_>,
-    mfa: &(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32),
-) -> String {
-    let (m, f, a) = mfa;
-    format!(
-        "{}:{}/{}",
-        process_display_atom_name(table, m),
-        process_display_atom_name(table, f),
-        a
-    )
-}
-
 // ---------------------------------------------------------------------------
 // erts_internal:is_process_alive/2
 // ---------------------------------------------------------------------------
@@ -5825,7 +5662,6 @@ pub const ERTS_INTERNAL_IS_PROCESS_ALIVE_2_COST: u32 = 2;
 
 /// Process MFAs whose complete selected producer and consumer boundary is
 /// lexical rather than term-slice based.
-
 pub static SELECTED_PROCESS_BIF_REGISTRY: LazyLock<Vec<SelectedProcessBifRegistration>> =
     LazyLock::new(|| {
         inventory::iter::<SelectedProcessBifRegistration>()
@@ -5839,7 +5675,6 @@ pub static SELECTED_PROCESS_BIF_REGISTRY: LazyLock<Vec<SelectedProcessBifRegistr
 /// Final composition calls this before building the lexical resolver. The
 /// returned count makes the inventory reference observable to the linker; the
 /// later [`ProcessBifTable`] reuses this same `LazyLock` allocation.
-
 #[must_use]
 pub fn selected_process_bif_link_anchor() -> usize {
     SELECTED_PROCESS_BIF_REGISTRY.len()
@@ -5948,14 +5783,7 @@ impl ProcessBifTable {
     /// Build both process-context poles against one executable-embedded cost
     /// overlay. Resolution is completed before the table is returned.
     pub fn with_cost_overlay(cost_overlay: EmbeddedBifCostOverlay) -> Self {
-        { Self::build(SELECTED_PROCESS_BIF_REGISTRY.iter().copied(), cost_overlay) }
-    }
-
-    #[cfg(test)]
-    fn from_selected_registrations(
-        regs: impl IntoIterator<Item = SelectedProcessBifRegistration>,
-    ) -> Self {
-        Self::build(regs, EmbeddedBifCostOverlay::EMPTY)
+        Self::build(SELECTED_PROCESS_BIF_REGISTRY.iter().copied(), cost_overlay)
     }
 
     fn build(
@@ -6035,7 +5863,6 @@ impl ProcessBifTable {
     }
 
     /// Return a branded process slot after table validation.
-
     #[doc(hidden)]
     pub fn selected_index(&self, idx: usize) -> Option<ProcessBifIndex> {
         matches!(self.slots.get(idx)?.body, ProcessBifBody::Selected(_))
@@ -6064,7 +5891,6 @@ impl ProcessBifTable {
     }
 
     /// Evaluate one converted process row against its lexical arguments.
-
     #[doc(hidden)]
     pub fn selected_cost(
         &self,
@@ -6112,7 +5938,6 @@ impl ProcessBifTable {
     }
 
     /// Dispatch one converted lexical process row.
-
     #[doc(hidden)]
     pub fn dispatch_selected<'call>(
         &self,
@@ -6130,13 +5955,7 @@ impl ProcessBifTable {
                 extension_len: 0,
             },
         )?;
-        let ProcessBifBody::Selected(func) = slot.body else {
-            return Err(
-                crate::dispatch::StatelessDispatchFault::ProcessBifSentinel {
-                    index: idx.slot() as u32,
-                },
-            );
-        };
+        let ProcessBifBody::Selected(func) = slot.body;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             func(caller, call, args, process)
         }));
