@@ -147,18 +147,6 @@ impl MagicPayload {
         }
     }
 
-    /// Whether two payload shells retain the exact same program and save hook.
-    ///
-    /// Transfer uses this only as a release-build invariant that its borrowed
-    /// preparation census and consuming traversal paired the same magic locus.
-    pub(crate) fn same_shell(&self, other: &Self) -> bool {
-        Arc::ptr_eq(self.opaque(), other.opaque())
-            && match (self.save_hook, other.save_hook) {
-                (None, None) => true,
-                (Some(left), Some(right)) => std::ptr::fn_addr_eq(left, right),
-                _ => false,
-            }
-    }
 
     /// Borrow the program as `&T`, or `None` if it is not a `T`.
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {

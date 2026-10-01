@@ -179,10 +179,6 @@ impl Pid {
         Ok(retained)
     }
 
-    pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
-        self.origin = IdentityOrigin::External(lease);
-        self
-    }
 
     /// Mint a pid owned by `domain`.
     #[doc(hidden)]
@@ -495,10 +491,6 @@ impl Ref {
         Ok(retained)
     }
 
-    pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
-        self.origin = IdentityOrigin::External(lease);
-        self
-    }
 
     /// Mint a reference owned by `domain`.
     #[doc(hidden)]
@@ -723,10 +715,6 @@ impl Port {
         Ok(retained)
     }
 
-    pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
-        self.origin = IdentityOrigin::External(lease);
-        self
-    }
 
     /// Mint a port owned by `domain`.
     #[doc(hidden)]

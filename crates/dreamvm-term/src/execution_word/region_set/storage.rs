@@ -10553,8 +10553,14 @@ pub enum RegionSetPinnedTermBatchRejection {
 /// a malformed argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegionSetBoundedMapProjection {
+    /// The source is not a map.
     NotMap,
-    Limit { pair_count: usize },
+    /// A valid map exceeds the caller's requested projection bound.
+    Limit {
+        /// Exact number of source key-value pairs.
+        pair_count: usize,
+    },
+    /// Source-free projections of every bounded key-value pair.
     Pairs(Vec<(LexicalBoundedMapField, LexicalBoundedMapField)>),
 }
 
@@ -80146,7 +80152,7 @@ mod tests {
             .unwrap();
         assert_eq!(actual, expected);
 
-        let long_atom = Atom::from_utf8(&vec![b'z'; 193]).unwrap();
+        let long_atom = Atom::from_utf8(&[b'z'; 193]).unwrap();
         let literal = EtfTerm::Tuple(vec![
             EtfTerm::Atom(long_atom),
             EtfTerm::BigInt(erly_etf::BigInt {

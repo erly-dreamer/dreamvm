@@ -2678,10 +2678,15 @@ where
 /// these after the owner read ends without retaining a Fragment or a word.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LexicalBoundedMapField {
+    /// Exact canonical atom identity.
     Atom(Atom),
+    /// Signed small integer value.
     Small(i64),
+    /// Tuple containing only small integer fields.
     SmallTuple(Box<[i64]>),
+    /// Complete bytes of the bounded binary projection.
     Binary(Box<[u8]>),
+    /// A valid field outside these source-free scalar shapes.
     Other,
 }
 
@@ -20347,8 +20352,7 @@ mod tests {
     use crate::binary_storage::BinaryStorage;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
-        ErasedResource, ExternalNodeLease, MagicPayload, NodeIdentityReservation, NodeName, Pid,
-        Port, Ref, ResourceRef, VmIdentityRuntimeOwner,
+        ErasedResource, MagicPayload, Pid, Port, Ref, ResourceRef,
     };
 
     use super::super::fragment_lifecycle::{
@@ -26531,7 +26535,6 @@ mod tests {
     /// a map retains both keys. Every integer sorts before every float in that
     /// exact order, while a numerically equal integer and float remain separate
     /// map keys. Independently rebuilt bignums collapse to one key.
-
     /// OTP 29.0.5 strips high zero magnitude bytes before constructing a
     /// bignum and rejects nonfinite `NEW_FLOAT_EXT` values. The semantic source
     /// contract fails the analogous invalid projections before either shared

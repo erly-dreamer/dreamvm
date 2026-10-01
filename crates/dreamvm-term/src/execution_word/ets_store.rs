@@ -57,7 +57,6 @@ pub struct ResidentEtsSetLookupFailure {
 
 impl ResidentEtsSetLookupFailure {
     /// Consume the failure into the exact query owner and rejection.
-    #[must_use]
     pub fn into_parts(self) -> (OwnedTerm, ResidentEtsSetStoreRejection) {
         (self.key, self.rejection)
     }
@@ -75,7 +74,6 @@ pub struct ResidentEtsSetMutationFailure {
 
 impl ResidentEtsSetMutationFailure {
     /// Consume the failure into its exact input owners and rejection.
-    #[must_use]
     pub fn into_parts(self) -> (OwnedTerm, OwnedTerm, ResidentEtsSetStoreRejection) {
         (self.key, self.object, self.rejection)
     }
@@ -129,7 +127,6 @@ impl ResidentEtsSetErase {
     }
 
     /// Consume the erase into its unpublished version.
-    #[must_use]
     pub fn into_version(self) -> ResidentEtsSetStoreVersion {
         self.version
     }
@@ -152,7 +149,6 @@ impl Clone for ResidentEtsSetStoreVersion {
 
 impl ResidentEtsSetStoreVersion {
     /// Create one empty set in the exact VM identity domain.
-    #[must_use]
     pub fn new(vm: VmIdentityDomain) -> Self {
         Self {
             inner: ResidentPersistentTermStoreVersion::new(vm),
@@ -172,11 +168,21 @@ impl ResidentEtsSetStoreVersion {
     }
 
     /// Look up one exact key and clone the independently owned object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn lookup(&self, key: OwnedTerm) -> Result<Option<OwnedTerm>, ResidentEtsSetLookupFailure> {
         self.inner.lookup(key).map_err(lookup_failure)
     }
 
     /// Prepare one last-wins set replacement without publishing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn replace(
         &self,
         key: OwnedTerm,
@@ -190,6 +196,11 @@ impl ResidentEtsSetStoreVersion {
     }
 
     /// Prepare one insert-if-absent operation without publishing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn insert_new(
         &self,
         key: OwnedTerm,
@@ -212,6 +223,11 @@ impl ResidentEtsSetStoreVersion {
     }
 
     /// Prepare one exact-key erase without publishing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn erase(
         &self,
         key: OwnedTerm,
@@ -226,7 +242,6 @@ impl ResidentEtsSetStoreVersion {
     }
 
     /// Retain a version-bound, one-pair-at-a-time snapshot.
-    #[must_use]
     pub fn begin_snapshot(self) -> ResidentEtsSetSnapshot {
         ResidentEtsSetSnapshot {
             inner: self.inner.begin_snapshot(),
@@ -254,6 +269,7 @@ pub enum ResidentEtsSetSnapshotStep {
     },
 }
 
+#[allow(clippy::len_without_is_empty, reason = "length describes the retained version; bounded cursor progress reports exhaustion")]
 impl ResidentEtsSetSnapshot {
     /// Number of rows in the retained immutable version.
     #[must_use]
@@ -262,6 +278,12 @@ impl ResidentEtsSetSnapshot {
     }
 
     /// Advance by at most one physical row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
+    #[allow(clippy::should_implement_trait, reason = "this fallible bounded cursor reports typed progress and retains retry state")]
     pub fn next(&mut self) -> Result<ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection> {
         Ok(
             match self
@@ -428,6 +450,7 @@ pub enum ResidentEtsHashSnapshotStep {
     Object(OwnedTerm),
 }
 
+#[allow(clippy::len_without_is_empty, reason = "length describes the retained version; bounded cursor progress reports exhaustion")]
 impl ResidentEtsHashSnapshot {
     /// Number of objects in the retained immutable version.
     #[must_use]
@@ -436,6 +459,12 @@ impl ResidentEtsHashSnapshot {
     }
 
     /// Advance by at most one logical table object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
+    #[allow(clippy::should_implement_trait, reason = "this fallible bounded cursor reports typed progress and retains retry state")]
     pub fn next(&mut self) -> Result<ResidentEtsHashSnapshotStep, ResidentEtsSetStoreRejection> {
         loop {
             if let Some(objects) = self.objects.as_ref() {
@@ -486,6 +515,12 @@ impl ResidentEtsObjectCursor {
     }
 
     /// Clone at most one independently owned object and advance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
+    #[allow(clippy::should_implement_trait, reason = "this fallible bounded cursor reports typed progress and retains retry state")]
     pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsSetStoreRejection> {
         let Some(root) = self.objects.get(self.next).cloned() else {
             return Ok(None);
@@ -522,7 +557,6 @@ impl ResidentEtsHashPreparedRemoval {
     }
 
     /// Consume this receipt into the immutable unpublished version.
-    #[must_use]
     pub fn into_version(self) -> ResidentEtsHashStoreVersion {
         self.version
     }
@@ -544,6 +578,11 @@ impl ResidentEtsHashRemovalFailure {
     }
 
     /// Retry the exact removal without reconstructing the selected route.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn retry(self) -> Result<ResidentEtsHashPreparedRemoval, Self> {
         self.route.prepare_remove()
     }
@@ -563,7 +602,6 @@ impl ResidentEtsHashPreparedMutation {
     }
 
     /// Consume this receipt into the immutable unpublished version.
-    #[must_use]
     pub fn into_version(self) -> ResidentEtsHashStoreVersion {
         self.version
     }
@@ -620,6 +658,12 @@ impl ResidentEtsHashMutationFailure {
     }
 
     /// Retry the exact preparation without reconstructing its input owners.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
+    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
     pub fn retry(self) -> Result<ResidentEtsHashPreparedMutation, ResidentEtsHashMutationFailure> {
         match self.route {
             ResidentEtsHashMutationRoute::Missing {
@@ -635,7 +679,6 @@ impl ResidentEtsHashMutationFailure {
 
 impl ResidentEtsHashStoreVersion {
     /// Create one empty exact-key hash version in one VM domain.
-    #[must_use]
     pub fn new(vm: VmIdentityDomain) -> Self {
         Self {
             vm,
@@ -700,6 +743,11 @@ impl ResidentEtsHashStoreVersion {
     }
 
     /// Retain a bounded forward or reverse traversal of every table object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn begin_snapshot(
         &self,
         reverse: bool,
@@ -720,6 +768,11 @@ impl ResidentEtsHashStoreVersion {
     }
 
     /// Freeze one callback-free physical route for a bounded upper comparison.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn query(
         &self,
         exact_hash: u64,
@@ -744,6 +797,11 @@ impl ResidentEtsHashQueryRoute {
     }
 
     /// Clone one candidate key without exposing its persistent root.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn candidate(
         &self,
         index: usize,
@@ -760,6 +818,11 @@ impl ResidentEtsHashQueryRoute {
     }
 
     /// Select one exactly equal candidate proven by the upper semantic engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn select(
         self,
         index: usize,
@@ -773,6 +836,12 @@ impl ResidentEtsHashQueryRoute {
     }
 
     /// Prepare a callback-free absent-key insertion in exact collision order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
+    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
     pub fn prepare_missing_insert(
         self,
         key: OwnedTerm,
@@ -785,6 +854,7 @@ impl ResidentEtsHashQueryRoute {
         )
     }
 
+    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
     fn prepare_missing_insert_inputs(
         self,
         inputs: ResidentEtsHashMutationInputs,
@@ -838,6 +908,11 @@ impl ResidentEtsHashQueryRoute {
 
 impl ResidentEtsHashSelectedRoute {
     /// Clone a version-bound cursor over the selected bucket.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn objects(&self) -> Result<ResidentEtsObjectCursor, ResidentEtsSetStoreRejection> {
         let bucket = self.selected.value().map_err(ets_hamt_rejection)?;
         Ok(ResidentEtsObjectCursor {
@@ -847,6 +922,12 @@ impl ResidentEtsHashSelectedRoute {
     }
 
     /// Replace the selected exact key and object bucket without callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
+    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
     pub fn prepare_replace(
         self,
         key: OwnedTerm,
@@ -855,6 +936,7 @@ impl ResidentEtsHashSelectedRoute {
         self.prepare_replace_inputs(ResidentEtsHashMutationInputs::Owned { key, objects })
     }
 
+    #[allow(clippy::result_large_err, reason = "rejection preserves the exact move-only route and input owners without allocating")]
     fn prepare_replace_inputs(
         self,
         inputs: ResidentEtsHashMutationInputs,
@@ -913,6 +995,11 @@ impl ResidentEtsHashSelectedRoute {
     }
 
     /// Prepare removal of the exactly selected key without callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if storage admission, checked bounds, or
+    /// VM-qualified term validation prevents completion.
     pub fn prepare_remove(
         self,
     ) -> Result<ResidentEtsHashPreparedRemoval, ResidentEtsHashRemovalFailure> {
