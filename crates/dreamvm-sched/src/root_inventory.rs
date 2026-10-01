@@ -2057,7 +2057,8 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
         // Observed-count setters assume a classified plan. Reject a malformed
         // disposition before those internal preconditions can fire.
         if let Some(category) = RootCategory::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|category| !self.plan.counts.classified[category.index()])
         {
             return Err(RootInventoryError {
@@ -2066,7 +2067,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
                 observed: 0,
             });
         }
-        for category in RootCategory::ALL {
+        for category in RootCategory::ALL.iter().copied() {
             let declared_zero = self.plan.counts.zero_contracts[category.index()];
             let retained_zero = zero_categories.contains(category);
             if declared_zero != retained_zero {
@@ -2082,7 +2083,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
         }
 
         let mut counts = self.plan.counts;
-        for category in RootCategory::ALL {
+        for category in RootCategory::ALL.iter().copied() {
             if selected_root_category_disposition(category) == RootCategoryDisposition::MutableSlots
             {
                 counts.set_slot_count(category, self.observed[category.index()]);
@@ -2119,7 +2120,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
         self.slots[label_start..self.inbox_end].reverse();
 
         let mut ranges = [RootCategoryRange::default(); RootCategory::COUNT];
-        for category in RootCategory::ALL {
+        for category in RootCategory::ALL.iter().copied() {
             ranges[category.index()] = RootCategoryRange {
                 start: self.starts[category.index()],
                 len: self.observed[category.index()],
@@ -2136,7 +2137,8 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
 
         if let Some(hole) = self.slots.iter().position(Option::is_none) {
             let category = RootCategory::ALL
-                .into_iter()
+                .iter()
+                .copied()
                 .find(|category| {
                     let range = ranges[category.index()];
                     hole >= range.start && hole < range.start.saturating_add(range.len)
