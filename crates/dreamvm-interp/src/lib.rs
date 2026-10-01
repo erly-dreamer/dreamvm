@@ -1823,19 +1823,16 @@ impl OwnedUncaughtException {
     }
 
     /// Exact heap-independent reason.
-    #[must_use]
     pub fn reason(&self) -> &OwnedTerm {
         &self.reason
     }
 
     /// Exact heap-independent materialized stacktrace.
-    #[must_use]
     pub fn stacktrace(&self) -> &OwnedTerm {
         &self.stacktrace
     }
 
     /// Consume the public terminal into its semantic roles.
-    #[must_use]
     pub fn into_parts(self) -> (dreamvm_error::Class, ExceptionFlags, OwnedTerm, OwnedTerm) {
         (self.class, self.flags, self.reason, self.stacktrace)
     }
@@ -3595,6 +3592,8 @@ const fn resident_persistent_term_source_count(
     }
 }
 
+// Detach and import sessions retain rollback ownership inline across capacity retries.
+#[allow(clippy::large_enum_variant)]
 enum ResidentPersistentTermStage {
     AwaitingDetach,
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
@@ -3952,6 +3951,8 @@ enum ResidentEtsMatchResultStep {
     List(usize),
 }
 
+// The selected cursor retains its exact table snapshot without another allocation.
+#[allow(clippy::large_enum_variant)]
 enum ResidentEtsBinaryInfoStart {
     Table(Arc<ResidentEtsTable>),
     Key(Option<ResidentEtsBinaryInfoCursor>),
@@ -4008,6 +4009,8 @@ enum ResidentEtsElementProjectionStep {
     Invalid,
 }
 
+// The hash snapshot remains the sole retained fold source across retries.
+#[allow(clippy::large_enum_variant)]
 enum ResidentEtsFoldSource {
     Hash(dreamvm_term::ResidentEtsHashSnapshot),
     Ordered(dreamvm_ets::ResidentEtsOrderedSnapshotCursor),
@@ -4874,7 +4877,6 @@ impl ResidentExceptionMaterializationRequest {
     ///
     /// Panics if the root selection, build plan, or metadata was already
     /// extracted from this materialization request.
-    #[must_use]
     pub fn into_term_build_parts(
         mut self,
     ) -> (
@@ -4967,7 +4969,6 @@ pub struct ResidentCaughtExceptionFromTerminal {
 impl ResidentCaughtExceptionFromTerminal {
     /// Consume the terminal into its scalar class, exact value owner, and
     /// allocation-neutral call-entry mark sequence.
-    #[must_use]
     pub fn into_parts(
         self,
     ) -> (
@@ -5208,7 +5209,6 @@ impl ResidentExceptionUnwindRequest {
     /// # Panics
     ///
     /// Panics if this request's unwind build plan was already extracted.
-    #[must_use]
     pub fn into_term_build_parts(mut self) -> (Self, usize, PreparedTermBuildPlan) {
         let root_count = self.exception_root_count;
         let plan = self
@@ -5317,7 +5317,6 @@ impl ModuleInfoMaterializationRequest {
     ///
     /// Reports storage refusal or rejected activated-image coordinates under
     /// the supplied term-domain lease.
-    #[must_use]
     pub fn prepare_literal_batch(
         &self,
         lease: &SchedulerTermLease,
@@ -5368,6 +5367,8 @@ struct SelectedTracePatternPlan {
     dispatch: SelectedTracePatternDispatch,
 }
 
+// The detach session retains its source rollback state before compilation can resume.
+#[allow(clippy::large_enum_variant)]
 enum SelectedTracePatternCompileState {
     AwaitingDetach,
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
@@ -5434,6 +5435,8 @@ struct SelectedCallTracePendingEmission {
     recipe: dreamvm_process::ResidentCallTraceRecipe,
 }
 
+// The detach session retains the exact trace source across capacity retries.
+#[allow(clippy::large_enum_variant)]
 enum SelectedCallTraceSource {
     Building(ProcessWord),
     AwaitingDetach(ProcessWord),
@@ -5528,6 +5531,8 @@ struct SelectedSendHolder {
 /// `Options` and `Ready` are mutually exclusive. Finishing the bounded list
 /// scan replaces the former with the latter in one lexical callback before
 /// target classification can become visible to the scheduler.
+// The admitted send holder carries its detach rollback state without a second allocation.
+#[allow(clippy::large_enum_variant)]
 enum SelectedSendState {
     Options(SelectedSendOptionsHolder),
     Ready(SelectedSendHolder),
@@ -5640,6 +5645,8 @@ impl core::fmt::Debug for ResidentNifInitRequest {
 }
 
 /// Move-only source-free work retained by one selected Rustler init callback.
+// The detach session retains init arguments across capacity retries.
+#[allow(clippy::large_enum_variant)]
 enum ResidentNifInitStage {
     AwaitingDetach,
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
@@ -9445,6 +9452,8 @@ pub enum MapUpdateSettlementAction {
 /// One terminal disposition for a retained map-update failure.
 #[doc(hidden)]
 #[must_use = "a map-update failure must branch, materialize, or retry"]
+// The exception request must survive allocation refusal without allocating a box.
+#[allow(clippy::large_enum_variant)]
 pub enum MapUpdateFailureSettlement {
     /// A real failure label received control and the holder was retired.
     Branched,
@@ -10070,6 +10079,8 @@ pub enum GetMapElementsSettlementAction {
 /// Terminal disposition for one missing GetMapElements key.
 #[doc(hidden)]
 #[must_use = "a missing GetMapElements key must branch, raise, or retry"]
+// The exception request must survive allocation refusal without allocating a box.
+#[allow(clippy::large_enum_variant)]
 pub enum GetMapElementsFailureSettlement {
     Branched,
     Exception(ResidentExceptionMaterializationRequest),
@@ -10714,6 +10725,9 @@ struct ResidentYieldingRootSlab {
 }
 
 impl ResidentYieldingRootSlab {
+    // Return the sole slab and its separately ordered seed and argument IDs
+    // together without introducing another root owner or allocation.
+    #[allow(clippy::type_complexity)]
     fn prepare(
         wrapper_generation: core::num::NonZeroU64,
         start: &dreamvm_error::YieldingBifStart,
@@ -44058,6 +44072,8 @@ fn selected_dynamic_apply_retains_outer(step: &Result<DispatchStep, InterpError>
 ///
 /// `FallThrough` means the MFA is none of those: the caller runs its own
 /// user-module / autoload tail (which differs per site in frame management).
+// Preserve the completed inline interpreter handoff without allocating a box.
+#[allow(clippy::large_enum_variant)]
 enum MfaDispatchOutcome {
     Handled(Result<DispatchStep, InterpError>),
     FallThrough,
