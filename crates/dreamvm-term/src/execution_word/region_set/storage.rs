@@ -19093,11 +19093,20 @@ struct PreparedFragmentHeapCopy {
 enum PreparedMultiFragmentHeapCopy {
     Replacement(PreparedFragmentHeapCopy),
     EmptyMapAppend(PreparedEmptyMapAppend),
+    DirectGraphAppend(PreparedDirectLiteralAppend),
 }
 
 struct PreparedEmptyMapAppend {
     tail: PreparedTermBuildTail<'static>,
     plan: FragmentCopyPlan,
+    existing_roots: Box<[ExecutionWord]>,
+    exported_roots: Box<[ExecutionWord]>,
+    binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+}
+
+struct PreparedDirectLiteralAppend {
+    tail: PreparedTermBuildTail<'static>,
+    starts: Box<[DirectStartShape]>,
     existing_roots: Box<[ExecutionWord]>,
     exported_roots: Box<[ExecutionWord]>,
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
@@ -28198,6 +28207,21 @@ impl RegionSetOwner {
                     incident,
                 )
             }
+            PreparedMultiFragmentHeapCopy::DirectGraphAppend(prepared) => {
+                let tail = PreparedTermBuildTail {
+                    starts: &prepared.starts,
+                    ..prepared.tail
+                };
+                self.commit_prepared_term_tail(tail);
+                (
+                    prepared.existing_roots,
+                    prepared.exported_roots,
+                    B5BinaryVHeapScan::default(),
+                    prepared.binary_vheap_base.young_binary_words,
+                    prepared.binary_vheap_base.old_binary_words,
+                    None,
+                )
+            }
             PreparedMultiFragmentHeapCopy::EmptyMapAppend(mut prepared) => {
                 // All allocation, shape, extent, root, fault and binding
                 // checks are complete. Move only the qualified empty map
@@ -36508,6 +36532,196 @@ impl RegionSetOwner {
                     source_root_counts,
                 ));
             }
+        }
+        // Descriptor-free literal graphs need only their projected direct
+        // cells. Qualified plans retain the complete source graph and resolve
+        // every local child to the original destination coordinates.
+        if matches!(
+            output_plan,
+            MultiFragmentOutputPlan::ExportSelectedRoots { .. }
+        ) && fragments
+            .iter()
+            .all(|fragment| fragment.module_literal_hamt_states().is_some())
+            && next_direct <= source.descriptor.young_capacity
+            && next_descriptor == source.descriptor.cold_len
+            && plans.iter().all(|plan| {
+                plan.descriptor_inputs.is_empty()
+                    && plan.binary_inputs.iter().all(Option::is_none)
+                    && plan.direct_starts.len() == plan.direct_words
+                    && plan.objects().iter().all(|object| {
+                        object.binary_lease_slot.is_none()
+                            && matches!(
+                                (object.root.shape(), object.placement),
+                                (
+                                    FragmentObjectShape::Tuple,
+                                    FragmentCopyPlacement::Direct {
+                                        kind: DirectKind::Boxed,
+                                        ..
+                                    }
+                                ) | (
+                                    FragmentObjectShape::Cons,
+                                    FragmentCopyPlacement::Direct {
+                                        kind: DirectKind::Cons,
+                                        ..
+                                    }
+                                )
+                            )
+                    })
+            })
+        {
+            trace_b5_reachability(&source, existing_roots)
+                .map_err(map_fragment_import_scan_rejection)?;
+            let added_words = next_direct
+                .checked_sub(source.descriptor.young_len)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let mut words = Vec::new();
+            words
+                .try_reserve_exact(added_words)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let mut starts = Vec::new();
+            starts
+                .try_reserve_exact(added_words)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for (fragment, plan) in fragments.iter().zip(&plans) {
+                let plan_start = words.len();
+                for object in plan.objects() {
+                    let FragmentCopyPlacement::Direct { index, kind } = object.placement else {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    };
+                    let expected_index = source
+                        .descriptor
+                        .young_len
+                        .checked_add(words.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if index != expected_index {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    let fields = fragment
+                        .storage()
+                        .object_fields(object.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let start = match kind {
+                        DirectKind::Boxed => {
+                            let arity = u64::try_from(fields.len())
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                            words.push(
+                                ObjectStorageWord::header(ObjectKind::Tuple, arity)
+                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                            );
+                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                words.len(),
+                            ))?;
+                            DirectStartShape::Boxed
+                        }
+                        DirectKind::Cons if fields.len() == 2 => DirectStartShape::Cons,
+                        _ => return Err(FragmentHeapCopyRejection::InvalidReference),
+                    };
+                    let first_plan_word = source
+                        .descriptor
+                        .young_len
+                        .checked_add(plan_start)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let local_start = index
+                        .checked_sub(first_plan_word)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let width = fields
+                        .len()
+                        .checked_add(usize::from(kind == DirectKind::Boxed))
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let local_end = local_start
+                        .checked_add(width)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let object_starts = plan
+                        .direct_starts
+                        .get(local_start..local_end)
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                    if object_starts.first() != Some(&start)
+                        || object_starts[1..]
+                            .iter()
+                            .any(|shape| *shape != DirectStartShape::Interior)
+                    {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    for field in fields.iter().copied() {
+                        words.push(ObjectStorageWord::execution(fragment_term_word(
+                            fragment,
+                            plan,
+                            field,
+                            source.base,
+                            &source.direct,
+                        )?));
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                    }
+                }
+                if words.len().checked_sub(plan_start) != Some(plan.direct_words) {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+                starts.extend_from_slice(&plan.direct_starts);
+                for index in plan.exported() {
+                    let object = plan
+                        .objects()
+                        .get(*index)
+                        .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                    exported_roots.push(fragment_root_word(
+                        plan,
+                        object.root,
+                        source.base,
+                        &source.direct,
+                    )?);
+                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
+                        exported_roots.len(),
+                    ))?;
+                }
+            }
+            if words.len() != added_words || starts.len() != added_words {
+                return Err(FragmentHeapCopyRejection::InvalidReference);
+            }
+            // Preparation above already verifies the entire vacant young
+            // extent. Check all initialized start-byte fault ordinals before
+            // the live writer, matching replacement preparation chronology.
+            let first_imported_byte = source.descriptor.young_len / STARTS_PER_BYTE;
+            let imported_end_byte =
+                packed_start_bytes(next_direct).map_err(map_fragment_build_rejection)?;
+            for byte in first_imported_byte..imported_end_byte {
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedStartByte(
+                    byte - first_imported_byte + 1,
+                ))?;
+            }
+            let starts = finish_exact_box(starts, added_words)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let exported_roots = finish_exact_box(exported_roots, output_root_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let mut retained_roots = Vec::new();
+            retained_roots
+                .try_reserve_exact(existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            retained_roots.extend_from_slice(existing_roots);
+            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let source_root_counts = finish_exact_box(root_counts, source_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
+            return Ok((
+                PreparedMultiFragmentHeapCopy::DirectGraphAppend(PreparedDirectLiteralAppend {
+                    tail: PreparedTermBuildTail {
+                        base: source.base,
+                        allocation: source.allocation,
+                        direct: source.direct,
+                        descriptor: source.descriptor,
+                        young_end: next_direct,
+                        cold_end: source.descriptor.cold_len,
+                        words,
+                        starts: &[],
+                        records: Vec::new(),
+                    },
+                    starts,
+                    existing_roots: retained_roots,
+                    exported_roots,
+                    binary_vheap_base,
+                }),
+                source_root_counts,
+            ));
         }
         let faults = copy_faults.relocation();
         let (mut draft, direct) =
@@ -59488,6 +59702,151 @@ mod tests {
         let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
         assert_eq!(retired.live_registrations, before.live_registrations);
         assert_eq!(retired.retirements, before.retirements + 1);
+    }
+
+    #[test]
+    fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
+        let domain = Domain::new();
+        let literal = EtfTerm::Tuple(vec![
+            EtfTerm::SmallInteger(73),
+            EtfTerm::List {
+                elements: vec![
+                    EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7), EtfTerm::SmallInteger(9)]),
+                    EtfTerm::SmallInteger(11),
+                ],
+                tail: Box::new(EtfTerm::Tuple(vec![EtfTerm::SmallInteger(13)])),
+            },
+        ]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let fixture = binary_graph_fixture(&domain);
+        let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+        let grown = match fixture.owner.grow_stopped(
+            fixture.roots,
+            B5Growth {
+                young_capacity: descriptor.young_capacity + 32,
+                old_capacity: descriptor.old_capacity,
+                cold_capacity: descriptor.cold_capacity,
+            },
+        ) {
+            Ok(grown) => grown,
+            Err(failure) => panic!("fixture growth refused: {:?}", failure.rejection),
+        };
+        let mut owner = grown.owner;
+        let roots = grown.roots;
+        let base = owner.scan_binary_vheap(&roots).unwrap();
+        let before = owner_projection_state(&owner);
+        for fault in [
+            FragmentHeapCopyFaultPoint::AfterPlanning,
+            FragmentHeapCopyFaultPoint::AfterImportedWord(1),
+            FragmentHeapCopyFaultPoint::AfterImportedWord(12),
+            FragmentHeapCopyFaultPoint::AfterImportedStartByte(1),
+            FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
+            FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+            FragmentHeapCopyFaultPoint::BeforeSwap,
+        ] {
+            assert!(
+                owner
+                    .install_prepared_same_vm_module_literal_batch_with_fault(
+                        &domain.lease,
+                        roots.clone(),
+                        prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+                        RegionSetFragmentInstallVHeapBase {
+                            young_binary_words: base.young_words,
+                            old_binary_words: base.old_words,
+                        },
+                        OwnedTermImportBatchFaultPoint::Copy(fault),
+                    )
+                    .is_err(),
+                "direct graph import must refuse at {fault:?}"
+            );
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+        let prepared = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+        drop(cohort);
+        let commit = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                roots.clone(),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                },
+            )
+            .unwrap();
+        let after = owner_projection_state(&owner);
+        assert_eq!(after.base_address, before.base_address);
+        assert_eq!(after.requested_bytes, before.requested_bytes);
+        assert_eq!(after.descriptors, before.descriptors);
+        assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len);
+        assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 12);
+        for (previous, current) in before.direct_words.iter().zip(after.direct_words.iter()) {
+            if previous.0 == DirectSpace::Old || previous.1 < before.descriptor.young_len {
+                assert_eq!(previous, current);
+            }
+        }
+        assert_eq!(
+            commit.rewritten_existing_roots.as_deref(),
+            Some(roots.as_ref())
+        );
+        assert_eq!(commit.exported_roots.len(), 2);
+        assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+        assert_eq!(
+            commit.report.replacement_young_binary_words,
+            base.young_words
+        );
+        assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
+        assert_eq!(commit.report.imported_young_binary_words, 0);
+        owner
+            .with_owner_term_ref(commit.exported_roots[0], |tuple| {
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                tuple
+                    .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(73)))
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(1, |list| {
+                        list.with_cons(|head, tail| {
+                            assert_eq!(head.tuple_arity().unwrap(), Some(2));
+                            head.with_tuple_element(0, |value| {
+                                assert_eq!(value.as_small(), Some(7))
+                            })
+                            .unwrap()
+                            .unwrap();
+                            head.with_tuple_element(1, |value| {
+                                assert_eq!(value.as_small(), Some(9))
+                            })
+                            .unwrap()
+                            .unwrap();
+                            tail.with_cons(|head, tail| {
+                                assert_eq!(head.as_small(), Some(11));
+                                assert_eq!(tail.tuple_arity().unwrap(), Some(1));
+                                tail.with_tuple_element(0, |value| {
+                                    assert_eq!(value.as_small(), Some(13))
+                                })
+                                .unwrap()
+                                .unwrap();
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .unwrap()
+                        .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
+        owner.close();
     }
 
     #[test]

@@ -66,6 +66,13 @@ proof and validates the complete resident roots before final destination
 binding. The prepared map moves only after all refusal and fault checks; the
 existing tail writer publishes the initialized length last. Source retirement
 remains contained after publication, and capacity misses use replacement.
+Qualified module-literal batches containing only tuples and cons cells can
+likewise append their complete direct graphs into existing vacant young words.
+Each projected child retains the plan's exact destination coordinate; checked
+starts describe every cell before the existing writer runs. Ordered exports
+preserve aliases, resident roots and retained binary charges stay unchanged,
+and all fault and final binding checks precede publication. Graphs with other
+objects or capacity misses retain the selected replacement transaction.
 Literal-source rejection and retirement release the retained HAMT cohort under
 containment while the explicit backing remains live, then contain the backing
 release separately. Installed HAMT semantic forests retain their source roots
