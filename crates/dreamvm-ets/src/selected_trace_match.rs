@@ -389,7 +389,6 @@ impl SelectedTraceMatchProgram {
     ///
     /// The clone is a deliberate shared backing owner. No raw source extractor
     /// or storage coordinate is exposed.
-    #[must_use]
     pub fn source_for_trace_info(&self) -> OwnedTerm {
         self.source.clone()
     }
@@ -485,26 +484,6 @@ impl SelectedTraceMatchProgram {
         self.nodes.get(id.0 as usize)
     }
 
-    fn two_children(&self, id: SourceNodeId) -> Option<(SourceNodeId, SourceNodeId)> {
-        let node = self.node(id)?;
-        let first = self.edges.get(node.first_child? as usize)?;
-        let second = self.edges.get(first.next? as usize)?;
-        second.next.is_none().then_some((first.child, second.child))
-    }
-
-    fn three_children(
-        &self,
-        id: SourceNodeId,
-    ) -> Option<(SourceNodeId, SourceNodeId, SourceNodeId)> {
-        let node = self.node(id)?;
-        let first = self.edges.get(node.first_child? as usize)?;
-        let second = self.edges.get(first.next? as usize)?;
-        let third = self.edges.get(second.next? as usize)?;
-        third
-            .next
-            .is_none()
-            .then_some((first.child, second.child, third.child))
-    }
 }
 
 /// One root role an upper trace site can re-resolve under each fresh lease.
@@ -988,6 +967,10 @@ impl SelectedTraceMatchProgram {
     /// The opaque node can only originate in this program's semantic
     /// operations or recipes. A foreign node ordinal is rejected before the
     /// immutable source is cloned.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a node from another program or an absent node ordinal.
     pub fn literal_cursor(
         &self,
         node: SelectedTraceProgramNode,
@@ -1010,6 +993,11 @@ impl SelectedTraceMatchProgram {
 
 impl SelectedTraceProgramLiteralCursor {
     /// Grow traversal scratch without observing the retained source.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a terminal cursor or shrinking capacity, and reports storage
+    /// refusal without visiting the retained literal.
     pub fn reserve_capacity(
         &mut self,
         required: SelectedTraceProgramLiteralCapacity,
@@ -1052,6 +1040,11 @@ impl SelectedTraceProgramLiteralCursor {
     }
 
     /// Resume the qualified literal visit under a positive work budget.
+    ///
+    /// # Errors
+    ///
+    /// Reports an empty budget, terminal cursor, source projection or storage
+    /// failure, or visitor rejection, together with the work already charged.
     pub fn resume<Visitor>(
         &mut self,
         visitor: &mut Visitor,
@@ -4358,10 +4351,10 @@ impl SelectedEtsPatternMatchWorkspace {
         Ok(())
     }
 
-    fn node<'a>(
-        program: &'a SelectedTraceMatchProgram,
+    fn node(
+        program: &SelectedTraceMatchProgram,
         id: SourceNodeId,
-    ) -> Result<&'a SourceNode, SelectedEtsPatternMatchRejection> {
+    ) -> Result<&SourceNode, SelectedEtsPatternMatchRejection> {
         program
             .nodes
             .get(id.0 as usize)
@@ -4379,10 +4372,10 @@ impl SelectedEtsPatternMatchWorkspace {
             .ok_or(SelectedEtsPatternMatchRejection::Projection)
     }
 
-    fn events<'a>(
-        program: &'a SelectedTraceMatchProgram,
+    fn events(
+        program: &SelectedTraceMatchProgram,
         id: SourceNodeId,
-    ) -> Result<&'a [OwnedTermBoundedVisitEvent], SelectedEtsPatternMatchRejection> {
+    ) -> Result<&[OwnedTermBoundedVisitEvent], SelectedEtsPatternMatchRejection> {
         let node = Self::node(program, id)?;
         program
             .ets_events
