@@ -1976,7 +1976,6 @@ mod selected_tests {
         pid: Pid,
         key: HostAttachmentKey,
         directory: DirectoryGeneration,
-        reply_ref: dreamvm_term::Ref,
         tracer: Pid,
         recipe: ResidentSeqTraceReceiveRecipe,
         pending_message: Arc<AtomicBool>,
@@ -1987,7 +1986,6 @@ mod selected_tests {
         let mut kernel = crate::ProcessKernel::new();
         let pid = kernel.spawn_resident(SpawnOpts::default());
         let tracer = kernel.spawn_resident(SpawnOpts::default());
-        let reply_ref = kernel.state().mint_ref();
         let directory = kernel
             .state()
             .pid_directory_handle()
@@ -2021,7 +2019,6 @@ mod selected_tests {
             pid,
             key,
             directory,
-            reply_ref,
             tracer,
             recipe,
             pending_message,

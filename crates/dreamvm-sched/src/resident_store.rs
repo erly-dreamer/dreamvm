@@ -6199,11 +6199,6 @@ impl<'store> RunLease<'store> {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_current_pid(&self, pid: &Pid) -> bool {
-        self.addresses_pid(pid)
-    }
-
-    #[cfg(test)]
     fn addresses_key(&self, key: &dreamvm_process::LocalPidKey) -> bool {
         ResidentKey::from_local_key(&self.store().identity_domain, key) == Some(self.address.key)
     }
@@ -8838,30 +8833,6 @@ mod tests {
             fixture.store.pending_spawn.order[1].slot,
             first_address.slot
         );
-    }
-
-    fn publish_runtime_taskless(
-        state: &mut ProcessState,
-        store: &mut ResidentStore,
-    ) -> (Pid, DirectoryGeneration) {
-        let reserved = state
-            .reserve_direct_process(SpawnOpts::default(), store.home())
-            .expect("reserve private active process");
-        let (candidate, mut publication) = reserved.into_runtime_admission().unwrap();
-        let pid = candidate.pid().clone();
-        let generation = candidate.directory_generation();
-        let seat = store
-            .prepare_runtime_seat(
-                candidate,
-                &publication,
-                ResidentExecution::Active(ActiveExecution::Taskless),
-                InitialMembership::Parked,
-            )
-            .expect("the matching runtime seat preflights");
-        let resident = seat.install();
-        assert!(publication.try_publish());
-        let _ = resident.commit();
-        (pid, generation)
     }
 
     #[cfg(all(feature = "beam", feature = "test-observability"))]
