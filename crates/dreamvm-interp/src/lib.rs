@@ -43104,33 +43104,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.exception.is_some()
     }
 
-    fn contain_inline_resident_exception(&mut self) {
-        self.pending_resident_exception_materialization = None;
-        self.pending_resident_exception_unwind = None;
-        if let Some(exception) = self.exception.take() {
-            contain_inline_owned_drop(exception);
-        }
-    }
-
-    fn contain_inline_yielding_state(&mut self) {
-        if let Some(yielding) = self.yielding_bif.take() {
-            contain_inline_owned_drop(yielding);
-        }
-        self.yielding_bif_dst = Register::X(0);
-        self.yielding_bif_fail = Label::NO_FAIL;
-        self.direct_tail_return_pending = false;
-        self.direct_tail_return_after_yielding = false;
-        self.terminate_on_resume = false;
-        self.resume_via_sentinel_return = false;
-    }
-
-    fn contain_inline_park_hints(&mut self) {
-        self.terminate_on_resume = false;
-        self.resume_via_sentinel_return = false;
-        self.direct_tail_return_pending = false;
-        self.direct_tail_return_after_yielding = false;
-    }
-
     /// Lend every interpreter slot to the complete scheduler RootInventory.
     ///
     /// The visitor is the sole mutable projection of the private migration
