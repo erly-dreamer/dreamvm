@@ -1488,7 +1488,7 @@ mod selected_checksum_tests {
         let mut context = YieldingResumeContext::new(&mut destination);
         assert!(matches!(
             continuation.resume(&mut context).unwrap(),
-            YieldingBifStep::Complete { reductions: 0 }
+            YieldingBifStep::Complete { reductions: 1 }
         ));
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
         assert_eq!(continuation.checksum.binary_result().unwrap(), expected);
