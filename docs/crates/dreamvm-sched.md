@@ -1514,6 +1514,12 @@ Self-directed direct exits retain a source-free wait until the selected signal
 fold has either closed the owner or converted a trapped exit to a message; the
 fiber cannot run user code after publishing a fatal self-exit.
 
+Native-only hosted direct exits use the same generation-bound HostOp source
+compilation and owned exit settlement as the BEAM scheduler. Admission and
+settlement both validate the installed source generation. A retired source
+cannot publish another effect, and a remote destination reports
+`RemoteUnsupported` without distribution authority.
+
 Native-only host monitor operations settle at that ordered HostOp cutoff. The
 selected relationship owner reserves both local process halves, or a target
 signal route and observer origin, before publication. A missing target

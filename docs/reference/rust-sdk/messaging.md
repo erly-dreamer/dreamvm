@@ -521,6 +521,9 @@ A different non-trapping process ignores `normal`, a trapping process receives
 `Delivery::Exit`, and `kill` is untrappable and becomes the observed exit reason
 `killed`.
 
+Local exit delivery also works in native-only builds. Remote exit delivery
+requires a VM with distribution support.
+
 Self-exit keeps BEAM's unusual control-flow rule. A non-trapping process does
 not continue past `exit(self_pid, reason)`, including when the reason is
 `normal`. `kill` is terminal even when the process traps exits. A trapping

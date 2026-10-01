@@ -261,7 +261,6 @@ enum PendingSelectedHostPublicationPurpose {
         dest: SendDest,
         purpose: RustHostEffectPurpose,
     },
-    #[cfg(feature = "beam")]
     Exit {
         to: DreamPid,
         generation: DirectoryGeneration,
@@ -42725,14 +42724,13 @@ impl ProcessKernel {
             } = pending;
             let startup = match purpose {
                 PendingSelectedHostPublicationPurpose::NativeExit { startup, .. } => startup,
-                #[cfg(feature = "beam")]
                 PendingSelectedHostPublicationPurpose::Exit { ack: Some(ack), .. } => {
                     ack.complete(Err(ProcessEffectError::ProcessGone));
                     None
                 }
                 #[cfg(feature = "beam")]
-                PendingSelectedHostPublicationPurpose::Send { .. }
-                | PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => None,
+                PendingSelectedHostPublicationPurpose::Send { .. } => None,
+                PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => None,
                 #[cfg(not(feature = "beam"))]
                 PendingSelectedHostPublicationPurpose::NativeSend { .. } => None,
                 PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } => {
@@ -54309,7 +54307,6 @@ impl ProcessKernel {
     }
 
     /// Retain one generation-bound direct exit at the HostOp FIFO cutoff.
-    #[cfg(feature = "beam")]
     pub(crate) fn accept_selected_host_exit_source(
         &mut self,
         from: DreamPid,
@@ -54540,7 +54537,6 @@ impl ProcessKernel {
                         message,
                         purpose,
                     ),
-                    #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::Exit {
                         to,
                         generation,
@@ -54590,7 +54586,6 @@ impl ProcessKernel {
         failure: ProcessEffectError,
     ) {
         match purpose {
-            #[cfg(feature = "beam")]
             PendingSelectedHostPublicationPurpose::Exit { ack: Some(ack), .. } => {
                 ack.complete(Err(failure));
             }
@@ -54613,8 +54608,8 @@ impl ProcessKernel {
                 }
             }
             #[cfg(feature = "beam")]
-            PendingSelectedHostPublicationPurpose::Send { .. }
-            | PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => {}
+            PendingSelectedHostPublicationPurpose::Send { .. } => {}
+            PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => {}
             #[cfg(not(feature = "beam"))]
             PendingSelectedHostPublicationPurpose::NativeSend { .. } => {}
             PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } => {
@@ -55444,7 +55439,6 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(feature = "beam")]
     fn settle_selected_host_exit(
         &mut self,
         from: DreamPid,
@@ -55466,6 +55460,15 @@ impl ProcessKernel {
             return true;
         }
         if to.local_parts(self.state().identity_domain()).is_none() {
+            #[cfg(not(feature = "beam"))]
+            {
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::RemoteUnsupported));
+                }
+                return true;
+            }
+            #[cfg(feature = "beam")]
+            {
             if !self.state().has_distribution_identity() {
                 if let Some(ack) = ack {
                     ack.complete(Err(ProcessEffectError::RemoteUnsupported));
@@ -55509,6 +55512,7 @@ impl ProcessKernel {
                 ack.complete(Ok(ProcessEffectOutcome::ExitAccepted { fatal_self: false }));
             }
             return true;
+            }
         }
 
         let fatal_self_exit = to == from
@@ -58204,17 +58208,7 @@ impl ProcessKernel {
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::ExitSource { to, source, ack } => {
-                        #[cfg(feature = "beam")]
                         self.accept_selected_host_exit_source(subject, generation, to, source, ack);
-                        #[cfg(not(feature = "beam"))]
-                        {
-                            if let Some(ack) = ack {
-                                ack.complete(Err(ProcessEffectError::ProcessGone));
-                            }
-                            if let Some(incident) = source.retire_with_incident() {
-                                crate::host_attachment::retire_panic_contained(incident);
-                            }
-                        }
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::TerminateSelfSource { envelope } => {
