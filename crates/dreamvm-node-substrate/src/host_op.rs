@@ -849,12 +849,10 @@ impl Drop for OffVmCallSource {
         };
         if let Err(incident) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(recipe)))
-        {
-            if let Err(replacement) =
+            && let Err(replacement) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-            {
-                std::mem::forget(replacement);
-            }
+        {
+            std::mem::forget(replacement);
         }
     }
 }
