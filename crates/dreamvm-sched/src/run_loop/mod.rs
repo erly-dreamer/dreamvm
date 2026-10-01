@@ -9261,7 +9261,7 @@ mod suspended_signal_service_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Operand, Register};
-    use dreamvm_process::{GcRequest, MonitorObject, Signal, SystemTaskKind};
+    use dreamvm_process::{GcRequest, Signal, SystemTaskKind};
     use erly_symbols::Atom;
 
     fn new_scheduler() -> Scheduler {
