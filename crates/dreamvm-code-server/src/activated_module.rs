@@ -95,6 +95,11 @@ impl<'activation> ActivatedModuleOperandRef<'activation> {
     ///
     /// The callback observes no portable coordinate, execution word, Fragment
     /// root, Store, backing, or owning `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the selected sealed literal graph
+    /// cannot be read or required temporary storage cannot be admitted.
     pub fn with_term_ref<R>(
         &self,
         read: impl for<'term> FnOnce(dreamvm_term::ActivatedModuleLiteralTermRef<'term>) -> R,
