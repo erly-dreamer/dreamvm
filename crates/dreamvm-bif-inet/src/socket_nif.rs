@@ -4032,7 +4032,7 @@ fn selected_endpoint_ref_with_pair_limit(
 }
 
 fn selected_endpoint_pairs(pairs: &[(LexicalBoundedMapField, LexicalBoundedMapField)]) -> Result<Option<SocketEndpoint>, ExceptionSpec> {
-    let field = |name| selected_ioctl_map_value(&pairs, name);
+    let field = |name| selected_ioctl_map_value(pairs, name);
     let Some(LexicalBoundedMapField::Atom(family)) = field("family") else {
         return Ok(None);
     };
@@ -7294,7 +7294,7 @@ fn selected_sendmsg_type(level: i32, value: &dreamvm_term::LexicalSocketScalar) 
             &[libc::IPV6_PKTINFO, libc::IPV6_HOPLIMIT, libc::IPV6_TCLASS,
               libc::IPV6_RECVTCLASS, libc::IPV6_RECVERR, 11]
         } else { &[] };
-        return kinds.iter().copied().find(|kind| selected_pktoption_name(level, *kind) == Some(atom.as_str()));
+        kinds.iter().copied().find(|kind| selected_pktoption_name(level, *kind) == Some(atom.as_str()))
     }
     #[cfg(not(target_os = "linux"))]
     {

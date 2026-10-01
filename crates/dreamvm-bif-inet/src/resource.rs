@@ -4103,57 +4103,6 @@ pub fn socket_set_nopush(fd: impl AsFd, val: bool) {
 )))]
 pub fn socket_set_nopush(_fd: impl AsFd, _val: bool) {}
 
-/// A one-shot read of every live kernel socket option `getopts` reports.
-///
-/// `getopts` cannot hold a borrowed listener / UDP fd across its per-key loop
-/// (the fd lives behind an `Arc<Mutex<..>>`), so it reads the whole live set
-/// once -- via a single borrowed fd, with synchronous `getsockopt` syscalls --
-/// and answers each requested key from this snapshot. Connected TCP sockets use
-/// the same path so all three socket kinds report identical, OS-negotiated
-/// values rather than a cached default.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub struct KernelOptSnapshot {
-    pub recbuf: usize,
-    pub sndbuf: usize,
-    /// `TCP_NODELAY`. `None` when the read is not applicable to this socket's
-    /// family (an `AF_UNIX` descriptor answers `ENOPROTOOPT`), which OTP
-    /// reports by OMITTING the name from `getopts`.
-    pub nodelay: Option<bool>,
-    pub keepalive: bool,
-    pub reuseaddr: bool,
-    pub linger: (bool, u32),
-    /// `IP_TOS`. `None` (and therefore omitted from `getopts`) when the read is
-    /// not applicable -- again the `AF_UNIX` case, where OTP's `inet_fill_opts`
-    /// drops the name rather than reporting a value.
-    pub tos: Option<u32>,
-    pub priority: Option<i32>,
-    // Recognised-by-OTP kernel options DREAM does not otherwise model, read live
-    // so `getopts` returns the OTP value rather than `{error, einval}`. Each is
-    // `None` when the kernel read is not applicable to this socket's family
-    // (e.g. the IPv6-only options on an IPv4 socket): OTP OMITS such names from
-    // the `getopts` result, so DREAM omits them too. See `getopts_pair`.
-    pub reuseport: Option<bool>,
-    pub broadcast: Option<bool>,
-    pub dontroute: Option<bool>,
-    pub ttl: Option<u32>,
-    pub recvtos: Option<bool>,
-    pub recvttl: Option<bool>,
-    pub keepidle: Option<u32>,
-    pub keepintvl: Option<u32>,
-    pub keepcnt: Option<u32>,
-    pub only_v6: Option<bool>,
-    pub recvtclass: Option<bool>,
-    pub tclass: Option<u32>,
-    // IPv4 multicast controls. OTP's inet driver reads these through
-    // `IPPROTO_IP / IP_MULTICAST_{TTL,LOOP}` for every socket regardless of type
-    // or family (`inet_drv.c` `inet_fill_opts` has no family branch for these,
-    // unlike `multicast_if`), so `getopts` returns the live value even on a TCP
-    // or IPv6 socket -- default TTL 1, loop on -- rather than `{error, einval}`.
-    pub multicast_ttl: Option<u32>,
-    pub multicast_loop: Option<bool>,
-}
-
 /// Read a c_int-valued `getsockopt(2)` option, mapping a kernel error (e.g.
 /// `ENOPROTOOPT` on the wrong socket family) to `None` so the caller omits the
 /// name -- matching OTP's `getopts`, which drops a name the driver cannot read.
@@ -4173,44 +4122,6 @@ fn read_priority_opt(fd: &impl AsFd) -> Option<i32> {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn read_priority_opt(_fd: &impl AsFd) -> Option<i32> {
     None
-}
-
-/// Read the full live kernel-option set off one borrowed fd.
-#[cfg(test)]
-pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
-    let sock = socket2::SockRef::from(&fd);
-    KernelOptSnapshot {
-        recbuf: sock.recv_buffer_size().unwrap_or(4096),
-        sndbuf: sock.send_buffer_size().unwrap_or(4096),
-        nodelay: sock.nodelay().ok(),
-        keepalive: sock.keepalive().unwrap_or(false),
-        reuseaddr: sock.reuse_address().unwrap_or(false),
-        linger: match sock.linger() {
-            Ok(Some(dur)) => (true, dur.as_secs() as u32),
-            _ => (false, 0),
-        },
-        tos: sock.tos().ok(),
-        priority: read_priority_opt(&fd),
-        reuseport: sock.reuse_port().ok(),
-        broadcast: sock.broadcast().ok(),
-        dontroute: read_int_opt(&fd, libc::SOL_SOCKET, libc::SO_DONTROUTE).map(|v| v != 0),
-        ttl: sock.ttl().ok(),
-        recvtos: sock.recv_tos().ok(),
-        recvttl: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_RECVTTL).map(|v| v != 0),
-        keepidle: sock.keepalive_time().ok().map(|d| d.as_secs() as u32),
-        keepintvl: sock.keepalive_interval().ok().map(|d| d.as_secs() as u32),
-        keepcnt: sock.keepalive_retries().ok(),
-        only_v6: sock.only_v6().ok(),
-        recvtclass: sock.recv_tclass_v6().ok(),
-        tclass: read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS).map(|v| v as u32),
-        // OTP reads IP_MULTICAST_{TTL,LOOP} at IPPROTO_IP for any socket; on Linux
-        // these succeed on TCP and IPv6 descriptors too, returning the IPv4
-        // defaults (TTL 1, loop on) the inet driver reports.
-        multicast_ttl: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)
-            .map(|v| v as u32),
-        multicast_loop: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)
-            .map(|v| v != 0),
-    }
 }
 
 #[cfg(test)]
@@ -5049,13 +4960,13 @@ mod tests {
             .expect("bind UDP priority probe");
 
         socket_set_priority(&socket, 3).expect("set unprivileged SO_PRIORITY");
-        assert_eq!(read_kernel_opts(&socket).priority, Some(3));
+        assert_eq!(read_priority_opt(&socket), Some(3));
 
         socket_set_tos(&socket, 8);
-        assert_eq!(read_kernel_opts(&socket).priority, Some(3));
+        assert_eq!(read_priority_opt(&socket), Some(3));
 
         assert!(socket_set_priority(&socket, -1).is_err());
-        assert_eq!(read_kernel_opts(&socket).priority, Some(3));
+        assert_eq!(read_priority_opt(&socket), Some(3));
     }
 
     /// End-to-end active-mode delivery wakeup seam: a real loopback `{active,
