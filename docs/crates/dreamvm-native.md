@@ -432,7 +432,12 @@ The relevant checks include:
 - SDK lints over the maintained examples and external consumer.
 
 Run the maintained boundary benchmark when a change may affect codec or
-resident-service round trips:
+native-process costs. Its typed binary row uses `Bytes` and reports copying;
+the separate retained-send row keeps a shared `OwnedTerm` template. The bench
+publishes owned fixtures through a direct development dependency on the
+canonical GC recipe builder, without adding an SDK forwarding API.
+
+Run it with:
 
 ```console
 just native-boundary-bench

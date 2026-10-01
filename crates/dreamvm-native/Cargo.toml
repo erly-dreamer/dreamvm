@@ -57,6 +57,7 @@ inventory = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+dreamvm-gc = { path = "../dreamvm-gc" }
 # The companion test facade keeps SDK tests on the same application-facing
 # paths as external consumers.
 dreamvm-test = { path = "../dreamvm-test" }

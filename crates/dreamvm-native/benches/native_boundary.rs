@@ -7,9 +7,10 @@
 //! service runs in its own single-scheduler VM so an idle service from one home
 //! cannot affect another row.
 //!
-//! The control shape is a small tagged tuple. The binary shape carries a
-//! 64 KiB binary as `OwnedTerm`: cloning and mailbox copying share the binary's
-//! backing instead of materializing a new `Vec<u8>`. The codec rows perform the
+//! The control shape is a small tagged tuple containing a named map. The typed
+//! binary shape carries 64 KiB as `Bytes`; its owned typed encoding and decoding
+//! copy the bytes. The separate retained-send rows share an `OwnedTerm` binary
+//! backing. The codec rows perform the
 //! same request-decode/reply-encode cycle without a VM. Full round-trip rows
 //! use eight concurrent caller tasks against one resident service and include
 //! public call encoding, mailbox delivery, scheduling, service decoding,
@@ -56,13 +57,15 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 #[reply(BoundaryReply)]
 enum BoundaryCall {
     Control { sequence: u64 },
-    SharedBinary { sequence: u64, payload: OwnedTerm },
+    #[term(rename = "shared_binary")]
+    CopiedBinary { sequence: u64, payload: Bytes },
 }
 
 #[derive(Clone, Debug, Decode, Encode)]
 enum BoundaryReply {
     Control { sequence: u64 },
-    SharedBinary { sequence: u64, payload: OwnedTerm },
+    #[term(rename = "shared_binary")]
+    CopiedBinary { sequence: u64, payload: Bytes },
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
@@ -73,21 +76,21 @@ struct Drain;
 #[derive(Clone)]
 enum Shape {
     Control,
-    SharedBinary(OwnedTerm),
+    CopiedBinary(Bytes),
 }
 
 impl Shape {
     fn id(&self) -> &'static str {
         match self {
             Self::Control => "control",
-            Self::SharedBinary(_) => "shared_binary_64k",
+            Self::CopiedBinary(_) => "copied_binary_64k",
         }
     }
 
     fn request(&self, sequence: u64) -> BoundaryCall {
         match self {
             Self::Control => BoundaryCall::Control { sequence },
-            Self::SharedBinary(payload) => BoundaryCall::SharedBinary {
+            Self::CopiedBinary(payload) => BoundaryCall::CopiedBinary {
                 sequence,
                 payload: payload.clone(),
             },
@@ -95,24 +98,82 @@ impl Shape {
     }
 }
 
+fn encode_owned<T: Encode + Send + 'static>(value: T) -> OwnedTerm {
+    use core::convert::Infallible;
+    use dreamvm_nif::SelectedEncodeRecipe;
+    use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry};
+
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().expect("benchmark codec owner");
+    let recipe = SelectedEncodeRecipe::try_from_owned(value)
+        .unwrap_or_else(|_| panic!("benchmark value encodes"));
+    let (roles, plan) = recipe.into_parts();
+    assert!(roles.is_empty(), "benchmark fixtures have no imported owned roles");
+    let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+        &lease, plan, |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+    ).expect("benchmark selected recipe publishes");
+    assert!(!incident);
+    value
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
+
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        match session.resume(256) {
+            OwnedDecodeProgress::Pending { session: next, .. } => session = next,
+            OwnedDecodeProgress::NeedCapacity {
+                session: next,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session = next.reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("benchmark decode cursor capacity")),
+            OwnedDecodeProgress::NeedCapacity { .. } => panic!("benchmark decode storage admission"),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            OwnedDecodeProgress::Failed { rejection, .. } => panic!("benchmark decode: {rejection:?}"),
+        }
+    }
+}
+
+// The drain observes ordering and reply capabilities, then discards message
+// values after the runtime's bounded semantic-document projection completes.
+struct DrainInput;
+
+impl Decode for DrainInput {
+    type State = ();
+
+    fn begin_decode(
+        _: &dreamvm_native::codec::SelectedTermDocument,
+        _: dreamvm_native::codec::SelectedNodeId,
+    ) -> Result<Self::State, dreamvm_native::codec::ConvError> {
+        Ok(())
+    }
+
+    fn resume_decode(
+        _: &mut Self::State,
+        _: &dreamvm_native::codec::SelectedTermDocument,
+        budget: usize,
+    ) -> dreamvm_native::codec::SelectedDecodeProgress<Self> {
+        if budget == 0 {
+            dreamvm_native::codec::SelectedDecodeProgress::Pending { work_charged: 0 }
+        } else {
+            dreamvm_native::codec::SelectedDecodeProgress::Ready { value: Self, work_charged: 1 }
+        }
+    }
+}
+
 fn shapes() -> [Shape; 2] {
-    let payload = OwnedTerm::encode_owned(Bytes::from(vec![0xA5; BINARY_BYTES]));
-    assert_eq!(
-        payload
-            .borrow()
-            .decode_ref::<&[u8]>()
-            .expect("benchmark payload is a binary")
-            .len(),
-        BINARY_BYTES
-    );
-    [Shape::Control, Shape::SharedBinary(payload)]
+    let payload = Bytes::from(vec![0xA5; BINARY_BYTES]);
+    assert_eq!(payload.as_slice().len(), BINARY_BYTES);
+    [Shape::Control, Shape::CopiedBinary(payload)]
 }
 
 fn reply_for(request: BoundaryCall) -> BoundaryReply {
     match request {
         BoundaryCall::Control { sequence } => BoundaryReply::Control { sequence },
-        BoundaryCall::SharedBinary { sequence, payload } => {
-            BoundaryReply::SharedBinary { sequence, payload }
+        BoundaryCall::CopiedBinary { sequence, payload } => {
+            BoundaryReply::CopiedBinary { sequence, payload }
         }
     }
 }
@@ -120,27 +181,16 @@ fn reply_for(request: BoundaryCall) -> BoundaryReply {
 fn assert_reply(reply: BoundaryReply, expected_sequence: u64) {
     match reply {
         BoundaryReply::Control { sequence } => assert_eq!(sequence, expected_sequence),
-        BoundaryReply::SharedBinary { sequence, payload } => {
+        BoundaryReply::CopiedBinary { sequence, payload } => {
             assert_eq!(sequence, expected_sequence);
-            assert_eq!(
-                payload
-                    .borrow()
-                    .decode_ref::<&[u8]>()
-                    .expect("reply payload remains a binary")
-                    .len(),
-                BINARY_BYTES
-            );
+            assert_eq!(payload.as_slice().len(), BINARY_BYTES);
         }
     }
 }
 
 fn codec_round_trip(request: BoundaryCall) -> BoundaryReply {
-    let request = OwnedTerm::encode_owned(request)
-        .decode::<BoundaryCall>()
-        .expect("request codec round trip");
-    OwnedTerm::encode_owned(reply_for(request))
-        .decode::<BoundaryReply>()
-        .expect("reply codec round trip")
+    let request = decode_owned::<BoundaryCall>(encode_owned(request));
+    decode_owned::<BoundaryReply>(encode_owned(reply_for(request)))
 }
 
 struct EchoService;
@@ -299,7 +349,7 @@ fn start_send_drain(runtime: &Runtime) -> (Vm, ProcessHandle) {
         .node()
         .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
             loop {
-                match ctx.recv::<OwnedTerm>().await {
+                match ctx.recv::<DrainInput>().await {
                     Some(Delivery::Call { from, .. }) => {
                         let _ = ctx.reply(from, ());
                     }
@@ -334,15 +384,15 @@ fn send_shapes() -> [(&'static str, OwnedTerm); 3] {
     [
         (
             "small",
-            OwnedTerm::encode_owned(("retained".to_owned(), 42_u64)),
+            encode_owned(("retained".to_owned(), 42_u64)),
         ),
         (
             "deep_list_1024",
-            OwnedTerm::encode_owned((0_i64..1_024).collect::<Vec<_>>()),
+            encode_owned((0_i64..1_024).collect::<Vec<_>>()),
         ),
         (
             "shared_binary_64k",
-            OwnedTerm::encode_owned(Bytes::from(vec![0xA5; BINARY_BYTES])),
+            encode_owned(Bytes::from(vec![0xA5; BINARY_BYTES])),
         ),
     ]
 }

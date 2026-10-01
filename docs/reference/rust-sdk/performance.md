@@ -43,7 +43,8 @@ Use owned codec values at the native boundary:
 - `Bytes` represents a binary, while `ByteList` explicitly represents byte
   integers in a list. Generic `Vec<u8>` also uses the list wire shape.
 - `String` owns a UTF-8 binary.
-- `OwnedTerm` retains a value whose application shape is not known.
+- `OwnedTerm` retains a value whose application shape is not known. It supports
+  encoding and direct owned sends, but is not a generic typed decoding target.
 
 The destination scheduler installs encoding recipes and decodes replies under
 bounded work. Moving an owned source avoids an application-side clone, but
@@ -90,11 +91,11 @@ gen_servers and the async, thread, and fiber homes:
 just native-boundary-bench
 ```
 
-It reports two request shapes. `control` is a small tagged tuple.
-`shared_binary_64k` carries a 64 KiB binary as `OwnedTerm`, so cloning the
-protocol and copying its term between mailboxes retain the binary backing
-instead of materializing another `Vec<u8>`. The codec rows run request encoding
-and decoding followed by reply encoding and decoding without a VM. The full
+It reports two request shapes. `control` is a small tagged tuple containing a
+named map. `copied_binary_64k` carries a 64 KiB binary as `Bytes`. Cloning the
+typed protocol and encoding or decoding its binary copies bytes into owned
+buffers. The codec rows run selected recipe publication and bounded request
+decoding followed by reply encoding and decoding without a VM. The full
 rows use eight concurrent caller tasks against one resident service in a
 single-scheduler VM with a four-worker Tokio runtime. Each Criterion sample
 creates and joins those caller tasks once, then amortizes that setup across its

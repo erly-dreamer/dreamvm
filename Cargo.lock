@@ -2066,6 +2066,7 @@ dependencies = [
  "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-fiber",
+ "dreamvm-gc",
  "dreamvm-host-runtime",
  "dreamvm-messaging",
  "dreamvm-nif",
