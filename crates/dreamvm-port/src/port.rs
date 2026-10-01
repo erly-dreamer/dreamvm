@@ -185,9 +185,8 @@ impl Default for BusyLimits {
 ///   suspended on the port (`erts_suspend(p, ERTS_PROC_LOCK_MAIN, pt)`) and the
 ///   send yields.
 ///
-/// The default runtime cannot read that distinction back out of a
-/// [`dreamvm_error::NativeOutcome`], and the selected runtime's host-valued
-/// admission has the same ambiguity: every write on a scheduler slot traps
+/// The host-valued [`SelectedPortWriteOutcome`] alone does not describe this
+/// distinction: every write on a scheduler slot traps
 /// whether or not the port was busy. The trap is the *write*, not the
 /// *suspend*. Carrying the answer explicitly is what lets
 /// `Port ! {Owner, {command, Data}}` discard the trap for an accepted command

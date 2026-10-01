@@ -295,9 +295,9 @@ fn rewind_queue(queue: &mut VecDeque<TraceIpMessage>) {
 ///    listener accepts the socket from the remote `dbg:trace_client(ip, Host,
 ///    PortNo)` connect on the first [`Self::flush`] that finds a pending
 ///    connection.
-/// 2. Each trace event calls [`Self::feed`] with the built trace `Term`. The
-///    term is `term_to_binary`-serialized and enqueued as an `OP_BINARY`
-///    frame, or, if the queue is full, coalesced into a drop count. Events
+/// 2. The destination owner serializes each admitted trace event as ETF. The
+///    prepared payload is enqueued as an `OP_BINARY` frame, or, if the queue
+///    is full, coalesced into a drop count. Events
 ///    enqueue even before a client connects (OTP's `FILL_ALWAYS`).
 /// 3. [`Self::flush`] first accepts a pending client (transitioning out of the
 ///    listen state), then drains the queue to the socket with non-blocking
@@ -307,7 +307,7 @@ fn rewind_queue(queue: &mut VecDeque<TraceIpMessage>) {
 /// ## Back-pressure model
 ///
 /// `queue_limit` is the `QueueSize` from `trace_port(ip, {PortNo, QueueSize})`.
-/// When the queue holds `queue_limit` records, further `feed` calls do not
+/// When the queue holds `queue_limit` records, further trace publications do not
 /// enqueue a binary; they bump a trailing `OP_DROP` frame's count (installing
 /// one if the tail is a binary). This is OTP's `enque_message` policy.
 pub struct IpTracerPort {
