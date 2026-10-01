@@ -135,7 +135,7 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
         .mint_ref([7, 0, 0])
         .expect("valid test ref");
     let chars = EtfTerm::List {
-        elements: "Ahoy".chars().map(|c| EtfTerm::SmallInteger(c as i32)).collect(),
+        elements: "Ahoy".bytes().map(EtfTerm::SmallInteger).collect(),
         tail: Box::new(EtfTerm::Nil),
     };
     let request = EtfTerm::Tuple(vec![
