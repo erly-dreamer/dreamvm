@@ -25337,6 +25337,15 @@ impl RegionSetOwner {
             starts,
             records,
         } = tail;
+        // An all-inline or wholly reused graph has no physical tail to
+        // publish. In particular, a header-only owner has no canonical
+        // descriptor section, so even forming its backing pointers is invalid.
+        if words.is_empty() && starts.is_empty() && records.is_empty() && literal_origins.is_none()
+        {
+            assert_eq!(young_end, descriptor.young_len);
+            assert_eq!(cold_end, descriptor.cold_len);
+            return;
+        }
         for (ordinal, (plan, record, slot)) in records.into_iter().enumerate() {
             let record = record.expect("every prepared tail record is filled before publication");
             write_resident_descriptor_record_at(base, allocation, plan, record)
@@ -61772,11 +61781,60 @@ mod tests {
         let cohort = domain
             .lease
             .activate_module_literal_image(
-                &[ModuleLiteralInput::etf(&literal)],
+                &[
+                    ModuleLiteralInput::etf(&literal),
+                    ModuleLiteralInput::etf(&EtfTerm::SmallInteger(7)),
+                    ModuleLiteralInput::etf(&EtfTerm::Atom(Atom::known("inline_literal_atom"))),
+                    ModuleLiteralInput::etf(&EtfTerm::Nil),
+                ],
                 module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
             .unwrap();
+        let mut inline_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let inline_before = owner_projection_state(&inline_owner);
+        assert_eq!(
+            inline_owner.requested_bytes().unwrap(),
+            size_of::<B5Header>()
+        );
+        let prepared = prepare_module_literal_batch(&cohort, &[1, 2, 3], &domain.lease);
+        let (prepared, failure) = inline_owner
+            .try_install_prepared_direct_module_literal_batch_inner(
+                &domain.lease,
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+                OwnedTermImportBatchFaultSelector::selected(
+                    OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+                ),
+            )
+            .err()
+            .expect("the all-inline source still observes output-scratch refusal");
+        assert!(!failure.retirement_incident);
+        assert_eq!(owner_projection_state(&inline_owner), inline_before);
+        let inline = match inline_owner.try_install_prepared_direct_module_literal_batch(
+            &domain.lease,
+            prepared,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 41,
+                old_binary_words: 43,
+            },
+        ) {
+            Ok(Ok(commit)) => commit,
+            _ => panic!("inline literals fit a header-only owner without backing"),
+        };
+        assert!(inline.rewritten_existing_roots.is_none());
+        assert!(!inline.retirement_incident);
+        assert_eq!(inline.exported_roots.len(), 3);
+        assert_eq!(inline.exported_roots[0], ExecutionWord::small(7).unwrap());
+        assert_eq!(
+            inline.exported_roots[1],
+            ExecutionWord::atom(atom("inline_literal_atom").index()).unwrap()
+        );
+        assert_eq!(inline.exported_roots[2], ExecutionWord::nil());
+        assert_eq!(inline.report.replacement_young_binary_words, 41);
+        assert_eq!(inline.report.replacement_old_binary_words, 43);
+        assert_eq!(owner_projection_state(&inline_owner), inline_before);
+        inline_owner.close();
         let fixture = binary_graph_fixture(&domain);
         let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
         let grown = match fixture.owner.grow_stopped(
@@ -62496,6 +62554,52 @@ mod tests {
         use core::convert::Infallible;
 
         let domain = Domain::new();
+        // A zero-source root export is a typed refusal, whereas a public
+        // all-inline owned batch publishes without physical object backing.
+        let empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let before = owner_projection_state(&empty);
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 41,
+            old_binary_words: 43,
+        };
+        let refusal = match empty.install_multi_fragment_copy_inner(
+            &domain.lease,
+            Box::new([]),
+            Vec::new(),
+            0,
+            base,
+            &OwnedTermImportBatchFaultSelector::default(),
+        ) {
+            Err(failure) => failure,
+            Ok(_) => panic!("zero-source root export must refuse"),
+        };
+        assert_eq!(refusal.rejection, FragmentHeapCopyRejection::InvalidRoot);
+        assert!(refusal.retirement_incident.is_none());
+        let mut empty = refusal.owner;
+        assert_eq!(owner_projection_state(&empty), before);
+        let inline = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![OwnedTerm::portable_small(37).unwrap()],
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let inline = empty
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                inline,
+                base,
+            )
+            .unwrap();
+        assert_eq!(
+            inline.exported_roots.as_ref(),
+            [ExecutionWord::small(37).unwrap()]
+        );
+        assert!(inline.rewritten_existing_roots.is_none());
+        assert_eq!(inline.report.replacement_young_binary_words, 41);
+        assert_eq!(inline.report.replacement_old_binary_words, 43);
+        assert!(!inline.retirement_incident);
+        assert_eq!(owner_projection_state(&empty), before);
+        empty.close();
         let fragments = HamtFragmentDomain::new(&domain.vm);
         let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let (existing_fragment, _) = fragments.sealed_two_root_alias_graph();

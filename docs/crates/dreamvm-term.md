@@ -397,3 +397,10 @@ tail after charging their added records against it, and back the destination's
 already selected vacant descriptor slots through the same resident reserve helper.
 Cold capacity and growth choices remain unchanged. The unpublished B5 layout and
 its existing allocation accounting include the reserve before publication.
+
+An empty owner contains only its B5 header. A fully qualified literal or generic
+import with no new physical words, starts, records or origin metadata publishes
+its logical outputs without entering the backing writer. Unchanged initialized
+lengths are checked before that return; no absent canonical descriptor is formed
+or written. Source retirement and binary-accounting results retain their ordinary
+transaction paths.
