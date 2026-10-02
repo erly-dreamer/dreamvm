@@ -9176,7 +9176,14 @@ fn selected_literal_identity_across_calls_and_gc_matches_pinned_otp() {
              lists:search(fun({{function,N,A,_,_}})-> \
                  N=:=literal_identity_across_gc andalso A=:=0 end,Functions), \
          3=length([ok || {{call,0,{{map_ops_test,literal_tuple,0}}}}<-Code]), \
-         Result=map_ops_test:literal_identity_across_gc(), \
+         {{value,{{function,literal_identity_after_self_send,0,_,SendCode}}}}= \
+             lists:search(fun({{function,N,A,_,_}})-> \
+                 N=:=literal_identity_after_self_send andalso A=:=0 end,Functions), \
+         2=length([ok || {{call,0,{{map_ops_test,literal_tuple,0}}}}<-SendCode]), \
+         true=lists:member(send,SendCode), \
+         true=lists:member(remove_message,SendCode), \
+         Result=[map_ops_test:literal_identity_across_gc(), \
+                 map_ops_test:literal_identity_after_self_send()], \
          ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)),halt().",
         fixture.display(),
         fixture.display(),
@@ -9196,7 +9203,10 @@ fn selected_literal_identity_across_calls_and_gc_matches_pinned_otp() {
         erly_etf::decode_with_prefix(&output.stdout).expect("literal identity oracle ETF");
     assert_eq!(
         expected,
-        EtfTerm::Tuple(vec![etf_atom("true"), etf_atom("true")])
+        etf_list(vec![
+            EtfTerm::Tuple(vec![etf_atom("true"), etf_atom("true")]),
+            EtfTerm::Tuple(vec![etf_atom("true"), etf_atom("true")]),
+        ])
     );
     let mut scenario = Scenario::new(FIXTURE);
     // OTP implements garbage_collect/0 in erlang.beam over the selected GC provider.
@@ -9209,7 +9219,10 @@ fn selected_literal_identity_across_calls_and_gc_matches_pinned_otp() {
         .activate_portable_module(Arc::new(erlang))
         .expect("activate pinned erlang owner for forced collection");
     assert_eq!(
-        scenario.run_etf("literal_identity_across_gc", vec![]),
+        etf_list(vec![
+            scenario.run_etf("literal_identity_across_gc", vec![]),
+            scenario.run_etf("literal_identity_after_self_send", vec![]),
+        ]),
         expected
     );
 }

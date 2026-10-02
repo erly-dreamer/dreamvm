@@ -8,6 +8,7 @@
 -compile({no_inline, [literal_tuple/0]}).
 -export([
     literal_identity_across_gc/0,
+    literal_identity_after_self_send/0,
     get_key/2,
     assoc_key/3,
     assoc_guarded/3,
@@ -1492,3 +1493,14 @@ literal_identity_across_gc() ->
     true = erlang:garbage_collect(),
     C = literal_tuple(),
     {Before, erts_debug:same(A, C)}.
+
+literal_identity_after_self_send() ->
+    A = literal_tuple(),
+    self() ! {literal_roundtrip, A},
+    receive
+        {literal_roundtrip, B} ->
+            true = erlang:garbage_collect(),
+            C = literal_tuple(),
+            {erts_debug:same(B, C),
+             erts_debug:same(element(2, B), element(2, C))}
+    end.
