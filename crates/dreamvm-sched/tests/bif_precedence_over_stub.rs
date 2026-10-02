@@ -7,12 +7,12 @@
 //! ## Why this matters
 //!
 //! Real OTP `.beam` files compiled from C-BIF declarations carry a body of
-//! `erlang:nif_error(undef)` -- the loader runs them only if no native BIF is
+//! `erlang:nif_error(undef)`, the loader runs them only if no native BIF is
 //! registered for the MFA. Pre-Phase-0 DREAM had a precedence asymmetry: the
 //! `CallExt` site checked the BIF table first, but `apply` / `apply_last` /
 //! `apply_fun` / the `erlang:apply/3` intercept checked the module table
 //! first. Once D1b auto-loaded a real OTP module, those sites executed the
-//! stub body and surfaced `undef` -- the boot died on the first
+//! stub body and surfaced `undef`, the boot died on the first
 //! `lists:member/2` (or any other shadowed BIF) reached through those paths.
 //!
 //! ## What this exercises
@@ -23,17 +23,17 @@
 //! returns the atom `native_wins`. A caller module then invokes
 //! `d1c_stub:stub_fn(_)` through each precedence-bearing dispatch site:
 //!
-//! - `CallExt` -- non-tail external call.
-//! - `CallExtOnly` -- tail external call.
-//! - `Apply` -- `M:stub_fn(X)` with M a runtime argument.
-//! - `ApplyLast` -- tail variant of `Apply`.
-//! - `CallFun` external -- `F(X)` on `F = fun M:stub_fn/1` with M a
+//! - `CallExt`, non-tail external call.
+//! - `CallExtOnly`, tail external call.
+//! - `Apply`, `M:stub_fn(X)` with M a runtime argument.
+//! - `ApplyLast`, tail variant of `Apply`.
+//! - `CallFun` external, `F(X)` on `F = fun M:stub_fn/1` with M a
 //!   runtime argument (`erlang:make_fun/3` + `call_fun2`).
-//! - external fun through `lists:map/2` -- a literal external fun invoked
+//! - external fun through `lists:map/2`, a literal external fun invoked
 //!   per element by the preloaded OTP `lists.beam` body's own `call_fun`.
-//! - `erlang:apply/3` call -- `apply(M, stub_fn, Args)`, M + Args runtime.
-//! - `erlang:apply/3` tail -- the explicit apply IS the function body.
-//! - off-VM eval -- the shared entry used by `Node::eval`, `Fiber::eval`, typed
+//! - `erlang:apply/3` call, `apply(M, stub_fn, Args)`, M + Args runtime.
+//! - `erlang:apply/3` tail, the explicit apply IS the function body.
+//! - off-VM eval, the shared entry used by `Node::eval`, `Fiber::eval`, typed
 //!   imports, the KA-3 file device, and native callbacks into BEAM.
 //!
 //! Each must return `native_wins`, NOT raise `undef`.
@@ -54,22 +54,26 @@
 //! call resolves the (real) module on disk, fails to find a native BIF
 //! (regression), runs the stub body, and raises `error:undef`. The test
 //! asserts the native result, so any precedence regression surfaces as a
-//! `Raised` outcome -- visible in the assertion message.
+//! `Raised` outcome, visible in the assertion message.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
-use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_bif_traits::{
+    BifArgs, BifCostModel, BifRegistration, BifVisibility, ExceptionSpec, NativeCall, NativeOutcome,
+};
+use dreamvm_error::{Class, TrapCompletion};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{CompletionSender, SpawnOpts};
+use dreamvm_process::{CompletionSender, SelectedEvalCompletion, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::{OwnedTerm, Pid};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::sync::oneshot;
 
-/// The mise-pinned OTP 29.0.5 `erlc` -- skip if absent.
+/// The mise-pinned OTP 29.0.5 `erlc`, skip if absent.
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -112,80 +116,80 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 ///
 /// Returning a fixed atom is enough to disambiguate "native dispatched"
 /// from "stub body ran" (which would raise `undef`).
-fn bif_stub_fn(_args: &[Term]) -> NativeOutcome {
-    let atom = erly_symbols::Atom::from_utf8(b"native_wins").expect("valid atom");
-    NativeOutcome::Return(Term::atom(atom))
+fn bif_stub_fn<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+    call.return_atom(args, Atom::known("native_wins"))
+        .expect("install native atom")
 }
 
-fn bif_trap_fn(_args: &[Term]) -> NativeOutcome {
-    NativeOutcome::Trap(Box::pin(async {
-        Ok(Term::atom(erly_symbols::Atom::known("native_trap_wins")))
+fn bif_trap_fn<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::TrapFuture(Box::pin(async {
+        TrapCompletion::Resume(dreamvm_error::resume::return_build(|builder| {
+            let value = builder.atom(Atom::known("native_trap_wins"))?;
+            builder.select_result(value)
+        }))
     }))
 }
 
-fn bif_raise_fn(_args: &[Term]) -> NativeOutcome {
-    NativeOutcome::Except(Exception::badarg())
+fn bif_raise_fn<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.raise(ExceptionSpec::Badarg)
+        .expect("install native badarg")
 }
 
 /// Build a `BifTable` extended with the synthetic `d1c_stub:stub_fn/1` BIF.
 fn build_bif_table_with_stub() -> BifTable {
     let mut table = BifTable::new();
-    table.extend_entries([
-        dreamvm_error::BifRegistration::manual(
-            "d1c_stub",
-            "stub_fn",
-            1u32,
-            1u32,
-            bif_stub_fn as BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-        dreamvm_error::BifRegistration::manual(
-            "d1c_stub",
-            "trap_fn",
-            0u32,
-            1u32,
-            bif_trap_fn as BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-        dreamvm_error::BifRegistration::manual(
-            "d1c_stub",
-            "raise_fn",
-            0u32,
-            1u32,
-            bif_raise_fn as BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-    ]);
+    table.extend_entries(
+        [
+            ("stub_fn", 1, bif_stub_fn as BifFn),
+            ("trap_fn", 0, bif_trap_fn as BifFn),
+            ("raise_fn", 0, bif_raise_fn as BifFn),
+        ]
+        .map(|(function, arity, func)| BifRegistration {
+            module: "d1c_stub",
+            function,
+            arity,
+            func,
+            cost_model: BifCostModel::Constant(1),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        }),
+    );
     table
 }
 
 /// The `d1c_stub` module atom as a spawn argument. Passing the module as a
 /// runtime value is what keeps erlc from constant-folding the dynamic
 /// dispatch shapes back into direct `call_ext` (see the module doc).
-fn stub_module_atom() -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(b"d1c_stub").expect("valid atom"))
+fn stub_module_atom() -> EtfTerm {
+    EtfTerm::Atom(Atom::known("d1c_stub"))
 }
 
-/// `[N]` as a spawn argument -- the runtime args list for `erlang:apply/3`.
-fn int_list(n: i64) -> Term {
-    Term::cons(Term::from(n), Term::nil())
+/// `[N]` as a spawn argument, the runtime args list for `erlang:apply/3`.
+fn int_list(n: i64) -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![EtfTerm::Integer(i32::try_from(n).unwrap())],
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
 /// Build a scheduler with the BIF stub registered, register the caller
 /// module, place `d1c_stub.beam` on the code path (NOT preloaded so the
 /// auto-load hook fires), spawn `caller:run(Args...)`, return the
 /// scheduler + entry pid.
-fn setup(dir: &Path, caller_name: &str, args: Vec<Term>) -> (Scheduler, Pid) {
+fn setup(dir: &Path, caller_name: &str, args: Vec<EtfTerm>) -> (Scheduler, Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), build_bif_table_with_stub());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
-    // Preload otp/lists -- the apply_fun-external precedence test below
+    // Preload otp/lists, the apply_fun-external precedence test below
     // uses lists:map/2, which is no longer a native intercept (the
     // user-module body in lists.beam dispatches the fun via CallFun).
     let lists_bytes = dreamvm_test_fixtures::fixture_bytes("otp/lists");
@@ -205,6 +209,33 @@ fn setup(dir: &Path, caller_name: &str, args: Vec<Term>) -> (Scheduler, Pid) {
         .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let args = args
+        .into_iter()
+        .map(|argument| {
+            let recipe = dreamvm_nif::SelectedEncodeSource::from_owned(argument)
+                .seal_in(sched.vm_identity_domain())
+                .expect("seal argument for scheduler VM");
+            let (owned, plan) = recipe.into_parts();
+            let (argument, retirement_incident) = sched
+                .test_with_resident_ops(|residents| {
+                    residents.with_term_domain_lease(|lease| {
+                        dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                            lease,
+                            owned,
+                            plan,
+                            |atom: Atom| {
+                                Ok::<_, core::convert::Infallible>(
+                                    dreamvm_term::atom_registry::intern_atom(&atom),
+                                )
+                            },
+                        )
+                    })
+                })
+                .unwrap_or_else(|_| panic!("build exact owned spawn argument"));
+            assert!(!retirement_incident);
+            argument
+        })
+        .collect();
     let entry = sched.spawn_activated_module(
         caller_module,
         EntryPoint {
@@ -217,7 +248,7 @@ fn setup(dir: &Path, caller_name: &str, args: Vec<Term>) -> (Scheduler, Pid) {
 }
 
 enum Outcome {
-    Exited(Term),
+    Exited(OwnedTerm),
     Raised,
     Drained,
 }
@@ -244,20 +275,12 @@ const D1C_STUB_SRC: &str = "-module(d1c_stub).\n\
 
 fn expect_native_wins(outcome: Outcome, site: &str) {
     match outcome {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Atom(a) => {
-                assert_eq!(
-                    a.atom().as_str(),
-                    "native_wins",
-                    "{site}: stub body ran (precedence regression); native BIF must win"
-                );
-            }
-            other => panic!("{site}: expected atom `native_wins`, got {other:?}"),
-        },
-        Outcome::Raised => panic!(
-            "{site}: process raised an exception -- stub body ran (`erlang:nif_error(undef)`) \
-             instead of the registered native BIF"
+        Outcome::Exited(value) => assert_eq!(
+            dreamvm_etf::owned_to_etf(value).unwrap(),
+            EtfTerm::Atom(Atom::known("native_wins")),
+            "{site}: native BIF must win over the stub"
         ),
+        Outcome::Raised => panic!("{site}: process raised instead of dispatching the native BIF"),
         Outcome::Drained => panic!("{site}: run queue drained without an exit value"),
     }
 }
@@ -265,11 +288,11 @@ fn expect_native_wins(outcome: Outcome, site: &str) {
 /// Load the committed real-bytecode stub body, invoke the same MFA through the
 /// off-VM eval substrate, and return the detached reply after driving the
 /// scheduler.
-fn host_eval(sched: &mut Scheduler, function: &str, args: Vec<Term>) -> Term {
+fn host_eval(sched: &mut Scheduler, function: &str, args: Vec<EtfTerm>) -> SelectedEvalCompletion {
     let handle = sched.eval_handle();
     let alias = handle.mint_alias().expect("mint eval alias");
     let (tx, mut rx) = oneshot::channel();
-    let sender = CompletionSender::new(move |term| {
+    let sender = CompletionSender::new_eval(move |term| {
         let _ = tx.send(term);
     });
     handle
@@ -278,14 +301,16 @@ fn host_eval(sched: &mut Scheduler, function: &str, args: Vec<Term>) -> Term {
             sender,
             "d1c_stub".parse::<Atom>().expect("module atom"),
             function.parse::<Atom>().expect("function atom"),
-            args.iter().map(dreamvm_term::OffHeapTerm::detach).collect(),
+            args.into_iter()
+                .map(dreamvm_nif::SelectedEncodeSource::from_owned)
+                .collect(),
         )
         .expect("eval queued");
 
     for _ in 0..10_000 {
         let _ = sched.run_one();
         match rx.try_recv() {
-            Ok(term) => return term.into_term(),
+            Ok(term) => return term,
             Err(oneshot::error::TryRecvError::Empty) => {}
             Err(oneshot::error::TryRecvError::Closed) => {
                 panic!("eval reply channel closed without a result")
@@ -295,45 +320,34 @@ fn host_eval(sched: &mut Scheduler, function: &str, args: Vec<Term>) -> Term {
     panic!("host eval did not resolve within the slot budget")
 }
 
-fn expect_host_eval_return(reply: Term, expected: &str, site: &str) {
-    let ReprView::Tuple(parts) = reply.view() else {
-        panic!("{site}: eval reply must be {{Ref, Outcome}}, got {reply:?}");
+fn expect_host_eval_return(reply: SelectedEvalCompletion, expected: &str, site: &str) {
+    let SelectedEvalCompletion::Return(value) = reply else {
+        panic!("{site}: eval must return its selected owned value, got {reply:?}");
     };
-    assert!(matches!(parts[0].view(), ReprView::Ref(_)));
-    let ReprView::Tuple(outcome) = parts[1].view() else {
-        panic!(
-            "{site}: eval outcome must be {{return, Value}}, got {:?}",
-            parts[1]
-        );
-    };
-    assert_eq!(outcome.len(), 2);
-    assert!(matches!(outcome[0].view(), ReprView::Atom(a) if a.atom().as_str() == "return"));
-    let ReprView::Atom(value) = outcome[1].view() else {
-        panic!(
-            "{site}: native return must be an atom, got {:?}",
-            outcome[1]
-        );
-    };
-    assert_eq!(value.atom().as_str(), expected, "{site}");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(value).unwrap(),
+        EtfTerm::Atom(Atom::known(expected)),
+        "{site}"
+    );
 }
 
-fn expect_host_eval_badarg(reply: Term) {
-    let ReprView::Tuple(parts) = reply.view() else {
-        panic!("eval reply must be {{Ref, Outcome}}, got {reply:?}");
+fn expect_host_eval_badarg(reply: SelectedEvalCompletion) {
+    let SelectedEvalCompletion::Raise {
+        class,
+        reason,
+        stacktrace,
+    } = reply
+    else {
+        panic!("eval must retain the selected exception, got {reply:?}");
     };
-    assert!(matches!(parts[0].view(), ReprView::Ref(_)));
-    let ReprView::Tuple(outcome) = parts[1].view() else {
-        panic!(
-            "eval outcome must be {{raise, Class, Reason, Stack}}, got {:?}",
-            parts[1]
-        );
-    };
-    assert_eq!(outcome.len(), 4);
-    assert!(matches!(outcome[0].view(), ReprView::Atom(a) if a.atom().as_str() == "raise"));
-    assert!(matches!(outcome[1].view(), ReprView::Atom(a) if a.atom().as_str() == "error"));
-    assert!(matches!(outcome[2].view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"));
+    assert_eq!(class, Class::Error);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reason).unwrap(),
+        EtfTerm::Atom(Atom::known("badarg"))
+    );
     assert!(
-        matches!(outcome[3].view(), ReprView::Cons(..)),
+        matches!(dreamvm_etf::owned_to_etf(stacktrace).unwrap(),
+        EtfTerm::List { elements, .. } if !elements.is_empty()),
         "native raise must retain a non-empty stacktrace"
     );
 }
@@ -344,7 +358,7 @@ fn host_eval_preserves_native_precedence_traps_and_raises() {
     let mut sched = Scheduler::new(AtomTable::default(), bifs);
 
     expect_host_eval_return(
-        host_eval(&mut sched, "stub_fn", vec![Term::int(7)]),
+        host_eval(&mut sched, "stub_fn", vec![EtfTerm::SmallInteger(7)]),
         "native_wins",
         "host eval without a loaded module",
     );
@@ -357,7 +371,7 @@ fn host_eval_preserves_native_precedence_traps_and_raises() {
         .expect("activate exact stub owner");
 
     expect_host_eval_return(
-        host_eval(&mut sched, "stub_fn", vec![Term::int(7)]),
+        host_eval(&mut sched, "stub_fn", vec![EtfTerm::SmallInteger(7)]),
         "native_wins",
         "host eval over a loaded nif_error stub",
     );
@@ -393,7 +407,7 @@ fn call_ext_prefers_native_bif_over_stub_body() {
          \x20   _ = erlang:phash2(V),\n\
          \x20   V.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_callext", vec![Term::from(1)]);
+    let (mut sched, entry) = setup(&dir, "d1c_callext", vec![EtfTerm::SmallInteger(1)]);
     expect_native_wins(drive(&mut sched, &entry), "CallExt");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -417,7 +431,7 @@ fn call_ext_only_prefers_native_bif_over_stub_body() {
          -export([run/1]).\n\
          run(X) -> d1c_stub:stub_fn(X).\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_calltail", vec![Term::from(1)]);
+    let (mut sched, entry) = setup(&dir, "d1c_calltail", vec![EtfTerm::SmallInteger(1)]);
     expect_native_wins(drive(&mut sched, &entry), "CallExtOnly");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -446,7 +460,11 @@ fn apply_prefers_native_bif_over_stub_body() {
          \x20   _ = erlang:phash2(V),\n\
          \x20   V.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_apply", vec![stub_module_atom(), Term::from(1)]);
+    let (mut sched, entry) = setup(
+        &dir,
+        "d1c_apply",
+        vec![stub_module_atom(), EtfTerm::SmallInteger(1)],
+    );
     expect_native_wins(drive(&mut sched, &entry), "Apply");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -476,7 +494,7 @@ fn apply_last_prefers_native_bif_over_stub_body() {
     let (mut sched, entry) = setup(
         &dir,
         "d1c_applylast",
-        vec![stub_module_atom(), Term::from(1)],
+        vec![stub_module_atom(), EtfTerm::SmallInteger(1)],
     );
     expect_native_wins(drive(&mut sched, &entry), "ApplyLast");
     let _ = std::fs::remove_dir_all(&dir);
@@ -507,17 +525,21 @@ fn call_fun_external_prefers_native_bif_over_stub_body() {
          \x20   F = fun M:stub_fn/1,\n\
          \x20   case F(X) of V -> V end.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_callfun", vec![stub_module_atom(), Term::from(1)]);
+    let (mut sched, entry) = setup(
+        &dir,
+        "d1c_callfun",
+        vec![stub_module_atom(), EtfTerm::SmallInteger(1)],
+    );
     expect_native_wins(drive(&mut sched, &entry), "CallFun (external)");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// External fun through `lists:map/2`: the literal `fun d1c_stub:stub_fn/1`
 /// survives erlc as `{literal,...}` passed to a non-tail
-/// `{call_ext,2,{extfunc,lists,map,2}}` (erlc -S verified -- incidentally
+/// `{call_ext,2,{extfunc,lists,map,2}}` (erlc -S verified, incidentally
 /// the only literal-extfun shape erlc does NOT fold). The preloaded OTP
 /// `lists.beam` map body then invokes the literal external-fun closure per
-/// element via its own `call_fun` -- the path real OTP HO code takes, and a
+/// element via its own `call_fun`, the path real OTP HO code takes, and a
 /// latent badfun pre-Phase-0 (no fixture reached it before).
 #[test]
 fn apply_fun_external_prefers_native_bif_over_stub_body() {
@@ -539,13 +561,13 @@ fn apply_fun_external_prefers_native_bif_over_stub_body() {
          \x20   [R] = lists:map(F, [X]),\n\
          \x20   R.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_applyfun", vec![Term::from(1)]);
+    let (mut sched, entry) = setup(&dir, "d1c_applyfun", vec![EtfTerm::SmallInteger(1)]);
     expect_native_wins(drive(&mut sched, &entry), "lists:map (external fun)");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `erlang:apply/3` intercept: the explicit `apply(M, F, Args)` form goes
-/// through the dispatch-loop intercept rather than the `apply` opcode --
+/// through the dispatch-loop intercept rather than the `apply` opcode;
 /// but only when the module AND the args list are both runtime values (a
 /// literal `apply(d1c_stub, stub_fn, [X])` constant-folds into a direct
 /// call). M and Args arrive as spawn arguments and the trailing
