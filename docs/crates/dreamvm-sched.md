@@ -170,6 +170,12 @@ Accepted decisions that define this contract include:
   C3 joins PID admission, stable arrival, one boxed resident, `RunLease`,
   sender-target ordering, wake, close, and consuming owner-granted transfer.
 
+Rootless single-PID BIF results attempt nonmoving installation before
+counting running roots. This applies only when the result has no source pins
+or imported literal roles. Capacity misses retain the exact prepared PID and
+publication receipt for the complete running-inventory fallback; other result
+shapes keep their existing build paths.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler

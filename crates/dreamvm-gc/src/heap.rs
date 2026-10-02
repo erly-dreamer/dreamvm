@@ -274,6 +274,61 @@ mod bounded_cons_process_facade_tests {
     }
 
     #[test]
+    fn rootless_pid_capacity_receipt_rejects_changed_publication() {
+        let identity = dreamvm_term::VmIdentityDomain::new();
+        let vm = dreamvm_term::VmIdentityRuntimeOwner::new(identity.clone());
+        let (_domain, lease) = vm.claim_term_domain_owner().unwrap();
+        let pid = identity.mint_pid(41, 7).unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let pid = builder.pid(pid)?;
+                builder.select_result(pid)
+            })
+            .unwrap();
+            let pending = match scope
+                .try_rootless_pid_build(&lease, plan, |_| -> Result<AtomIndex, Infallible> {
+                    unreachable!()
+                })
+                .unwrap()
+            {
+                ProcessRegionRootlessPidBuildAttempt::NeedsInventory(pending) => pending,
+                _ => panic!("empty heap retains the PID capacity receipt"),
+            };
+            let replacement = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(7)?;
+                let tuple = builder.tuple(&[value])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            let commit = scope
+                .prepare_term_build(
+                    &lease,
+                    replacement,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                    |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            drop(commit);
+            assert!(matches!(
+                scope.prepare_rootless_pid_build_with_inventory(
+                    &lease,
+                    pending,
+                    |_| -> Result<Rootset<'_>, Infallible> {
+                        panic!("stale receipt refuses before root admission")
+                    },
+                ),
+                Err(ProcessRegionRootlessPidBuildFailure::Build(
+                    RegionSetTermBuildRejection::InvalidBuiltTerm,
+                ))
+            ));
+        });
+    }
+
+    #[test]
     fn cons_inventory_refusal_retries_and_growth_preserves_unselected_roots() {
         let vm = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
         let (_domain, lease) = vm.claim_term_domain_owner().unwrap();
@@ -4131,6 +4186,119 @@ impl ProcessTermScope<'_> {
             .charge_term_build_attempt(lease, complete_root_count, plan, charge)
     }
 
+    /// Try a rootless PID before enumerating complete moving roots.
+    ///
+    /// # Errors
+    /// Rejects an ineligible plan, unavailable owner, or invalid PID source.
+    #[doc(hidden)]
+    pub fn try_rootless_pid_build<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+    ) -> Result<
+        ProcessRegionRootlessPidBuildAttempt,
+        ProcessRegionRootlessPidBuildFailure<core::convert::Infallible, ResolveError>,
+    > {
+        use ProcessRegionTermBuildPreparationFailure as Failure;
+        if !plan.is_rootless_pid_build() {
+            return Err(ProcessRegionRootlessPidBuildFailure::Build(
+                RegionSetTermBuildRejection::InvalidBuiltTerm,
+            ));
+        }
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(Failure::TermDomain)?;
+        let prepared = plan
+            .prepare_same_vm_process_term_build_with_transient_pins(resolve_atom, 0, 0)
+            .map_err(Failure::Plan)?;
+        let base = self.heap.region_set_binary_vheap_base();
+        match self
+            .heap
+            .region_set
+            .try_install_prepared_rootless_pid_build(lease, prepared, base)
+        {
+            Ok(Ok(commit)) => {
+                debug_assert!(commit.rewritten_existing_roots.is_none());
+                debug_assert_eq!(
+                    commit.replacement_young_binary_words,
+                    base.young_binary_words
+                );
+                debug_assert_eq!(commit.replacement_old_binary_words, base.old_binary_words);
+                self.heap.settle_region_set_binary_usage(
+                    commit.replacement_young_binary_words,
+                    commit.replacement_old_binary_words,
+                );
+                Ok(ProcessRegionRootlessPidBuildAttempt::Appended(
+                    ProcessBuiltTerm {
+                        word: commit.exported_root,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                ))
+            }
+            Ok(Err(plan)) => Ok(ProcessRegionRootlessPidBuildAttempt::NeedsInventory(
+                PreparedProcessRegionRootlessPidBuild { identity, plan },
+            )),
+            Err((_plan, rejection)) => Err(ProcessRegionRootlessPidBuildFailure::Build(rejection)),
+        }
+    }
+
+    /// Admit complete roots for an unchanged rootless PID capacity miss.
+    ///
+    /// # Errors
+    /// Rejects stale source publication or inventory and scratch refusal.
+    #[doc(hidden)]
+    pub fn prepare_rootless_pid_build_with_inventory<'heap, 'roots, InventoryError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        pending: PreparedProcessRegionRootlessPidBuild,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionTermBuilder<'heap, 'roots>,
+        ProcessRegionRootlessPidBuildFailure<InventoryError, core::convert::Infallible>,
+    > {
+        use ProcessRegionTermBuildPreparationFailure as Failure;
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(Failure::TermDomain)?;
+        if !identity.same_publication(&pending.identity) {
+            return Err(ProcessRegionRootlessPidBuildFailure::Build(
+                RegionSetTermBuildRejection::InvalidBuiltTerm,
+            ));
+        }
+        let mut admission = ProcessRegionRootAdmission {
+            view: self.heap.region_set.root_admission_view(),
+            identity: identity.clone(),
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission).map_err(Failure::Inventory)?;
+        drop(admission);
+        let root_words = self
+            .heap
+            .region_set
+            .combine_complete_roots_and_pins(
+                &identity,
+                roots.len(),
+                roots.iter().copied(),
+                Vec::new(),
+            )
+            .map_err(Failure::Pins)?;
+        Ok(ProcessRegionTermBuilder {
+            heap: self.heap,
+            lease,
+            roots,
+            root_words,
+            prepared: pending.plan,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
     /// Try a bounded rooted-cons plan before enumerating complete roots.
     ///
     /// Sources stay in the caller's selected slab. Transient pins validate the
@@ -6531,6 +6699,45 @@ pub struct ProcessRegionTermBuilder<'heap, 'roots> {
     root_words: Box<[ExecutionWord]>,
     prepared: PreparedTermBuild,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Refusal before a rootless PID result publishes.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionRootlessPidBuildFailure<InventoryError, ResolveError> {
+    /// Existing owner, plan, scratch, or complete-inventory preparation failed.
+    Preparation(ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>),
+    /// Exact source qualification or nonmoving construction failed.
+    Build(RegionSetTermBuildRejection),
+}
+
+impl<InventoryError, ResolveError>
+    From<ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>>
+    for ProcessRegionRootlessPidBuildFailure<InventoryError, ResolveError>
+{
+    fn from(
+        failure: ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>,
+    ) -> Self {
+        Self::Preparation(failure)
+    }
+}
+
+/// A rootless PID result or its unchanged capacity-miss receipt.
+#[doc(hidden)]
+#[must_use = "a PID result must publish or its inventory receipt must settle"]
+pub enum ProcessRegionRootlessPidBuildAttempt {
+    /// Existing vacant record capacity committed without moving roots.
+    Appended(ProcessBuiltTerm),
+    /// The same prepared result needs a complete moving-root inventory.
+    NeedsInventory(PreparedProcessRegionRootlessPidBuild),
+}
+
+/// Exact-publication receipt for a rootless PID capacity miss.
+#[doc(hidden)]
+#[must_use = "a retained PID plan must install under complete roots or retire"]
+pub struct PreparedProcessRegionRootlessPidBuild {
+    identity: RegionRootScanIdentity,
+    plan: PreparedTermBuild,
 }
 
 /// Result of a bounded cons build before any moving-root admission.

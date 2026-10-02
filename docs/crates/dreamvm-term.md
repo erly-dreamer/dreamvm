@@ -2,6 +2,12 @@
 
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`).
 
+A rootless single-PID build may use the existing audited term-tail installer
+before requesting complete moving roots. The attempt validates the exact
+owner lease, result shape, and PID domain; a capacity miss returns the
+unmodified prepared plan. The ordinary moving installer still requires its
+complete root cohort.
+
 ## Purpose
 
 `dreamvm-term` owns DREAM's BEAM value representation and VM identity

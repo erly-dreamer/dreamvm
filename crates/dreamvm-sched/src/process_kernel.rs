@@ -26744,6 +26744,74 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
 
+        if pins.is_empty() && plan.is_rootless_pid_build() {
+            use dreamvm_gc::{
+                ProcessRegionRootlessPidBuildAttempt as Attempt,
+                ProcessRegionRootlessPidBuildFailure as Failure,
+            };
+            let atom_table = self.context.state.arc_atom_table();
+            let lease = self.context.state.term_domain_lease();
+            let pending = match heap_scope
+                .try_rootless_pid_build(lease, plan, |atom: erly_symbols::Atom| {
+                    atom_table.intern(atom.as_str())
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            {
+                Attempt::Appended(built) => {
+                    return Ok(RunningResidentStatelessBuild {
+                        built,
+                        retirement_incident: false,
+                    });
+                }
+                Attempt::NeedsInventory(pending) => pending,
+            };
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            return self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope
+                            .prepare_rootless_pid_build_with_inventory(
+                                term_lease,
+                                pending,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
+                                },
+                            )
+                            .map_err(|failure| match failure {
+                                Failure::Preparation(PreparationFailure::Inventory(_)) => {
+                                    ResidentStatelessBifFailure::RootInventory
+                                }
+                                _ => ResidentStatelessBifFailure::TerminalInstall,
+                            })?;
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("a PID capacity miss admitted its complete inventory");
+                        let commit = prepared
+                            .build()
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let (built, _, _, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, ResidentStatelessBifFailure>(RunningResidentStatelessBuild {
+                            built,
+                            retirement_incident,
+                        })
+                    },
+                )
+                .map_err(|_| ResidentStatelessBifFailure::RootInventory)?;
+        }
+
         if plan.is_bounded_cons_build() {
             use dreamvm_gc::{
                 ProcessRegionConsBuildAttempt as Attempt, ProcessRegionConsGrowthFailure as Failure,

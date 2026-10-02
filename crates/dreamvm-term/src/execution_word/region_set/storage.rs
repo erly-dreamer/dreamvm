@@ -18252,6 +18252,15 @@ impl PreparedTermBuildPlan {
                 .all(|node| matches!(node, TermBuildNode::Cons { .. }))
     }
 
+    /// Whether the complete result is one PID with no source roots.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_rootless_pid_build(&self) -> bool {
+        self.local_root_count == 0
+            && matches!(self.nodes.as_slice(), [TermBuildNode::Pid { .. }])
+            && matches!(self.values.get(self.root), Some(TermBuildValue::Node(0)))
+    }
+
     /// Resolve this semantic plan for one exact same-VM process install.
     ///
     /// Every canonical atom and local-root mapping is resolved before the
@@ -25018,6 +25027,59 @@ impl RegionSetOwner {
                     cold_len: cold_end,
                     ..descriptor
                 });
+        }
+    }
+
+    /// Try one rootless PID through the existing nonmoving tail installer.
+    ///
+    /// A capacity miss returns the exact prepared plan without changing any
+    /// owner or root. Only a complete-root installer may consume that fallback.
+    ///
+    /// # Errors
+    /// Returns the plan beside a lease, identity, or construction rejection.
+    #[doc(hidden)]
+    pub fn try_install_prepared_rootless_pid_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        mut plan: PreparedTermBuild,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<RegionSetTermBuildCommit, PreparedTermBuild>,
+        (PreparedTermBuild, RegionSetTermBuildRejection),
+    > {
+        let qualification = (|| {
+            self.root_scan_identity(lease)
+                .map_err(RegionSetTermBuildRejection::TermDomain)?;
+            if plan.young_binary_words != 0
+                || plan.direct_words != 0
+                || plan.cold_descriptors != 1
+                || !matches!(plan.nodes.as_slice(), [TermBuildNode::Pid { .. }])
+                || !matches!(
+                    plan.values.get(plan.root),
+                    Some(PreparedTermBuildValue::Node(0))
+                )
+                || plan.values.iter().any(|value| {
+                    matches!(
+                        value,
+                        PreparedTermBuildValue::ExistingRoot(_)
+                            | PreparedTermBuildValue::ImportedRole(_)
+                    )
+                })
+                || plan.active_writable_alias.is_some()
+            {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_term_build_relocation_rejection)?;
+            validate_term_build_identities(&source, &plan.nodes)
+        })();
+        if let Err(rejection) = qualification {
+            return Err((plan, rejection));
+        }
+        match self.try_install_prepared_term_tail(lease, &[], &mut plan, binary_base) {
+            Ok(Some(commit)) => Ok(Ok(commit)),
+            Ok(None) => Ok(Err(plan)),
+            Err(rejection) => Err((plan, rejection)),
         }
     }
 
@@ -72840,6 +72902,95 @@ mod tests {
         assert_resident_pid(&receiver, pid_root, &pid);
         receiver.close();
         assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
+    }
+
+    #[test]
+    fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
+        fn plan(pid: Pid) -> PreparedTermBuild {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let pid = builder.pid(pid)?;
+                builder.select_result(pid)
+            })
+            .unwrap();
+            assert!(plan.is_rootless_pid_build());
+            plan.prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0,
+                0,
+            )
+            .unwrap()
+        }
+        let domain = Domain::new();
+        let foreign = Domain::new();
+        let pid = domain.vm.mint_pid(41, 7).unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+        let before = owner_projection_state(&owner);
+        let pending = match owner.try_install_prepared_rootless_pid_build(
+            &domain.lease,
+            plan(pid.clone()),
+            RegionSetFragmentInstallVHeapBase::default(),
+        ) {
+            Ok(Err(plan)) => plan,
+            _ => panic!("an empty owner returns the exact PID plan for complete-root growth"),
+        };
+        assert_eq!(owner_projection_state(&owner), before);
+        assert!(matches!(
+            owner.try_install_prepared_rootless_pid_build(
+                &domain.lease,
+                plan(foreign.vm.mint_pid(41, 7).unwrap()),
+                RegionSetFragmentInstallVHeapBase::default(),
+            ),
+            Err((_, RegionSetTermBuildRejection::PidIdentity))
+        ));
+        assert_eq!(owner_projection_state(&owner), before);
+        assert!(matches!(
+            owner.try_install_prepared_rootless_pid_build(
+                &foreign.lease,
+                plan(pid.clone()),
+                RegionSetFragmentInstallVHeapBase::default(),
+            ),
+            Err((_, RegionSetTermBuildRejection::TermDomain(_)))
+        ));
+        assert_eq!(owner_projection_state(&owner), before);
+        let built = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                pending,
+            )
+            .unwrap();
+        assert_resident_pid(&owner, built.exported_root, &pid);
+        let descriptor = owner_projection_state(&owner).descriptor;
+        let grown = owner
+            .grow_stopped(
+                Box::new([built.exported_root]),
+                B5Growth {
+                    young_capacity: descriptor.young_capacity,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity + 2,
+                },
+            )
+            .ok()
+            .expect("complete PID roots preserve identity during growth");
+        owner = grown.owner;
+        let before = owner_projection_state(&owner);
+        let commit = match owner.try_install_prepared_rootless_pid_build(
+            &domain.lease,
+            plan(pid.clone()),
+            RegionSetFragmentInstallVHeapBase::default(),
+        ) {
+            Ok(Ok(commit)) => commit,
+            _ => panic!("reserved PID record capacity appends without inventory"),
+        };
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(
+            owner_projection_state(&owner).base_address,
+            before.base_address
+        );
+        assert_resident_pid(&owner, grown.roots[0], &pid);
+        assert_resident_pid(&owner, commit.exported_root, &pid);
+        owner.close();
     }
 
     #[test]

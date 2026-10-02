@@ -19,6 +19,10 @@ bounded chunks containing tuples and flat maps. Its borrowed precharge covers
 physical source and destination extents before root admission, including a
 refused candidate. The existing cons-only append transaction remains the
 nonmoving path for rooted list chunks.
+Rootless single-PID results also try the existing term-tail installer before
+root enumeration. A capacity miss retains the opaque prepared plan and exact
+owner-publication stamp. Its fallback validates that stamp, admits every
+moving root, and uses the ordinary builder and binary accounting transaction.
 
 ## Ownership and roots
 
