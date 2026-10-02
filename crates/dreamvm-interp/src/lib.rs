@@ -16112,6 +16112,7 @@ fn decode_selected_process_trace_flags(
                     | dreamvm_trace::flags::TRACE_ARITY_ONLY
                     | dreamvm_trace::flags::TRACE_SEND
                     | dreamvm_trace::flags::TRACE_RECEIVE
+                    | dreamvm_trace::flags::TRACE_GC
                     | dreamvm_trace::flags::TRACE_TS_TYPE_MASK;
                 if flag & !supported != 0 {
                     scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
@@ -54889,7 +54890,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_events = parsed.flags
             & (dreamvm_trace::flags::TRACE_CALLS
                 | dreamvm_trace::flags::TRACE_SEND
-                | dreamvm_trace::flags::TRACE_RECEIVE);
+                | dreamvm_trace::flags::TRACE_RECEIVE
+                | dreamvm_trace::flags::TRACE_GC);
         if selected_events == 0 {
             return Err(self.selected_trace_badarg());
         }

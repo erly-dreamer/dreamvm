@@ -78,6 +78,8 @@ exact caller context validates port liveness against its existing table.
 SessionMap prepares conflicting-tracer validation, partial-disable association
 preservation, and aggregate process flags before either authority changes.
 Port events use the existing scheduler trace publication and driver framing.
+Garbage-collection tracing uses the same flag admission and registry aggregate
+publication; self-tracer event suppression remains an event-delivery decision.
 
 The selected hidden fiber bootstrap has one purpose constructor in
 `ProcessImpl`. It initializes the nil register bank and scalar deposit token
