@@ -812,6 +812,33 @@ fn gc_trace_event_emitted() {
 /// request collection (OTP erl_gc.h:132 and erl_gc.c:800).
 #[test]
 fn fullsweep_after_zero_does_not_request_gc_without_pressure() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP is required for the GC-desire differential");
+    let fixture = dreamvm_test_fixtures::fixture_path("trace_events");
+    let eval = format!(
+        "{{module,trace_events}}=code:load_abs(\"{}\"), \
+         {{P,R}}=spawn_opt(fun()->receive go->trace_events:do_nothing_exit() end end, \
+             [monitor,{{fullsweep_after,0}},{{min_heap_size,4096}}]), \
+         1=erlang:trace(P,true,[garbage_collection]), P!go, \
+         receive {{'DOWN',R,process,P,normal}}->ok \
+             after 2000->error(down_timeout) end, \
+         receive Event->error({{unexpected_gc_event,Event}}) \
+             after 50->io:format(\"no_gc_events~n\") end, halt().",
+        fixture.with_extension("").display(),
+    );
+    let output = std::process::Command::new("timeout")
+        .args(["--kill-after=1s", "5s"])
+        .arg(otp.root().join("bin/erl"))
+        .args(["+S", "2", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run bounded pinned OTP GC-desire oracle");
+    assert!(
+        output.status.success(),
+        "pinned OTP GC-desire oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(output.stdout, b"no_gc_events\n");
     let (mut sched, module) = build_sched_with_trace_events();
     let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
     let function = sched.atom_table().intern("do_nothing_exit").unwrap();
