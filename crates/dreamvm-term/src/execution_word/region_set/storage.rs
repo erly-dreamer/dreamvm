@@ -75452,6 +75452,24 @@ mod tests {
                 assert_eq!(owner.owner_identity().unwrap(), identity);
                 retained = prior_roots;
             }
+            let projection = owner_projection_state(&owner);
+            let unchanged = [ExecutionWord::small(71).unwrap(); 3];
+            let mut wrong_length = unchanged;
+            assert!(matches!(
+                owner.project_owner_fun_environment_into(appended.exported_root, &mut wrong_length),
+                Err(RegionSetTermProjectionRejection::TraversalControlMismatch)
+            ));
+            assert_eq!(wrong_length, unchanged);
+            assert_eq!(owner_projection_state(&owner), projection);
+            let unchanged = [ExecutionWord::small(73).unwrap(); 2];
+            let mut nonfun_output = unchanged;
+            assert!(
+                !owner
+                    .project_owner_fun_environment_into(retained[0], &mut nonfun_output)
+                    .unwrap()
+            );
+            assert_eq!(nonfun_output, unchanged);
+            assert_eq!(owner_projection_state(&owner), projection);
             let mut environment = [ExecutionWord::small(0).unwrap(); 2];
             assert!(
                 owner
@@ -75459,6 +75477,7 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(environment, [retained[0], retained[0]]);
+            assert_eq!(owner_projection_state(&owner), projection);
             owner
                 .with_owner_term_ref(retained[0], |tuple| {
                     tuple
