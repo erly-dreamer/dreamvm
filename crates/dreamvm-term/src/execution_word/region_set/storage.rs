@@ -36786,18 +36786,77 @@ impl RegionSetOwner {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.validate_owner_term_word(tuple)
+        let decoded = tuple
+            .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let term = RegionSetTermRef {
-            owner: self,
-            word: tuple,
-            _thread_bound: PhantomData,
+        match decoded {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => return Ok(false),
+            DecodedExecutionWord::NonValue => {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            _ => {}
+        }
+        // Reuse one immutable published source for the tuple and its child.
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let reference = match decoded {
+            DecodedExecutionWord::Direct(reference) => reference,
+            DecodedExecutionWord::External(reference) => {
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                return Ok(false);
+            }
+            _ => unreachable!("immediate tuple projection returns before opening its source"),
         };
-        let Some(projected) = term.with_tuple_element(index, |child| child.word)? else {
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Boxed {
             return Ok(false);
+        }
+        let header = match source
+            .word(space, start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_control()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            ObjectStorageControl::Header(header) if header.kind() == ObjectKind::Tuple => header,
+            _ => return Ok(false),
         };
-        self.validate_owner_term_word(projected)
+        let arity = usize::try_from(header.payload_words())
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if index >= arity {
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index, arity });
+        }
+        let projected = source
+            .word(space, start + 1 + index)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_execution()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        match projected
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => {}
+            DecodedExecutionWord::NonValue => {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            DecodedExecutionWord::Direct(reference) => {
+                source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            }
+            DecodedExecutionWord::External(reference) => {
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            }
+        }
         *output_slot = projected;
         Ok(true)
     }

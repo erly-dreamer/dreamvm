@@ -503,3 +503,8 @@ Rooted semantic child preflight reuses its qualified immutable published source
 for HAMT descriptor projection. The parent and descriptor are checked under the
 same lexical borrow; ordinary unqualified projection retains complete prefix
 validation. No source authority survives the call.
+
+Resident tuple-element projection reuses one immutable published source for
+the tuple coordinate, header and selected child qualification. Every check
+finishes before assigning the caller-owned output slot. The source remains
+local to that projection and does not survive a scheduler boundary.
