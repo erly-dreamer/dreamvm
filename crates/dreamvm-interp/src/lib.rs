@@ -67172,41 +67172,6 @@ mod tests {
         )
     }
 
-    fn activated_test_module_with_functions(
-        name: erly_symbols::Atom,
-        functions: Vec<(erly_symbols::Atom, u32, Label)>,
-        instructions: Vec<Instruction>,
-        label_offsets: dreamvm_ir::LabelOffsets,
-    ) -> Arc<ActivatedExecutionModule> {
-        let mut canonical_atoms = Vec::with_capacity(functions.len() + 1);
-        canonical_atoms.push(name.clone());
-        for (function, _, _) in &functions {
-            if !canonical_atoms.contains(function) {
-                canonical_atoms.push(function.clone());
-            }
-        }
-        let atom_image = PortableModuleAtomImage::new(canonical_atoms)
-            .expect("test module atoms are canonical and unique");
-        let name = atom_image
-            .locus_of(&name)
-            .expect("the test module name belongs to its image");
-        let functions = functions
-            .into_iter()
-            .map(|(function, arity, entry)| dreamvm_ir::FunctionIr {
-                name: atom_image
-                    .locus_of(&function)
-                    .expect("a test function belongs to its module image"),
-                arity,
-                entry,
-            })
-            .collect();
-        let atoms = Arc::new(make_atom_table());
-        activate_test_module(
-            DreamModule::with_defaults(atom_image, name, functions, instructions, label_offsets),
-            &atoms,
-        )
-    }
-
     fn portable_test_module<const N: usize>(
         atoms: [erly_symbols::Atom; N],
         module_ordinal: usize,
@@ -67378,36 +67343,6 @@ mod tests {
         assert_eq!(process.y_top, 1);
         assert_eq!(process.y_stack[0], retained);
         assert_eq!(&process.y_stack[1..], &[proof.nil(), proof.nil()]);
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    struct InlinePanicOnDrop {
-        drops: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    impl Drop for InlinePanicOnDrop {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            panic!("hostile inline continuation destructor")
-        }
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    struct InlinePanicFuture {
-        _bomb: InlinePanicOnDrop,
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    impl std::future::Future for InlinePanicFuture {
-        type Output = dreamvm_error::TrapCompletion;
-
-        fn poll(
-            self: core::pin::Pin<&mut Self>,
-            _context: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Self::Output> {
-            std::task::Poll::Pending
-        }
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -67672,33 +67607,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_pointer_width = "64")]
-    fn take_loaded_resource_route_observation()
-    -> Option<dreamvm_resources::LoadedResourceCallCapability> {
-        LOADED_RESOURCE_ROUTE_OBSERVATION.with(|observation| observation.take())
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn take_loaded_resource_route_invocations() -> u32 {
-        LOADED_RESOURCE_ROUTE_INVOCATIONS.with(|invocations| invocations.replace(0))
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn set_loaded_resource_lock_probe(
-        code_server: Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>,
-    ) {
-        LOADED_RESOURCE_LOCK_PROBE.with(|probe| {
-            probe.replace(code_server);
-        });
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn clear_retained_rustler_route_resources() {
-        RETAINED_RUSTLER_ROUTE_RESOURCES.with(|resources| {
-            resources.borrow_mut().clear();
-        });
-    }
-
     #[rustler::nif]
     fn rustler_consume_timeslice(env: rustler::Env<'_>, percent: i32) -> bool {
         observe_loaded_resource_route();
@@ -67750,76 +67658,6 @@ mod tests {
         RETAINED_RUSTLER_ROUTE_RESOURCES
             .with(|retained| retained.borrow().get(index).cloned())
             .ok_or(rustler::Error::BadArg)
-    }
-
-    fn rustler_static_test_cost_metadata() -> dreamvm_bif_traits::BifCostMetadata {
-        dreamvm_bif_traits::BifCostMetadata::declared(
-            dreamvm_bif_traits::DeclaredBifCostProvenance::Default,
-            dreamvm_bif_traits::ReductionChargeOwner::DispatchDescriptorAndBody,
-            dreamvm_bif_traits::BifSchedule::Normal,
-            dreamvm_bif_traits::NativeAuthoringSurface::Rustler,
-            dreamvm_bif_traits::DeclaredBifCostKind::Default,
-            None,
-        )
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn attach_test_native_resources(
-        code_server: &mut dreamvm_code_server::CodeServer,
-        module: &ActivatedExecutionModule,
-    ) -> Arc<dreamvm_resources::NativeResourceSet> {
-        let dreamvm_code_server::ModuleNifLoadResult::Started(attempt) =
-            code_server.begin_module_nif_load(module)
-        else {
-            panic!("test module must begin one fresh linked-native load");
-        };
-        let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
-            attempt.module(),
-            attempt.native_impl(),
-        );
-        transaction
-            .register_collected()
-            .expect("test resource inventory must register");
-        code_server
-            .finalize_module_nif_load(attempt, Some(transaction.finish()))
-            .expect("test linked-native load must finalize");
-        code_server
-            .module_nif_resources(module)
-            .expect("finalized test generation owns resources")
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn resource_route_module(
-        atom_table: &AtomTable,
-        name: &str,
-        md5: [u8; 16],
-    ) -> (Arc<DreamModule>, dreamvm_loader::LoadedModuleInfo) {
-        let canonical = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test module atom");
-        let (atom_image, [name_index]) = portable_test_atoms([canonical.clone()]);
-        let _ = atom_table
-            .intern(canonical.as_str())
-            .expect("test module atom");
-        let module = Arc::new(DreamModule::with_defaults(
-            atom_image,
-            name_index,
-            vec![dreamvm_ir::FunctionIr {
-                name: name_index,
-                arity: 0,
-                entry: Label(1),
-            }],
-            Vec::new(),
-            {
-                let mut labels = dreamvm_ir::LabelOffsets::new();
-                labels.insert(Label(1), 3);
-                labels
-            },
-        ));
-        let info = dreamvm_loader::LoadedModuleInfo {
-            name: canonical,
-            md5,
-            on_load: None,
-        };
-        (module, info)
     }
 
     /// Drive a normal Rustler NIF through the production Env registration and
@@ -68050,28 +67888,6 @@ mod tests {
         lower(&module_repr, bif_table).expect("lower must succeed")
     }
 
-    /// Build and activate the standard test pipeline in one exact atom domain.
-    fn load_module(
-        bytes: &[u8],
-        atom_table: &Arc<AtomTable>,
-        bif_table: &BifTable,
-    ) -> Arc<ActivatedExecutionModule> {
-        activate_test_module(lower_test_module(bytes, bif_table), atom_table)
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn load_module_with_info(
-        fixture: &str,
-        _atom_table: &AtomTable,
-        bif_table: &BifTable,
-    ) -> (Arc<DreamModule>, dreamvm_loader::LoadedModuleInfo) {
-        let module_repr =
-            parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).expect("fixture parses");
-        let info = module_repr.loaded_info();
-        let module = lower(&module_repr, bif_table).expect("fixture lowers");
-        (Arc::new(module), info)
-    }
-
     #[cfg(not(target_pointer_width = "64"))]
     fn activate_test_module(
         module: DreamModule,
@@ -68167,20 +67983,6 @@ mod tests {
         }
     }
 
-    fn publish_test_module(
-        module: DreamModule,
-        atoms: &Arc<AtomTable>,
-    ) -> (Arc<ActivatedExecutionModule>, TestCodeActivation) {
-        let info = dreamvm_loader::LoadedModuleInfo {
-            name: module.module_name().clone(),
-            md5: [0; 16],
-            on_load: None,
-        };
-        let mut activation = TestCodeActivation::new(Arc::clone(atoms));
-        let module = activation.publish(Arc::new(module), info, None);
-        (module, activation)
-    }
-
     #[cfg(target_pointer_width = "64")]
     fn activate_test_module(
         module: DreamModule,
@@ -68200,22 +68002,6 @@ mod tests {
         dreamvm_term::VmIdentityDomain::new()
             .mint_pid(0, 0)
             .expect("test pid")
-    }
-
-    fn resident_test_pid(table: &dreamvm_process::ProcessTable, pid: &Pid) -> Pid {
-        table
-            .resident_pid(pid)
-            .expect("spawned test process must remain resident")
-    }
-
-    fn test_code_server(
-        table: &dreamvm_process::ProcessTable,
-        atoms: &Arc<AtomTable>,
-    ) -> Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>> {
-        Arc::new(std::sync::Mutex::new(dreamvm_code_server::CodeServer::new(
-            table.identity_domain().clone(),
-            Arc::clone(atoms),
-        )))
     }
 
     fn test_dispatch_borrow(
@@ -68505,9 +68291,11 @@ mod tests {
                 .generation,
             generation,
         );
-        literal
-            .prepare_resident_operand_target(&request)
-            .expect("the unchanged request validates across a scheduler retry");
+        drop(
+            literal
+                .prepare_resident_operand_target(&request)
+                .expect("the unchanged request validates across a scheduler retry"),
+        );
         assert_eq!(literal.x_regs[1], literal.nil_word);
 
         {
@@ -69516,32 +69304,6 @@ mod tests {
     /// callback that invoked it. Preparing the park must leave both parallel
     /// continuation stacks untouched and make exactly the `ok` result live.
 
-    /// An interpreter exception and a hibernate handoff cannot own the process
-    /// at the same time. Treat that state as an implementation-invariant
-    /// violation rather than silently omitting the exception from the sweep.
-    struct TripleBifCostPolicy;
-
-    impl SchedulingPolicy for TripleBifCostPolicy {
-        type CostModel = StandardCost;
-        type YieldStrategy = NoYield;
-        type GcStrategy = DefaultGc;
-
-        const SLOT_BUDGET: i32 = 4000;
-        const ALLOW_PREEMPTION: bool = false;
-        const ALLOW_ASYNC_PREEMPT: bool = false;
-        const COST_MULTIPLIER_NUMERATOR: u32 = 3;
-        const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
-        const USE_OS_THREADS: bool = false;
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn poll_callable_wait(
-        future: &mut dreamvm_process::TrapFuture,
-    ) -> std::task::Poll<dreamvm_error::TrapCompletion> {
-        let waker = std::task::Waker::noop();
-        std::future::Future::poll(future.as_mut(), &mut std::task::Context::from_waker(waker))
-    }
-
     // -----------------------------------------------------------------------
     // X-register lazy allocation -- the per-process footprint lever.
     //
@@ -70029,44 +69791,6 @@ mod tests {
     // assert the three keys derive their values from that frame.
     // -----------------------------------------------------------------------
 
-    /// Build a module whose function `caller/0` (entry Label 1) calls
-    /// `erlang:process_info(self(), Key)` then returns. X[0]/X[1] are
-    /// pre-loaded by the caller, so the body is a single CallExt + Return:
-    ///   ip 0: Label(1)
-    ///   ip 1: CallExt(2, erlang:process_info/2)
-    ///   ip 2: Return
-    /// `function_at_ip(1)` resolves to `caller/0`, so the intercept reports it.
-    fn process_info_caller_module(atom_table: &AtomTable) -> Arc<ActivatedExecutionModule> {
-        use dreamvm_ir::ExtFunc;
-        let mod_name = atom_table.intern("pi_test").unwrap();
-        let fn_name = atom_table.intern("caller").unwrap();
-        let erlang_atom = atom_table.intern("erlang").unwrap();
-        let pi_atom = atom_table.intern("process_info").unwrap();
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        label_offsets.insert(Label(1), 0usize);
-        activated_portable_test_module(
-            [
-                mod_name.atom().clone(),
-                fn_name.atom().clone(),
-                erlang_atom.atom().clone(),
-                pi_atom.atom().clone(),
-            ],
-            0,
-            &[(1, 0, Label(1))],
-            |atoms| {
-                vec![
-                    Instruction::Label { n: 1 },
-                    Instruction::CallExt {
-                        arity: 2,
-                        dest: ExtFunc::new(atoms[2], atoms[3], 2),
-                    },
-                    Instruction::Return,
-                ]
-            },
-            label_offsets,
-        )
-    }
-
     /// `process_info(self(), current_function)` returns
     /// `{current_function, {pi_test, caller, 0}}` -- the MFA of the function
     /// that called process_info, matching OTP's "calling function" semantics.
@@ -70379,61 +70103,6 @@ mod tests {
     // call_fun handling.
     // -----------------------------------------------------------------------
 
-    /// Build a module that exercises apply/2 against an intra-module closure.
-    ///
-    /// Layout:
-    ///   ip 0: Label(1)              -- driver entry (caller of apply/2)
-    ///   ip 1: CallExt erlang:apply/2 -- X[0]=Fun, X[1]=Args list
-    ///   ip 2: Return                 -- return apply/2's result (X[0])
-    ///   ip 3: Label(2)              -- closure body: identity, returns X[0]
-    ///   ip 4: Return
-    ///
-    /// The closure carries `fun_label = 2` so apply/2 dispatches it intra-module.
-    fn apply2_identity_module(
-        atom_table: &Arc<AtomTable>,
-    ) -> (
-        Arc<ActivatedExecutionModule>,
-        AtomIndex,
-        AtomIndex,
-        TestCodeActivation,
-    ) {
-        use dreamvm_ir::ExtFunc;
-        let mod_name = atom_table.intern("apply2_test").unwrap();
-        let fn_name = atom_table.intern("driver").unwrap();
-        let erlang_atom = atom_table.intern("erlang").unwrap();
-        let apply_atom = atom_table.intern("apply").unwrap();
-        let closure_fn = atom_table.intern("-driver/0-fun-0-").unwrap();
-
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        label_offsets.insert(Label(1), 0usize);
-        label_offsets.insert(Label(2), 3usize);
-        let module = portable_test_module(
-            [
-                mod_name.atom().clone(),
-                fn_name.atom().clone(),
-                erlang_atom.atom().clone(),
-                apply_atom.atom().clone(),
-            ],
-            0,
-            &[(1, 0, Label(1))],
-            |atoms| {
-                vec![
-                    Instruction::Label { n: 1 },
-                    Instruction::CallExt {
-                        arity: 2,
-                        dest: ExtFunc::new(atoms[2], atoms[3], 2),
-                    },
-                    Instruction::Return,
-                    Instruction::Label { n: 2 },
-                    Instruction::Return,
-                ]
-            },
-            label_offsets,
-        );
-        let (module, activation) = publish_test_module(module, atom_table);
-        (module, mod_name, closure_fn, activation)
-    }
-
     /// `erlang:apply(Fun, [Arg])` on a 1-arity intra-module closure expands the
     /// list, binds X[0]=Arg, dispatches the closure body, and returns its result.
 
@@ -70454,59 +70123,6 @@ mod tests {
     // erts_whereis_name_to_id). A registered name delivers; an unregistered
     // local name is error:badarg (bif.c do_send returns SEND_BADARG, bif.c:2526).
     // -----------------------------------------------------------------------
-
-    /// Build a one-instruction module containing just `Send` at ip 0.
-    fn send_only_module(atom_table: &AtomTable) -> Arc<ActivatedExecutionModule> {
-        let mod_name = atom_table.intern("send_test").unwrap();
-        let fn_name = atom_table.intern("do_send").unwrap();
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        label_offsets.insert(Label(1), 0usize);
-        activated_test_module_with_functions(
-            mod_name.atom().clone(),
-            vec![(fn_name.atom().clone(), 0, Label(1))],
-            vec![
-                Instruction::Label { n: 1 },
-                Instruction::Send,
-                Instruction::Return,
-            ],
-            label_offsets,
-        )
-    }
-
-    /// Build the equivalent `erlang:send/2` external-call module so reduction
-    /// tests can compare the specialised Send instruction with the registered
-    /// process-BIF route.
-    fn send_bif_module(atom_table: &AtomTable) -> Arc<ActivatedExecutionModule> {
-        use dreamvm_ir::ExtFunc;
-
-        let mod_name = atom_table.intern("send_bif_test").unwrap();
-        let fn_name = atom_table.intern("do_send").unwrap();
-        let erlang = atom_table.intern("erlang").unwrap();
-        let send = atom_table.intern("send").unwrap();
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        label_offsets.insert(Label(1), 0usize);
-        activated_portable_test_module(
-            [
-                mod_name.atom().clone(),
-                fn_name.atom().clone(),
-                erlang.atom().clone(),
-                send.atom().clone(),
-            ],
-            0,
-            &[(1, 0, Label(1))],
-            |atoms| {
-                vec![
-                    Instruction::Label { n: 1 },
-                    Instruction::CallExt {
-                        arity: 2,
-                        dest: ExtFunc::new(atoms[2], atoms[3], 2),
-                    },
-                    Instruction::Return,
-                ]
-            },
-            label_offsets,
-        )
-    }
 
     /// The intercept-chain pre-filter must admit every module the chain keys
     /// on, including the two module lists that live in other crates.
@@ -70655,11 +70271,6 @@ mod tests {
     /// Construct a synthetic Pid for use as a signal sender in B.9 tests.
     fn make_signal_sender_pid(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Pid {
         domain.mint_pid(42, 0).expect("valid test pid")
-    }
-
-    /// Construct a synthetic monitor reference for use in B.9 tests.
-    fn make_monitor_ref(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Ref {
-        domain.mint_ref([1, 0, 0]).expect("valid ref")
     }
 
     /// A Kill signal in the signal queue kills the process at `LoopRec` BEFORE
@@ -70963,25 +70574,6 @@ mod tests {
     // a self-directed `exit/2` when `reason == kill || !trap_exit`).
     // -----------------------------------------------------------------------
 
-    /// The reason flavour for a matrix cell.
-    #[derive(Clone, Copy)]
-    enum MatrixReason {
-        Normal,
-        Kill,
-        Abnormal,
-    }
-
-    /// The OTP-faithful outcome a cell must produce.
-    enum MatrixOutcome {
-        /// Process terminates; exit reason is the named atom.
-        Terminates(&'static str),
-        /// `{'EXIT', From, <atom>}` is delivered to the mailbox (the receive
-        /// in `single_receive_module` returns it).
-        MailboxExit(&'static str),
-        /// Signal silently consumed; the process parks on its empty mailbox.
-        Noop,
-    }
-
     /// Sweep {direct exit/2 vs link-propagated} x {normal/kill/abnormal} x
     /// {trap_exit} and assert the composed `drain_signals` outcome per cell.
     ///
@@ -71000,40 +70592,6 @@ mod tests {
     //   - integer `0`       -> fall through to the `timeout` opcode (no park);
     //   - other             -> error:timeout_value (EXC_TIMEOUT_VALUE).
     // -----------------------------------------------------------------------
-
-    /// A no-clause `wait_timeout {start, <timeout operand>}` module. ip layout:
-    ///   ip 0  Label(1)                        start marker, not a LoopRec
-    ///   ip 1  WaitTimeout { start, timeout }  the opcode under test
-    ///   ip 2  Timeout                         the `after` resume point
-    ///   ip 3  Move ok -> X0 ; Return          after-clause body
-    fn wait_timeout_module() -> Arc<ActivatedExecutionModule> {
-        let module = erly_symbols::Atom::from_utf8(b"wt_test").unwrap();
-        let run = erly_symbols::Atom::from_utf8(b"run").unwrap();
-        let ok = erly_symbols::Atom::from_utf8(b"ok").unwrap();
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        label_offsets.insert(Label(1), 0usize);
-        activated_portable_test_module(
-            [module, run, ok],
-            0,
-            &[(1, 0, Label(1))],
-            |loci| {
-                vec![
-                    Instruction::Label { n: 1 },
-                    Instruction::WaitTimeout {
-                        start: Label(1),
-                        timeout: Operand::Register(Register::X(0)),
-                    },
-                    Instruction::Timeout,
-                    Instruction::Move {
-                        src: Operand::Literal(Box::new(ModuleValue::Atom(loci[2]))),
-                        dst: Register::X(0),
-                    },
-                    Instruction::Return,
-                ]
-            },
-            label_offsets,
-        )
-    }
 
     /// Drive `wait_timeout_module` through one slot against an empty mailbox.
 
@@ -71125,18 +70683,6 @@ mod tests {
     // following private append continue the same descriptor.
     // -----------------------------------------------------------------------
 
-    fn bs_init_writable_module() -> Arc<ActivatedExecutionModule> {
-        use dreamvm_ir::Label;
-        let instructions = vec![
-            Instruction::Label { n: 1 },
-            Instruction::BsInitWritable,
-            Instruction::Return,
-        ];
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        label_offsets.insert(Label(1), 0usize);
-        activated_empty_test_module("bs_init_writable_test", instructions, label_offsets)
-    }
-
     // -----------------------------------------------------------------------
     // bs_skip_bits2 -- legacy skip-bits opcode. Advances the match context
     // by Sz*Unit bits; shortfalls branch to fail without mutating the
@@ -71218,13 +70764,6 @@ mod tests {
     ///
     /// One slice is 4,000 reductions x 16 cells; 200,000 cells therefore takes
     /// four, so the walk crosses at least three slot boundaries.
-
-    /// Drive a constructed module across yields the way the scheduler would.
-    fn length_bif(bif_table: &BifTable) -> BifRef {
-        bif_table
-            .lookup("erlang", "length", 1)
-            .expect("erlang:length/1 must be registered")
-    }
 
     /// A parked `gc_bif` resumes into an `X` destination.
     ///
@@ -71341,53 +70880,6 @@ mod tests {
     //   ip=8  Wait { start: Label(1) }                -- park
     // -----------------------------------------------------------------------
 
-    /// Build a selective-receive module that accepts only the atom `go`.
-    ///
-    /// The module is used to assert that scanning a non-matching message charges
-    /// exactly 1 reduction (via `op_loop_rec_end`) and that the process yields
-    /// when the budget is exhausted.
-    fn selective_receive_go_module() -> Arc<ActivatedExecutionModule> {
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        label_offsets.insert(Label(1), 0usize); // loop top
-        label_offsets.insert(Label(2), 5usize); // loop_rec_end target
-        label_offsets.insert(Label(3), 7usize); // wait label
-        activated_portable_test_module(
-            [
-                erly_symbols::Atom::from_utf8(b"sr_test").unwrap(),
-                erly_symbols::Atom::from_utf8(b"run").unwrap(),
-                erly_symbols::Atom::from_utf8(b"go").unwrap(),
-            ],
-            0,
-            &[(1, 0, Label(1))],
-            |loci| {
-                vec![
-                    Instruction::Label { n: 1 }, // ip 0 -- loop top
-                    Instruction::LoopRec {
-                        // ip 1
-                        fail: Label(3),
-                        dst: Register::X(0),
-                    },
-                    Instruction::IsEqExact {
-                        // ip 2 -- guard: x0 == go?
-                        fail: Label(2),
-                        a: Operand::Register(Register::X(0)),
-                        b: Operand::Literal(Box::new(ModuleValue::Atom(loci[2]))),
-                    },
-                    Instruction::RemoveMessage,  // ip 3
-                    Instruction::Return,         // ip 4 -- returns X(0) = go
-                    Instruction::Label { n: 2 }, // ip 5 -- loop_rec_end target
-                    Instruction::LoopRecEnd {
-                        // ip 6 -- advance mailbox save pointer; charge 1 reduction
-                        start: Label(1),
-                    },
-                    Instruction::Label { n: 3 }, // ip 7 -- wait label
-                    Instruction::Wait { start: Label(1) }, // ip 8
-                ]
-            },
-            label_offsets,
-        )
-    }
-
     /// Selective receive against a large mailbox yields at the reduction boundary.
     ///
     /// Pre-condition: SLOT_BUDGET = 4000 reductions.
@@ -71428,11 +70920,6 @@ mod tests {
     // The label survives `apply_inbound_seq_trace_token` unchanged (only the
     // serial counters are rewritten), so the label is an unambiguous witness for
     // WHICH message's token was installed.
-
-    /// Helper: make a test PID in the same authority domain as both registries.
-    fn test_owner_pid(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Pid {
-        domain.mint_pid(99, 0).expect("test owner pid")
-    }
 
     // -----------------------------------------------------------------------
     // code_module_status / all_loaded / module_status -- BL-STDLIB-10
@@ -71575,7 +71062,9 @@ mod tests {
         // "has a path" branch (rule 4 in code.erl).
         let name = erly_symbols::Atom::from_utf8(b"orphan").unwrap();
         let mut server = activation.server.lock().expect("test code server lock");
-        server.set_source_path(&name, std::path::PathBuf::from("/no/such/dir/orphan.beam"));
+        server
+            .set_source_path(&name, std::path::PathBuf::from("/no/such/dir/orphan.beam"))
+            .expect("the selected module source path publishes");
         assert_eq!(
             code_module_status(&name, &server, &cp),
             "removed",
@@ -71618,7 +71107,9 @@ mod tests {
             activation.publish(dm, repr_same, None);
             let name = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
             let mut server = activation.server.lock().expect("test code server lock");
-            server.set_source_path(&name, beam_path.clone());
+            server
+                .set_source_path(&name, beam_path.clone())
+                .expect("the selected module source path publishes");
             assert_eq!(
                 code_module_status(&name, &server, &cp),
                 "loaded",
@@ -71643,7 +71134,9 @@ mod tests {
             );
             activation.publish(dm2, repr2, None);
             let mut server = activation.server.lock().expect("test code server lock");
-            server.set_source_path(&name, beam_path.clone());
+            server
+                .set_source_path(&name, beam_path.clone())
+                .expect("the selected module source path publishes");
             assert_eq!(
                 code_module_status(&name, &server, &cp),
                 "modified",
@@ -71669,7 +71162,9 @@ mod tests {
         activation.publish(module, repr, None);
         let name = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
         let mut server = activation.server.lock().expect("test code server lock");
-        server.set_source_path(&name, beam.clone());
+        server
+            .set_source_path(&name, beam.clone())
+            .expect("the selected module source path publishes");
         let path = dreamvm_code_server::CodePath::from_dirs([dir.path().to_path_buf()]);
 
         std::fs::set_permissions(&beam, std::fs::Permissions::from_mode(0o0)).unwrap();
@@ -71690,10 +71185,12 @@ mod tests {
         let mut activation = TestCodeActivation::new(atoms);
         activation.publish(module, repr, None);
         let mut server = activation.server.lock().expect("test code server lock");
-        server.set_source_path(
-            &name,
-            std::path::PathBuf::from("/__dream_broken_status__/app/ebin/archived_mod.beam"),
-        );
+        server
+            .set_source_path(
+                &name,
+                std::path::PathBuf::from("/__dream_broken_status__/app/ebin/archived_mod.beam"),
+            )
+            .expect("the selected module source path publishes");
 
         let root = "/__dream_broken_status__";
         let mut path =
@@ -72143,20 +71640,6 @@ mod tests {
 
     // F3: file:copy(Src, Dst, ByteCount) with integer limit >= file_size
     //     returns {ok, file_size} (entire file copied).
-
-    // Build a unique temp path under /tmp keyed on pid + nanos, so parallel
-    // test runs never collide on a shared fixed filename.
-    fn unique_temp_path(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "dream_copy_self_{}_{}_{:?}.bin",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
 
     // Copy-onto-self: file:copy(F, F) must match OTP 29.0.5 -- the dest is
     // opened `[write]` (truncating) before the source is read, so the file is
