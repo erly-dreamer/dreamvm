@@ -257,7 +257,7 @@ events = [
 name = "seq_trace_serial_state"
 fixture = "seq_trace_events"
 events = [
-    "{{0,3},{1,4},{1,4},{1,inherited_label,true,true,true,true,true},{7,0},[],{0,0}}",
+    "{{0,3},{1,4},{1,4},{1,{inherited_label,[7,8]},true,true,true,true,true},{7,0},[],{0,0}}",
 ]
 
 # ---------------------------------------------------------------------------

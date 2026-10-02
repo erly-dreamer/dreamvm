@@ -124,11 +124,13 @@ run_serial_state() ->
     %% spawn machinery performs implementation-private extra clock work, so the
     %% differential records the stable relationships rather than its absolute
     %% inherited Serial value.
-    erlang:seq_trace(label, inherited_label),
+    erlang:seq_trace(label, {inherited_label, [7, 8]}),
     erlang:seq_trace(send, true),
     _ = erlang:seq_trace(serial, {7, 11}),
     Parent = self(),
     spawn(fun() ->
+        %% The imported compound label must remain rooted across child GC.
+        true = erts_internal:garbage_collect(major),
         {serial, {InheritedLastCnt, InheritedSerial}} =
             erlang:seq_trace_info(serial),
         Inherited = erlang:seq_trace(sequential_trace_token, []),
