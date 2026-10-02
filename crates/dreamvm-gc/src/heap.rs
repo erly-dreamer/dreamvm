@@ -2785,34 +2785,25 @@ impl ProcessTermScope<'_> {
         Ok(retained)
     }
 
-    /// Install one logical map-update point through the complete rootset.
+    /// Try a map point using only its exact stopped local source roles.
     ///
-    /// Category ordinals are translated by the scheduler inventory closure.
-    /// This facade copies the exact root words, prepares and consumes the
-    /// source-free term receipt inside one stopped scope, then publishes the
-    /// rewritten slots and absolute binary virtual-heap totals together.
-    #[allow(clippy::too_many_arguments)]
+    /// # Errors
+    /// Refusal leaves every supplied slot unchanged and retains promotion data.
     #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "rejection returns the exact move-only promotion owner without another allocation"
-    )]
-    pub fn install_map_update_point<'roots, Retained, InventoryError>(
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub fn try_install_nonmoving_map_update_point(
         &mut self,
         lease: &SchedulerTermLease,
         update_generation: u64,
+        current_map: &mut ExecutionWord,
+        key: ExecutionWord,
+        value: ExecutionWord,
         hash: u64,
         route: dreamvm_term::PreparedMapUpdatePointRoute,
         promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
-        build: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<
-            (Rootset<'roots>, Retained, usize, usize, usize),
-            InventoryError,
-        >,
     ) -> Result<
-        (Retained, ProcessRegionMapUpdatePointCommit),
-        ProcessRegionMapUpdatePointFailure<InventoryError>,
+        ProcessRegionMapUpdatePointAttempt,
+        ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
     > {
         let identity = match self.heap.region_set.root_scan_identity(lease) {
             Ok(identity) => identity,
@@ -2823,6 +2814,130 @@ impl ProcessTermScope<'_> {
                 });
             }
         };
+        let mut local_roots = Vec::new();
+        if local_roots.try_reserve_exact(3).is_err() || local_roots.capacity() != 3 {
+            return Err(
+                ProcessRegionMapUpdatePointFailure::RootScratchAllocationFailure { promotion },
+            );
+        }
+        local_roots.extend([*current_map, key, value]);
+        let receipt = match self.heap.region_set.prepare_map_update_point_receipt(
+            lease,
+            update_generation,
+            0,
+            *current_map,
+            1,
+            key,
+            2,
+            value,
+            hash,
+            route,
+        ) {
+            Ok(receipt) => receipt,
+            Err(rejection) => {
+                return Err(ProcessRegionMapUpdatePointFailure::Prepare {
+                    rejection,
+                    promotion,
+                });
+            }
+        };
+        let baseline = self.heap.region_set_binary_vheap_base();
+        let commit = match self
+            .heap
+            .region_set
+            .try_install_prepared_nonmoving_map_update_point(
+                lease,
+                update_generation,
+                local_roots.into_boxed_slice(),
+                receipt,
+                promotion,
+                baseline,
+            )
+            .map_err(ProcessRegionMapUpdatePointFailure::Install)?
+        {
+            Ok(commit) => commit,
+            Err((local_roots, receipt)) => {
+                return Ok(ProcessRegionMapUpdatePointAttempt::NeedsInventory(
+                    PreparedProcessRegionMapUpdatePoint {
+                        identity,
+                        local_roots,
+                        receipt,
+                        update_generation,
+                    },
+                ));
+            }
+        };
+        let (roots, changed, totals, retirement_incident) = match commit {
+            dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
+                rewritten_existing_roots,
+                ..
+            } => (rewritten_existing_roots, false, None, false),
+            dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement_incident,
+                ..
+            } => (
+                rewritten_existing_roots,
+                true,
+                Some((replacement_young_binary_words, replacement_old_binary_words)),
+                retirement_incident,
+            ),
+        };
+        assert_eq!(
+            roots.len(),
+            3,
+            "a nonmoving point preserves its exact local role cohort"
+        );
+        *current_map = roots[0];
+        if let Some((young, old)) = totals {
+            self.heap.settle_region_set_binary_usage(young, old);
+        }
+        Ok(ProcessRegionMapUpdatePointAttempt::Committed(
+            ProcessRegionMapUpdatePointCommit {
+                changed,
+                retirement_incident,
+            },
+        ))
+    }
+
+    /// Admit complete roots for the original same-publication point miss.
+    ///
+    /// # Errors
+    /// Refusal preserves promotion ownership and leaves the holder unchanged.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn install_prepared_map_update_point<'roots, Retained, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        mut pending: PreparedProcessRegionMapUpdatePoint,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, Retained, usize, usize, usize),
+            InventoryError,
+        >,
+    ) -> Result<
+        (Retained, ProcessRegionMapUpdatePointCommit),
+        ProcessRegionMapUpdatePointFailure<InventoryError>,
+    > {
+        let promotion = pending.receipt.take_flat_promotion();
+        let identity = match self.heap.region_set.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(rejection) => {
+                return Err(ProcessRegionMapUpdatePointFailure::TermDomain {
+                    rejection,
+                    promotion,
+                });
+            }
+        };
+        if !identity.same_publication(&pending.identity) {
+            return Err(ProcessRegionMapUpdatePointFailure::Prepare {
+                rejection: dreamvm_term::RegionSetMapUpdatePointRejection::SourceChanged,
+                promotion,
+            });
+        }
         let mut admission = ProcessRegionRootAdmission {
             view: self.heap.region_set.root_admission_view(),
             identity,
@@ -2860,29 +2975,19 @@ impl ProcessTermScope<'_> {
         {
             return Err(ProcessRegionMapUpdatePointFailure::CommitInvariant { promotion });
         }
-        let current_map = root_words[current_map_ordinal];
-        let key = root_words[key_ordinal];
-        let value = root_words[value_ordinal];
-        let receipt = match self.heap.region_set.prepare_map_update_point_receipt(
-            lease,
-            update_generation,
-            current_map_ordinal,
-            current_map,
-            key_ordinal,
-            key,
-            value_ordinal,
-            value,
-            hash,
-            route,
+        if let Err(rejection) = pending.receipt.rebind_root_roles(
+            &pending.local_roots,
+            &root_words,
+            [current_map_ordinal, key_ordinal, value_ordinal],
         ) {
-            Ok(receipt) => receipt,
-            Err(rejection) => {
-                return Err(ProcessRegionMapUpdatePointFailure::Prepare {
-                    rejection,
-                    promotion,
-                });
-            }
-        };
+            return Err(ProcessRegionMapUpdatePointFailure::Prepare {
+                rejection,
+                promotion,
+            });
+        }
+        drop(pending.local_roots);
+        let receipt = pending.receipt;
+        let update_generation = pending.update_generation;
         let binary_baseline = self.heap.region_set_binary_vheap_base();
         let commit = self
             .heap
@@ -6901,6 +7006,31 @@ pub enum ProcessRegionMapUpdatePointFailure<InventoryError> {
     CommitInvariant {
         promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
     },
+}
+
+/// A nonmoving point commit or its exact transient moving handoff.
+#[doc(hidden)]
+#[must_use = "a local point must publish or admit its complete moving roots"]
+pub enum ProcessRegionMapUpdatePointAttempt {
+    Committed(ProcessRegionMapUpdatePointCommit),
+    NeedsInventory(PreparedProcessRegionMapUpdatePoint),
+}
+
+/// Same-publication source-free receipt for a local point miss.
+#[doc(hidden)]
+#[must_use = "the original point must install or return its promotion"]
+pub struct PreparedProcessRegionMapUpdatePoint {
+    identity: RegionRootScanIdentity,
+    local_roots: Box<[ExecutionWord]>,
+    receipt: dreamvm_term::PreparedMapUpdatePointReceipt,
+    update_generation: u64,
+}
+
+impl PreparedProcessRegionMapUpdatePoint {
+    /// Recover the move-only promotion if complete inventory cannot open.
+    pub fn take_flat_promotion(&mut self) -> Option<dreamvm_term::PreparedMapUpdateFlatPromotion> {
+        self.receipt.take_flat_promotion()
+    }
 }
 
 /// Postcommit status for one holder-private map-update result point.

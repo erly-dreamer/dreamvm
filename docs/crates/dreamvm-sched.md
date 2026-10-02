@@ -3695,3 +3695,10 @@ This pure projection enumerates no complete root inventory; its original
 charged progress, allocation retry and cancellation outcomes remain intact.
 Actual snapshot result construction and moving refresh retain their complete
 root transactions.
+
+A ready map-update point first lends its exact holder map, key and value
+slots to the existing nonmoving installer. No-op and fitting append results
+publish only the holder result and preserve every other root coordinate. A
+miss retains its source-free receipt and promotion, then admits the complete
+inventory and binds the same source roles before the original moving install.
+The transient local word cohort is consumed before any owner replacement.

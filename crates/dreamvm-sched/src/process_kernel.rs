@@ -24066,32 +24066,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
                 use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
 
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let mut promotion_slot = Some(promotion);
-                let installed = self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let promotion = promotion_slot
-                            .take()
-                            .expect("one map point inventory consumes its promotion once");
-                        inventory.install_map_update_point(
-                            heap_scope,
-                            term_lease,
-                            request.update_generation(),
-                            current_map_role,
-                            key_role,
-                            value_role,
-                            hash,
-                            route,
-                            promotion,
-                        )
-                    },
-                );
                 enum PointAttempt {
                     Committed(dreamvm_gc::ProcessRegionMapUpdatePointCommit),
                     Retry(Option<dreamvm_term::PreparedMapUpdateFlatPromotion>),
@@ -24100,45 +24074,111 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
                     ),
                 }
-                let attempt = match installed {
-                    Ok(Ok(commit)) => PointAttempt::Committed(commit),
-                    Ok(Err(PointFailure::RootScratchAllocationFailure { promotion })) => {
-                        PointAttempt::Retry(promotion)
-                    }
-                    Ok(Err(PointFailure::Prepare {
-                        rejection: PointRejection::Allocation,
-                        promotion,
-                    })) => PointAttempt::Retry(promotion),
-                    Ok(Err(PointFailure::Install(mut failure)))
-                        if failure.rejection == PointRejection::Allocation =>
-                    {
-                        PointAttempt::Retry(failure.receipt.take_flat_promotion())
-                    }
-                    Ok(Err(failure)) => match failure {
-                        PointFailure::TermDomain { promotion, .. } => {
+                fn point_failure<InventoryError>(
+                    failure: PointFailure<InventoryError>,
+                ) -> PointAttempt {
+                    match failure {
+                        PointFailure::RootScratchAllocationFailure { promotion }
+                        | PointFailure::Prepare {
+                            rejection: PointRejection::Allocation,
+                            promotion,
+                        } => PointAttempt::Retry(promotion),
+                        PointFailure::Install(mut failure)
+                            if failure.rejection == PointRejection::Allocation =>
+                        {
+                            PointAttempt::Retry(failure.receipt.take_flat_promotion())
+                        }
+                        PointFailure::TermDomain { promotion, .. }
+                        | PointFailure::Prepare { promotion, .. } => {
                             PointAttempt::Fatal(Failure::StaleRequest, promotion)
                         }
                         PointFailure::Inventory { promotion, .. }
                         | PointFailure::CommitInvariant { promotion } => {
                             PointAttempt::Fatal(Failure::RootInventory, promotion)
                         }
-                        PointFailure::RootScratchAllocationFailure { .. } => {
-                            unreachable!("root scratch allocation settled in the retry arm")
-                        }
-                        PointFailure::Prepare { promotion, .. } => {
-                            PointAttempt::Fatal(Failure::StaleRequest, promotion)
-                        }
                         PointFailure::Install(mut failure) => PointAttempt::Fatal(
                             Failure::StaleRequest,
                             failure.receipt.take_flat_promotion(),
                         ),
+                    }
+                }
+                let mut promotion_slot = Some(promotion);
+                let lease = self.context.state.term_domain_lease();
+                let local = task.interp.with_map_update_point_install_slots(
+                    &request,
+                    selection,
+                    current_map_role,
+                    key_role,
+                    value_role,
+                    hash,
+                    route,
+                    |current_map, key, value| {
+                        heap_scope.try_install_nonmoving_map_update_point(
+                            lease,
+                            request.update_generation(),
+                            current_map,
+                            key,
+                            value,
+                            hash,
+                            route,
+                            promotion_slot
+                                .take()
+                                .expect("one point attempt consumes its promotion once"),
+                        )
                     },
-                    Err(_) => PointAttempt::Fatal(
-                        Failure::RootInventory,
+                );
+                let attempt = match local {
+                    Err(failure) => PointAttempt::Fatal(
+                        failure,
                         promotion_slot
                             .take()
-                            .expect("a refused outer inventory did not consume promotion"),
+                            .expect("a refused point lender retains its promotion"),
                     ),
+                    Ok(Err(failure)) => point_failure(failure),
+                    Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit))) => {
+                        PointAttempt::Committed(commit)
+                    }
+                    Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(
+                        pending,
+                    ))) => {
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let root_plan = RootCountPlan::running(
+                            self.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                        );
+                        let mut pending_slot = Some(pending);
+                        let installed = self.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                inventory.install_prepared_map_update_point(
+                                    heap_scope,
+                                    term_lease,
+                                    pending_slot
+                                        .take()
+                                        .expect("one point miss consumes its receipt once"),
+                                    current_map_role,
+                                    key_role,
+                                    value_role,
+                                )
+                            },
+                        );
+                        match installed {
+                            Ok(Ok(commit)) => PointAttempt::Committed(commit),
+                            Ok(Err(failure)) => point_failure(failure),
+                            Err(_) => PointAttempt::Fatal(
+                                Failure::RootInventory,
+                                pending_slot
+                                    .take()
+                                    .expect("a refused outer inventory retains its point receipt")
+                                    .take_flat_promotion(),
+                            ),
+                        }
+                    }
                 };
                 let commit = match attempt {
                     PointAttempt::Committed(commit) => commit,

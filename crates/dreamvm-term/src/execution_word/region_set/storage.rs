@@ -1995,7 +1995,14 @@ struct B5CollectionFailure {
     rejection: B5RelocationRejection,
 }
 
+#[derive(Clone, Copy)]
+enum MapUpdatePointRootCoverage {
+    Local,
+    Complete,
+}
+
 enum PreparedRegionSetMapUpdatePoint {
+    NeedsInventory,
     NoOp,
     FlatAppend {
         tail: PreparedTermBuildTail<'static>,
@@ -4509,6 +4516,29 @@ pub struct PreparedMapUpdatePointReceipt {
 }
 
 impl PreparedMapUpdatePointReceipt {
+    /// Rebind the exact local source roles to a complete stopped root inventory.
+    ///
+    /// # Errors
+    /// Rejects changed source words or invalid ordinals without changing roles.
+    #[doc(hidden)]
+    pub fn rebind_root_roles(
+        &mut self,
+        local_roots: &[ExecutionWord],
+        complete_roots: &[ExecutionWord],
+        roles: [usize; 3],
+    ) -> Result<(), RegionSetMapUpdatePointRejection> {
+        for (old, new) in [self.current_map_role, self.key_role, self.value_role]
+            .into_iter()
+            .zip(roles)
+        {
+            if local_roots.get(old).is_none() || local_roots.get(old) != complete_roots.get(new) {
+                return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+            }
+        }
+        [self.current_map_role, self.key_role, self.value_role] = roles;
+        Ok(())
+    }
+
     fn bind_flat_promotion(
         &mut self,
         promotion: Option<PreparedMapUpdateFlatPromotion>,
@@ -30507,6 +30537,73 @@ impl RegionSetOwner {
         )
     }
 
+    /// Try the existing point writer without admitting moving roots.
+    ///
+    /// A miss returns the exact receipt and local roots unchanged. No moving
+    /// candidate is prepared with this local cohort.
+    ///
+    /// # Errors
+    /// Refusal retains the source-free receipt and local roots before mutation.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        clippy::type_complexity,
+        clippy::too_many_arguments
+    )]
+    pub fn try_install_prepared_nonmoving_map_update_point(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        local_roots: Box<[ExecutionWord]>,
+        mut receipt: PreparedMapUpdatePointReceipt,
+        promotion: Option<PreparedMapUpdateFlatPromotion>,
+        baseline: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<
+            RegionSetMapUpdatePointCommit,
+            (Box<[ExecutionWord]>, PreparedMapUpdatePointReceipt),
+        >,
+        RegionSetMapUpdatePointFailure,
+    > {
+        if let Err(promotion) = receipt.bind_flat_promotion(promotion) {
+            receipt.flat_promotion = promotion;
+            return Err(RegionSetMapUpdatePointFailure {
+                receipt,
+                existing_roots: local_roots,
+                rejection: RegionSetMapUpdatePointRejection::InvalidPoint,
+            });
+        }
+        if update_generation != receipt.update_generation {
+            return Err(RegionSetMapUpdatePointFailure {
+                receipt,
+                existing_roots: local_roots,
+                rejection: RegionSetMapUpdatePointRejection::SourceChanged,
+            });
+        }
+        let prepared = match self.prepare_map_update_point_candidate(
+            lease,
+            &local_roots,
+            &receipt,
+            Some(baseline),
+            &RelocationFaultSelector::default(),
+            MapUpdatePointRootCoverage::Local,
+        ) {
+            Ok(prepared) => prepared,
+            Err(rejection) => {
+                return Err(RegionSetMapUpdatePointFailure {
+                    receipt,
+                    existing_roots: local_roots,
+                    rejection,
+                });
+            }
+        };
+        if matches!(prepared, PreparedRegionSetMapUpdatePoint::NeedsInventory) {
+            return Ok(Err((local_roots, receipt)));
+        }
+        self.commit_prepared_map_update_point(local_roots, receipt, prepared)
+            .map(Ok)
+    }
+
     #[cfg(test)]
     #[allow(
         clippy::result_large_err,
@@ -30595,6 +30692,7 @@ impl RegionSetOwner {
             &receipt,
             baseline,
             faults,
+            MapUpdatePointRootCoverage::Complete,
         ) {
             Ok(prepared) => prepared,
             Err(rejection) => {
@@ -30605,7 +30703,19 @@ impl RegionSetOwner {
                 });
             }
         };
+        self.commit_prepared_map_update_point(existing_roots, receipt, prepared)
+    }
+
+    fn commit_prepared_map_update_point(
+        &mut self,
+        existing_roots: Box<[ExecutionWord]>,
+        receipt: PreparedMapUpdatePointReceipt,
+        prepared: PreparedRegionSetMapUpdatePoint,
+    ) -> Result<RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure> {
         match prepared {
+            PreparedRegionSetMapUpdatePoint::NeedsInventory => {
+                unreachable!("the complete point installer permits moving preparation")
+            }
             PreparedRegionSetMapUpdatePoint::NoOp => Ok(RegionSetMapUpdatePointCommit::NoOp {
                 rewritten_existing_roots: existing_roots,
                 result_root_ordinal: receipt.current_map_role,
@@ -30749,6 +30859,7 @@ impl RegionSetOwner {
         receipt: &PreparedMapUpdatePointReceipt,
         baseline: Option<RegionSetFragmentInstallVHeapBase>,
         faults: &RelocationFaultSelector,
+        root_coverage: MapUpdatePointRootCoverage,
     ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
         let current_map = existing_roots
             .get(receipt.current_map_role)
@@ -30803,6 +30914,7 @@ impl RegionSetOwner {
                 receipt,
                 baseline,
                 faults,
+                root_coverage,
             );
         }
         let descriptor = self
@@ -31202,6 +31314,9 @@ impl RegionSetOwner {
                 });
             }
         }
+        if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
+            return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
+        }
         let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
         let cold_capacity = source.descriptor.cold_capacity.max(
             new_cold_len
@@ -31387,6 +31502,7 @@ impl RegionSetOwner {
         receipt: &PreparedMapUpdatePointReceipt,
         baseline: Option<RegionSetFragmentInstallVHeapBase>,
         faults: &RelocationFaultSelector,
+        root_coverage: MapUpdatePointRootCoverage,
     ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
         const FLAT_MAP_LIMIT: usize = 32;
 
@@ -31410,6 +31526,9 @@ impl RegionSetOwner {
             receipt.route,
             PreparedMapUpdatePointRoute::FlatPromote { .. }
         ) {
+            if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
+                return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
+            }
             return self.prepare_flat_map_promotion_candidate(
                 lease,
                 existing_roots,
@@ -31605,6 +31724,9 @@ impl RegionSetOwner {
             }
         }
         drop(source);
+        if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
+            return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
+        }
         let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
         let descriptor_layout = CanonicalDescriptor {
             young_len: source.descriptor.young_len,

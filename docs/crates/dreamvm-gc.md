@@ -590,3 +590,10 @@ before inspecting complete source payloads. Ineligible plans keep the ordinary
 full precharge. A retained miss rechecks its exact publication receipt and
 charges the original complete moving build before inventory admission; local
 roots and the prepared plan remain unchanged on refusal.
+
+Map point installation first lends its exact current-map, key and value roles
+to the nonmoving writer. Only the current-map slot and absolute binary totals
+publish on success. A miss retains one transient publication-qualified point
+receipt; its complete-root handoff rechecks that publication and the original
+source words before moving. The interpreter holder remains the durable source
+across cancellation or retry, and no partial root inventory permits movement.

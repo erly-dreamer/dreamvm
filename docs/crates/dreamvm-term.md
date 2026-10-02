@@ -482,3 +482,9 @@ Bounded tuple/cons tail attempts precharge only their sealed local extents and
 transient pin scratch. No existing owner payload moves on that path. A retained
 miss pays the ordinary physical source, destination and deep-payload charge
 before complete moving-root admission, using the same borrowed plan charger.
+
+Stopped map points may use the existing no-op and fitting append writers with
+an exact local source cohort. This preparation stops before every moving
+candidate, including Flat promotion. A miss retains its source-free receipt
+and original roles; complete admission must match their unchanged words before
+rebinding the receipt to moving ordinals.

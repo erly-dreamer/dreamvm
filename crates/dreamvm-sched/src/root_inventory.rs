@@ -3179,7 +3179,7 @@ impl<'roots> RunningRootInventory<'roots> {
         Ok(())
     }
 
-    /// Install one holder-private map point under the complete inventory.
+    /// Install one retained map point miss under the complete inventory.
     ///
     /// All retained ordinals are local to `ResidentMapUpdate`. Translation to
     /// raw global positions occurs only inside this typed stopped join.
@@ -3188,27 +3188,21 @@ impl<'roots> RunningRootInventory<'roots> {
         clippy::result_large_err,
         reason = "refusal retains the exact move-only retry owner without allocating on failure"
     )]
-    pub(crate) fn install_map_update_point(
+    pub(crate) fn install_prepared_map_update_point(
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
-        update_generation: u64,
+        pending: dreamvm_gc::PreparedProcessRegionMapUpdatePoint,
         current_map_category_ordinal: usize,
         key_category_ordinal: usize,
         value_category_ordinal: usize,
-        hash: u64,
-        route: dreamvm_term::PreparedMapUpdatePointRoute,
-        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
     ) -> Result<
         dreamvm_gc::ProcessRegionMapUpdatePointCommit,
         dreamvm_gc::ProcessRegionMapUpdatePointFailure<RootInventoryAdmissionError>,
     > {
-        let (_, commit) = heap_scope.install_map_update_point(
+        let (_, commit) = heap_scope.install_prepared_map_update_point(
             term_lease,
-            update_generation,
-            hash,
-            route,
-            promotion,
+            pending,
             |owner_admission| {
                 let inventory = self.admit(owner_admission)?;
                 let translate = |category_ordinal| {

@@ -31887,7 +31887,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// Only the current result slot is mutable. A fitting install publishes
     /// there under the unchanged owner; a miss leaves every holder word intact
-    /// for the complete-root installer. No word escapes the scoped callback.
+    /// for the complete-root installer under the same owner lease.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn with_map_update_point_install_slots<Output>(
