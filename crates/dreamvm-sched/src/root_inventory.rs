@@ -18,7 +18,6 @@ use dreamvm_interp::{
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
 
-
 use dreamvm_process::{
     OutboundDistributionRootAuthority, Process, ProcessStateDetachedRootAuthority,
 };

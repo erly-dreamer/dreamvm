@@ -8491,6 +8491,8 @@ impl<'a> ResidentOps<'a> {
                     process.push_pending_system_gc(crate::PendingSystemGc {
                         requester,
                         request_id,
+                        mode,
+                        deferred_collection: false,
                     });
                 }
                 crate::SystemTaskKind::CheckProcessCode { module } => {

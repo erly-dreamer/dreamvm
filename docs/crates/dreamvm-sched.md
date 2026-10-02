@@ -3653,3 +3653,15 @@ pending execution seat publishes; successful admission then publishes the
 reserved rows and clears source one-shot flags. The ordinary destination
 cohort orders parent spawn and link before child spawned and getting_linked,
 with one Port batch admission, between the sequential request and reply.
+
+A refused GC start publication retains the original post-dispatch purpose in
+the exact task. Its saved snapshot and outcome resume without executing the
+instruction or collector again. An empty seat is admitted before dispatch and
+reused as scheduler scratch; only a filled seat belongs to the task. Canonical
+signal service can cancel the purpose, while competing collection and
+introspection service waits for its completion.
+
+Receive parking checks the exact retained dispatch module. A receive with no
+matching clauses keeps old mailbox messages pending without waking on them
+repeatedly; control signals and the original receive timer retain their usual
+wake behavior.

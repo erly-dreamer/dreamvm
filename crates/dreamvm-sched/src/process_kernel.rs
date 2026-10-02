@@ -63202,12 +63202,28 @@ impl ProcessKernel {
         kind: SystemTaskKind,
         allow_completion: bool,
     ) -> SelectedSystemTaskService {
+        // Fold later GC signals without changing the collection already
+        // retained by this exact task. Continue folding so fatal signals behind
+        // the request can still retire the same owner and its pending replies.
+        let gc_purpose_live = self
+            .with_beam_task(pid, |task| task.pending_post_dispatch_gc.is_some())
+            .unwrap_or(false);
+        let defer_collection =
+            gc_purpose_live && matches!(kind, SystemTaskKind::GarbageCollect { .. });
         let accepted = self
             .with_resident_mut(pid, |process| {
-                process.accept_selected_taskless_system_task(requester, request_id, kind);
+                process.accept_selected_taskless_system_task(
+                    requester,
+                    request_id,
+                    kind,
+                    defer_collection,
+                );
             })
             .is_some();
         if !accepted {
+            return SelectedSystemTaskService::Completed;
+        }
+        if gc_purpose_live {
             return SelectedSystemTaskService::Completed;
         }
         if !allow_completion {

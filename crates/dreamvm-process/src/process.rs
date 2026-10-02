@@ -946,6 +946,12 @@ pub struct PendingSystemGc {
 
     /// Resident request identifier retained through collection completion.
     pub request_id: ResidentSignalRoot,
+
+    /// Collection kind required before this reply can complete.
+    pub mode: GcRequest,
+
+    /// A prior retained collection must finish before this request is armed.
+    pub deferred_collection: bool,
 }
 
 impl PendingSystemGc {
@@ -958,10 +964,13 @@ impl PendingSystemGc {
         let Self {
             requester,
             request_id,
+            mode,
+            deferred_collection,
         } = self;
         let _: &Pid = requester;
-
         let _: &ResidentSignalRoot = request_id;
+        let _: &GcRequest = mode;
+        let _: &bool = deferred_collection;
     }
 }
 
@@ -8587,20 +8596,27 @@ impl Process {
     /// Taskless owner code already holds the exact resident lease and services
     /// the request before releasing it. This narrow move avoids the ordinary
     /// callback backend, whose self-task nomination requires a current BEAM
-    /// dispatcher slot.
+    /// dispatcher slot. A retained collection purpose defers later GC requests
+    /// without changing its frozen collection kind; their existing reply roots
+    /// remain owned here until that collection commits or the process exits.
     #[doc(hidden)]
     pub fn accept_selected_taskless_system_task(
         &mut self,
         requester: Pid,
         request_id: crate::signal_queue::ResidentSignalRoot,
         kind: SystemTaskKind,
+        defer_collection: bool,
     ) {
         match kind {
             SystemTaskKind::GarbageCollect { mode } => {
-                self.request_gc(mode);
+                if !defer_collection {
+                    self.request_gc(mode);
+                }
                 self.push_pending_system_gc(PendingSystemGc {
                     requester,
                     request_id,
+                    mode,
+                    deferred_collection: defer_collection,
                 });
             }
             SystemTaskKind::CheckProcessCode { module } => {
@@ -8613,11 +8629,15 @@ impl Process {
         }
     }
 
-    /// Whether successful collection replies remain to be published.
+    /// Whether collection replies eligible for the current collection remain.
+    /// Deferred requests remain rooted but cannot acknowledge an earlier sweep.
     #[must_use]
     pub fn has_pending_system_gc(&self) -> bool {
-        self.rare_opt()
-            .is_some_and(|rare| !rare.pending_system_gc.is_empty())
+        self.rare_opt().is_some_and(|rare| {
+            rare.pending_system_gc
+                .iter()
+                .any(|request| !request.deferred_collection)
+        })
     }
 
     /// Whether one selected system task remains accepted but incomplete.
@@ -8659,13 +8679,16 @@ impl Process {
             .map_or(&[][..], |rare| rare.pending_system_gc.as_slice());
         let mut prepared = Vec::new();
         prepared.try_reserve_exact(pending.len())?;
-        prepared.extend(pending.iter().map(|request| SelectedPendingSystemTask {
-            request_id: request.request_id.word(),
-            requester: request.requester.clone(),
-            kind: crate::SystemTaskKind::GarbageCollect {
-                mode: crate::GcRequest::Major,
-            },
-        }));
+        prepared.extend(
+            pending
+                .iter()
+                .filter(|request| !request.deferred_collection)
+                .map(|request| SelectedPendingSystemTask {
+                    request_id: request.request_id.word(),
+                    requester: request.requester.clone(),
+                    kind: crate::SystemTaskKind::GarbageCollect { mode: request.mode },
+                }),
+        );
         Ok(prepared)
     }
 
@@ -8676,14 +8699,31 @@ impl Process {
         let pending = self
             .rare_opt()
             .map_or(&[][..], |rare| rare.pending_system_gc.as_slice());
-        assert_eq!(pending.len(), prepared.len());
-        assert!(pending.iter().zip(prepared).all(|(request, snapshot)| {
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|request| !request.deferred_collection)
+                .count(),
+            prepared.len()
+        );
+        assert!(pending.iter().filter(|request| !request.deferred_collection).zip(prepared).all(|(request, snapshot)| {
             request.request_id.word() == snapshot.request_id
                 && request.requester == snapshot.requester
-                && matches!(snapshot.kind, crate::SystemTaskKind::GarbageCollect { .. })
+                && matches!(snapshot.kind, crate::SystemTaskKind::GarbageCollect { mode } if mode == request.mode)
         }));
+        let mut next_mode: Option<GcRequest> = None;
         if let Some(rare) = self.rare_opt_mut() {
-            rare.pending_system_gc.clear();
+            rare.pending_system_gc
+                .retain(|request| request.deferred_collection);
+            // The original collector has committed. Later requests keep their
+            // roots and order, and now nominate their own collection.
+            for request in &mut rare.pending_system_gc {
+                request.deferred_collection = false;
+                next_mode = Some(next_mode.map_or(request.mode, |mode| mode.merge(request.mode)));
+            }
+        }
+        if let Some(mode) = next_mode {
+            self.request_gc(mode);
         }
     }
 
@@ -10087,6 +10127,8 @@ mod migration_tests {
         process.push_pending_system_gc(PendingSystemGc {
             requester: gc_requester.clone(),
             request_id: ResidentSignalRoot::unpublished(gc_id),
+            mode: GcRequest::Minor,
+            deferred_collection: false,
         });
         process.push_pending_system_code_check(PendingSystemCodeCheck {
             requester: code_requester.clone(),
@@ -10125,7 +10167,46 @@ mod migration_tests {
             1
         );
 
+        // A major request folded while the original minor collection is
+        // retained stays rooted without changing that collection's request.
+        let later_id = proof.small(43).expect("later GC request identifier");
+        process.accept_selected_taskless_system_task(
+            gc_requester.clone(),
+            ResidentSignalRoot::unpublished(later_id),
+            SystemTaskKind::GarbageCollect {
+                mode: GcRequest::Major,
+            },
+            true,
+        );
+        assert_eq!(process.flags.gc_request, None);
+        assert_eq!(
+            process.prepare_selected_pending_system_gc().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::PendingSystemGcRequestId),
+            2
+        );
         process.commit_selected_pending_system_gc(&gc);
+        assert_eq!(process.take_gc_request(), Some(GcRequest::Major));
+        let later = process.prepare_selected_pending_system_gc().unwrap();
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].request_id, later_id);
+        assert!(matches!(
+            later[0].kind,
+            SystemTaskKind::GarbageCollect {
+                mode: GcRequest::Major
+            }
+        ));
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::PendingSystemGcRequestId),
+            1
+        );
+        process.commit_selected_pending_system_gc(&later);
         process.commit_selected_pending_system_code_checks(&code);
         assert!(!process.has_pending_system_gc());
         assert!(!process.has_pending_system_code_checks());
@@ -10141,6 +10222,30 @@ mod migration_tests {
                 .get(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId),
             0
         );
+
+        // An automatic collection can own the retained purpose without any
+        // original system-GC reply. Its empty completion still arms later work.
+        process.accept_selected_taskless_system_task(
+            gc_requester,
+            ResidentSignalRoot::unpublished(later_id),
+            SystemTaskKind::GarbageCollect {
+                mode: GcRequest::Major,
+            },
+            true,
+        );
+        assert!(!process.has_pending_system_gc());
+        assert!(process.has_pending_selected_system_tasks());
+        assert_eq!(process.flags.gc_request, None);
+        let original = process.prepare_selected_pending_system_gc().unwrap();
+        assert!(original.is_empty());
+        process.commit_selected_pending_system_gc(&original);
+        assert_eq!(process.flags.gc_request, Some(GcRequest::Major));
+        assert!(process.has_pending_system_gc());
+        assert_eq!(process.take_gc_request(), Some(GcRequest::Major));
+        let later = process.prepare_selected_pending_system_gc().unwrap();
+        assert_eq!(later.len(), 1);
+        process.commit_selected_pending_system_gc(&later);
+        assert!(!process.has_pending_selected_system_tasks());
     }
 
     #[test]
