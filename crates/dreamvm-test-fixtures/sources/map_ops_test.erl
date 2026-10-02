@@ -14,6 +14,7 @@
     assoc_key/3,
     assoc_guarded/3,
     flat_update_matrix/0,
+    literal_compound_update/0,
     flat_promote/3,
     flat_gc_replace/2,
     gc_overlay/2,
@@ -1552,3 +1553,10 @@ literal_hamt_child_identity_across_gc() ->
     {TupleBefore, ListBefore,
      erts_debug:same(A, C),
      erts_debug:same(element(2, A), element(2, C))}.
+
+%% Keep both compound operands in the activated literal image at the opcode.
+literal_compound_update() ->
+    Base = id(#{existing => 7}),
+    Updated = id(Base#{{literal_key, [17, 23]} => {literal_value, [31, 47]}}),
+    {Tag, [First, Second]} = maps:get({literal_key, [17, 23]}, Updated),
+    {Tag, First, Second}.

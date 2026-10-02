@@ -95,7 +95,8 @@ fn run_pinned_otp() -> Option<String> {
              map_ops_test:flat_update_matrix(), \
              map_ops_test:flat_promote(Flat,Make(),Make()), \
              map_ops_test:flat_gc_replace(#{{Make()=>first}},Make()), \
-             map_ops_test:gc_overlay(Make(),Make()) \
+             map_ops_test:gc_overlay(Make(),Make()), \
+             map_ops_test:literal_compound_update() \
          }}, \
          LoaderOrder = [ \
              Index(zz_map_loader_first), \
@@ -254,6 +255,16 @@ fn configured_scheduler() -> (
         map_update_kinds(function_body(&module, "gc_overlay", 2)),
         ["assoc", "assoc"],
         "fixture must retain both Hybrid overlay point opcodes",
+    );
+    assert!(
+        function_body(&module, "literal_compound_update", 0)
+            .iter()
+            .any(|instruction| matches!(
+                instruction,
+                Instruction::PutMapAssoc { pairs, .. }
+                    if matches!(pairs.as_slice(), [(Operand::Literal(_), Operand::Literal(_))])
+            )),
+        "compound key and value must remain activated literal operands",
     );
     let has_required_pair = module.instructions.windows(2).any(|instructions| {
         matches!(
@@ -500,7 +511,7 @@ fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
     };
     assert_eq!(
         otp,
-        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34}},[11,15,16,17]}\n",
+        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34},{literal_value,31,47}},[11,15,16,17]}\n",
     );
 
     let (mut scheduler, owner) = configured_scheduler();
@@ -524,6 +535,16 @@ fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
             vec![integer_map(FLAT_MAP_PAIRS), compound_key(), compound_key(),],
         ),
         pair_result("second", 33),
+    );
+    assert_eq!(
+        run_to_exit(&mut scheduler, &owner, "literal_compound_update", vec![]),
+        vec![
+            Token::BeginTuple(3),
+            Token::Atom("literal_value".to_owned()),
+            Token::Small(31),
+            Token::Small(47),
+            Token::End,
+        ],
     );
     let first_key = compound_key();
     assert_eq!(
