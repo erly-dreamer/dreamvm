@@ -5101,6 +5101,21 @@ impl SealedUniqueFragment {
             .backing_requested_bytes
             .checked_add(requested_bytes)
             .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        let manifest = self
+            .backing
+            .manifest
+            .as_ref()
+            .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+        let (manifest_bytes, _) = manifest
+            .retained_storage_report()
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        total_bytes
+            .checked_add(manifest_bytes)
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        self.backing
+            .retained_requested_allocations()
+            .checked_add(requested_allocations)
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
         let counters = &self.backing.registration.domain.0.counters;
         if !try_add(
             &counters.live_backing_requested_allocations,
