@@ -3721,3 +3721,8 @@ predicate, together with allocation pressure, explicit requests, capacity
 requests and binary pressure. Minor escalation selects full collection only
 after that predicate requests a collection; it does not collect an otherwise
 allocation-free slot.
+
+Noncollecting slot boundaries count or admit no complete GC inventory. A
+requested collection counts the stopped roots once, after trace-start
+publication, then enters the existing lexical collector. Reduction accounting
+and max-heap enforcement remain active on noncollecting slots.

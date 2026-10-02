@@ -7583,32 +7583,11 @@ impl Scheduler {
                     })
                     .unwrap_or_default() };
 
-                // Prepare the complete inventory without charging its root
-                // slots as additional heap words. RegionSet occupancy already
-                // includes every physical process allocation.
-                let predicted_root_plan = plan_running_gc_roots(
-                    active_kernel.process(),
-                    task,
-                    x_root_extent,
-                    y_gc_extent,
-                );
-
-
                 // Chain B trace + system_monitor hooks both need state from inside
                 // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
                 // needs the outer slot driver, conflicting with `&mut Process`).
                 // Read trace state before, and use a Cell + plain mutables to
                 // surface GC results after the block.
-                let (gc_tracer, _heap_before_gc) = {
-                    use dreamvm_trace::flags::TRACE_GC;
-                    let tracer = if gc_snapshot.trace_flags & TRACE_GC != 0 {
-                        gc_snapshot.tracer.clone()
-                    } else {
-                        None
-                    };
-                    (tracer, gc_snapshot.heap_before_gc)
-                };
-
                 // OTP: `trace_gc(p, am_gc_*_start, ...)` fires BEFORE the GC
                 // sweep (erl_trace.c:1439).  DREAM emits the start event here,
                 // before the proc borrow block that runs the collection, so
@@ -7701,24 +7680,6 @@ impl Scheduler {
                     }
                 }
 
-                // The trace delivery above is a runtime mutation. In
-                // particular, a process tracing itself can gain an on-heap
-                // inbox message and sequence-token root. Refresh the safe
-                // plan after that mutation so collection capacity and the
-                // enumeration contract describe the same root-stable interval
-                // as the actual traversal. The initial plan remains
-                // only the pre-trace collection-trigger prediction.
-
-                let collection_root_plan = if will_gc && gc_tracer.is_some() {
-                    plan_running_gc_roots(
-                        active_kernel.process(),
-                        task,
-                        x_root_extent,
-                        y_gc_extent,
-                    )
-                } else {
-                    predicted_root_plan
-                };
                 let gc_timing_on = will_gc
                     && (msacc_on
                         || dreamvm_bif_erlang::trace::system_monitor_gc_on(
@@ -7754,8 +7715,8 @@ impl Scheduler {
                 // long_gc threshold comparison works for sub-ms GCs.
                 let mut gc_did_run = false;
                 let mut gc_elapsed = std::time::Duration::ZERO;
-                let mut gc_heap_young: usize = 0;
-                let mut gc_heap_old: usize = 0;
+                let gc_heap_young: usize;
+                let gc_heap_old: usize;
 
                 // The exact Store lease projects the interpreter Task and Process
                 // together while the slot driver holds only disjoint non-kernel I/O.
@@ -7767,20 +7728,23 @@ impl Scheduler {
                 // The arena's physical occupancy decision precedes this split.
                 // A non-collecting slot therefore performs no Rust-host scan,
                 // fiber lookup, or other native-owner absence proof. The safe
-                // collector already declared immutable root counts for its
-                // prediction and always enters this owner scope to perform its
-                // one mutable enumeration and materialize snapshots.
+                // collector counts and admits roots only when the physical
+                // boundary predicate requests collection.
                 // Drain an explicit self-GC request before entering the exact
                 // Task+Process root projection. A second request can be armed only
                 // after this slot releases its lease.
                 let explicit_gc = active_kernel.process_mut().take_gc_request();
 
-                let enter_gc_inventory = true;
-
-                if enter_gc_inventory {
+                if will_gc {
                     let current_stack_words = task.interp.stack_words;
-
-                    let root_plan = collection_root_plan;
+                    // Trace publication can add roots to a self-tracing owner.
+                    // Count the exact stopped inventory only after that effect.
+                    let root_plan = plan_running_gc_roots(
+                        active_kernel.process(),
+                        task,
+                        x_root_extent,
+                        y_gc_extent,
+                    );
 
                     let lexical_authority = task
                         .interp
@@ -7864,6 +7828,9 @@ impl Scheduler {
                             gc_elapsed = start.elapsed();
                         }
                         gc_did_run = should_gc;
+                }
+
+                {
 
                         let proc = active_kernel.process_mut();
 
