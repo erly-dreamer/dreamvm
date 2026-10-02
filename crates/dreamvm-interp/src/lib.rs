@@ -6005,7 +6005,7 @@ struct ResidentStatelessBifCohort {
     arguments: Box<[ProcessWord]>,
     literals_ready: bool,
     init_get_argument: Option<InitGetArgumentAnswer>,
-    config_fd: Option<selected_config_fd::ConfigFdCall>,
+    config_fd: Option<selected_config_fd::ConfigFdCallOwner>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
@@ -24413,6 +24413,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .try_reserve_exact(count)
             .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
         arguments.extend_from_slice(inputs);
+        let config_fd = selected_config_fd::ConfigFdCallOwner::prepare(init, domain, set)?;
         let result = self.reserve_resident_stateless_bif(
             target,
             site,
@@ -24432,21 +24433,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.resident_stateless_bif
                 .as_mut()
                 .expect("the configuration request installs its holder")
-                .config_fd = Some(selected_config_fd::ConfigFdCall {
-                init,
-                domain,
-                set,
-                snapshot: None,
-                detach: None,
-                sources: None,
-                import: None,
-                map: None,
-                lookup: None,
-                result: None,
-                map_ready: false,
-                map_install: None,
-                system_limit: false,
-            });
+                .config_fd = Some(config_fd);
         }
         result
     }
@@ -24464,7 +24451,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         holder
             .config_fd
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)
     }
 
@@ -43920,10 +43907,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 })
                                 .and_then(|count| {
                                     count.checked_add(
-                                        holder.config_fd.as_ref().map_or(
-                                            0,
-                                            selected_config_fd::ConfigFdCall::root_count,
-                                        ),
+                                        holder
+                                            .config_fd
+                                            .as_ref()
+                                            .map_or(0, |call| call.root_count()),
                                     )
                                 })
                                 .expect("stateless BIF root count overflowed")

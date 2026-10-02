@@ -48,6 +48,12 @@ existing refusal hint instead of retrying indefinitely. Flush settlement keeps
 OTP's receive body as its single selective-message authority.
 
 
+Configuration-FD calls retain their existing call owner in lazily allocated
+storage. Its allocation is admitted fallibly before publishing the request or
+performing cache, import or detach effects. Ordinary stateless BIF cohorts
+retain only an optional pointer for this configuration-specific state. The same
+mutable root visitor, retries and terminal retirement reach the retained call.
+
 ## Runtime boundary
 
 The interpreter runs a process slot. It does not own the run queue or decide

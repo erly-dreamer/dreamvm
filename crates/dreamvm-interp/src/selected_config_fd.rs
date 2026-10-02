@@ -66,6 +66,59 @@ pub(super) struct ConfigFdCall {
     pub(super) system_limit: bool,
 }
 
+/// Lazily allocated ownership for the sole configuration call in a cohort.
+/// The allocation is admitted before the request or any cache effect publishes.
+pub(super) struct ConfigFdCallOwner(Box<[ConfigFdCall; 1]>);
+
+impl ConfigFdCallOwner {
+    pub(super) fn prepare(
+        init: Arc<super::InitArgs>,
+        domain: VmIdentityDomain,
+        set: bool,
+    ) -> Result<Self, super::ResidentStatelessBifFailure> {
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(1)
+            .map_err(|_| super::ResidentStatelessBifFailure::HolderAllocation)?;
+        if storage.capacity() != 1 {
+            return Err(super::ResidentStatelessBifFailure::HolderAllocation);
+        }
+        storage.push(ConfigFdCall {
+            init,
+            domain,
+            set,
+            snapshot: None,
+            detach: None,
+            sources: None,
+            import: None,
+            map: None,
+            lookup: None,
+            result: None,
+            map_ready: false,
+            map_install: None,
+            system_limit: false,
+        });
+        let storage = storage
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("configuration storage contains exactly one call"));
+        Ok(Self(storage))
+    }
+}
+
+impl std::ops::Deref for ConfigFdCallOwner {
+    type Target = ConfigFdCall;
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl std::ops::DerefMut for ConfigFdCallOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
 pub(super) struct ConfigFdSources {
     pub(super) key: OwnedTerm,
     pub(super) value: Option<OwnedTerm>,
