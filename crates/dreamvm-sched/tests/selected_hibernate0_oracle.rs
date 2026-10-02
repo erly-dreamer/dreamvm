@@ -24,14 +24,14 @@ fn scenario() -> (
 ) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse hibernate_reclaim.beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower hibernate fixture");
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let module: DreamModule = lower(&repr, &bifs).expect("lower hibernate fixture");
     let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
         .expect("committed pinned OTP spawn/1 wrapper");
     let erlang = dreamvm_loader::parse_beam(erlang).expect("parse pinned erlang module");
-    let erlang = lower(&erlang, &BifTable::new()).expect("lower pinned erlang module");
+    let erlang = lower(&erlang, &bifs).expect("lower pinned erlang module");
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
     scheduler
         .activate_portable_module(Arc::new(erlang))
         .expect("activate pinned erlang module");
@@ -82,8 +82,11 @@ fn selected_hibernate_fixture_preserves_zero_arity_behavior() {
         },
         SpawnOpts::default(),
     );
+    let mut last_result = String::new();
     for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
+        let result = scheduler.run_one();
+        last_result = format!("{result:?}");
+        match result {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 assert_selected_ok(value);
                 return;
@@ -104,13 +107,52 @@ fn selected_hibernate_fixture_preserves_zero_arity_behavior() {
             RunResult::Exception(pid, error) if pid == entry => {
                 panic!("selected hibernate probe raised: {error:?}")
             }
+            RunResult::Exception(
+                pid,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "hibernate child {pid:?} raised {class:?}: {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(pid, error) => panic!("hibernate child {pid:?} raised {error:?}"),
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while driving selected hibernate probe")
+            }
+            RunResult::Exited(pid, SchedulerExitReason::Abnormal(reason), _) => {
+                panic!(
+                    "hibernate child {pid:?} exits abnormally: {:?}",
+                    owned_to_etf(reason)
+                );
+            }
+            RunResult::Drained => {
+                // The real fixture polls park status through receive-after.
+                // Empty runnable work does not advance its live timer deadline.
+                if let Some(until_timer) = scheduler.time_until_next_timer() {
+                    let wait_ms = until_timer.as_millis().min(10) as u64;
+                    if wait_ms != 0 {
+                        scheduler.park_for_io_public(wait_ms);
+                    }
+                }
             }
             _ => {}
         }
     }
-    panic!("selected hibernate probe exceeded its scheduler budget");
+    let retained = scheduler.test_with_resident(&entry, |process| {
+        (
+            process.status.clone(),
+            process.inbox.message_len(),
+            process.inbox.signal_len(),
+            process.has_staged_arrival(),
+        )
+    });
+    panic!(
+        "hibernate probe exceeded its scheduler budget: last={last_result}, exact entry={retained:?}, pending_traps={}",
+        scheduler.has_pending_traps()
+    );
 }
 
 fn run_pinned_otp() -> Option<String> {

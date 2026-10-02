@@ -48,11 +48,13 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_ir::{DreamModule, PortableModuleAtomImage, lower};
+use dreamvm_etf::owned_to_etf;
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{OwnedTerm, Pid as DreamPid};
 use dreamvm_trace::flags as trace_flags;
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -76,53 +78,49 @@ fn build_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
 /// accumulates messages without being consumed (used for both the tracer and
 /// the `Other` link target).
 fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
-    use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
-
-    let module_atom: erly_symbols::Atom = "parked_proc".parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let func_name = sched.atom_table().intern("run").expect("intern");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-    let m = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    let m = sched
-        .activate_portable_module(Arc::new(m))
-        .expect("activate exact parked owner");
-    sched.spawn_activated_module(
-        m,
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .expect("parse real waiting fixture");
+    let module = lower(&repr, &BifTable::new()).expect("lower real waiting fixture");
+    let owner = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate real tracer owner");
+    let function = sched
+        .atom_table()
+        .intern("watched")
+        .expect("intern waiting entry");
+    let pid = sched.spawn_activated_module(
+        owner,
         EntryPoint {
-            function: func_name,
+            function,
             args: vec![],
         },
         SpawnOpts::default(),
-    )
+    );
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Waiting(waiting) if waiting == pid => return pid,
+            RunResult::Exited(exited, reason, value) if exited == pid => panic!(
+                "tracer startup exited {reason:?}: {:?}",
+                owned_to_etf(value)
+            ),
+            RunResult::Exception(
+                exited,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if exited == pid => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "tracer startup raised {class:?}: {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("tracer startup failed: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("real tracer did not reach its receive park");
 }
 
 /// Run `trace_o2_events:run(Other)` with the given trace flags, returning the
@@ -136,7 +134,7 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
     let other_pid = spawn_parked(&mut sched);
 
     let run_fn = sched.atom_table().intern("run").expect("intern");
-    let other_term = Term::pid(other_pid.clone());
+    let other_term = owned_pid(&mut sched, other_pid.clone());
     let tracee_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
@@ -192,9 +190,7 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
         }
     }
 
-    sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists")
+    take_messages(&mut sched, &tracer_pid)
 }
 
 // ---------------------------------------------------------------------------
@@ -202,15 +198,12 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
 // ---------------------------------------------------------------------------
 
 fn assert_is_pid(t: &Term) {
-    assert!(
-        matches!(t.view(), ReprView::Pid(_)),
-        "expected a pid, got {t:?}"
-    );
+    assert!(matches!(&t, Term::Pid(_)), "expected a pid, got {t:?}");
 }
 
 fn assert_atom(t: &Term, expected: &str) {
-    match t.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
+    match &t {
+        Term::Atom(a) => assert_eq!(a.as_str(), expected, "atom mismatch"),
         other => panic!("expected atom {expected}, got {other:?}"),
     }
 }
@@ -222,7 +215,7 @@ fn assert_atom(t: &Term, expected: &str) {
 fn procs_events(msgs: &[Term]) -> Vec<Term> {
     msgs.iter()
         .filter(|t| {
-            let ReprView::Tuple(elems) = t.view() else {
+            let Term::Tuple(elems) = &t else {
                 return false;
             };
             // Tag is at index 2 for both `trace` (4-tuple) and `trace_ts`
@@ -231,9 +224,9 @@ fn procs_events(msgs: &[Term]) -> Vec<Term> {
                 return false;
             };
             matches!(
-                tag.view(),
-                ReprView::Atom(a) if matches!(
-                    a.atom().as_str(),
+                &tag,
+                Term::Atom(a) if matches!(
+                    a.as_str(),
                     "register" | "unregister" | "link" | "unlink" | "exit"
                 )
             )
@@ -247,7 +240,7 @@ fn procs_events(msgs: &[Term]) -> Vec<Term> {
 /// otherwise the 4-tuple `trace` form. Returns the timestamp element (5th) when
 /// present so the caller can check monotonic ordering.
 fn assert_proc_event<'a>(t: &'a Term, expected_tag: &str, with_ts: bool) -> Option<&'a Term> {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = &t else {
         panic!("expected trace tuple, got {t:?}");
     };
     let want_len = if with_ts { 5 } else { 4 };
@@ -275,31 +268,31 @@ fn procs_subevents_match_otp() {
 
     // register: Data = the name atom `o2_worker`.
     assert_proc_event(&events[0], "register", false);
-    if let ReprView::Tuple(e) = events[0].view() {
+    if let Term::Tuple(e) = &events[0] {
         assert_atom(&e[3], "o2_worker");
     }
 
     // link: Data = the Other pid.
     assert_proc_event(&events[1], "link", false);
-    if let ReprView::Tuple(e) = events[1].view() {
+    if let Term::Tuple(e) = &events[1] {
         assert_is_pid(&e[3]);
     }
 
     // unlink: Data = the Other pid.
     assert_proc_event(&events[2], "unlink", false);
-    if let ReprView::Tuple(e) = events[2].view() {
+    if let Term::Tuple(e) = &events[2] {
         assert_is_pid(&e[3]);
     }
 
     // unregister: Data = the name atom `o2_worker`.
     assert_proc_event(&events[3], "unregister", false);
-    if let ReprView::Tuple(e) = events[3].view() {
+    if let Term::Tuple(e) = &events[3] {
         assert_atom(&e[3], "o2_worker");
     }
 
     // exit: Data = the reason atom `normal`.
     assert_proc_event(&events[4], "exit", false);
-    if let ReprView::Tuple(e) = events[4].view() {
+    if let Term::Tuple(e) = &events[4] {
         assert_atom(&e[3], "normal");
     }
 }
@@ -311,14 +304,11 @@ fn procs_subevents_match_otp() {
 /// Read a `{MS, S, US}` now-timestamp 3-tuple as a total microsecond count for
 /// monotonic-ordering comparison (the oracle asserts ordering, not values).
 fn now_ts_micros(t: &Term) -> i128 {
-    let ReprView::Tuple(e) = t.view() else {
+    let Term::Tuple(e) = &t else {
         panic!("expected timestamp 3-tuple, got {t:?}");
     };
     assert_eq!(e.len(), 3, "now-timestamp must be a 3-tuple: {t:?}");
-    let g = |x: &Term| match x.view() {
-        ReprView::Int(n) => n as i128,
-        other => panic!("timestamp component not an int: {other:?}"),
-    };
+    let g = |x: &Term| i128::from(integer(x));
     g(&e[0]) * 1_000_000_000_000 + g(&e[1]) * 1_000_000 + g(&e[2])
 }
 
@@ -357,7 +347,7 @@ fn monotonic_timestamp_is_bare_integer() {
     // monotonic_timestamp: the 5th element is a BARE integer (not a tuple).
     let mut last: Option<i64> = None;
     for event in &events {
-        let ReprView::Tuple(e) = event.view() else {
+        let Term::Tuple(e) = &event else {
             panic!("expected trace_ts tuple");
         };
         assert_eq!(
@@ -366,9 +356,7 @@ fn monotonic_timestamp_is_bare_integer() {
             "monotonic ts must be the 5-tuple form: {event:?}"
         );
         assert_atom(&e[0], "trace_ts");
-        let ReprView::Int(n) = e[4].view() else {
-            panic!("monotonic_timestamp must be a bare integer, got {:?}", e[4]);
-        };
+        let n = integer(&e[4]);
         if let Some(prev) = last {
             assert!(
                 n >= prev,
@@ -389,7 +377,7 @@ fn strict_monotonic_timestamp_is_time_unique_pair() {
     // 2-tuple. The unique component is strictly increasing across events.
     let mut last_unique: Option<i64> = None;
     for event in &events {
-        let ReprView::Tuple(e) = event.view() else {
+        let Term::Tuple(e) = &event else {
             panic!("expected trace_ts tuple");
         };
         assert_eq!(
@@ -397,7 +385,7 @@ fn strict_monotonic_timestamp_is_time_unique_pair() {
             5,
             "strict-mono ts must be the 5-tuple form: {event:?}"
         );
-        let ReprView::Tuple(pair) = e[4].view() else {
+        let Term::Tuple(pair) = &e[4] else {
             panic!(
                 "strict_monotonic_timestamp must be a 2-tuple, got {:?}",
                 e[4]
@@ -409,12 +397,13 @@ fn strict_monotonic_timestamp_is_time_unique_pair() {
             "strict-mono ts pair must be {{Time, Unique}}"
         );
         assert!(
-            matches!(pair[0].view(), ReprView::Int(_)),
+            matches!(
+                &pair[0],
+                Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+            ),
             "time must be an integer"
         );
-        let ReprView::Int(unique) = pair[1].view() else {
-            panic!("unique must be an integer");
-        };
+        let unique = integer(&pair[1]);
         if let Some(prev) = last_unique {
             assert!(
                 unique > prev,
@@ -437,12 +426,12 @@ fn running_emits_in_out_scheduler_events() {
     let sched_events: Vec<&Term> = msgs
         .iter()
         .filter(|t| {
-            let ReprView::Tuple(elems) = t.view() else {
+            let Term::Tuple(elems) = &t else {
                 return false;
             };
             matches!(
-                elems.get(2).map(|x| x.view()),
-                Some(ReprView::Atom(a)) if matches!(a.atom().as_str(), "in" | "out")
+                elems.get(2).map(|x| x),
+                Some(Term::Atom(a)) if matches!(a.as_str(), "in" | "out")
             )
         })
         .collect();
@@ -458,38 +447,41 @@ fn running_emits_in_out_scheduler_events() {
     let mut saw_in = false;
     let mut saw_out = false;
     for ev in &sched_events {
-        let ReprView::Tuple(elems) = ev.view() else {
+        let Term::Tuple(elems) = &ev else {
             unreachable!()
         };
         assert_atom(&elems[0], "trace");
         assert_is_pid(&elems[1]);
-        let ReprView::Atom(tag) = elems[2].view() else {
+        let Term::Atom(tag) = &elems[2] else {
             unreachable!()
         };
-        match tag.atom().as_str() {
+        match tag.as_str() {
             "in" => saw_in = true,
             "out" => saw_out = true,
             _ => unreachable!(),
         }
         // MFA is either {M, F, Arity} or the bare integer 0 (OTP's
         // `make_small(0)` fallback when the current function is unknown).
-        match elems[3].view() {
-            ReprView::Tuple(mfa) => {
+        match &elems[3] {
+            Term::Tuple(mfa) => {
                 assert_eq!(mfa.len(), 3, "MFA must be a 3-tuple: {ev:?}");
                 assert!(
-                    matches!(mfa[0].view(), ReprView::Atom(_)),
+                    matches!(&mfa[0], Term::Atom(_)),
                     "MFA module must be an atom"
                 );
                 assert!(
-                    matches!(mfa[1].view(), ReprView::Atom(_)),
+                    matches!(&mfa[1], Term::Atom(_)),
                     "MFA function must be an atom"
                 );
                 assert!(
-                    matches!(mfa[2].view(), ReprView::Int(_)),
+                    matches!(
+                        &mfa[2],
+                        Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+                    ),
                     "MFA arity must be an int"
                 );
             }
-            ReprView::Int(0) => {}
+            Term::SmallInteger(0) | Term::Integer(0) => {}
             other => panic!("scheduler MFA must be {{M,F,A}} or 0, got {other:?}"),
         }
     }
@@ -498,4 +490,74 @@ fn running_emits_in_out_scheduler_events() {
         saw_out,
         "expected at least one `out` event: {sched_events:?}"
     );
+}
+
+fn integer(value: &Term) -> i64 {
+    match value {
+        Term::SmallInteger(value) => i64::from(*value),
+        Term::Integer(value) => i64::from(*value),
+        Term::BigInt(value) => {
+            let magnitude = value
+                .digits
+                .iter()
+                .rev()
+                .try_fold(0_i128, |n, byte| {
+                    n.checked_mul(256)?.checked_add(i128::from(*byte))
+                })
+                .expect("timestamp magnitude fits i128");
+            let signed = if value.sign == erly_etf::Sign::Negative {
+                -magnitude
+            } else {
+                magnitude
+            };
+            i64::try_from(signed).expect("timestamp fits i64")
+        }
+        other => panic!("expected integer, got {other:?}"),
+    }
+}
+fn take_messages(scheduler: &mut Scheduler, tracer: &DreamPid) -> Vec<Term> {
+    assert!(
+        scheduler.test_with_resident_ops(|residents| residents.reset_receive_save(tracer)),
+        "reset tracer selective receive cursor"
+    );
+    let mut messages = Vec::new();
+    for _ in 0..50_000 {
+        match scheduler.test_take_mailbox_message(tracer) {
+            Ok(Some(message)) => {
+                messages.push(owned_to_etf(message).expect("portable trace event"))
+            }
+            Ok(None) => return messages,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(failure) => panic!("tracer mailbox take failed: {failure:?}"),
+        }
+    }
+    panic!("tracer mailbox detach exceeded existing trace scheduler budget");
+}
+fn owned_pid(scheduler: &mut Scheduler, identity: DreamPid) -> OwnedTerm {
+    let coroutine = dreamvm_fiber::TestCoroutine::new(move |_yielder, ()| {
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+            let value = builder.pid(identity)?;
+            builder.select_result(value)
+        }))
+    });
+    let pid = dreamvm_sched::fiber::spawn_fiber(
+        scheduler,
+        dreamvm_fiber::FiberFuture::new(coroutine, "trace-pid-input".to_owned()),
+    );
+    for _ in 0..2_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if exited == pid =>
+            {
+                return value;
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("PID input producer raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("PID input producer did not complete");
 }

@@ -292,6 +292,21 @@ fn reaping_before_fiber_bootstrap_drops_the_deposited_future() {
         },
     );
 
+    // Complete cold entry materialization before observing priority service.
+    let mut sibling_ready = false;
+    for _ in 0..200_000 {
+        match sched.run_one() {
+            RunResult::Yielded(pid) if pid == sibling => {
+                sibling_ready = true;
+                break;
+            }
+            RunResult::Waiting(pid) if pid == sibling => {}
+            RunResult::Drained => std::thread::yield_now(),
+            other => panic!("sibling startup failed: {other:?}"),
+        }
+    }
+    assert!(sibling_ready, "high-priority sibling never became ready");
+
     let dropped = Arc::new(AtomicBool::new(false));
     let captured = CapturedDrop(Arc::clone(&dropped));
     let (pid_tx, pid_rx) = std::sync::mpsc::channel();
@@ -336,13 +351,20 @@ fn reaping_before_fiber_bootstrap_drops_the_deposited_future() {
     // The request is owner-accepted before its receiver disappears. Failed
     // delivery closes the exact Pending generation in this same drain, before
     // strict priority gives the slot to the existing high-priority process.
-    assert!(matches!(sched.run_one(), RunResult::Yielded(pid) if pid == sibling));
+    let slot = sched.run_one();
     let fiber_pid = dropper.join().expect("reply dropper does not panic");
 
-    assert!(!sched.test_with_resident_ops(|residents| residents.is_alive(&fiber_pid)));
+    assert!(
+        !sched.test_with_resident_ops(|residents| residents.is_alive(&fiber_pid)),
+        "cancelled child must close in the acceptance drain: fiber={fiber_pid:?}, sibling={sibling:?}, slot={slot:?}"
+    );
     assert!(
         dropped.load(Ordering::SeqCst),
-        "reaping an unbootstrapped fiber must drop its captured resources"
+        "reaping an unbootstrapped fiber must drop its captured resources: fiber={fiber_pid:?}, sibling={sibling:?}, slot={slot:?}"
+    );
+    assert!(
+        matches!(&slot, RunResult::Yielded(pid) if pid == &sibling),
+        "the high-priority sibling must run after same-drain startup close: sibling={sibling:?}, fiber={fiber_pid:?}, slot={slot:?}"
     );
 }
 

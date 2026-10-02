@@ -177,12 +177,6 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
         1,
     );
     assert_eq!(routes.len(), 1, "exact classify trace route is registered");
-    eprintln!("trace route before workload: {routes:?}");
-    eprintln!(
-        "tracee flags before workload: {:?}",
-        sched.test_with_resident(&tracee_pid, |process| process.flags.effective_trace_flags())
-    );
-
     // Drive until the tracee exits.
     let mut completed = false;
     for _ in 0..50_000 {
@@ -229,14 +223,6 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
         "trace workload exceeded its existing scheduler budget"
     );
 
-    eprintln!(
-        "tracer after workload (visible, staged, pending): {:?}",
-        sched.test_with_resident(&tracer_pid, |process| (
-            process.inbox.message_len(),
-            process.has_staged_arrival(),
-            process.pending_signal_len()
-        ))
-    );
     // Read the tracer's mailbox in order (it never consumed).
     take_trace_messages(&mut sched, &tracer_pid)
 }
@@ -933,7 +919,7 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
         {
             let mut map = vm.trace.write().unwrap();
             let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
-            reg.patterns.insert(
+            reg.local_patterns.insert(
                 MfaKey {
                     module: "trace_matchspec".to_string(),
                     function: "boom".to_string(),
@@ -1118,14 +1104,24 @@ fn single_arg(value: &Term) -> (&Term, &Term) {
     (&elements[0], tail.as_ref())
 }
 fn take_trace_messages(scheduler: &mut Scheduler, tracer: &Pid) -> Vec<Term> {
+    assert!(
+        scheduler.test_with_resident_ops(|residents| residents.reset_receive_save(tracer)),
+        "reset tracer selective receive cursor"
+    );
     let mut messages = Vec::new();
-    while let Some(message) = scheduler
-        .test_take_mailbox_message(tracer)
-        .expect("tracer mailbox owner")
-    {
-        messages.push(owned_to_etf(message).expect("portable trace message"));
+    for _ in 0..50_000 {
+        match scheduler.test_take_mailbox_message(tracer) {
+            Ok(Some(message)) => {
+                messages.push(owned_to_etf(message).expect("portable trace event"))
+            }
+            Ok(None) => return messages,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(failure) => panic!("tracer mailbox take failed: {failure:?}"),
+        }
     }
-    messages
+    panic!("tracer mailbox detach exceeded existing trace scheduler budget");
 }
 
 /// Produce the match-spec source in this scheduler's real destination heap,
