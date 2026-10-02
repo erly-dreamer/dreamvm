@@ -1900,3 +1900,9 @@ snapshot generation, pending semantic need and nil tail. Its synchronous
 loan validates these roles and the extracted continuation before lexical
 projection, marks fulfillment only on success, and keeps the existing
 cancel or bind protocol. Inventory-only cross-snapshot ordinals are absent.
+
+A ready map-update point lends its exact current result, key and value
+roles to a nonmoving installer under the retained request and dispatch owner.
+Selection, route, hash, category namespace and quiescent semantic state must
+match before the callback runs. Only the current result slot may change; a
+miss retains the original holder for complete inventory admission.

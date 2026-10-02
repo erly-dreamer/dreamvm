@@ -31883,6 +31883,79 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Lend one ready point's exact holder slots to a nonmoving installer.
+    ///
+    /// Only the current result slot is mutable. A fitting install publishes
+    /// there under the unchanged owner; a miss leaves every holder word intact
+    /// for the complete-root installer. No word escapes the scoped callback.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_map_update_point_install_slots<Output>(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+        selection: usize,
+        current_map_role: usize,
+        key_role: usize,
+        value_role: usize,
+        hash: u64,
+        route: PreparedMapUpdatePointRoute,
+        install: impl FnOnce(&mut ProcessWord, ProcessWord, ProcessWord) -> Output,
+    ) -> Result<Output, MapUpdateSettlementFailure> {
+        let holder = self
+            .resident_map_update
+            .as_mut()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || holder.y_extent != request.y_extent
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || self.ip != request.resume_ip
+            || !matches!(
+                holder.stage,
+                ResidentMapUpdateStage::PointReady {
+                    selection: active,
+                    route: active_route,
+                } if active == selection && active_route == route
+            )
+            || holder.operation == ResidentMapUpdateOperation::Remove
+            || holder.semantic_root_admission.is_some()
+            || holder.resident_candidate_root.is_some()
+            || !holder.candidate_semantics.is_clear()
+            || !holder.flat_promotion_hashes.is_empty()
+            || !holder.flat_promotion_roles.is_empty()
+            || !holder.flat_promotion_order.is_empty()
+            || holder.current_result_category_ordinal()? != current_map_role
+            || holder.selected_point_roles(selection)? != (key_role, value_role, hash)
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        let current = holder
+            .current_result_semantic_ordinal
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        if current != holder.semantic_root_prefix
+            || current.checked_add(1) != Some(holder.semantic_roots.len())
+            || current_map_role == key_role
+            || current_map_role == value_role
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        let key = holder
+            .category_word(key_role)
+            .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+        let value = holder
+            .category_word(value_role)
+            .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+        let current_map = holder
+            .semantic_roots
+            .get_mut(current)
+            .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+        if *current_map == self.nil_word {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        Ok(install(current_map, key, value))
+    }
+
     /// Advance after one stopped holder-private point installation.
     #[doc(hidden)]
     pub fn finish_map_update_point_install(
