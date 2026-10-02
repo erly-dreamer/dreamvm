@@ -1521,6 +1521,21 @@ impl Scheduler {
                     if trap_parked_requester {
                         let _ = self.kernel.publish_pending_trap(pid);
                     }
+                    // General service may also own an interrupted semantic
+                    // instruction. Completing introspection must publish the
+                    // saved executable continuation before that coalesced
+                    // service retires; restoring Waiting alone loses its wake.
+                    // A mailbox/future trap keeps its existing trap publisher.
+                    let semantic_resume = self
+                        .kernel
+                        .with_beam_task(pid, |task| task.has_active_lexical_semantic_workspace())
+                        .unwrap_or(false);
+                    if !trap_parked_requester
+                        && (resume_target || semantic_resume)
+                        && !self.wake_lexical_semantic_service(pid)
+                    {
+                        return false;
+                    }
                 }
                 Ok(false) => {}
                 Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Retry) => {
