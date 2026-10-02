@@ -6077,6 +6077,11 @@ impl FragmentHeapCopySource {
             .expect("a live heap-copy source owns one Fragment backing")
     }
 
+    /// Registered physical backing bytes, excluding external owner graphs.
+    pub(super) fn registered_backing_requested_bytes(&self) -> u64 {
+        self.backing().registration.backing_requested_bytes
+    }
+
     pub(super) fn storage(&self) -> &FragmentBackingV1 {
         self.backing().fragment_storage()
     }

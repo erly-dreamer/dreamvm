@@ -65,6 +65,7 @@ struct VisitFrame {
 enum FragmentCopyMapMode {
     Canonical,
     ModuleLiteral,
+    DirectOnly,
 }
 
 fn push_module_literal_local_children(
@@ -652,7 +653,8 @@ impl FragmentCopyPlan {
             copy_faults,
             FragmentCopyMapMode::Canonical,
             None,
-        )
+        )?
+        .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
     pub(super) fn prepare_module_literal(
@@ -668,7 +670,8 @@ impl FragmentCopyPlan {
             copy_faults,
             FragmentCopyMapMode::ModuleLiteral,
             None,
-        )
+        )?
+        .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
     #[allow(
@@ -696,6 +699,45 @@ impl FragmentCopyPlan {
                 FragmentCopyMapMode::Canonical
             },
             Some((resident, vm, previous)),
+        )?
+        .ok_or(FragmentHeapCopyRejection::InvalidReference)
+    }
+
+    /// Charge the sealed backing before direct-family discovery. Unsupported
+    /// families retain the caller's original source for complete installation.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the direct attempt keeps the existing qualified copy inputs and borrowed charge"
+    )]
+    pub(super) fn prepare_qualified_direct_charging(
+        source: &FragmentHeapCopySource,
+        first_direct_index: usize,
+        first_descriptor_slot: usize,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+        resident: &LiveB5Source<'_>,
+        vm: &crate::vm_identity::VmIdentityDomain,
+        previous: Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+        charge: &mut impl FnMut(usize),
+    ) -> Result<Option<Self>, FragmentHeapCopyRejection> {
+        if !source.vm().same_vm(vm) {
+            return Err(FragmentHeapCopyRejection::Admission(
+                FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+            ));
+        }
+        let bytes =
+            usize::try_from(source.registered_backing_requested_bytes()).unwrap_or(usize::MAX);
+        charge(
+            bytes
+                .saturating_add(source.root_count().saturating_mul(128))
+                .saturating_mul(128),
+        );
+        Self::prepare_with_map_mode(
+            source,
+            first_direct_index,
+            first_descriptor_slot,
+            copy_faults,
+            FragmentCopyMapMode::DirectOnly,
+            Some((resident, vm, previous)),
         )
     }
 
@@ -714,7 +756,7 @@ impl FragmentCopyPlan {
             &crate::vm_identity::VmIdentityDomain,
             Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
         )>,
-    ) -> Result<Self, FragmentHeapCopyRejection> {
+    ) -> Result<Option<Self>, FragmentHeapCopyRejection> {
         let root_count = source.root_count();
         let mut roots = Vec::new();
         roots
@@ -728,7 +770,7 @@ impl FragmentCopyPlan {
             );
         }
         let module_literal_lineage = match map_mode {
-            FragmentCopyMapMode::Canonical => None,
+            FragmentCopyMapMode::Canonical | FragmentCopyMapMode::DirectOnly => None,
             FragmentCopyMapMode::ModuleLiteral => {
                 let selected_hamt_states = source
                     .module_literal_hamt_states()
@@ -765,6 +807,7 @@ impl FragmentCopyPlan {
             }
         };
         let map_schedule = match module_literal_lineage {
+            _ if matches!(map_mode, FragmentCopyMapMode::DirectOnly) => None,
             Some(_) => None,
             None => Some(
                 prepare_fragment_copy_map_schedule(source, &roots)
@@ -827,6 +870,14 @@ impl FragmentCopyPlan {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
 
         while let Some(frame) = stack.pop() {
+            if matches!(map_mode, FragmentCopyMapMode::DirectOnly)
+                && !matches!(
+                    frame.root.shape(),
+                    FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+                )
+            {
+                return Ok(None);
+            }
             let locus = FragmentLocus::from(frame.root);
             if frame.exit {
                 states.insert(locus, VisitState::Complete);
@@ -2096,7 +2147,7 @@ impl FragmentCopyPlan {
                 rss_bytes: None,
             }
         };
-        Ok(Self {
+        Ok(Some(Self {
             objects: finish_exact_box(objects, object_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             by_locus,
@@ -2111,7 +2162,7 @@ impl FragmentCopyPlan {
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             #[cfg(test)]
             planning_report,
-        })
+        }))
     }
 
     pub(super) fn objects(&self) -> &[PlannedFragmentObject] {

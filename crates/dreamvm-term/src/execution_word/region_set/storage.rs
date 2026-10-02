@@ -27979,9 +27979,6 @@ impl RegionSetOwner {
                 self.shallow_validate_root_word(&identity, *word)
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             }
-            if !prepared.imported.shared.is_empty() {
-                return Ok(None);
-            }
             self.try_install_inline_imported_tuple_update(
                 lease,
                 roots,
@@ -28144,27 +28141,19 @@ impl RegionSetOwner {
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
-                let copy_plan = FragmentCopyPlan::prepare_qualified(
+                let Some(copy_plan) = FragmentCopyPlan::prepare_qualified_direct_charging(
                     fragment,
                     next_direct,
                     descriptor.cold_len,
                     &copy_faults,
                     &source,
                     &lease.vm_identity_domain(),
-                    true,
                     Some((&sources[..index], &plans)),
-                )?;
-                // Charge discovered graph planning and copy work before any
-                // publication, including plans that require moving fallback.
-                charge(
-                    copy_plan
-                        .objects()
-                        .len()
-                        .saturating_add(copy_plan.direct_words)
-                        .saturating_add(copy_plan.exported().len())
-                        .saturating_add(1)
-                        .saturating_mul(128),
-                );
+                    &mut charge,
+                )?
+                else {
+                    return Ok(None);
+                };
                 if !copy_plan.descriptor_inputs.is_empty()
                     || copy_plan.binary_inputs.iter().any(Option::is_some)
                     || copy_plan.direct_starts.len() != copy_plan.direct_words
@@ -61809,6 +61798,225 @@ mod tests {
             })
             .unwrap();
         owner.close();
+        // Shared literal aliases and the enclosing record publish together.
+        // The explicit vacant tail fits the complete tuple/cons graph.
+        let literal = EtfTerm::Tuple(vec![EtfTerm::List {
+            elements: vec![EtfTerm::SmallInteger(7), EtfTerm::SmallInteger(9)],
+            tail: Box::new(EtfTerm::Nil),
+        }]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        for inject_refusal in [false, true] {
+            let input = FreshB5Input {
+                young: FreshDirectInput {
+                    words: vec![
+                        ObjectStorageWord::header(ObjectKind::Tuple, 3).unwrap(),
+                        ObjectStorageWord::execution(ExecutionWord::small(17).unwrap()),
+                        ObjectStorageWord::execution(ExecutionWord::small(23).unwrap()),
+                        ObjectStorageWord::execution(ExecutionWord::small(29).unwrap()),
+                    ]
+                    .into_boxed_slice(),
+                    starts: vec![
+                        DirectStartShape::Boxed,
+                        DirectStartShape::Interior,
+                        DirectStartShape::Interior,
+                        DirectStartShape::Interior,
+                    ]
+                    .into_boxed_slice(),
+                    capacity: 32,
+                },
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            };
+            let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
+            let source = owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap();
+            let roots = [source, source];
+            let before = owner_projection_state(&owner);
+            let lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+            if !inject_refusal {
+                let foreign = Domain::new();
+                let foreign_cohort = foreign
+                    .lease
+                    .activate_module_literal_image(
+                        &[ModuleLiteralInput::etf(&literal)],
+                        module_literal_activation_identity(),
+                        |atom| {
+                            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                        },
+                    )
+                    .unwrap();
+                let foreign_before = foreign.lease.fragment_lifecycle_snapshot_for_test();
+                let foreign_prepared = PreparedTermBuildPlan::build(3, |builder, roles| {
+                    let source = builder.existing(roles.get(0).unwrap())?;
+                    let left = builder.existing(roles.get(1).unwrap())?;
+                    let right = builder.existing(roles.get(2).unwrap())?;
+                    let result = builder.tuple_update(source, 3, &[(1, left), (2, right)])?;
+                    builder.select_result(result)
+                })
+                .unwrap()
+                .prepare_same_vm_native_record_term_build(
+                    prepare_module_literal_batch(&foreign_cohort, &[0, 0], &foreign.lease),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0])).unwrap(),
+                )
+                .unwrap();
+                let (foreign_prepared, rejection) = owner
+                    .try_install_prepared_record_build(
+                        &domain.lease,
+                        &roots,
+                        foreign_prepared,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        |_| {},
+                    )
+                    .err()
+                    .expect("a foreign literal cannot join valid local record roots");
+                assert_eq!(
+                    rejection,
+                    RegionSetFragmentInstallRejection::SourceVmMismatch
+                );
+                assert_eq!(owner_projection_state(&owner), before);
+                assert_eq!(
+                    foreign.lease.fragment_lifecycle_snapshot_for_test(),
+                    foreign_before
+                );
+                assert_eq!(foreign_prepared.imported.roles.len(), 2);
+                assert_eq!(foreign_prepared.imported.shared.len(), 1);
+                assert!(!foreign_prepared.retire_contained());
+            }
+            let prepared = PreparedTermBuildPlan::build(3, |builder, roles| {
+                let source = builder.existing(roles.get(0).unwrap())?;
+                let left = builder.existing(roles.get(1).unwrap())?;
+                let right = builder.existing(roles.get(2).unwrap())?;
+                let result = builder.tuple_update(source, 3, &[(1, left), (2, right)])?;
+                builder.select_result(result)
+            })
+            .unwrap()
+            .prepare_same_vm_native_record_term_build(
+                prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0])).unwrap(),
+            )
+            .unwrap();
+            let commit = if inject_refusal {
+                let (prepared, rejection) = owner
+                    .try_install_shared_literal_record_build(
+                        &domain.lease,
+                        &roots,
+                        prepared,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        |_| {},
+                        OwnedTermImportBatchFaultSelector::selected(
+                            OwnedTermImportBatchFaultPoint::Copy(
+                                FragmentHeapCopyFaultPoint::BeforeSwap,
+                            ),
+                        ),
+                    )
+                    .err()
+                    .expect("the combined graph refuses before its sole write");
+                assert_eq!(
+                    rejection,
+                    RegionSetFragmentInstallRejection::OwnerStorageInvariant
+                );
+                assert_eq!(owner_projection_state(&owner), before);
+                assert_eq!(
+                    domain.lease.fragment_lifecycle_snapshot_for_test(),
+                    lifecycle
+                );
+                assert_eq!(prepared.imported.roles.len(), 2);
+                assert_eq!(prepared.imported.shared.len(), 1);
+                let commit = owner
+                    .install_prepared_same_vm_module_literal_term_build(
+                        &domain.lease,
+                        Box::new(roots),
+                        prepared,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap();
+                (commit.exported_root, commit.rewritten_existing_roots[0])
+            } else {
+                let commit = owner
+                    .try_install_prepared_record_build(
+                        &domain.lease,
+                        &roots,
+                        prepared,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        |_| {},
+                    )
+                    .unwrap_or_else(|_| panic!("qualified shared record must prepare"))
+                    .unwrap_or_else(|_| panic!("the complete direct graph fits its vacant tail"));
+                assert!(commit.rewritten_existing_roots.is_none());
+                assert!(!commit.retirement_incident);
+                let after = owner_projection_state(&owner);
+                assert_eq!(after.base_address, before.base_address);
+                assert_eq!(after.requested_bytes, before.requested_bytes);
+                assert_eq!(after.descriptor.old_len, before.descriptor.old_len);
+                assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len);
+                assert_eq!(commit.constructed_objects, 4);
+                assert_eq!(commit.constructed_words, 10);
+                for root in roots {
+                    owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
+                }
+                (commit.exported_root, source)
+            };
+            owner
+                .with_term_ref(&domain.lease, commit.0, |tuple| {
+                    assert_eq!(
+                        tuple.tuple_element_word(1).unwrap(),
+                        tuple.tuple_element_word(2).unwrap()
+                    );
+                    tuple
+                        .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(17)))
+                        .unwrap()
+                        .unwrap();
+                    tuple
+                        .with_tuple_element(1, |literal| {
+                            literal
+                                .with_tuple_element(0, |list| {
+                                    let mut values = Vec::new();
+                                    assert_eq!(
+                                        list.visit_list(2, |item| {
+                                            let RegionSetListItem::Element(value) = item else {
+                                                panic!("literal list must stay proper")
+                                            };
+                                            values.push(value.as_small().unwrap());
+                                            true
+                                        })
+                                        .unwrap(),
+                                        RegionSetListVisit::Proper { elements: 2 }
+                                    );
+                                    assert_eq!(values, [7, 9]);
+                                })
+                                .unwrap()
+                                .unwrap();
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap();
+            owner
+                .with_term_ref(&domain.lease, commit.1, |source| {
+                    source
+                        .with_tuple_element(1, |value| assert_eq!(value.as_small(), Some(23)))
+                        .unwrap()
+                        .unwrap();
+                    source
+                        .with_tuple_element(2, |value| assert_eq!(value.as_small(), Some(29)))
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap();
+            owner.close();
+        }
     }
 
     #[test]

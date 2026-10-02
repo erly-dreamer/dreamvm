@@ -15,6 +15,10 @@ resident children retain live-root admission. Shape or capacity misses return
 the same prepared literal cohort. Before moving installation, every original
 source word and local-to-complete ordinal is validated before the prepared plan
 is rebound. Other imported shapes retain the complete-root transaction.
+The fitting literal planner checks the source VM directly and charges its
+registered backing extent before discovery. Unsupported families decline
+before map or descriptor payload preparation; no unrelated owner census is
+needed for that charge.
 
 ## Purpose
 
