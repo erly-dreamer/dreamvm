@@ -2729,8 +2729,9 @@ fn push_port_trace_unsigned(
             Progress::Failed { error, .. } => return Err(error),
         }
     };
+    let (chunks, _deferred_magic) = encoded.into_parts();
     let mut version = true;
-    for chunk in encoded.chunks() {
+    for chunk in &chunks {
         let body = if version {
             version = false;
             debug_assert_eq!(chunk.first(), Some(&131));
