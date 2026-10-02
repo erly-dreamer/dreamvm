@@ -557,7 +557,6 @@ pub(crate) struct RunningGcSnapshot {
     minor_escalates: bool,
     gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
-    tracer: Option<DreamPid>,
     max_heap_size: Option<usize>,
 
     max_heap_size_kill: bool,
@@ -621,7 +620,6 @@ impl Default for RunningGcSnapshot {
             minor_escalates: false,
             gc_request: None,
             trace_flags: 0,
-            tracer: None,
 
             max_heap_size: None,
 
@@ -7563,7 +7561,6 @@ impl Scheduler {
                         // events are suppressed for a sensitive process, matching
                         // OTP's collapsed `all_trace_flags`.
                         trace_flags: p.flags.effective_trace_flags(),
-                        tracer: p.flags.tracer.clone(),
 
                         max_heap_size: p.flags.max_heap_size,
 
