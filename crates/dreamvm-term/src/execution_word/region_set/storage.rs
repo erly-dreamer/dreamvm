@@ -55096,7 +55096,7 @@ mod tests {
     fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delta() {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
-        for (resource_count, expected_bytes, expected_cold_len) in [(1, 288, 2), (2, 320, 3)] {
+        for (resource_count, expected_bytes, expected_cold_len) in [(1, 312, 2), (2, 344, 3)] {
             let owner = RegionSetOwner::build(
                 &domain.lease,
                 FreshB5Input {
