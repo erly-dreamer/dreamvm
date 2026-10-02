@@ -1,10 +1,9 @@
 //! Real-BEAM oracle for the complete selected send destination boundary.
 //!
 //! The committed fixture exercises the `send` opcode and external
-//! `erlang:send/2,3` calls. Profile-neutral rows compare the default and
-//! selected runtimes to the pinned OTP result surface. Selected-only rows
-//! inspect the typed distribution and trace terminals which replace raw
-//! `Term` routing.
+//! `erlang:send/2,3` calls. Ordinary runtime results match the pinned OTP
+//! surface. Distribution and trace rows inspect the typed terminals used by
+//! the sole runtime authority.
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -724,7 +723,6 @@ fn erlang_send3_call_shapes_route_local_and_noconnect_destinations() {
         atom("ok")
     );
     let dead_sends = scenario.scheduler.dist_outbox().take_sends();
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert!(
         dead_sends.is_empty(),
         "selected send to a dead local pid has no distribution side effect",
@@ -763,7 +761,6 @@ fn send3_options_and_priority_alias_order_match_pinned_otp() {
         "send3_matrix",
         &[EtfTerm::Reference(priority_alias.to_erly())],
     );
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert!(scenario.scheduler.test_with_resident_ops(|residents| {
         residents.insert_priority_alias(priority_alias, sender.clone())
     }));
