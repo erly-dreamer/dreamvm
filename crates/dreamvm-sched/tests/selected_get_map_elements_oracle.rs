@@ -9182,8 +9182,13 @@ fn selected_literal_identity_across_calls_and_gc_matches_pinned_otp() {
          2=length([ok || {{call,0,{{map_ops_test,literal_tuple,0}}}}<-SendCode]), \
          true=lists:member(send,SendCode), \
          true=lists:member(remove_message,SendCode), \
+         {{value,{{function,literal_hamt_child_identity_across_gc,0,_,HamtCode}}}}= \
+             lists:search(fun({{function,N,A,_,_}})-> \
+                 N=:=literal_hamt_child_identity_across_gc andalso A=:=0 end,Functions), \
+         3=length([ok || {{call,0,{{map_ops_test,literal_child_map,0}}}}<-HamtCode]), \
          Result=[map_ops_test:literal_identity_across_gc(), \
-                 map_ops_test:literal_identity_after_self_send()], \
+                 map_ops_test:literal_identity_after_self_send(), \
+                 map_ops_test:literal_hamt_child_identity_across_gc()], \
          ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)),halt().",
         fixture.display(),
         fixture.display(),
@@ -9206,6 +9211,7 @@ fn selected_literal_identity_across_calls_and_gc_matches_pinned_otp() {
         etf_list(vec![
             EtfTerm::Tuple(vec![etf_atom("true"), etf_atom("true")]),
             EtfTerm::Tuple(vec![etf_atom("true"), etf_atom("true")]),
+            EtfTerm::Tuple(vec![etf_atom("true"); 4]),
         ])
     );
     let mut scenario = Scenario::new(FIXTURE);
@@ -9222,6 +9228,7 @@ fn selected_literal_identity_across_calls_and_gc_matches_pinned_otp() {
         etf_list(vec![
             scenario.run_etf("literal_identity_across_gc", vec![]),
             scenario.run_etf("literal_identity_after_self_send", vec![]),
+            scenario.run_etf("literal_hamt_child_identity_across_gc", vec![]),
         ]),
         expected
     );

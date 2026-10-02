@@ -5,10 +5,11 @@
 %%   put_map_assoc / put_map_exact: erts_maps_put / badkey error
 -module(map_ops_test).
 -compile([{nowarn_possibly_unsafe_function, {erlang, list_to_atom, 1}}]).
--compile({no_inline, [literal_tuple/0]}).
+-compile({no_inline, [literal_tuple/0, literal_child_map/0]}).
 -export([
     literal_identity_across_gc/0,
     literal_identity_after_self_send/0,
+    literal_hamt_child_identity_across_gc/0,
     get_key/2,
     assoc_key/3,
     assoc_guarded/3,
@@ -1504,3 +1505,50 @@ literal_identity_after_self_send() ->
             {erts_debug:same(B, C),
              erts_debug:same(element(2, B), element(2, C))}
     end.
+
+%% A literal HAMT keeps this tuple and its list child in immutable Store roots.
+literal_child_map() ->
+    #{1 => {literal_hamt_child, [17,23]},
+      2 => 2,
+      3 => 3,
+      4 => 4,
+      5 => 5,
+      6 => 6,
+      7 => 7,
+      8 => 8,
+      9 => 9,
+      10 => 10,
+      11 => 11,
+      12 => 12,
+      13 => 13,
+      14 => 14,
+      15 => 15,
+      16 => 16,
+      17 => 17,
+      18 => 18,
+      19 => 19,
+      20 => 20,
+      21 => 21,
+      22 => 22,
+      23 => 23,
+      24 => 24,
+      25 => 25,
+      26 => 26,
+      27 => 27,
+      28 => 28,
+      29 => 29,
+      30 => 30,
+      31 => 31,
+      32 => 32,
+      33 => 33}.
+
+literal_hamt_child_identity_across_gc() ->
+    A = maps:get(1, literal_child_map()),
+    B = maps:get(1, literal_child_map()),
+    TupleBefore = erts_debug:same(A, B),
+    ListBefore = erts_debug:same(element(2, A), element(2, B)),
+    true = erlang:garbage_collect(),
+    C = maps:get(1, literal_child_map()),
+    {TupleBefore, ListBefore,
+     erts_debug:same(A, C),
+     erts_debug:same(element(2, A), element(2, C))}.
