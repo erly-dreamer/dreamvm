@@ -18339,7 +18339,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn advance_running_selected_send_source_detach(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
-        heap_scope: &dreamvm_gc::ProcessTermScope<'_>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::SelectedSendRequest,
         ordinary_trace_count: usize,
         seq_trace_effect: dreamvm_process::ResidentSendSeqTraceEffect,
