@@ -18286,7 +18286,8 @@ impl PreparedTermBuildPlan {
     #[doc(hidden)]
     #[must_use]
     pub fn is_bounded_cons_build(&self) -> bool {
-        self.nodes.len() <= 64
+        !self.nodes.is_empty()
+            && self.nodes.len() <= 64
             && self.local_root_count <= 65
             && self.cold_descriptors == 0
             && self.young_binary_words == 0
@@ -24709,11 +24710,11 @@ impl RegionSetOwner {
         plan: &mut PreparedTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        if plan.nodes.is_empty()
-            || plan
+        if (!plan.nodes.is_empty()
+            && plan
                 .nodes
                 .iter()
-                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
+                .all(|node| matches!(node, TermBuildNode::Cons { .. })))
             || plan.active_writable_alias.is_some()
             || !plan.nodes.iter().all(|node| {
                 matches!(
@@ -24752,7 +24753,11 @@ impl RegionSetOwner {
         if young_end > descriptor.young_capacity || cold_end > descriptor.cold_capacity {
             return Ok(None);
         }
-        let record_end = if descriptor.cold_len == 0 {
+        let record_end = if plan.nodes.is_empty() {
+            // A header-only owner has no physical descriptor layout. No-op
+            // publication reserves no record tail and never enters its writer.
+            source.allocation.size()
+        } else if descriptor.cold_len == 0 {
             source.direct.through_cold_slots.size()
         } else {
             let last = source
@@ -73425,6 +73430,21 @@ mod tests {
 
     #[test]
     fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() {
+        let scalar = PreparedTermBuildPlan::build(0, |builder, _| {
+            let result = builder.small(17)?;
+            builder.select_result(result)
+        })
+        .unwrap();
+        assert!(!scalar.is_bounded_cons_build());
+        let scalar = scalar
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap();
+        assert!(scalar.nodes.is_empty());
+        assert_eq!(scalar.direct_words, 0);
+        assert_eq!(scalar.cold_descriptors, 0);
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         let young = owner
@@ -75780,6 +75800,54 @@ mod tests {
     fn transaction_local_pin_rewrites_nested_aliases_without_publishing_a_root() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let scalar = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(17)?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let before_scalar = owner_projection_state(&owner);
+        let foreign = Domain::new();
+        let (scalar, rejection) = match owner.try_install_prepared_term_tail_build(
+            &foreign.lease,
+            &[],
+            scalar,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 41,
+                old_binary_words: 43,
+            },
+        ) {
+            Err(failure) => failure,
+            Ok(_) => panic!("foreign lease must refuse before publication"),
+        };
+        assert!(matches!(
+            rejection,
+            RegionSetTermBuildRejection::TermDomain(_)
+        ));
+        assert_eq!(owner_projection_state(&owner), before_scalar);
+        let scalar = owner
+            .try_install_prepared_term_tail_build(
+                &domain.lease,
+                &[],
+                scalar,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 41,
+                    old_binary_words: 43,
+                },
+            )
+            .unwrap_or_else(|(_, rejection)| panic!("scalar refusal: {rejection:?}"))
+            .unwrap_or_else(|_| panic!("header-only scalar must fit without moving roots"));
+        assert_eq!(scalar.exported_root, ExecutionWord::small(17).unwrap());
+        assert!(scalar.rewritten_existing_roots.is_none());
+        assert_eq!(scalar.constructed_objects, 0);
+        assert_eq!(scalar.constructed_words, 0);
+        assert_eq!(scalar.replacement_young_binary_words, 41);
+        assert_eq!(scalar.replacement_old_binary_words, 43);
+        assert_eq!(owner_projection_state(&owner), before_scalar);
         let initial = PreparedTermBuildPlan::build(0, |builder, roots| {
             assert!(roots.is_empty());
             let head = builder.small(7)?;
@@ -75806,6 +75874,33 @@ mod tests {
             )
             .unwrap()
             .exported_root;
+        let existing = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let value = builder.existing(roots.get(0).unwrap())?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            1,
+        )
+        .unwrap();
+        let before_existing = owner_projection_state(&owner);
+        let existing = owner
+            .try_install_prepared_term_tail_build(
+                &domain.lease,
+                &[outer],
+                existing,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 41,
+                    old_binary_words: 43,
+                },
+            )
+            .unwrap_or_else(|(_, rejection)| panic!("existing-root refusal: {rejection:?}"))
+            .unwrap_or_else(|_| panic!("qualified existing root must fit without copying"));
+        assert_eq!(existing.exported_root, outer);
+        assert!(existing.rewritten_existing_roots.is_none());
+        assert_eq!(owner_projection_state(&owner), before_existing);
         let nested_pin = owner
             .with_owner_term_ref(outer, |outer| {
                 outer

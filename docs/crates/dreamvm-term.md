@@ -411,3 +411,9 @@ remaining slice, capped at 64 transitions. The charge includes root, tuple
 header, child dispatch, atom values, bounded byte chunks, child folding and
 finalization. Shape and budget misses preserve the ordinary resumable path;
 atom byte lengths prove the complete charge before any name hashing begins.
+
+The existing qualified term-tail installer also publishes a sealed zero-node
+result after same-VM root validation and result resolution. Immediate results
+and existing-root aliases require no backing mutation; header-only owners use
+the audited empty-tail return. Refusals retain the original prepared plan,
+while nonempty all-cons graphs keep their dedicated bounded construction path.
