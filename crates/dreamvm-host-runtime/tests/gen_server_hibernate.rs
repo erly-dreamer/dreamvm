@@ -201,9 +201,9 @@ fn poll_for_reply(
         let _ = sched.run_one();
         match sched.test_take_mailbox_message(caller) {
             Ok(Some(message)) => {
-                let EtfTerm::Tuple(pair) = dreamvm_etf::owned_to_etf(message)
-                    .expect("project the exact tagged gen_call reply")
-                else {
+                let reply = dreamvm_etf::owned_to_etf(message)
+                    .expect("project the exact tagged gen_call reply");
+                let EtfTerm::Tuple(pair) = &reply else {
                     panic!("reply must be a tagged pair");
                 };
                 assert_eq!(pair.len(), 2, "reply must be a tagged pair");

@@ -25038,6 +25038,10 @@ impl RegionSetOwner {
     /// # Errors
     /// Returns the plan beside a lease, identity, or construction rejection.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact prepared plan without allocating a failure carrier"
+    )]
     pub fn try_install_prepared_rootless_pid_build(
         &mut self,
         lease: &SchedulerTermLease,

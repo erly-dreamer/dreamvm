@@ -507,10 +507,8 @@ async fn dead_pid_send_still_reports_queue_success() {
         }))
         .expect("spawn short-lived process");
     drop(process.wait().await.expect("observe process exit"));
-    drop(
-        process
-            .send_owned(retain_encoded(vm.node(), "dropped".to_owned()))
-            .await
-            .expect("BEAM send to a dead pid succeeds"),
-    );
+    process
+        .send_owned(retain_encoded(vm.node(), "dropped".to_owned()))
+        .await
+        .expect("BEAM send to a dead pid succeeds");
 }

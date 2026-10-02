@@ -544,7 +544,6 @@ impl Vm {
     ///
     /// Returns [`TestVmError::Decode`] for a typed shape mismatch or
     /// [`TestVmError::OwnedDecode`] for projection and capacity failures.
-
     pub fn decode<T: Decode>(&self, term: &OwnedTerm) -> Result<T, TestVmError> {
         live::decode_sink_message(term.clone())
     }
@@ -605,7 +604,6 @@ impl Vm {
     ///
     /// Returns [`TestVmError::Vm`] when the entry or an argument cannot be
     /// admitted, or when the BEAM process raises.
-
     pub fn call_etf(
         &self,
         module: &str,
