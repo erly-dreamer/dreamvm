@@ -129,6 +129,11 @@ liveness checks, exact direct start and kind validation, and the Tuple header
 check before returning its existing resident identity. Other boxed families
 retain generic semantic projection; public family classification is unchanged.
 
+Transaction-local pin batch validation shares one lazy immutable admission
+reader within the call. Each pin still checks its domain, owner generation and
+scope epoch before admission, and each admission revalidates the root identity.
+Immediate-only batches do not open a storage reader; no reader survives the call.
+
 Activated tuple/cons graphs containing frozen FlatMap or external fun literals
 can use the
 existing checked tail writer before resident root admission when direct words,

@@ -37598,6 +37598,7 @@ impl RegionSetOwner {
                         RegionRootValidationRejection::OwnerStorageMalformed,
                     ),
                 })?;
+        let mut admission = self.root_admission_view();
         for (index, pin) in pins.enumerate() {
             let rejection = if !marker.same_domain(&pin.stamp) {
                 Some(RegionSetPinnedTermRejection::ForeignDomain)
@@ -37606,7 +37607,8 @@ impl RegionSetOwner {
             } else if marker.epoch() != pin.stamp.epoch() {
                 Some(RegionSetPinnedTermRejection::ScopeEpochMismatch)
             } else {
-                self.shallow_validate_root_word(identity, pin.word)
+                admission
+                    .admit(identity, pin.word)
                     .err()
                     .map(RegionSetPinnedTermRejection::StaleRoot)
             };
