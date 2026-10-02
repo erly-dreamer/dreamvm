@@ -19550,6 +19550,7 @@ enum PreparedMultiFragmentHeapCopy {
 }
 
 struct PreparedEmptyMapAppend {
+    literal_origins: Vec<ResidentLiteralOrigin>,
     tail: PreparedTermBuildTail<'static>,
     map: PreparedFragmentFlatMap,
     existing_roots: Box<[ExecutionWord]>,
@@ -19558,6 +19559,7 @@ struct PreparedEmptyMapAppend {
 }
 
 struct PreparedDirectLiteralAppend {
+    literal_origins: Vec<ResidentLiteralOrigin>,
     tail: PreparedTermBuildTail<'static>,
     starts: Box<[DirectStartShape]>,
     existing_roots: Box<[ExecutionWord]>,
@@ -20434,6 +20436,96 @@ impl<'owner> LiveB5Source<'owner> {
             literal_origins: &owner.live_header()?.literal_origins,
             _owner: PhantomData,
         })
+    }
+
+    fn literal_origin_for_fragment(
+        fragment: &FragmentHeapCopySource,
+        root: ResolvedFragmentRoot,
+    ) -> Option<(&ModuleLiteralSourceOrigin, ResolvedFragmentRoot)> {
+        if let Some(origin) = fragment.module_literal_source_origin() {
+            return Some((origin, root));
+        }
+        fragment
+            .detached_module_literal_origins()
+            .iter()
+            .find(|entry| entry.detached_root == root)
+            .map(|entry| (&entry.origin, entry.source_root))
+    }
+
+    fn append_prepared_literal_origins(
+        origins: &mut Vec<ResidentLiteralOrigin>,
+        lease: &SchedulerTermLease,
+        fragments: &[FragmentHeapCopySource],
+        plans: &[FragmentCopyPlan],
+        destination_base: NonNull<u8>,
+        destination: &DirectLayout,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        if fragments.len() != plans.len() {
+            return Err(FragmentHeapCopyRejection::InvalidRoot);
+        }
+        let vm = lease.vm_identity_domain();
+        let mut additional = 0usize;
+        for (fragment, plan) in fragments.iter().zip(plans) {
+            for object in plan.objects() {
+                let Some((origin, _)) = Self::literal_origin_for_fragment(fragment, object.root)
+                else {
+                    continue;
+                };
+                if !origin.belongs_to_vm(&vm) {
+                    return Err(FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+                    ));
+                }
+                additional = additional
+                    .checked_add(1)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            }
+        }
+        if additional == 0 {
+            return Ok(());
+        }
+        origins
+            .try_reserve_exact(additional)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        origins
+            .capacity()
+            .checked_mul(size_of::<ResidentLiteralOrigin>())
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        for (fragment, plan) in fragments.iter().zip(plans) {
+            for object in plan.objects() {
+                let Some((origin, source_root)) =
+                    Self::literal_origin_for_fragment(fragment, object.root)
+                else {
+                    continue;
+                };
+                origins.push(ResidentLiteralOrigin {
+                    origin: origin.clone(),
+                    source_root,
+                    word: fragment_root_word(plan, object.root, destination_base, destination)?,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_nonmoving_literal_origins(
+        &self,
+        lease: &SchedulerTermLease,
+        fragments: &[FragmentHeapCopySource],
+        plans: &[FragmentCopyPlan],
+    ) -> Result<Vec<ResidentLiteralOrigin>, FragmentHeapCopyRejection> {
+        let mut origins = self
+            .prepare_literal_origin_relocation(self.base, &self.direct, None)
+            .map_err(map_fragment_relocation_rejection)?;
+        Self::append_prepared_literal_origins(
+            &mut origins,
+            lease,
+            fragments,
+            plans,
+            self.base,
+            &self.direct,
+        )?;
+        Ok(origins)
     }
 
     fn prepare_literal_origin_relocation(
@@ -25073,6 +25165,14 @@ impl RegionSetOwner {
 
     /// Publish an already checked tail with no allocation or refusal afterward.
     fn commit_prepared_term_tail(&mut self, tail: PreparedTermBuildTail<'_>) {
+        self.commit_prepared_term_tail_with_literal_origins(tail, None);
+    }
+
+    fn commit_prepared_term_tail_with_literal_origins(
+        &mut self,
+        tail: PreparedTermBuildTail<'_>,
+        literal_origins: Option<Vec<ResidentLiteralOrigin>>,
+    ) {
         let PreparedTermBuildTail {
             base,
             allocation,
@@ -25101,6 +25201,9 @@ impl RegionSetOwner {
         // Both initialized lengths publish last, so existing roots keep their
         // exact coordinates and no refusal can expose a partial result.
         unsafe {
+            if let Some(origins) = literal_origins {
+                (*base.as_ptr().cast::<B5Header>()).literal_origins = origins;
+            }
             let destination = base
                 .as_ptr()
                 .add(direct.young_words_offset)
@@ -25337,6 +25440,10 @@ impl RegionSetOwner {
             source
                 .allocation
                 .size()
+                .saturating_add(
+                    self.literal_origin_metadata_bytes()
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+                )
                 .saturating_add(added)
                 .saturating_mul(8),
         );
@@ -26498,6 +26605,8 @@ impl RegionSetOwner {
                         .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
                 }
             }
+            let literal_origins =
+                source.prepare_nonmoving_literal_origins(lease, &sources, &plans)?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
             self.publication_marker()
                 .expect("a borrowed destination retains its marker")
@@ -26508,14 +26617,17 @@ impl RegionSetOwner {
                     )
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
-            Ok(Some((tail, starts, outputs)))
+            Ok(Some((tail, starts, outputs, literal_origins)))
         })();
         match attempt {
-            Ok(Some((tail, starts, outputs))) => {
-                self.commit_prepared_term_tail(PreparedTermBuildTail {
-                    starts: &starts,
-                    ..tail
-                });
+            Ok(Some((tail, starts, outputs, literal_origins))) => {
+                self.commit_prepared_term_tail_with_literal_origins(
+                    PreparedTermBuildTail {
+                        starts: &starts,
+                        ..tail
+                    },
+                    Some(literal_origins),
+                );
                 #[cfg(test)]
                 if copy_faults.panics_on_source_retirement() {
                     arm_fragment_heap_copy_retire_panic_for_test();
@@ -29239,7 +29351,10 @@ impl RegionSetOwner {
                     starts: &prepared.starts,
                     ..prepared.tail
                 };
-                self.commit_prepared_term_tail(tail);
+                self.commit_prepared_term_tail_with_literal_origins(
+                    tail,
+                    Some(prepared.literal_origins),
+                );
                 (
                     prepared.existing_roots,
                     prepared.exported_roots,
@@ -29260,7 +29375,10 @@ impl RegionSetOwner {
                 )
                 .expect("the checked empty map has no destination children");
                 prepared.tail.records[0].1 = Some(ResidentDescriptorInput::FlatMap(record));
-                self.commit_prepared_term_tail(prepared.tail);
+                self.commit_prepared_term_tail_with_literal_origins(
+                    prepared.tail,
+                    Some(prepared.literal_origins),
+                );
                 (
                     prepared.existing_roots,
                     prepared.exported_roots,
@@ -30590,6 +30708,7 @@ impl RegionSetOwner {
             layout,
             faults,
             None,
+            None,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
@@ -30832,6 +30951,7 @@ impl RegionSetOwner {
             Some(descriptor_layout),
             layout,
             faults,
+            None,
             None,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
@@ -31227,6 +31347,7 @@ impl RegionSetOwner {
             Some(descriptor_layout),
             layout,
             faults,
+            None,
             None,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
@@ -35776,6 +35897,7 @@ impl RegionSetOwner {
             plan,
             faults,
             None,
+            None,
         )?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
@@ -35965,6 +36087,7 @@ impl RegionSetOwner {
             Some(descriptor),
             layout,
             &faults,
+            None,
             None,
         )
         .map_err(map_term_build_relocation_rejection)?;
@@ -37076,6 +37199,10 @@ impl RegionSetOwner {
             layout,
             &faults,
             None,
+            Some((
+                core::slice::from_ref(fragment),
+                core::slice::from_ref(&plan),
+            )),
         )
         .map_err(map_fragment_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
@@ -37757,6 +37884,11 @@ impl RegionSetOwner {
                 };
                 return Ok((
                     PreparedMultiFragmentHeapCopy::EmptyMapAppend(PreparedEmptyMapAppend {
+                        literal_origins: source.prepare_nonmoving_literal_origins(
+                            lease,
+                            fragments,
+                            core::slice::from_ref(&plan),
+                        )?,
                         tail,
                         map,
                         existing_roots: retained_roots,
@@ -37824,6 +37956,8 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok((
                 PreparedMultiFragmentHeapCopy::DirectGraphAppend(PreparedDirectLiteralAppend {
+                    literal_origins: source
+                        .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
                     tail,
                     starts,
                     existing_roots: retained_roots,
@@ -37842,6 +37976,7 @@ impl RegionSetOwner {
             layout,
             &faults,
             None,
+            Some((fragments, &plans)),
         )
         .map_err(map_fragment_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
@@ -38536,6 +38671,7 @@ impl RegionSetOwner {
             plan,
             faults,
             Some(&collection),
+            None,
         )?;
         let mut work = B5RelocationWork::default();
         initialize_collected_direct_space(
@@ -39456,6 +39592,7 @@ fn begin_stopped_replacement(
     plan: B5LayoutPlan,
     faults: &RelocationFaultSelector,
     collection: Option<&B5CollectionPlan>,
+    imports: Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
 ) -> Result<(B5Draft, DirectLayout), B5RelocationRejection> {
     faults.check(RelocationFaultPoint::BeforeAllocation)?;
     let layout_format = LayoutFormatWord::encode(plan.allocation)?;
@@ -39477,8 +39614,24 @@ fn begin_stopped_replacement(
     update_test_lifecycle(|snapshot| snapshot.allocations += 1);
     let mut draft = B5Draft::new(base, plan);
     let destination = DirectLayout::reconstruct(descriptor.unwrap_or_default())?;
-    let literal_origins =
+    let mut literal_origins =
         source.prepare_literal_origin_relocation(draft.base(), &destination, collection)?;
+    if let Some((fragments, plans)) = imports {
+        let lease =
+            lease.expect("Fragment literal registration retains its qualified destination lease");
+        LiveB5Source::append_prepared_literal_origins(
+            &mut literal_origins,
+            lease,
+            fragments,
+            plans,
+            draft.base(),
+            &destination,
+        )
+        .map_err(|rejection| match rejection {
+            FragmentHeapCopyRejection::Allocation => B5BuildRejection::AllocationFailure,
+            _ => B5BuildRejection::InvalidAllocationLayout,
+        })?;
+    }
     // SAFETY: the checked allocation begins with one aligned header and that
     // complete extent is still uninitialized.
     unsafe {
@@ -54698,7 +54851,7 @@ mod tests {
         assert_eq!(success.exported_roots.len(), 2);
         assert_eq!(success.exported_roots[0], success.exported_roots[1]);
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 200);
+        assert_eq!(projection.requested_bytes, 224);
         assert_eq!(projection.descriptor.young_len, 6);
         assert_eq!(projection.descriptor.cold_len, 1);
         assert_eq!(projection.direct_words[0].2, DirectStartShape::Boxed);
@@ -54775,7 +54928,7 @@ mod tests {
         assert_eq!(success.exported_roots.as_ref(), [external_word(1); 2]);
         assert_eq!(alias.strong_count(), 2);
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 128);
+        assert_eq!(projection.requested_bytes, 152);
         assert_eq!(projection.descriptor.young_len, 0);
         assert_eq!(projection.descriptor.cold_len, 1);
         assert!(projection.direct_words.is_empty());
@@ -54844,7 +54997,7 @@ mod tests {
             );
             assert_eq!(alias.strong_count(), 3);
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 176);
+            assert_eq!(projection.requested_bytes, 200);
             assert_eq!(projection.descriptor.young_len, 0);
             assert_eq!(projection.descriptor.cold_len, 2);
             assert!(projection.direct_words.is_empty());
@@ -54909,7 +55062,7 @@ mod tests {
             ));
             assert_eq!(success.exported_roots[1], external_word(2));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 248);
+            assert_eq!(projection.requested_bytes, 272);
             assert_eq!(projection.descriptor.young_len, 6);
             assert_eq!(projection.descriptor.cold_len, 2);
             assert!(matches!(
@@ -54956,7 +55109,7 @@ mod tests {
             )
             .unwrap();
             let before = owner_projection_state(&owner);
-            assert_eq!(before.requested_bytes, 256);
+            assert_eq!(before.requested_bytes, 280);
             let existing_roots = vec![
                 owner
                     .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
@@ -55023,7 +55176,7 @@ mod tests {
             .install_fragment_copy(&domain.lease, Box::new([]), transit)
             .unwrap_or_else(|_| panic!("aliased MagicRef roots must install once per locus"));
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 160);
+        assert_eq!(projection.requested_bytes, 184);
         assert_eq!(projection.descriptor.young_len, 0);
         assert_eq!(projection.descriptor.cold_len, 1);
         assert_eq!(
@@ -55063,7 +55216,7 @@ mod tests {
             .install_fragment_copy(&domain.lease, Box::new([]), transit)
             .unwrap_or_else(|_| panic!("distinct equal-shell MagicRef loci must stay distinct"));
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 240);
+        assert_eq!(projection.requested_bytes, 264);
         assert_eq!(projection.descriptor.young_len, 0);
         assert_eq!(projection.descriptor.cold_len, 2);
         assert_eq!(
@@ -55104,7 +55257,7 @@ mod tests {
         )
         .unwrap();
         let before = owner_projection_state(&owner);
-        assert_eq!(before.requested_bytes, 256);
+        assert_eq!(before.requested_bytes, 280);
         let (payload, saves, drops) = tracked_magic_payload(None);
         let payload_alias = payload.clone();
         let fragment =
@@ -55116,7 +55269,7 @@ mod tests {
             .install_fragment_copy(&domain.lease, Box::new([]), transit)
             .unwrap_or_else(|_| panic!("one inhabited MagicRef import must install"));
         let after = owner_projection_state(&success.owner);
-        assert_eq!(after.requested_bytes, 320);
+        assert_eq!(after.requested_bytes, 344);
         assert_eq!(
             after.requested_bytes - before.requested_bytes,
             size_of::<ResidentMagicRefDescriptor>(),
@@ -55154,7 +55307,7 @@ mod tests {
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("Resource and MagicRef must install in locus order"));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 208);
+            assert_eq!(projection.requested_bytes, 232);
             assert_eq!(projection.descriptor.young_len, 0);
             assert_eq!(projection.descriptor.cold_len, 2);
             assert_eq!(
@@ -56243,7 +56396,7 @@ mod tests {
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("unaligned leased BitBinary copy must succeed"));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 200);
+            assert_eq!(projection.requested_bytes, 224);
             assert_eq!(
                 projection.direct_words[0].3,
                 ObjectStorageWord::header(ObjectKind::BitBinary, 5).unwrap()
@@ -56270,7 +56423,7 @@ mod tests {
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("distinct leased loci must copy"));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 312);
+            assert_eq!(projection.requested_bytes, 336);
             assert_eq!(projection.descriptor.young_len, 12);
             assert_eq!(projection.descriptor.cold_len, 2);
             assert_ne!(success.exported_roots[0], success.exported_roots[1]);
@@ -56384,7 +56537,7 @@ mod tests {
         )
         .unwrap();
         let before = owner_projection_state(&owner);
-        assert_eq!(before.requested_bytes, 256);
+        assert_eq!(before.requested_bytes, 280);
         let existing_roots = vec![
             owner
                 .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
@@ -56406,7 +56559,7 @@ mod tests {
             .install_fragment_copy(&domain.lease, existing_roots, transit)
             .unwrap_or_else(|_| panic!("the inhabited binary import must install"));
         let after = owner_projection_state(&success.owner);
-        assert_eq!(after.requested_bytes, 320);
+        assert_eq!(after.requested_bytes, 344);
         assert_eq!(after.requested_bytes - before.requested_bytes, 64);
         assert_eq!(after.descriptor.young_len, 9);
         assert_eq!(after.descriptor.young_capacity, 9);
@@ -67622,7 +67775,7 @@ mod tests {
             maximum_payload: [u64; 17],
         }
 
-        assert_eq!(size_of::<B5Header>(), 32);
+        assert_eq!(size_of::<B5Header>(), 56);
         assert_eq!(align_of::<B5Header>(), 8);
         assert_eq!(size_of::<CanonicalDescriptor>(), 48);
         assert_eq!(size_of::<ColdDescriptorSlot>(), 16);
@@ -67651,7 +67804,7 @@ mod tests {
         assert_eq!(size_of::<Option<B5Handle>>(), 8);
 
         let empty = B5LayoutPlan::prepare(&FreshB5Input::empty()).unwrap();
-        assert_eq!(empty.allocation.size(), 32);
+        assert_eq!(empty.allocation.size(), 56);
         assert_eq!(empty.allocation.align(), 8);
         assert!(empty.descriptor_offset.is_none());
 
@@ -67666,7 +67819,7 @@ mod tests {
         .unwrap();
         assert_eq!(fun_plan.records.len(), 1);
         assert_eq!(fun_plan.records[0].kind, DescriptorRecordKind::ResidentFun);
-        assert_eq!(fun_plan.allocation.size(), 232);
+        assert_eq!(fun_plan.allocation.size(), 256);
         assert_eq!(
             fun_plan.allocation.size() - empty.allocation.size(),
             size_of::<CanonicalDescriptor>()
@@ -67707,8 +67860,8 @@ mod tests {
         };
         let one_binary = B5LayoutPlan::prepare(&binary_input(1)).unwrap();
         let two_binaries = B5LayoutPlan::prepare(&binary_input(2)).unwrap();
-        assert_eq!(one_binary.allocation.size(), 144);
-        assert_eq!(two_binaries.allocation.size(), 208);
+        assert_eq!(one_binary.allocation.size(), 168);
+        assert_eq!(two_binaries.allocation.size(), 232);
         assert_eq!(
             two_binaries.allocation.size() - one_binary.allocation.size(),
             size_of::<ColdDescriptorSlot>() + size_of::<ResidentBinaryLeaseDescriptor>()
@@ -67927,16 +68080,16 @@ mod tests {
         assert_eq!(size_of::<ResidentMagicRefDescriptor>(), 64);
         assert_eq!(size_of::<ContainedMagicRefDescriptor>(), 64);
         assert_eq!(size_of::<ColdDescriptorSlot>(), 16);
-        assert_eq!(empty.allocation.size(), 32);
-        assert_eq!(reserved.allocation.size(), 96);
-        assert_eq!(one.allocation.size(), 160);
-        assert_eq!(two.allocation.size(), 240);
-        assert_eq!(one.records[0].offset, 96);
-        assert_eq!(two.records[0].offset, 112);
-        assert_eq!(two.records[1].offset, 176);
-        assert_eq!(mixed.allocation.size(), 208);
-        assert_eq!(mixed.records[0].offset, 112);
-        assert_eq!(mixed.records[1].offset, 144);
+        assert_eq!(empty.allocation.size(), 56);
+        assert_eq!(reserved.allocation.size(), 120);
+        assert_eq!(one.allocation.size(), 184);
+        assert_eq!(two.allocation.size(), 264);
+        assert_eq!(one.records[0].offset, 120);
+        assert_eq!(two.records[0].offset, 136);
+        assert_eq!(two.records[1].offset, 200);
+        assert_eq!(mixed.allocation.size(), 232);
+        assert_eq!(mixed.records[0].offset, 136);
+        assert_eq!(mixed.records[1].offset, 168);
 
         let built_two = RegionSetOwner::build(
             &domain.lease,
@@ -67959,7 +68112,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(built_two.requested_bytes().unwrap(), 240);
+        assert_eq!(built_two.requested_bytes().unwrap(), 264);
         built_two.close();
 
         for identity in local_shells.into_iter().chain(external_shells) {
@@ -67999,7 +68152,7 @@ mod tests {
                 owner.project_descriptor(wrong_kind),
                 Err(B5ProjectionRejection::RecordKindMismatch { .. })
             ));
-            assert_eq!(owner.requested_bytes().unwrap(), 160);
+            assert_eq!(owner.requested_bytes().unwrap(), 184);
             assert_eq!(saves.load(Ordering::SeqCst), 0);
             owner.close();
             assert_eq!(saves.load(Ordering::SeqCst), 0);
@@ -68461,11 +68614,11 @@ mod tests {
         let two_plan = B5LayoutPlan::prepare(&two_resources).unwrap();
         assert_eq!(size_of::<ResidentResourceDescriptor>(), 32);
         assert_eq!(size_of::<ColdDescriptorSlot>(), 16);
-        assert_eq!(reserved_plan.allocation.size(), 96);
-        assert_eq!(resource_plan.allocation.size(), 128);
-        assert_eq!(two_plan.allocation.size(), 176);
-        assert_eq!(two_plan.records[0].offset, 112);
-        assert_eq!(two_plan.records[1].offset, 144);
+        assert_eq!(reserved_plan.allocation.size(), 120);
+        assert_eq!(resource_plan.allocation.size(), 152);
+        assert_eq!(two_plan.allocation.size(), 200);
+        assert_eq!(two_plan.records[0].offset, 136);
+        assert_eq!(two_plan.records[1].offset, 168);
         assert_eq!(
             two_plan.allocation.size() - resource_plan.allocation.size(),
             48
@@ -68476,7 +68629,7 @@ mod tests {
         );
 
         let owner = RegionSetOwner::build(&domain.lease, resource_input).unwrap();
-        assert_eq!(owner.requested_bytes().unwrap(), 128);
+        assert_eq!(owner.requested_bytes().unwrap(), 152);
         assert_eq!(alias.strong_count(), 3);
         let reference = owner
             .descriptor_reference(NonZeroU32::new(1).unwrap())
@@ -69112,7 +69265,7 @@ mod tests {
                 .iter()
                 .all(|record| record.kind == DescriptorRecordKind::HamtMap)
         );
-        assert_eq!(plan.records[1].offset - plan.records[0].offset, 40);
+        assert_eq!(plan.records[1].offset - plan.records[0].offset, 64);
 
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         assert_eq!(owner.requested_bytes().unwrap(), plan.allocation.size());
@@ -72504,7 +72657,7 @@ mod tests {
         reset_test_lifecycle();
         let owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
         assert!(owner.is_empty().unwrap());
-        assert_eq!(owner.requested_bytes().unwrap(), 32);
+        assert_eq!(owner.requested_bytes().unwrap(), 56);
         owner.close();
         assert_eq!(
             test_lifecycle(),
@@ -77519,7 +77672,7 @@ mod tests {
             .with_empty_region_set_owner(&live_domain.lease, |owner| {
                 assert_eq!(size_of_val(owner), 8);
                 assert_eq!(align_of_val(owner), 8);
-                assert_eq!(owner.requested_bytes().unwrap(), 32);
+                assert_eq!(owner.requested_bytes().unwrap(), 56);
             })
             .unwrap();
         assert_eq!(
