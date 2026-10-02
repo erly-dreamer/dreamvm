@@ -86673,7 +86673,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_overlay.len(), 1);
-        assert_eq!(workspace.hybrid_schedules[0].entries.len(), 2);
+        assert!(workspace.hybrid_schedules.is_empty());
         workspace.clear();
         owner.close();
     }
