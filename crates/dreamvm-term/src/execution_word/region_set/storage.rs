@@ -73102,14 +73102,43 @@ mod tests {
                 }
                 let first_work = first_work.expect("root identity admission remains bounded");
                 if aliased {
-                    assert!(matches!(
-                        first_work,
-                        PreparedMapUpdateCandidateSemanticProgress::Ready {
-                            work_charged: 1,
-                            equal: true,
-                        }
-                    ));
-                    assert!(pair.is_clear());
+                    assert!(
+                        matches!(
+                            first_work,
+                            PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 1 }
+                        ),
+                        "the identity visit consumes its bounded slice: {first_work:?}"
+                    );
+                    let complete = owner
+                        .start_or_resume_map_update_semantic_pair(
+                            &domain.lease,
+                            39,
+                            &mut pair,
+                            PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                            &capability,
+                            purpose,
+                            PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                            Some(0),
+                            None,
+                            PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                            Some(1),
+                            None,
+                            1,
+                        )
+                        .unwrap();
+                    assert!(
+                        matches!(
+                            complete,
+                            PreparedMapUpdateCandidateSemanticProgress::Ready {
+                                work_charged: 0,
+                                equal: true,
+                            }
+                        ),
+                        "completion follows the already charged identity visit: {complete:?}"
+                    );
+                    // The upper terminal consumer retires the exact receipt
+                    // after accepting the semantic result.
+                    pair.clear();
                 } else {
                     assert!(matches!(
                         first_work,
