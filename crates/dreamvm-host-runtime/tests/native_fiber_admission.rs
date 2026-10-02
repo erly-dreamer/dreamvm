@@ -2,19 +2,21 @@
 
 #![cfg(not(feature = "beam"))]
 
-use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, channel};
+use dreamvm_fiber::{Desire, FiberFuture, Resume, TestCoroutine, channel};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{
     ChildConfig, ChildPlan, Scheduler, SpawnChildRequest, TestStartupCompletionObservation,
 };
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::{OwnedTerm, Pid};
 
 fn sleeping_fiber(label: &str) -> FiberFuture {
-    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(|yielder, ()| -> dreamvm_error::TrapCompletion {
         assert!(matches!(channel::take_resume(), Resume::Start));
         channel::record_desire(Desire::SleepMs(60_000));
         yielder.suspend(());
-        Ok(Term::atom(erly_symbols::Atom::known("ok")))
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_owned(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("ok")),
+        ))
     });
     FiberFuture::new(coroutine, label.to_owned())
 }

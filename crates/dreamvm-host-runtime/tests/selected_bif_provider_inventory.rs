@@ -1,5 +1,7 @@
 //! Final selected BIF composition retains every supported provider family.
 
+#![cfg(feature = "beam")]
+
 use dreamvm_bif_traits::{BifCostPole, BifVisibility};
 use dreamvm_term::{BifRef, BifResolver};
 
