@@ -18,6 +18,13 @@ Direct scheduler gen_server startup binds its effect lane to the admitted
 PID's exact directory generation, including callback replies and terminal
 completion, just as resident runtime startup does.
 
+Native fiber completion prepares its exit source for the exact activated VM.
+Its resume destination accepts direct plans and ordered owned roles through the
+existing complete native root inventory. Both commit one selected exit reason;
+failed owned preparation and installation retire every retained source under
+containment. Shared compound inputs and local identities use the same qualified
+import coordinator as other owned native effects.
+
 A native callback's first resident effect can arrive before its queued drive
 release request. The scheduler advances only that attachment's stored released
 gate after checking the current directory generation and exact resident lease,

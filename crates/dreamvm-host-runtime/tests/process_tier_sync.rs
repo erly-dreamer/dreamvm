@@ -507,6 +507,58 @@ fn sync_init_panic_before_ack_is_a_typed_init_failure() {
             message: Bytes::from(b"kaboom after fiber startup receive".to_vec())
         })
     );
+    let reference = node.make_ref().expect("mint native fiber reason identity");
+    let expected = (reference.clone(), vec![17_i64, 23]);
+    let target = node
+        .spawn_process_blocking(ProcessSpec::fiber(|fiber| {
+            let _ = fiber.try_recv::<()>();
+            let Delivery::Foreign(reason) = fiber.recv::<()>() else {
+                panic!("the compound reason remains an owned input");
+            };
+            Err(SelectedNativeExitSource::stop((
+                atom("owned_fiber_exit"),
+                reason.clone(),
+                reason,
+            )))
+        }))
+        .expect("spawn fiber with a shared owned exit input");
+    let target_pid = target.pid().clone();
+    let (armed_tx, armed_rx) = channel();
+    let (reason_tx, reason_rx) = channel();
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        let _monitor = ctx
+            .monitor(target_pid)
+            .await
+            .expect("monitor owned exit fiber");
+        ctx.ready();
+        armed_tx.send(()).expect("report owned exit monitor armed");
+        while let Some(delivery) = ctx.recv::<()>().await {
+            if let Delivery::Down { reason, .. } = delivery {
+                reason_tx
+                    .send(decode_owned::<(
+                        Atom,
+                        (dreamvm_term::Ref, Vec<i64>),
+                        (dreamvm_term::Ref, Vec<i64>),
+                    )>(reason))
+                    .expect("report shared owned exit reason");
+                break;
+            }
+        }
+        Ok(())
+    }))
+    .expect("spawn owned exit observer");
+    armed_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("monitor is armed before owned exit");
+    target
+        .send_blocking(expected.clone())
+        .expect("supply VM-qualified exit input");
+    assert_eq!(
+        reason_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("receive owned exit DOWN"),
+        Ok((atom("owned_fiber_exit"), expected.clone(), expected)),
+    );
     drop(vm);
 }
 

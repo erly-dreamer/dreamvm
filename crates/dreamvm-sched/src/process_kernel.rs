@@ -10864,18 +10864,24 @@ impl<F> NativeFiberExitResumeDestination<F>
 where
     F: FnOnce(
         Option<dreamvm_error::Class>,
+        Vec<OwnedTerm>,
         PreparedTermBuildPlan,
     ) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure>,
 {
     fn install(
         &mut self,
         class: Option<dreamvm_error::Class>,
+        values: Vec<OwnedTerm>,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_error::ResumeFailure> {
-        let install = self.install.take().ok_or_else(|| {
-            dreamvm_error::ResumeFailure::new(dreamvm_error::ResumeFailureKind::Install, false)
-        })?;
-        let (reason, retirement_incident) = install(class, plan)?;
+        let Some(install) = self.install.take() else {
+            let incident = retire_selected_send_values((values, plan)).is_some();
+            return Err(dreamvm_error::ResumeFailure::new(
+                dreamvm_error::ResumeFailureKind::Install,
+                incident,
+            ));
+        };
+        let (reason, retirement_incident) = install(class, values, plan)?;
         self.reason = Some(reason);
         self.retirement_incident = retirement_incident;
         Ok(())
@@ -10887,6 +10893,7 @@ impl<F> dreamvm_error::ResumeDestination for NativeFiberExitResumeDestination<F>
 where
     F: FnOnce(
         Option<dreamvm_error::Class>,
+        Vec<OwnedTerm>,
         PreparedTermBuildPlan,
     ) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure>,
 {
@@ -10894,7 +10901,7 @@ where
         &mut self,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_error::ResumeFailure> {
-        self.install(None, plan)
+        self.install(None, Vec::new(), plan)
     }
 
     fn install_raise_term(
@@ -10902,7 +10909,16 @@ where
         class: dreamvm_error::Class,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_error::ResumeFailure> {
-        self.install(Some(class), plan)
+        self.install(Some(class), Vec::new(), plan)
+    }
+
+    fn install_raise_owned_terms_build(
+        &mut self,
+        class: dreamvm_error::Class,
+        values: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        self.install(Some(class), values, plan)
     }
 
     fn install_raise_owned_exception(
@@ -10930,51 +10946,90 @@ fn build_native_selected_process_exit_reason<'roots, 'owner>(
     store: NativeSelectedResidentStoreRootAuthority<'roots>,
     holder: NativeSelectedHolderRootAuthority<'owner>,
     class: Option<dreamvm_error::Class>,
+    owned: Vec<OwnedTerm>,
     plan: PreparedTermBuildPlan,
 ) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure> {
     use dreamvm_error::{ResumeFailure, ResumeFailureKind};
     use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
     if class.is_some_and(|class| class != dreamvm_error::Class::Exit) {
-        return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+        let incident = retire_selected_send_values((owned, plan)).is_some();
+        return Err(ResumeFailure::new(ResumeFailureKind::Build, incident));
     }
-    let root_map = dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
-        process.execution_root_counts().total(),
-        Box::new([]),
-    )
-    .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
     let mut retained_zero_roots = None;
-    let prepared = heap_scope.prepare_term_build(
-        term_lease,
-        plan,
-        root_map,
-        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-        |admission| {
-            let (roots, zero) =
-                admit_native_selected_process_roots(process, state, store, holder, admission)?;
-            retained_zero_roots = Some(zero);
-            Ok::<_, ()>(roots)
-        },
-    );
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(PreparationFailure::Inventory(_)) => {
-            return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
-        }
-        Err(
-            PreparationFailure::TermDomain(_)
-            | PreparationFailure::Plan(_)
-            | PreparationFailure::Pins(_)
-            | PreparationFailure::RootScratchAllocationFailure,
-        ) => {
-            return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+    let commit = if owned.is_empty() {
+        let root_map = dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+            process.execution_root_counts().total(),
+            Box::new([]),
+        )
+        .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+        let prepared = heap_scope.prepare_term_build(
+            term_lease,
+            plan,
+            root_map,
+            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            |admission| {
+                let (roots, zero) =
+                    admit_native_selected_process_roots(process, state, store, holder, admission)?;
+                retained_zero_roots = Some(zero);
+                Ok::<_, ()>(roots)
+            },
+        );
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(PreparationFailure::Inventory(_)) => {
+                return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
+            }
+            Err(
+                PreparationFailure::TermDomain(_)
+                | PreparationFailure::Plan(_)
+                | PreparationFailure::Pins(_)
+                | PreparationFailure::RootScratchAllocationFailure,
+            ) => {
+                return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+            }
+        };
+        prepared
+            .build()
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?
+    } else {
+        let mut owned = Some(owned);
+        let mut plan = Some(plan);
+        let prepared = heap_scope.prepare_guarded_owned_term_term_build(
+            term_lease,
+            &mut owned,
+            &mut plan,
+            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            |admission| {
+                let (roots, zero) =
+                    admit_native_selected_process_roots(process, state, store, holder, admission)?;
+                retained_zero_roots = Some(zero);
+                Ok::<_, ()>(roots)
+            },
+        );
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                let kind = match failure {
+                    dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(_) => {
+                        ResumeFailureKind::RootInventory
+                    }
+                    _ => ResumeFailureKind::Build,
+                };
+                let incident = retire_selected_send_values((owned, plan)).is_some();
+                return Err(ResumeFailure::new(kind, incident));
+            }
+        };
+        match prepared.install_recoverable() {
+            Ok(commit) => commit,
+            Err(failure) => {
+                let incident = retire_selected_send_values(failure).is_some();
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, incident));
+            }
         }
     };
     let retained_zero_roots =
         retained_zero_roots.expect("a native exit build admits the complete process inventory");
-    let commit = prepared
-        .build()
-        .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
     let reason = if class == Some(dreamvm_error::Class::Exit) {
         ExitReason::from_selected_process_build(heap_scope, built)
@@ -52416,6 +52471,7 @@ impl ProcessKernel {
                     store_roots,
                     holder,
                     Some(dreamvm_error::Class::Exit),
+                    Vec::new(),
                     plan,
                 )
             },
@@ -66028,7 +66084,7 @@ impl ProcessKernel {
             |process, mut heap_scope, store_roots, _action| {
                 let dreamvm_error::TrapCompletion::Resume(recipe) = completion;
                 let mut destination = NativeFiberExitResumeDestination {
-                    install: Some(|class, plan| {
+                    install: Some(|class, owned, plan| {
                         build_native_selected_process_exit_reason(
                             process,
                             &mut heap_scope,
@@ -66038,6 +66094,7 @@ impl ProcessKernel {
                             store_roots,
                             holder,
                             class,
+                            owned,
                             plan,
                         )
                     }),

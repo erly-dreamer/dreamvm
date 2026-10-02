@@ -3076,6 +3076,7 @@ fn contain_selected_fiber_terminal_incident(incident: dreamvm_messaging::Selecte
 /// root inventory.
 struct SelectedFiberExitResumeRecipe {
     source: SelectedHostSendSource,
+    identity_domain: dreamvm_term::VmIdentityDomain,
 }
 
 impl dreamvm_error::ResumeRecipe for SelectedFiberExitResumeRecipe {
@@ -3083,8 +3084,11 @@ impl dreamvm_error::ResumeRecipe for SelectedFiberExitResumeRecipe {
         self: Box<Self>,
         context: &mut dreamvm_error::ResumeContext<'_>,
     ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
-        let Self { mut source } = *self;
-        match source.prepare() {
+        let Self {
+            mut source,
+            identity_domain,
+        } = *self;
+        match source.prepare_in(&identity_domain) {
             SelectedHostSendPreparation::Ready {
                 owned,
                 plan,
@@ -3139,9 +3143,17 @@ impl dreamvm_error::ResumeRecipe for SelectedFiberExitResumeRecipe {
 
 fn selected_fiber_exit_completion(
     source: SelectedNativeExitSource,
+    latch: &AckLatch,
 ) -> dreamvm_error::TrapCompletion {
     dreamvm_error::TrapCompletion::Resume(Box::new(SelectedFiberExitResumeRecipe {
         source: source.into_host_send_source(),
+        identity_domain: latch
+            .runtime
+            .get()
+            .expect("a completing fiber retains its activated runtime")
+            .resident_effects()
+            .identity_domain()
+            .clone(),
     }))
 }
 
@@ -3238,7 +3250,7 @@ pub(crate) fn prepare_fiber(
             }
             Ok(Err(source)) => match done_latch.fail_initialization(source) {
                 Ok(()) => dreamvm_fiber::selected_normal_completion(),
-                Err(source) => selected_fiber_exit_completion(source),
+                Err(source) => selected_fiber_exit_completion(source, &done_latch),
             },
             Err(payload) => {
                 let message =
@@ -3250,7 +3262,7 @@ pub(crate) fn prepare_fiber(
                 let source = SelectedNativeExitSource::rust_panic(&message);
                 match done_latch.fail_initialization(source) {
                     Ok(()) => dreamvm_fiber::selected_normal_completion(),
-                    Err(source) => selected_fiber_exit_completion(source),
+                    Err(source) => selected_fiber_exit_completion(source, &done_latch),
                 }
             }
         };
