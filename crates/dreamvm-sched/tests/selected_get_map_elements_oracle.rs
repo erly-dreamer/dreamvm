@@ -9164,6 +9164,13 @@ fn selected_maps_find_matches_pinned_otp_for_values_missing_and_badmap() {
         ),
     ];
     actual.push(scenario.run_etf("maps_find_error", vec![compound, compound_non_map_term()]));
+    actual.push(scenario.run_etf(
+        "maps_take_result",
+        vec![
+            etf_atom("missing"),
+            EtfTerm::Map(vec![(etf_atom("present"), etf_atom("value"))]),
+        ],
+    ));
     let otp =
         dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP maps:find oracle");
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
@@ -9178,7 +9185,8 @@ fn selected_maps_find_matches_pinned_otp_for_values_missing_and_badmap() {
                  map_ops_test:maps_find_result(Compound,#{{Compound=>Nested}}), \
                  map_ops_test:maps_find_result(39,Hamt), \
                  map_ops_test:maps_find_result(missing,#{{}}), \
-                 map_ops_test:maps_find_error(Compound,{{not_a_map,{{nested,42}}}})], \
+                 map_ops_test:maps_find_error(Compound,{{not_a_map,{{nested,42}}}}), \
+                 map_ops_test:maps_take_result(missing,#{{present=>value}})], \
          ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)),halt().",
         fixture.display(),
     );

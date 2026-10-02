@@ -128,6 +128,7 @@
     is_map_key_guard/2,
     map_get_result/2,
     maps_find_result/2,
+    maps_take_result/2,
     maps_find_error/2,
     map_get_guard/3,
     exact_key/3,
@@ -1470,6 +1471,10 @@ preserve_on_miss(Map, First, Second, Sentinel) ->
 %% exact-key result and non-map badmap exception rather than maps.erl's stub.
 maps_find_result(Key, Map) ->
     maps:find(Key, Map).
+
+%% OTP maps:take/2 returns error for a missing key in a nonempty map.
+maps_take_result(Key, Map) ->
+    maps:take(Key, Map).
 
 maps_find_error(Key, Map) ->
     try maps:find(Key, Map) of
