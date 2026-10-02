@@ -5108,15 +5108,12 @@ impl SealedUniqueFragment {
             if !entry.origin.belongs_to_vm(self.backing.vm()) {
                 return Err(FragmentBuildRejection::ManifestMetadata);
             }
-            let resolved = self
-                .backing
+            // The sealed backing already validates each complete object. Origin
+            // evidence requires an exact typed start, including non-containers.
+            self.backing
                 .fragment_storage
                 .resolve_location(entry.detached_root)
                 .ok_or(FragmentBuildRejection::ManifestLocus)?;
-            self.backing
-                .fragment_storage
-                .object_fields(resolved)
-                .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
         }
         let requested_bytes = entries
             .len()
