@@ -25914,11 +25914,18 @@ impl RegionSetOwner {
     ) -> Result<bool, RegionSetTermBuildRejection> {
         self.root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
-        if pin_count > 64
-            || plan.local_root_count != pin_count
-            || plan.nodes.len() > 64
-            || plan.values.len() > 256
-            || plan.direct_words > 256
+        // A single sealed FlatMap only resolves its ordered local children.
+        // Its actual immutable extents bound the work without a fixed cohort cap.
+        let single_flat_map = matches!(plan.nodes.as_slice(), [TermBuildNode::FlatMap { .. }])
+            && plan.direct_words == 0
+            && plan.cold_descriptors == 1
+            && plan.young_binary_words == 0;
+        if plan.local_root_count != pin_count
+            || (!single_flat_map
+                && (pin_count > 64
+                    || plan.nodes.len() > 64
+                    || plan.values.len() > 256
+                    || plan.direct_words > 256))
             || plan.young_binary_words != 0
             || !plan.nodes.iter().all(|node| {
                 matches!(
@@ -25953,7 +25960,7 @@ impl RegionSetOwner {
         if map_records != plan.cold_descriptors {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        if children > 256 {
+        if !single_flat_map && children > 256 {
             return Ok(false);
         }
         // Local root/ordinal scratch, sealed values/placements, vacant starts,

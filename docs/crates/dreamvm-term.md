@@ -536,8 +536,11 @@ Flat maps and nested semantic ordering retain their existing paths.
 Bounded tuple/cons/FlatMap tail attempts precharge only their sealed local
 extents and transient pin scratch, including atom-name bytes before canonical
 resolution. Already ordered FlatMap children also charge typed record, slot
-and child scratch work. Exact pair/child and cold-record counts retain the
-same local bounds; no key comparison, Store walk or binary lease is added.
+and child scratch work. A single sealed FlatMap uses its actual immutable
+local-root, value and child extents rather than a fixed cohort cap. Mixed
+construction graphs retain their bounded eligibility limits. Exact pair/child
+and cold-record counts are checked; no key comparison, Store walk or binary
+lease is added.
 Resolved atoms retain the ordinary identity checks and inline publication.
 No existing owner payload moves on that path. A retained miss pays the ordinary
 physical source, destination and deep-payload charge
