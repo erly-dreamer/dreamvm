@@ -4127,7 +4127,7 @@ impl Scheduler {
                             finish_slot!(RunResult::Yielded(erl_pid));
                         }
                         Ok((work, incident)) => {
-                            task.interp.fcalls = task.interp.fcalls.saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
+                            task.interp.fcalls = task.interp.fcalls.saturating_sub(i32::try_from(work).unwrap_or(i32::MAX));
                             if let Err(incident) = incident { crate::host_attachment::retire_panic_contained(incident); }
                         }
                     }
