@@ -3471,7 +3471,9 @@ fn run_pinned_otp() -> Option<String> {
          Hamt = maps:from_list([{{I,I*10}} || I <- lists:seq(0,39)]), \
          Mixed = #{{1 => 10, activated_key => {{literal,value}}}}, \
          Sequential = #{{a => 10, b => 20}}, \
-         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         Compound = {{not_integer,{{nested,42}}}}, \
+         Seeded = Hamt#{{seed => 17}}, \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
          [map_ops_test:get_pair(Flat,1,2), \
           map_ops_test:get_pair(Hamt,0,39), \
           map_ops_test:get_dynamic_literal(Mixed,1), \
@@ -3479,7 +3481,8 @@ fn run_pinned_otp() -> Option<String> {
           map_ops_test:get_pair_guarded(Hamt,0,99,sentinel), \
           get_map_elements_sequential:success(Sequential), \
           get_map_elements_sequential:partial_miss(Sequential,sentinel), \
-          get_map_elements_sequential:xy_alias(Sequential)]), halt().",
+          get_map_elements_sequential:xy_alias(Sequential), \
+          map_ops_test:call_assoc_key(Seeded,Compound,99)]), halt().",
         fixture_stem.display(),
         sequential_stem.display(),
     );
@@ -7254,13 +7257,30 @@ fn selected_get_map_elements_matches_pinned_otp() {
         ],
     );
 
+    let mut seeded = (0..40)
+        .map(|key| (integer(key), integer(key * 10)))
+        .collect::<Vec<_>>();
+    seeded.push((atom("seed"), integer(17)));
+    assert_eq!(
+        scenario.run(
+            "call_assoc_key",
+            vec![EtfTerm::Map(seeded), compound_non_integer(), integer(99)],
+        ),
+        vec![
+            Token::BeginTuple(2),
+            Token::Small(17),
+            Token::Small(99),
+            Token::End,
+        ],
+    );
+
     let Some(output) = run_pinned_otp() else {
         eprintln!("pinned OTP unavailable; get_map_elements oracle excluded precisely");
         return;
     };
     assert_eq!(
         output,
-        "{10,20}\n{0,390}\n{10,{literal,value}}\n{literal,value}\n{absent,sentinel}\n{10,20}\n10\n{10,20}\n",
+        "{10,20}\n{0,390}\n{10,{literal,value}}\n{literal,value}\n{absent,sentinel}\n{10,20}\n10\n{10,20}\n{17,99}\n",
     );
 }
 
