@@ -42286,6 +42286,66 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Pin the exact ready association and accumulator for a nonmoving build.
+    /// The ready snapshot remains unpublished until its existing result
+    /// partition commits the result and cursor together.
+    #[doc(hidden)]
+    pub fn pin_resident_yielding_map_snapshot_association(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        prepared: &PreparedYieldingMapSnapshotStep,
+    ) -> Result<Vec<dreamvm_term::RegionSetPinnedTerm>, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let current = self
+            .prepare_resident_yielding_map_snapshot_step(prepared.snapshot, prepared.accumulator)?;
+        if current.map != prepared.map
+            || current.checkpoint != prepared.checkpoint
+            || current.entry != prepared.entry
+            || current.position != prepared.position
+            || current.has_more != prepared.has_more
+            || current.direction != prepared.direction
+            || current.role != prepared.role
+            || current.retire_scalar_key != prepared.retire_scalar_key
+            || current.role != dreamvm_error::YieldingMapSnapshotRole::Association
+            || current.entry.base_checkpoint().is_some()
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
+        let snapshot_index = wrapper.map_snapshots.validate(prepared.snapshot)?;
+        let slot = &wrapper.map_snapshots.slots[snapshot_index];
+        if slot.semantic_root_admission.is_some() {
+            return Err(Failure::InvalidRoot);
+        }
+        let key = current
+            .entry
+            .key_role()
+            .and_then(|role| role.checked_sub(1))
+            .and_then(|index| slot.semantic_roots.get(index))
+            .copied()
+            .ok_or(Failure::InvalidRoot)?;
+        let value = current
+            .entry
+            .value_role()
+            .and_then(|role| role.checked_sub(1))
+            .and_then(|index| slot.semantic_roots.get(index))
+            .copied()
+            .ok_or(Failure::InvalidRoot)?;
+        let accumulator = wrapper.roots.word(prepared.accumulator)?;
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(3).map_err(|_| Failure::Allocation)?;
+        for word in [key, value, accumulator] {
+            let pin = scope
+                .with_term_ref(word, |value| {
+                    dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                })
+                .map_err(|_| Failure::Projection)?
+                .map_err(|_| Failure::Projection)?;
+            pins.push(pin);
+        }
+        Ok(pins)
+    }
+
     /// Revalidate one precommit snapshot token and mint the mandatory
     /// allocation-free publication partition after the heap commit.
     #[doc(hidden)]

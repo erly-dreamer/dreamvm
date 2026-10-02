@@ -41478,10 +41478,59 @@ impl RunningYieldingResumeDestination<'_, '_> {
     fn build_plan_with_lexical_yielding_map_refresh(
         &mut self,
         plan: PreparedTermBuildPlan,
-        ordinals: Box<[usize]>,
+        snapshot: &dreamvm_interp::PreparedYieldingMapSnapshotStep,
     ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
+        let lexical_authority = self
+            .task
+            .interp
+            .current_dispatch_literal_semantic_authority()
+            .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
+        let pins = match self
+            .task
+            .interp
+            .pin_resident_yielding_map_snapshot_association(self.heap_scope, snapshot)
+        {
+            Ok(pins) => pins,
+            Err(failure) => {
+                if let Some(incident) = retire_selected_send_values(plan) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(failure);
+            }
+        };
+        let lease = self.resident.context.state.term_domain_lease();
+        if self
+            .heap_scope
+            .charge_term_build_attempt(lease, pins.len(), &plan, |work| {
+                self.task.interp.charge_resident_yielding_reductions(
+                    u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                );
+            })
+            .is_err()
+        {
+            if let Some(incident) = retire_selected_send_values(plan) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(dreamvm_error::YieldingResumeFailure::Build);
+        }
+        let atom_table = self.resident.context.state.arc_atom_table();
+        let pending = match self
+            .heap_scope
+            .try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
+                atom_table.intern(atom.as_str())
+            })
+            .map_err(|failure| {
+                if let Some(incident) = retire_selected_send_values(failure) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                dreamvm_error::YieldingResumeFailure::Build
+            })? {
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => return Ok(built),
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
+        };
+        let mut pending = Some(pending);
         let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(
             self.resident.process(),
@@ -41489,16 +41538,29 @@ impl RunningYieldingResumeDestination<'_, '_> {
             x_extent,
             y_extent,
         );
-        let root_map = root_plan
-            .yielding_bif_term_build_root_map(ordinals)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
-        let atom_table = self.resident.context.state.arc_atom_table();
-        let lexical_authority = self
-            .task
-            .interp
-            .current_dispatch_literal_semantic_authority()
-            .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
-        lexical_authority
+        let process = self.resident.process();
+        let process_walk_extent = process
+            .inbox
+            .entry_count()
+            .saturating_add(process.inbox.pending_signal_len())
+            .saturating_add(
+                process
+                    .rare_opt()
+                    .map_or(0, |rare| rare.deferred_message_builders.len()),
+            );
+        let inventory_work = x_extent
+            .saturating_add(y_extent)
+            .saturating_add(root_plan.capacity())
+            .saturating_add(
+                self.task
+                    .interp
+                    .optional_resident_yielding_root_storage_extent(),
+            )
+            .saturating_add(process_walk_extent.saturating_mul(2));
+        self.task.interp.charge_resident_yielding_reductions(
+            u32::try_from(inventory_work.saturating_mul(2).div_ceil(32)).unwrap_or(u32::MAX),
+        );
+        let outcome = lexical_authority
             .consume(|capability| {
                 self.resident.with_running_root_inventory(
                     self.task,
@@ -41508,11 +41570,11 @@ impl RunningYieldingResumeDestination<'_, '_> {
                     |term_lease, inventory| {
                         let mut retained_zero_roots = None;
                         let mut post_rewrite = None;
-                        let prepared = self.heap_scope.prepare_term_build(
+                        let prepared = self.heap_scope.prepare_term_tail_build_with_inventory(
                             term_lease,
-                            plan,
-                            root_map,
-                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            pending
+                                .take()
+                                .expect("one snapshot tail miss retains its receipt"),
                             |admission| {
                                 let inventory = inventory.admit(admission)?;
                                 let (roots, zero_roots, refresh) =
@@ -41524,15 +41586,20 @@ impl RunningYieldingResumeDestination<'_, '_> {
                         );
                         let prepared = match prepared {
                             Ok(prepared) => prepared,
-                            Err(PreparationFailure::Inventory(_)) => {
-                                return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                            Err(failure) => {
+                                let inventory_refused =
+                                    matches!(&failure.1,
+                                    dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
+                                        PreparationFailure::Inventory(_)));
+                                if let Some(incident) = retire_selected_send_values(failure) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                                return Err(if inventory_refused {
+                                    dreamvm_error::YieldingResumeFailure::RootInventory
+                                } else {
+                                    dreamvm_error::YieldingResumeFailure::Build
+                                });
                             }
-                            Err(
-                                PreparationFailure::TermDomain(_)
-                                | PreparationFailure::Plan(_)
-                                | PreparationFailure::Pins(_)
-                                | PreparationFailure::RootScratchAllocationFailure,
-                            ) => return Err(dreamvm_error::YieldingResumeFailure::Build),
                         };
                         let retained_zero_roots = retained_zero_roots
                             .ok_or(dreamvm_error::YieldingResumeFailure::RootInventory)?;
@@ -41547,7 +41614,13 @@ impl RunningYieldingResumeDestination<'_, '_> {
                     },
                 )
             })
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory);
+        if let Some(pending) = pending {
+            if let Some(incident) = retire_selected_send_values(pending) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        outcome?
     }
 
     fn install_exception_plan(
@@ -43030,36 +43103,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 }
                 return Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more });
             }
-            let accumulator_ordinal = self
-                .task
-                .interp
-                .resident_yielding_root_category_ordinals(&[prepared.accumulator_root()])?[0];
-            let mut ordinals = Vec::new();
-            ordinals
-                .try_reserve_exact(3)
-                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-            let key = prepared
-                .entry()
-                .key_role()
-                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-            let value = prepared
-                .entry()
-                .value_role()
-                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-            ordinals.push(
-                self.task
-                    .interp
-                    .resident_yielding_map_snapshot_semantic_category_ordinal(snapshot, key)?,
-            );
-            ordinals.push(
-                self.task
-                    .interp
-                    .resident_yielding_map_snapshot_semantic_category_ordinal(snapshot, value)?,
-            );
-            ordinals.push(accumulator_ordinal);
-            if ordinals.len() != 3 || ordinals.capacity() != 3 {
-                return Err(dreamvm_error::YieldingResumeFailure::Allocation);
-            }
             let plan = PreparedTermBuildPlan::build(3, move |builder, roots| {
                 let accumulator = builder.existing(
                     roots
@@ -43081,8 +43124,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 builder.select_result(output)
             })
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-            let built = self
-                .build_plan_with_lexical_yielding_map_refresh(plan, ordinals.into_boxed_slice())?;
+            let built = self.build_plan_with_lexical_yielding_map_refresh(plan, &prepared)?;
             let has_more = prepared.has_more();
             let snapshot = prepared.snapshot();
             let checkpoint = prepared.checkpoint();

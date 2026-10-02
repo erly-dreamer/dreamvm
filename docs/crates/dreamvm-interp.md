@@ -1883,3 +1883,9 @@ the same holder before publishing X0, consuming its roots, and arming the
 existing native trap continuation.
 They share process-BIF alias, monitor, timeout, and mailbox settlement; admission
 retries retain the same call and protocol identities.
+
+A ready association snapshot lends its exact semantic key and value roles
+and ordinary accumulator as transaction-local pins. Snapshot generation,
+map and accumulator identities, ready entry, direction, cursor and admission
+state validate before projection. The existing result partition still commits
+the accumulator and snapshot progress together after the heap result commits.

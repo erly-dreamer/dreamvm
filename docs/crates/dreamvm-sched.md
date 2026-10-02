@@ -3671,3 +3671,11 @@ other control signals are folded and serviced by the parked owner without
 executing that MFA. Fatal signals still cancel the process through the same
 signal service. Request-position status remains waiting during control-only
 service, including after arrival publication nominates the owner.
+
+Association snapshot tuple-and-cons construction attempts the existing
+nonmoving tail with its exact key, value and accumulator pins before complete
+root admission. A successful append preserves all existing coordinates and
+snapshot qualification. A miss retains the prepared receipt for the original
+complete inventory and lexical snapshot refresh after any owner movement.
+Both attempts retain their existing physical work charges and publication
+uses the same atomic snapshot result partition.
