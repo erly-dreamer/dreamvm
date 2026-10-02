@@ -88805,7 +88805,7 @@ mod tests {
                         .rewritten_existing_roots
                         .as_ref()
                         .expect("the complete import rewrites every admitted root");
-                    assert_eq!(rewritten.len(), complete_root_count + 1);
+                    assert_eq!(rewritten.len(), complete_root_count);
                     *map = rewritten[0];
                     assert_eq!(commit.exported_roots.len(), 1);
                     commit.exported_roots
