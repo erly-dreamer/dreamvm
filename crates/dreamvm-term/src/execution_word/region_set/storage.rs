@@ -8678,10 +8678,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         Option<PreparedMapUpdateSemanticBindingCapacity>,
         PreparedMapUpdateSemanticPlanRejection,
     > {
-        let children = self
-            .semantic_for_target(target)
-            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
-            .pending_hybrid_base_children();
+        self.semantic_for_target(target)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
         if let (Some(pending), Some(expected_parent_role), Some(expected_target)) = (
             self.pending_binding_need,
             self.pending_binding_parent_role,
@@ -8690,9 +8688,18 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         {
             let mut rederived = None;
             let mut pending_parent_role = None;
-            for (parent_role, pair, checkpoint, side, object, field) in
-                children.into_iter().flatten()
-            {
+            for task_side in [
+                PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+                PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                PreparedMapUpdateResidentSemanticTaskSide::HashValue,
+            ] {
+                let Some((parent_role, pair, checkpoint, side, object, field)) = self
+                    .semantic_for_target(target)
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                    .pending_hybrid_base_child(task_side)
+                else {
+                    continue;
+                };
                 let need = self.hybrid_base_binding_need(
                     owner,
                     roots,
@@ -8746,13 +8753,18 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         } else if self.pending_binding_need.is_some() {
             return Ok(None);
         }
-        for (parent_role, pair, checkpoint, side, object, field) in self
-            .semantic_for_target(target)
-            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
-            .pending_hybrid_base_children()
-            .into_iter()
-            .flatten()
-        {
+        for task_side in [
+            PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+            PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+            PreparedMapUpdateResidentSemanticTaskSide::HashValue,
+        ] {
+            let Some((parent_role, pair, checkpoint, side, object, field)) = self
+                .semantic_for_target(target)
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                .pending_hybrid_base_child(task_side)
+            else {
+                continue;
+            };
             let Some(need) = self.hybrid_base_binding_need(
                 owner,
                 roots,
@@ -10341,34 +10353,39 @@ impl PreparedLexicalSemanticWorkspace {
         })
     }
 
-    fn pending_hybrid_base_children(&self) -> [Option<PreparedHybridBaseChild>; 3] {
-        let pair = match self.pair_tasks.last().copied() {
-            Some(PreparedLexicalSemanticPairTask::Values { left, right, .. }) => {
-                [Some(left), Some(right)]
-            }
-            _ => [None, None],
+    fn pending_hybrid_base_child(
+        &self,
+        side: PreparedMapUpdateResidentSemanticTaskSide,
+    ) -> Option<PreparedHybridBaseChild> {
+        let locus = match side {
+            PreparedMapUpdateResidentSemanticTaskSide::PairLeft => match self.pair_tasks.last()? {
+                PreparedLexicalSemanticPairTask::Values { left, .. } => left,
+                _ => return None,
+            },
+            PreparedMapUpdateResidentSemanticTaskSide::PairRight => match self.pair_tasks.last()? {
+                PreparedLexicalSemanticPairTask::Values { right, .. } => right,
+                _ => return None,
+            },
+            PreparedMapUpdateResidentSemanticTaskSide::HashValue => match self.hash_tasks.last()? {
+                PreparedLexicalSemanticHashTask::Value(locus) => locus,
+                _ => return None,
+            },
         };
-        let hash = match self.hash_tasks.last().copied() {
-            Some(PreparedLexicalSemanticHashTask::Value(locus)) => Some(locus),
-            _ => None,
+        let PreparedLexicalSemanticValueLocus::Child {
+            object:
+                PreparedLexicalSemanticObjectLocus::HybridBase {
+                    role,
+                    pair,
+                    checkpoint,
+                    side,
+                    object,
+                },
+            index,
+        } = locus
+        else {
+            return None;
         };
-        [pair[0], pair[1], hash].map(|locus| {
-            let PreparedLexicalSemanticValueLocus::Child {
-                object:
-                    PreparedLexicalSemanticObjectLocus::HybridBase {
-                        role,
-                        pair,
-                        checkpoint,
-                        side,
-                        object,
-                    },
-                index,
-            } = locus?
-            else {
-                return None;
-            };
-            Some((role, pair, checkpoint, side, object, index))
-        })
+        Some((*role, *pair, *checkpoint, *side, *object, *index))
     }
 
     fn bind_rooted_resident_child(
