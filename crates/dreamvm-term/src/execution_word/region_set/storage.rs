@@ -71552,7 +71552,9 @@ mod tests {
                     | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
-                    | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership {
+                        ..
+                    }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                         panic!("an unrooted overlay comparison has no rooted hash state")
                     }
@@ -88545,6 +88547,7 @@ mod tests {
             map: &mut ExecutionWord,
             key: u8,
             collect_pending: bool,
+            compound_key: Option<ExecutionWord>,
         ) -> Option<i64> {
             let qualification = domain
                 .lease
@@ -88555,10 +88558,15 @@ mod tests {
                 )
                 .unwrap();
             let capability = qualification.lexical_semantic_capability();
-            let mut roots = vec![*map, ExecutionWord::small(i64::from(key)).unwrap()];
+            let mut roots = vec![
+                *map,
+                compound_key.unwrap_or_else(|| ExecutionWord::small(i64::from(key)).unwrap()),
+            ];
             let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
             let mut collected = false;
             let mut found = None;
+            let mut overlay_admitted = false;
+            let mut duplicate_retired = false;
             for _ in 0..4096 {
                 use PreparedMapUpdateCandidateSemanticProgress as Progress;
                 let progress = owner
@@ -88657,6 +88665,9 @@ mod tests {
                         .try_reserve_pending_hybrid_schedule_capacity()
                         .unwrap(),
                     Progress::NeedResidentSemanticRoot { need, .. } => {
+                        if need.is_overlay_candidate() {
+                            overlay_admitted = true;
+                        }
                         let mut child = ExecutionWord::nil();
                         owner
                             .fulfill_lexical_map_update_resident_semantic_root(
@@ -88676,6 +88687,7 @@ mod tests {
                     Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
                         assert_eq!(duplicate_role + 1, roots.len());
                         roots.pop();
+                        duplicate_retired = true;
                     }
                     Progress::ReadyRoutedMembership {
                         found: matched,
@@ -88689,6 +88701,16 @@ mod tests {
                 }
             }
             let found = found.expect("one routed lookup remains bounded");
+            if compound_key.is_some() {
+                assert!(
+                    overlay_admitted,
+                    "a compound overlay key admits its exact resident root"
+                );
+                assert!(
+                    duplicate_retired,
+                    "the admitted key alias retires its duplicate role"
+                );
+            }
             if collect_pending && matches!(key, 1 | 2) {
                 assert!(
                     collected,
@@ -89046,12 +89068,78 @@ mod tests {
         for collect in [false, true] {
             for (key, expected) in [(1, Some(99)), (2, Some(20)), (3, None), (4, None)] {
                 assert_eq!(
-                    routed_lookup(&mut hybrid, &domain, &mut roots[0], key, collect),
+                    routed_lookup(&mut hybrid, &domain, &mut roots[0], key, collect, None),
                     expected
                 );
             }
         }
         hybrid.close();
+
+        // A compound overlay candidate cannot use the immediate-key shortcut.
+        // Use the ordinary point producer and query the exact same tuple root,
+        // forcing admission, duplicate canonicalization and retained-route GC.
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let (tuple_key, _probe) = fragments.tuple_root(&[77]);
+        let hash = store.map_update_hash_for_test(&tuple_key).unwrap();
+        let mut compound =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let element = builder.small(77)?;
+            let tuple = builder.tuple(&[element])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let built = compound
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([external_word(1)]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let map = built.rewritten_existing_roots.as_ref().unwrap()[0];
+        let tuple = built.exported_root;
+        let value = ExecutionWord::small(99).unwrap();
+        let receipt = compound
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                73,
+                1,
+                map,
+                2,
+                tuple,
+                3,
+                value,
+                hash,
+                PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            result_root_ordinal,
+            ..
+        } = compound
+            .install_prepared_map_update_point(
+                &domain.lease,
+                73,
+                Box::new([map, map, tuple, value]),
+                receipt,
+            )
+            .unwrap()
+        else {
+            panic!("the compound missing key publishes a resident overlay");
+        };
+        let mut map = roots[result_root_ordinal];
+        assert_eq!(
+            routed_lookup(&mut compound, &domain, &mut map, 1, true, Some(roots[2])),
+            Some(99)
+        );
+        compound.close();
     }
 
     #[test]
