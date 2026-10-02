@@ -4484,6 +4484,155 @@ impl ProcessTermScope<'_> {
             commit.retirement_incident,
         ))
     }
+    /// Try the existing nonmoving result writer before complete-root admission.
+    ///
+    /// # Errors
+    /// Qualification and preparation reject before mutation; a prepared refusal
+    /// retains its exact source-publication receipt and local input cohort.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the prepared source cohort"
+    )]
+    pub fn try_term_tail_build<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+    ) -> Result<ProcessRegionTermTailBuildAttempt, ProcessRegionTermTailBuildFailure<ResolveError>>
+    {
+        use ProcessRegionTermBuildPreparationFailure as Failure;
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(|error| {
+                ProcessRegionTermTailBuildFailure::Preparation(Failure::TermDomain(error))
+            })?;
+        let pin_count = pins.len();
+        let plan = plan
+            .prepare_same_vm_process_term_build_with_transient_pins(resolve_atom, 0, pin_count)
+            .map_err(|error| {
+                ProcessRegionTermTailBuildFailure::Preparation(Failure::Plan(error))
+            })?;
+        let local_roots = self
+            .heap
+            .region_set
+            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
+            .map_err(|error| {
+                ProcessRegionTermTailBuildFailure::Preparation(Failure::Pins(error))
+            })?;
+        let base = self.heap.region_set_binary_vheap_base();
+        match self.heap.region_set.try_install_prepared_term_tail_build(
+            lease,
+            &local_roots,
+            plan,
+            base,
+        ) {
+            Ok(Ok(commit)) => {
+                debug_assert!(commit.rewritten_existing_roots.is_none());
+                self.heap.settle_region_set_binary_usage(
+                    commit.replacement_young_binary_words,
+                    commit.replacement_old_binary_words,
+                );
+                Ok(ProcessRegionTermTailBuildAttempt::Appended(
+                    ProcessBuiltTerm {
+                        word: commit.exported_root,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                ))
+            }
+            Ok(Err(plan)) => Ok(ProcessRegionTermTailBuildAttempt::NeedsInventory(
+                PreparedProcessRegionTermTailBuild {
+                    identity,
+                    local_roots,
+                    plan,
+                },
+            )),
+            Err((plan, rejection)) => Err(ProcessRegionTermTailBuildFailure::Refused {
+                pending: PreparedProcessRegionTermTailBuild {
+                    identity,
+                    local_roots,
+                    plan,
+                },
+                rejection,
+            }),
+        }
+    }
+
+    /// Rebind a tail miss under complete roots using the original prepared plan.
+    ///
+    /// # Errors
+    /// Stale publication, inventory, scratch and ordinal refusal retain the
+    /// original pending receipt without changing any resident holder.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the prepared source cohort"
+    )]
+    pub fn prepare_term_tail_build_with_inventory<'heap, 'roots, InventoryError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        mut pending: PreparedProcessRegionTermTailBuild,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionTermBuilder<'heap, 'roots>,
+        (
+            PreparedProcessRegionTermTailBuild,
+            ProcessRegionTermTailInventoryFailure<InventoryError>,
+        ),
+    > {
+        use ProcessRegionTermBuildPreparationFailure as Failure;
+        let preparation = (|| {
+            let identity = self
+                .heap
+                .region_set
+                .root_scan_identity(lease)
+                .map_err(Failure::TermDomain)?;
+            if !identity.same_publication(&pending.identity) {
+                return Err(ProcessRegionTermTailInventoryFailure::Build(
+                    RegionSetTermBuildRejection::InvalidBuiltTerm,
+                ));
+            }
+            let mut admission = ProcessRegionRootAdmission {
+                view: self.heap.region_set.root_admission_view(),
+                identity,
+                _thread_bound: core::marker::PhantomData,
+            };
+            let roots = build(&mut admission).map_err(Failure::Inventory)?;
+            drop(admission);
+            let count = roots
+                .len()
+                .checked_add(pending.local_roots.len())
+                .ok_or(Failure::RootScratchAllocationFailure)?;
+            let mut words = Vec::new();
+            words
+                .try_reserve_exact(count)
+                .map_err(|_| Failure::RootScratchAllocationFailure)?;
+            words.extend(roots.iter().copied());
+            words.extend(pending.local_roots.iter().copied());
+            pending
+                .plan
+                .prepend_existing_root_prefix(roots.len())
+                .map_err(ProcessRegionTermTailInventoryFailure::Build)?;
+            Ok((roots, words.into_boxed_slice()))
+        })();
+        match preparation {
+            Ok((roots, root_words)) => Ok(ProcessRegionTermBuilder {
+                heap: self.heap,
+                lease,
+                roots,
+                root_words,
+                prepared: pending.plan,
+                _thread_bound: core::marker::PhantomData,
+            }),
+            Err(failure) => Err((pending, failure)),
+        }
+    }
+
     /// Prepare one direct term build over transaction-local resident pins.
     ///
     /// The complete process root inventory remains the published prefix. Pins
@@ -6777,6 +6926,64 @@ pub enum ProcessRegionRootlessPidBuildAttempt {
 pub struct PreparedProcessRegionRootlessPidBuild {
     identity: RegionRootScanIdentity,
     plan: PreparedTermBuild,
+}
+
+/// A nonmoving result or the exact prepared full-inventory fallback.
+#[doc(hidden)]
+#[must_use = "a tail result must publish or its pending receipt must settle"]
+pub enum ProcessRegionTermTailBuildAttempt {
+    /// Vacant capacity committed without moving existing roots.
+    Appended(ProcessBuiltTerm),
+    /// The original plan requires the complete moving-root inventory.
+    NeedsInventory(PreparedProcessRegionTermTailBuild),
+}
+
+/// Same-publication transient-input preparation for one term-tail miss.
+#[doc(hidden)]
+#[must_use = "the prepared source cohort must install or retire"]
+pub struct PreparedProcessRegionTermTailBuild {
+    identity: RegionRootScanIdentity,
+    local_roots: Box<[ExecutionWord]>,
+    plan: PreparedTermBuild,
+}
+
+/// A term-tail attempt refused before resident mutation.
+#[doc(hidden)]
+pub enum ProcessRegionTermTailBuildFailure<ResolveError> {
+    /// Plan or pin qualification did not produce a prepared receipt.
+    Preparation(ProcessRegionTermBuildPreparationFailure<core::convert::Infallible, ResolveError>),
+    /// The original prepared receipt remains available for retirement.
+    Refused {
+        /// Exact prepared source cohort.
+        pending: PreparedProcessRegionTermTailBuild,
+        /// First lower construction rejection.
+        rejection: RegionSetTermBuildRejection,
+    },
+}
+
+/// Complete-root admission refused before consuming a term-tail receipt.
+#[doc(hidden)]
+pub enum ProcessRegionTermTailInventoryFailure<InventoryError> {
+    /// Domain, inventory or scratch preparation failed.
+    Preparation(
+        ProcessRegionTermBuildPreparationFailure<InventoryError, core::convert::Infallible>,
+    ),
+    /// Source publication or ordinal rebinding failed.
+    Build(RegionSetTermBuildRejection),
+}
+
+impl<InventoryError>
+    From<ProcessRegionTermBuildPreparationFailure<InventoryError, core::convert::Infallible>>
+    for ProcessRegionTermTailInventoryFailure<InventoryError>
+{
+    fn from(
+        failure: ProcessRegionTermBuildPreparationFailure<
+            InventoryError,
+            core::convert::Infallible,
+        >,
+    ) -> Self {
+        Self::Preparation(failure)
+    }
 }
 
 /// Result of a bounded cons build before any moving-root admission.

@@ -27014,53 +27014,97 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 });
         }
         let atom_table = self.context.state.arc_atom_table();
+        let lease = self.context.state.term_domain_lease();
+        let pending = match heap_scope
+            .try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
+                atom_table.intern(atom.as_str())
+            })
+            .map_err(|failure| {
+                if let Some(incident) = retire_selected_send_values(failure) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    report_running_resident_stateless_build_retirement(true, "term tail refusal");
+                }
+                ResidentStatelessBifFailure::TerminalInstall
+            })? {
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
+                return Ok(RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident: false,
+                });
+            }
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
+        };
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        self.with_running_root_inventory(
-            task,
-            x_extent,
-            y_extent,
-            root_plan,
-            |term_lease, inventory| {
-                let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_term_build_with_pins(
-                    term_lease,
-                    plan,
-                    pins,
-                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                    |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                        retained_zero_roots = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                    },
+        let mut pending = Some(pending);
+        let outcome = self
+            .with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let prepared = heap_scope.prepare_term_tail_build_with_inventory(
+                        term_lease,
+                        pending
+                            .take()
+                            .expect("one tail miss retains its original prepared receipt"),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    );
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(failure) => {
+                            let inventory_refused = matches!(
+                                &failure.1,
+                                dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
+                                    PreparationFailure::Inventory(_)
+                                )
+                            );
+                            if let Some(incident) = retire_selected_send_values(failure) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                                report_running_resident_stateless_build_retirement(
+                                    true,
+                                    "term tail inventory refusal",
+                                );
+                            }
+                            return Err(if inventory_refused {
+                                ResidentStatelessBifFailure::RootInventory
+                            } else {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            });
+                        }
+                    };
+                    let retained_zero_roots = retained_zero_roots
+                        .expect("a stateless BIF term build admitted its complete inventory");
+                    let commit = prepared
+                        .build()
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                    drop(retained_zero_roots);
+                    Ok::<_, ResidentStatelessBifFailure>(RunningResidentStatelessBuild {
+                        built,
+                        retirement_incident,
+                    })
+                },
+            )
+            .map_err(|_| ResidentStatelessBifFailure::RootInventory);
+        // The outer inventory may refuse before invoking its callback.
+        if let Some(pending) = pending {
+            if let Some(incident) = retire_selected_send_values(pending) {
+                crate::host_attachment::retire_panic_contained(incident);
+                report_running_resident_stateless_build_retirement(
+                    true,
+                    "term tail outer inventory refusal",
                 );
-                let prepared = match prepared {
-                    Ok(prepared) => prepared,
-                    Err(PreparationFailure::Inventory(_)) => {
-                        return Err(ResidentStatelessBifFailure::RootInventory);
-                    }
-                    Err(
-                        PreparationFailure::TermDomain(_)
-                        | PreparationFailure::Pins(_)
-                        | PreparationFailure::Plan(_)
-                        | PreparationFailure::RootScratchAllocationFailure,
-                    ) => return Err(ResidentStatelessBifFailure::TerminalInstall),
-                };
-                let retained_zero_roots = retained_zero_roots
-                    .expect("a stateless BIF term build admitted its complete inventory");
-                let commit = prepared
-                    .build()
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                drop(retained_zero_roots);
-                Ok::<_, ResidentStatelessBifFailure>(RunningResidentStatelessBuild {
-                    built,
-                    retirement_incident,
-                })
-            },
-        )
-        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+            }
+        }
+        outcome?
     }
 
     /// Build one callback-complete zero-pin terminal without losing its plan

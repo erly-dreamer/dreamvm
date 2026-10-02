@@ -25357,6 +25357,52 @@ impl RegionSetOwner {
         }
     }
 
+    /// Try the existing nonmoving tuple or term-tail writer over qualified
+    /// transaction-local inputs. A miss or refusal returns the prepared plan.
+    /// Complete moving roots are required only by the fallback installer.
+    ///
+    /// # Errors
+    /// Returns the unchanged owner and prepared plan on qualification or build refusal.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the move-only prepared plan"
+    )]
+    pub fn try_install_prepared_term_tail_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        local_roots: &[ExecutionWord],
+        mut plan: PreparedTermBuild,
+        base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<RegionSetTermBuildCommit, PreparedTermBuild>,
+        (PreparedTermBuild, RegionSetTermBuildRejection),
+    > {
+        let attempt = (|| {
+            let identity = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetTermBuildRejection::TermDomain)?;
+            for (index, word) in local_roots.iter().copied().enumerate() {
+                self.shallow_validate_root_word(&identity, word)
+                    .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+            }
+            if plan.active_writable_alias.is_some() {
+                return Ok(None);
+            }
+            if let Some(commit) =
+                self.try_install_prepared_single_tuple(local_roots, &plan, base)?
+            {
+                return Ok(Some(commit));
+            }
+            self.try_install_prepared_term_tail(lease, local_roots, &mut plan, base)
+        })();
+        match attempt {
+            Ok(Some(commit)) => Ok(Ok(commit)),
+            Ok(None) => Ok(Err(plan)),
+            Err(rejection) => Err((plan, rejection)),
+        }
+    }
+
     /// Try one rootless PID through the existing nonmoving tail installer.
     ///
     /// A capacity miss returns the exact prepared plan without changing any
@@ -75441,9 +75487,9 @@ mod tests {
             .unwrap();
         let identity = owner.root_scan_identity(&domain.lease).unwrap();
         let combined = owner
-            .combine_complete_roots_and_pins(&identity, 1, [outer].into_iter(), vec![nested_pin])
+            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), vec![nested_pin])
             .unwrap();
-        assert_eq!(combined.len(), 2);
+        assert_eq!(combined.len(), 1);
         let alias_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
             let nested = builder.existing(roots.get(0).unwrap())?;
             let aliases = builder.tuple(&[nested, nested])?;
@@ -75452,10 +75498,31 @@ mod tests {
         .unwrap()
         .prepare_same_vm_process_term_build_with_transient_pins(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-            1,
+            0,
             1,
         )
         .unwrap();
+        let before = owner_projection_state(&owner);
+        let mut alias_plan = match owner
+            .try_install_prepared_term_tail_build(
+                &domain.lease,
+                &combined,
+                alias_plan,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 41,
+                    old_binary_words: 43,
+                },
+            )
+            .unwrap_or_else(|(_, rejection)| panic!("tail attempt: {rejection:?}"))
+        {
+            Ok(_) => panic!("the exact initial tuple extent has no append capacity"),
+            Err(plan) => plan,
+        };
+        assert_eq!(owner_projection_state(&owner), before);
+        alias_plan.prepend_existing_root_prefix(1).unwrap();
+        let combined = [vec![outer], combined.into_vec()]
+            .concat()
+            .into_boxed_slice();
         let commit = owner
             .install_prepared_term_build(
                 &domain.lease,
@@ -75508,6 +75575,70 @@ mod tests {
                 ..
             })
         ));
+        let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([commit.exported_root]),
+                B5Growth {
+                    young_capacity: descriptor.young_capacity + 16,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("tuple reserve: {:?}", failure.rejection));
+        owner = grown.owner;
+        let retained = grown.roots[0];
+        let pin = owner
+            .with_owner_term_ref(retained, |term| term.pin().unwrap())
+            .unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let local = owner
+            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), vec![pin])
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let captured = builder.existing(roots.get(0).unwrap())?;
+            let result = builder.tuple(&[captured, captured])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            1,
+        )
+        .unwrap();
+        let before = owner.owner_identity().unwrap();
+        let appended = match owner
+            .try_install_prepared_term_tail_build(
+                &domain.lease,
+                &local,
+                plan,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 41,
+                    old_binary_words: 43,
+                },
+            )
+            .unwrap_or_else(|(_, rejection)| panic!("tuple append: {rejection:?}"))
+        {
+            Ok(commit) => commit,
+            Err(_) => panic!("the reserved tuple tail must fit"),
+        };
+        assert!(appended.rewritten_existing_roots.is_none());
+        assert_eq!(owner.owner_identity().unwrap(), before);
+        assert_eq!(appended.replacement_young_binary_words, 41);
+        assert_eq!(appended.replacement_old_binary_words, 43);
+        owner
+            .with_owner_term_ref(appended.exported_root, |tuple| {
+                for index in 0..2 {
+                    tuple
+                        .with_tuple_element(index, |child| assert_eq!(child.word, retained))
+                        .unwrap()
+                        .unwrap();
+                }
+            })
+            .unwrap();
         owner.close();
     }
 

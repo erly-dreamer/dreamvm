@@ -3579,3 +3579,10 @@ nonmoving cohort after exact activated qualification and publication-stamped
 pin validation. This path does not construct a root inventory or mutate storage,
 epoch, or binary accounting. Mixed and imported selections retain the complete
 original moving installation path; refusals retain the original batch.
+
+Ordinary selected stateless results qualify transaction-local pins before trying
+the existing nonmoving tuple and term-tail writers. Fitting results publish
+without enumerating complete process roots. A miss retains the prepared plan,
+local input cohort and exact owner publication; fallback rechecks that receipt,
+admits complete roots, and prepends their ordinals before the existing moving
+installer. No temporary empty inventory substitutes for complete moving roots.

@@ -268,6 +268,14 @@ Ordinary term-build precharge includes checked cold-directory growth and its
 typed-record reserve before inventory admission. A later fitting fun result uses
 the existing nonmoving tail writer under the same complete-root contract.
 
+Ordinary selected stateless results qualify transaction-local pins before trying
+the existing nonmoving tuple and term-tail writers. Fitting results publish
+without enumerating complete process roots. A miss retains the prepared plan,
+local input cohort and exact owner publication; fallback rechecks that receipt,
+admits complete roots, and prepends their ordinals before the existing moving
+installer. No temporary empty inventory substitutes for complete moving roots.
+
+
 The selected scalar overlay snapshot terminal admits the map and accumulator
 with every other live process root once for a bounded key prefix. It delegates
 source projection and direct cons writes to the RegionSet owner, applies one

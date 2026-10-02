@@ -99,6 +99,14 @@ same complete source cohort. Fields resolve before the audited B5 writer
 publishes length last; existing roots and binary accounting remain unchanged.
 Capacity misses retain the existing stopped candidate path.
 
+Ordinary selected stateless results qualify transaction-local pins before trying
+the existing nonmoving tuple and term-tail writers. Fitting results publish
+without enumerating complete process roots. A miss retains the prepared plan,
+local input cohort and exact owner publication; fallback rechecks that receipt,
+admits complete roots, and prepends their ordinals before the existing moving
+installer. No temporary empty inventory substitutes for complete moving roots.
+
+
 Fitting immutable binary windows, match contexts, tuples, resident funs, pids
 and ordinary or magic references append into vacant young words, descriptor
 slots and the already reserved typed-record tail. Mixed graphs can include
