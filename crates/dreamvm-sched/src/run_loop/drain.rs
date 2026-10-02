@@ -1054,7 +1054,7 @@ impl Scheduler {
 
         let hibernating = self
             .kernel
-            .with_beam_task(pid, |task| task.interp.hibernating)
+            .with_beam_task(pid, |task| task.interp.hibernate_park.is_some())
             .unwrap_or(false);
         if hibernating {
             // Arrival publication can pre-flip Waiting to Runnable for a
@@ -1585,7 +1585,7 @@ impl Scheduler {
                 .unwrap_or(false);
             let hibernating = self
                 .kernel
-                .with_beam_task(pid, |task| task.interp.hibernating)
+                .with_beam_task(pid, |task| task.interp.hibernate_park.is_some())
                 .unwrap_or(false);
             let resume_target = !hibernating
                 && self

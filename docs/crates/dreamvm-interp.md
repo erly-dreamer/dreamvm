@@ -1193,6 +1193,12 @@ arity, installs its arguments in the live X prefix, and discards every part of
 the old continuation, including the paired higher-order-BIF and caller-module
 stacks.
 
+A scalar parked lifecycle distinguishes the retained caller from the
+replacement MFA until actual code resumes. Control-only signal service keeps
+both forms parked without retaining another value or code owner. Only the MFA
+form reports `erlang:hibernate/3` and an empty stack through introspection;
+the caller form preserves its ordinary frame observations.
+
 The continuation derives its own live X extent, so a hibernate kind and an
 incompatible register count cannot travel independently. Interpreter
 assertions require quiescent exception, trap, mailbox-await, and native-work

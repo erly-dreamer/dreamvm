@@ -1509,6 +1509,19 @@ impl SchedulingPolicy for LatencyPolicy {
 // InterpError
 // ---------------------------------------------------------------------------
 
+/// Scalar lifecycle of a parked hibernate continuation.
+///
+/// The existing register and stack owners retain all continuation values.
+/// Only the MFA form overrides introspection with `erlang:hibernate/3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum HibernateParkKind {
+    /// Retain the caller of `erlang:hibernate/0`.
+    Caller,
+    /// Resume the replacement MFA of `erlang:hibernate/3`.
+    Mfa,
+}
+
 /// The continuation contract a hibernate request carries across the
 /// interpreter-to-scheduler handoff.
 ///
@@ -12976,26 +12989,11 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// only -- the hot dispatch loop is untouched.
     pub resume_via_sentinel_return: bool,
 
-    /// One-shot: this process is parked at an `erlang:hibernate/3` resume point.
-    ///
-    /// `do_hibernate3` collapses the call stack and points `ip` at the RESUME
-    /// MFA's entry, then the scheduler parks the process `Waiting`. From the
-    /// saved state alone, that is indistinguishable from a process genuinely
-    /// running the resume function -- so a cross-process
-    /// `process_info(HibernatedPid, current_function)` would report the resume
-    /// MFA (e.g. `{Mod, worker, 0}`) instead of OTP's `{erlang, hibernate, 3}`.
-    /// OTP keeps `c_p->current` pointing at the hibernate BIF until the process
-    /// actually resumes and runs (`bif.c::hibernate_3`); this flag is DREAM's
-    /// equivalent marker.
-    ///
-    /// Set by `do_hibernate3`; consulted by the selected introspection snapshot
-    /// to report the OTP hibernate
-    /// MFA / empty stacktrace. Cleared at slot entry right after the introspect
-    /// serve, the instant before the resumed MFA executes -- so the very slot
-    /// that resumes the process still serves a same-slot introspect with the
-    /// hibernate values, and every later introspect (post-resume) reports the
-    /// real running frame. Default `false`; reset in `ProcessImpl::new`.
-    pub hibernating: bool,
+    /// Parked hibernate lifecycle, cleared immediately before resumed code.
+    /// Both forms retain their park through control-only service. The MFA
+    /// form additionally supplies the hibernate/3 introspection override;
+    /// the caller form retains its ordinary frame and stack observations.
+    pub hibernate_park: Option<HibernateParkKind>,
 
     caught_stacktrace: ProcessWord,
 
@@ -13309,7 +13307,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
     // now points at. Cleared at the next slot entry, the instant before the
     // resumed MFA runs (OTP keeps `c_p->current` at the hibernate BIF until the
     // process actually resumes).
-    process.hibernating = true;
+    process.hibernate_park = Some(HibernateParkKind::Mfa);
 
     let continuation = HibernateContinuation::ResumeMfa {
         resume_ip: entry_ip,
@@ -13328,6 +13326,7 @@ fn do_hibernate0<P: SchedulingPolicy>(
 ) -> HibernateContinuation {
     process.assert_hibernate_entry_quiescent();
     process.prepare_hibernate0_result(terms, ok);
+    process.hibernate_park = Some(HibernateParkKind::Caller);
     let continuation = HibernateContinuation::ResumeCaller { resume_ip };
     process.assert_hibernate_handoff_with_current_terms(continuation, terms, ok);
     continuation
@@ -16978,7 +16977,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             direct_tail_return_pending: _direct_tail_return_pending,
             resume_via_sentinel_return: _resume_via_sentinel_return,
-            hibernating: _hibernating,
+            hibernate_park: _hibernate_park,
 
             caught_stacktrace: _caught_stacktrace,
 
@@ -17320,7 +17319,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             direct_tail_return_pending: false,
             resume_via_sentinel_return: false,
-            hibernating: false,
+            hibernate_park: None,
 
             caught_stacktrace: nil,
 
@@ -17378,12 +17377,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         match continuation {
             HibernateContinuation::ResumeCaller { .. } => {
                 assert!(
-                    !self.hibernating,
-                    "hibernate/0 must not carry the hibernate/3 introspection marker"
+                    self.hibernate_park == Some(HibernateParkKind::Caller),
+                    "hibernate/0 must carry its caller park lifecycle"
                 );
             }
             HibernateContinuation::ResumeMfa { .. } => {
-                assert!(self.hibernating, "hibernate/3 must carry its parked marker");
+                assert_eq!(
+                    self.hibernate_park,
+                    Some(HibernateParkKind::Mfa),
+                    "hibernate/3 must carry its MFA park lifecycle"
+                );
                 assert!(
                     self.call_stack.is_empty()
                         && self.y_stack.is_empty()
@@ -39298,7 +39301,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .map(ExecutionModuleOwner::dispatch_borrow)
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let current = if self.hibernating {
+        let current = if self.hibernate_park == Some(HibernateParkKind::Mfa) {
             Some((
                 erly_symbols::Atom::known("erlang"),
                 erly_symbols::Atom::known("hibernate"),
@@ -39318,18 +39321,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         frames
             .try_reserve_exact(cap)
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        if !self.hibernating
+        if self.hibernate_park != Some(HibernateParkKind::Mfa)
             && let Some(frame) = current.clone()
         {
             frames.push(frame);
         }
         let mut active_module = None;
-        for frame in
-            self.call_stack
-                .iter()
-                .rev()
-                .take(if self.hibernating { 0 } else { usize::MAX })
-        {
+        for frame in self.call_stack.iter().rev().take(
+            if self.hibernate_park == Some(HibernateParkKind::Mfa) {
+                0
+            } else {
+                usize::MAX
+            },
+        ) {
             if frames.len() == cap {
                 break;
             }
@@ -44764,8 +44768,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        // A hibernated process wakes on a SIGNAL as readily as on a message,
-        // and its resume MFA is arbitrary user code that runs from an empty
+        // Apply pending signals before either hibernate continuation resumes.
+        // The MFA form runs arbitrary user code from an empty
         // stack -- there is no `loop_rec` between the wake and the first
         // instruction to drain that signal at. So apply it here, exactly where
         // OTP's `erts_proc_sig_fetch` runs it: `erts_hibernate`
@@ -44782,21 +44786,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `{dont_wake_me, [{erlang, error, 1, []}]}` and logged a crash report
         // per victim. `ets_SUITE:evil_rename` kills 30 000 such processes
         // through `wait_for_test_procs(true)`.
-        if self.process.hibernating {
+        if self.process.hibernate_park.is_some() {
             let caller = self.process.pid.clone();
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                 drain_signals(ctx, &caller)?;
             }
         }
 
-        // Clear the hibernate-parked marker the instant before the resumed MFA
-        // executes: a same-slot introspect was already served above WITH the
-        // marker (reporting `{erlang, hibernate, 3}`), and from here the process
-        // runs its resume function, so every later introspect must report the
-        // real running frame. One-shot, checked once per slot entry -- the hot
-        // loop is untouched. (OTP clears `c_p->current`'s hibernate override
-        // when the process resumes execution.)
-        self.process.hibernating = false;
+        // Clear the parked lifecycle immediately before resumed code runs.
+        // A same-slot introspect above still observes the parked lifecycle;
+        // only the MFA form overrides its current function and stacktrace.
+        self.process.hibernate_park = None;
 
         // Defensive: clear any stale `pending_self_gc` one-shot at slot entry.
         // The flag is table-global, set fresh by a self-GC BIF DURING this slot
