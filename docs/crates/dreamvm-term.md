@@ -9,8 +9,11 @@ unmodified prepared plan. The ordinary moving installer still requires its
 complete root cohort.
 
 Shallow record updates can try the existing tuple writer over qualified local
-inputs. Shared tuple/cons literals and the enclosing tuple are prepared before
-one vacant-tail publication. Imported children use their qualified copy plans;
+inputs. Shared tuple/cons and qualified empty map literals, together with the
+enclosing tuple, are prepared before one vacant-tail publication. Empty maps
+use the existing zero-child FlatMap descriptor with checked cold slots and
+typed record extents. They introduce no Store or binary lease charge.
+Imported children use their qualified copy plans;
 resident children retain live-root admission. Shape or capacity misses return
 the same prepared literal cohort. Before moving installation, every original
 source word and local-to-complete ordinal is validated before the prepared plan

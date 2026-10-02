@@ -703,8 +703,9 @@ impl FragmentCopyPlan {
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
-    /// Charge the sealed backing before direct-family discovery. Unsupported
-    /// families retain the caller's original source for complete installation.
+    /// Charge the sealed backing before tuple/cons and empty literal-map
+    /// discovery. Unsupported families retain the caller's original source
+    /// for complete installation.
     #[allow(
         clippy::too_many_arguments,
         reason = "the direct attempt keeps the existing qualified copy inputs and borrowed charge"
@@ -770,8 +771,8 @@ impl FragmentCopyPlan {
             );
         }
         let module_literal_lineage = match map_mode {
-            FragmentCopyMapMode::Canonical | FragmentCopyMapMode::DirectOnly => None,
-            FragmentCopyMapMode::ModuleLiteral => {
+            FragmentCopyMapMode::Canonical => None,
+            FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly => {
                 let selected_hamt_states = source
                     .module_literal_hamt_states()
                     .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
@@ -876,7 +877,27 @@ impl FragmentCopyPlan {
                     FragmentObjectShape::Tuple | FragmentObjectShape::Cons
                 )
             {
-                return Ok(None);
+                let empty_literal_map = matches!(
+                    frame.root.shape(),
+                    FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+                ) && matches!(
+                    module_literal_lineage.and_then(|lineage| lineage.representation(frame.root)),
+                    Some(ModuleLiteralMapRepresentation::Flat { pair_count: 0, .. })
+                );
+                if !empty_literal_map
+                    || source
+                        .has_joined_persistent_map(frame.root)
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                {
+                    return Ok(None);
+                }
+                let projection = source
+                    .storage()
+                    .structural_map_projection(frame.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                if projection.pair_count() != 0 {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
             }
             let locus = FragmentLocus::from(frame.root);
             if frame.exit {
@@ -1507,11 +1528,15 @@ impl FragmentCopyPlan {
                         }
                         FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
                             if let Some(store) =
-                                source.clone_persistent_map_for_b5(root).map_err(|_| {
-                                    FragmentHeapCopyRejection::MapSemantics(
-                                        PersistentMapRejection::InvalidFragmentProjection,
-                                    )
-                                })?
+                                if matches!(map_mode, FragmentCopyMapMode::DirectOnly) {
+                                    None
+                                } else {
+                                    source.clone_persistent_map_for_b5(root).map_err(|_| {
+                                        FragmentHeapCopyRejection::MapSemantics(
+                                            PersistentMapRejection::InvalidFragmentProjection,
+                                        )
+                                    })?
+                                }
                             {
                                 PreparedFragmentDescriptor::Hamt(
                                     HamtDescriptor::fresh(store)

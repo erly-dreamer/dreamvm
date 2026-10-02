@@ -28135,6 +28135,7 @@ impl RegionSetOwner {
                 .try_reserve_exact(sources.len())
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             let mut next_direct = descriptor.young_len;
+            let mut next_descriptor = descriptor.cold_len;
             let mut root_count = 0usize;
             let mut constructed_objects = 1usize;
             for (index, fragment) in sources.iter().enumerate() {
@@ -28144,7 +28145,7 @@ impl RegionSetOwner {
                 let Some(copy_plan) = FragmentCopyPlan::prepare_qualified_direct_charging(
                     fragment,
                     next_direct,
-                    descriptor.cold_len,
+                    next_descriptor,
                     &copy_faults,
                     &source,
                     &lease.vm_identity_domain(),
@@ -28154,8 +28155,11 @@ impl RegionSetOwner {
                 else {
                     return Ok(None);
                 };
-                if !copy_plan.descriptor_inputs.is_empty()
-                    || copy_plan.binary_inputs.iter().any(Option::is_some)
+                if copy_plan.descriptor_inputs.iter().any(|input| {
+                    !matches!(input,
+                    Some(PreparedFragmentDescriptor::FlatMap(map)) if map.pair_count == 0
+                        && map.source_children.is_empty() && map.destination_children.is_empty())
+                }) || copy_plan.binary_inputs.iter().any(Option::is_some)
                     || copy_plan.direct_starts.len() != copy_plan.direct_words
                     || copy_plan.objects().iter().any(|object| {
                         object.reused.is_none()
@@ -28174,6 +28178,9 @@ impl RegionSetOwner {
                                             kind: DirectKind::Cons,
                                             ..
                                         }
+                                    ) | (
+                                        FragmentObjectShape::HamtMap,
+                                        FragmentCopyPlacement::Cold { .. }
                                     )
                                 ))
                     })
@@ -28182,6 +28189,9 @@ impl RegionSetOwner {
                 }
                 next_direct = next_direct
                     .checked_add(copy_plan.direct_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                next_descriptor = next_descriptor
+                    .checked_add(copy_plan.descriptor_inputs.len())
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 root_count = root_count
                     .checked_add(copy_plan.exported().len())
@@ -28202,9 +28212,48 @@ impl RegionSetOwner {
             let young_end = tuple_start
                 .checked_add(plan.direct_words)
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            if young_end > descriptor.young_capacity {
+            if young_end > descriptor.young_capacity || next_descriptor > descriptor.cold_capacity {
                 return Ok(None);
             }
+            let record_count = next_descriptor - descriptor.cold_len;
+            let occupied_end = if descriptor.cold_len == 0 {
+                source.direct.through_cold_slots.size()
+            } else {
+                let last = source
+                    .record_pointer(descriptor.cold_len - 1)
+                    .map_err(map_fragment_relocation_rejection)?
+                    .1;
+                last.offset
+                    .checked_add(last.kind.layout().size())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?
+                    .max(source.direct.through_cold_slots.size())
+            };
+            let mut layout = Layout::from_size_align(occupied_end, source.allocation.align())
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+            let mut record_plans = Vec::new();
+            record_plans
+                .try_reserve_exact(record_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for _ in 0..record_count {
+                let kind = DescriptorRecordKind::ResidentFlatMap;
+                let (next, offset) = layout
+                    .extend(kind.layout())
+                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                layout = next;
+                record_plans.push(DescriptorRecordPlan { kind, offset });
+            }
+            if record_count != 0
+                && (layout.pad_to_align().size() > source.allocation.size()
+                    || source.allocation.align()
+                        < DescriptorRecordKind::ResidentFlatMap.layout().align())
+            {
+                return Ok(None);
+            }
+            charge(
+                record_count
+                    .saturating_mul(size_of::<ResidentFlatMapDescriptor>())
+                    .saturating_mul(128),
+            );
             for index in descriptor.young_len..young_end {
                 if source
                     .start(DirectSpace::Young, index)
@@ -28347,6 +28396,58 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             let literal_origins =
                 source.prepare_nonmoving_literal_origins(lease, &sources, &plans)?;
+            let mut records = Vec::new();
+            records
+                .try_reserve_exact(record_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let mut ordinal = 0usize;
+            for copy_plan in &mut plans {
+                for input in &mut copy_plan.descriptor_inputs {
+                    let Some(PreparedFragmentDescriptor::FlatMap(map)) = input.take() else {
+                        unreachable!("only qualified empty Flat maps reached record preparation")
+                    };
+                    let record = ResidentFlatMapDescriptor::new(
+                        0,
+                        FlatMapPhysicalOrder::CanonicalAtBuild,
+                        Box::new([]),
+                    )
+                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                    debug_assert!(
+                        map.source_children.is_empty() && map.destination_children.is_empty()
+                    );
+                    let record_plan = record_plans[ordinal];
+                    validate_record_extent(
+                        record_plan.offset,
+                        record_plan.kind.layout(),
+                        source.allocation.size(),
+                    )
+                    .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
+                    let locator =
+                        PackedDescriptorRecordLocator::new(record_plan.kind, record_plan.offset)
+                            .map_err(map_fragment_build_rejection)?;
+                    records.push((
+                        record_plan,
+                        Some(PreparedTermBuildTailRecord::Resident(
+                            ResidentDescriptorInput::FlatMap(record),
+                        )),
+                        ColdDescriptorSlot {
+                            generation: DescriptorSlotGeneration::INITIAL,
+                            locator,
+                        },
+                    ));
+                    ordinal += 1;
+                    copy_faults.check_allocation(
+                        FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+                    )?;
+                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal))?;
+                    copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(
+                        ordinal,
+                    ))?;
+                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal))?;
+                }
+            }
+            tail.records = records;
+            tail.cold_end = next_descriptor;
             let first_byte = descriptor.young_len / STARTS_PER_BYTE;
             let end_byte = packed_start_bytes(young_end).map_err(map_fragment_build_rejection)?;
             for byte in first_byte..end_byte {
@@ -39555,6 +39656,12 @@ impl RegionSetOwner {
             let plan_start = words.len();
             for object in plan.objects() {
                 if object.reused.is_some() {
+                    continue;
+                }
+                if matches!(object.placement, FragmentCopyPlacement::Cold { .. }) {
+                    if object.root.shape() != FragmentObjectShape::HamtMap {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
                     continue;
                 }
                 let FragmentCopyPlacement::Direct { index, kind } = object.placement else {
