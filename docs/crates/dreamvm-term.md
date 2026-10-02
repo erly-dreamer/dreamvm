@@ -51,7 +51,7 @@ An activated literal batch retains its source VM qualification. Immediate-only
 batches consume that receipt under the exact destination lease and mint their
 small, atom, and nil outputs without changing owner storage or scope epoch.
 Refusal retains the original batch. Compound batches retain their ordinary
-complete-root import path and contained source retirement. Both paths share
+complete-root moving import path and contained source retirement. Both paths share
 the same output encoding and output-scratch fault check.
 
 Activated tuple/cons-only batches can use the existing checked direct-tail
@@ -61,8 +61,18 @@ publish last. Resident coordinates, scope epoch, descriptor ownership, and
 binary accounting stay unchanged. Shape or capacity misses return the same
 roles, backings, roots, HAMT cohort, and source-VM receipt to the complete-root
 fallback. Typed refusal likewise retains that batch; successful source
-retirement contains every final drop. This grants no literal identity cache,
-attachment, growth, or second physical reader.
+retirement contains every final drop. These fitting direct writes do not move
+resident roots; capacity misses still require the complete moving inventory.
+
+Weak literal-origin metadata records exact activation qualification, VM, and
+original Fragment object coordinates alongside surviving resident objects.
+Repeated literal roots and subobjects preserve physical aliases through selected
+copying, collection, and same-VM Fragment transfer. The metadata provides no
+tracing root, callable code owner, or backing pin. Collection updates surviving
+coordinates and removes dead entries. Original literal backings carry their
+qualification before HAMT Store preparation; detached backings instead carry
+explicit per-object coordinate translations. Neither path introduces a second
+physical reader.
 
 A stopped root admission borrows one lazy direct-layout view of its exact
 resident owner. Each word still checks the scan stamp and its own direct or

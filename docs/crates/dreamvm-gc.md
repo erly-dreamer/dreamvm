@@ -31,6 +31,15 @@ and capacity misses retain the exact prepared batch for the ordinary
 complete-root installer. Refusal returns its source ownership for contained
 retirement; no empty inventory is manufactured for this path.
 
+Selected literal imports preserve weak origin metadata qualified by the exact
+activation, VM, and original Fragment object coordinate. Collection rewrites
+surviving resident coordinates and removes dead entries without treating the
+metadata as a root. Repeated roots and subobjects preserve physical aliases
+through selected copy and same-VM Fragment transfer. These receipts retain no
+callable code owner or original backing pin. Fitting direct imports remain
+nonmoving; a capacity miss retains the prepared source for installation under
+the complete moving inventory.
+
 ## Ownership and roots
 
 Each process owns one `ProcessHeap`. Only its scheduler owner may mutate or

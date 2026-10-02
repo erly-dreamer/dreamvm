@@ -60,6 +60,11 @@ and call-scoped Rust handles. Process-resident compound values use direct
 addresses on the hot path. Resident mailbox values are heap-only. Module
 literals retain exact activated VM and generation ownership. Preparation checks
 that source qualification before installation into the destination heap.
+Copied objects retain weak origin metadata qualified by the exact activation,
+VM, and original Fragment object coordinate. Selected copying, collection, and
+same-VM Fragment transfer preserve physical aliases for repeated literal roots
+and subobjects. The metadata adds no tracing root, callable code owner, or
+backing pin; collection rewrites surviving coordinates and removes dead entries.
 Fragment ingress heap-copies into the receiver. Attached Fragment storage is
 not part of the ordinary product; its schema and receipts remain optional 5c
 work. Binaries, resources, and other independently owned payloads remain external to the word heap and are retained

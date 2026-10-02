@@ -139,9 +139,13 @@ Loader and IR values retain portable module provenance. Activation qualifies
 literals, select tables, metadata, and record defaults against the exact VM and
 module-generation owner before publication. Module returns and record creation
 install through the destination authority. Activated-source qualification is
-checked before installation. Direct heap copies do not retain an association
-with the original literal generation; the generation-lifetime contract remains
-a separate correctness obligation.
+checked before installation. Weak origin metadata retains the exact activation
+qualification, VM, and original Fragment object coordinate through selected
+copying, collection, and same-VM Fragment transfer. Repeated roots and nested
+subobjects reuse surviving physical aliases. This metadata neither roots a dead
+resident value nor pins callable code or the original backing. Detached metadata
+translates each copied object coordinate explicitly; it does not qualify a whole
+detached backing as the original literal source.
 
 Constructors, projectors, equality, ordering, hashing, formatting, matching,
 and copying use the selected scoped word, Fragment, or literal authority.
