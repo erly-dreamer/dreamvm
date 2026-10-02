@@ -88773,10 +88773,45 @@ mod tests {
             let words = match owner
                 .try_install_resident_get_map_elements_selection(&domain.lease, selected)
             {
-                Ok(Ok(words)) => words,
-                _ => panic!("an inline routed value publishes without movement"),
+                Ok(Ok(words)) => {
+                    assert_eq!(
+                        key, 1,
+                        "the resident override uses the nonmoving selection path"
+                    );
+                    assert_eq!(owner_projection_state(owner), before);
+                    words
+                }
+                Ok(Err(selected)) => {
+                    assert_eq!(
+                        key, 2,
+                        "the Store base value retains its imported selection"
+                    );
+                    let complete_root_count = roots.len();
+                    let commit = owner
+                        .install_get_map_elements_selection(
+                            &domain.lease,
+                            complete_root_count,
+                            roots.iter().copied(),
+                            selected,
+                            |atom| {
+                                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(
+                                    &atom,
+                                ))
+                            },
+                            RegionSetFragmentInstallVHeapBase::default(),
+                        )
+                        .unwrap();
+                    let rewritten = commit
+                        .rewritten_existing_roots
+                        .as_ref()
+                        .expect("the complete import rewrites every admitted root");
+                    assert_eq!(rewritten.len(), complete_root_count + 1);
+                    *map = rewritten[0];
+                    assert_eq!(commit.exported_roots.len(), 1);
+                    commit.exported_roots
+                }
+                Err(_) => panic!("the qualified routed selection cannot be rejected"),
             };
-            assert_eq!(owner_projection_state(owner), before);
             let DecodedExecutionWord::Small(value) = words[0].decode().unwrap() else {
                 panic!("the exact query value is a scalar");
             };
