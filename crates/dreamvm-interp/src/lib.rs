@@ -26381,6 +26381,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     allocation_retry: false,
                 })
             }
+            PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity {
+                work_charged, ..
+            } => {
+                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+                let reservation = self
+                    .resident_get_map_elements
+                    .as_mut()
+                    .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
+                    .candidate_semantics
+                    .try_reserve_pending_hash_capacity();
+                match reservation {
+                    Ok(()) => Ok(GetMapElementsSettlementAction::Service {
+                        allocation_retry: false,
+                    }),
+                    Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
+                        Ok(GetMapElementsSettlementAction::Service {
+                            allocation_retry: true,
+                        })
+                    }
+                    Err(_) => Err(GetMapElementsSettlementFailure::StaleRequest),
+                }
+            }
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                 work_charged, ..
             } => {
@@ -26496,143 +26518,159 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
                 work_charged,
                 selected,
+            } => self.finish_get_map_elements_membership(
+                request,
+                terms,
+                lease,
+                work_charged,
+                selected.is_some(),
+            ),
+            PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership {
+                work_charged,
+                found,
             } => {
-                charge_lexical_semantic_work(&mut self.fcalls, work_charged);
-                if selected.is_none() {
-                    let holder = self
-                        .resident_get_map_elements
-                        .as_mut()
-                        .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-                    holder.candidate_semantics.clear();
-                    holder.semantic_roots.clear();
-                    holder.missing = true;
-                    return if matches!(
-                        holder.kind,
-                        ResidentMapQueryKind::Bif { operation, .. } if operation.is_key_test()
-                    ) {
-                        holder.next_pair = holder
-                            .next_pair
-                            .checked_add(1)
-                            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-                        Ok(GetMapElementsSettlementAction::BifBoolean(false))
-                    } else if matches!(
-                        holder.kind,
-                        ResidentMapQueryKind::Bif {
-                            operation: ResidentMapQueryBifOperation::MapsFind,
-                            ..
-                        }
-                    ) {
-                        Ok(GetMapElementsSettlementAction::BifAtom("error"))
-                    } else {
-                        Ok(GetMapElementsSettlementAction::Missing)
-                    };
-                }
-                let kind = self
-                    .resident_get_map_elements
-                    .as_ref()
-                    .map(|holder| holder.kind)
-                    .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-                if matches!(kind, ResidentMapQueryKind::HasMapFields)
-                    || matches!(
-                        kind,
-                        ResidentMapQueryKind::Bif { operation, .. } if operation.is_key_test()
-                    )
-                {
-                    let holder = self
-                        .resident_get_map_elements
-                        .as_mut()
-                        .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-                    holder.candidate_semantics.clear();
-                    holder.semantic_roots.clear();
-                    holder.next_pair = holder
-                        .next_pair
-                        .checked_add(1)
-                        .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-                    return if matches!(
-                        holder.kind,
-                        ResidentMapQueryKind::Bif { operation, .. } if operation.is_key_test()
-                    ) {
-                        Ok(GetMapElementsSettlementAction::BifBoolean(true))
-                    } else if holder.next_pair == holder.keys.len() {
-                        Ok(GetMapElementsSettlementAction::Completed)
-                    } else {
-                        Ok(GetMapElementsSettlementAction::Service {
-                            allocation_retry: false,
-                        })
-                    };
-                }
-                let selection = {
-                    let holder = self
-                        .resident_get_map_elements
-                        .as_mut()
-                        .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-                    let roots = PreparedMapUpdateResidentRootSet::new(
-                        &holder.roots,
-                        &holder.semantic_roots,
-                    );
-                    let capability = holder
-                        .owner
-                        .activated_module()
-                        .lexical_semantic_capability();
-                    match holder.source {
-                        ResidentMapUpdateOperandLocus::Resident(role) => {
-                            let map = holder
-                                .category_word(role)
-                                .ok_or(GetMapElementsSettlementFailure::RootInventory)?;
-                            terms.finish_map_update_get_map_elements_selection(
-                                lease,
-                                request.generation.get(),
-                                &mut holder.candidate_semantics,
-                                roots,
-                                &capability,
-                                PreparedLexicalSemanticOperandRef::Resident(map),
-                                Some(role),
-                                None,
-                            )
-                        }
-                        ResidentMapUpdateOperandLocus::Activated(ordinal) => {
-                            let map = holder
-                                .activated_values
-                                .get(ordinal)
-                                .and_then(|value| {
-                                    holder.owner.activated_module().operand(value).ok()
-                                })
-                                .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-                            map.with_term_ref(|map| {
-                                terms.finish_map_update_get_map_elements_selection(
-                                    lease,
-                                    request.generation.get(),
-                                    &mut holder.candidate_semantics,
-                                    roots,
-                                    &capability,
-                                    PreparedLexicalSemanticOperandRef::Activated(&map),
-                                    None,
-                                    Some(ordinal),
-                                )
-                            })
-                            .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?
-                        }
-                    }
-                }
-                .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?;
-                let holder = self
-                    .resident_get_map_elements
-                    .as_mut()
-                    .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
-                if holder.selection.is_some() || holder.semantic_root_admission.is_some() {
-                    return Err(GetMapElementsSettlementFailure::StaleRequest);
-                }
-                holder.semantic_roots.clear();
-                holder.selection = Some(selection);
-                Ok(GetMapElementsSettlementAction::Ready)
+                self.finish_get_map_elements_membership(request, terms, lease, work_charged, found)
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
-            | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
+            PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                 Err(GetMapElementsSettlementFailure::StaleRequest)
             }
         }
+    }
+
+    fn finish_get_map_elements_membership(
+        &mut self,
+        request: &GetMapElementsSettlementRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &SchedulerTermLease,
+        work_charged: usize,
+        found: bool,
+    ) -> Result<GetMapElementsSettlementAction, GetMapElementsSettlementFailure> {
+        charge_lexical_semantic_work(&mut self.fcalls, work_charged);
+        if !found {
+            let holder = self
+                .resident_get_map_elements
+                .as_mut()
+                .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+            holder.candidate_semantics.clear();
+            holder.semantic_roots.clear();
+            holder.missing = true;
+            return if matches!(
+                holder.kind,
+                ResidentMapQueryKind::Bif { operation, .. } if operation.is_key_test()
+            ) {
+                holder.next_pair = holder
+                    .next_pair
+                    .checked_add(1)
+                    .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+                Ok(GetMapElementsSettlementAction::BifBoolean(false))
+            } else if matches!(
+                holder.kind,
+                ResidentMapQueryKind::Bif {
+                    operation: ResidentMapQueryBifOperation::MapsFind,
+                    ..
+                }
+            ) {
+                Ok(GetMapElementsSettlementAction::BifAtom("error"))
+            } else {
+                Ok(GetMapElementsSettlementAction::Missing)
+            };
+        }
+        let kind = self
+            .resident_get_map_elements
+            .as_ref()
+            .map(|holder| holder.kind)
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        if matches!(kind, ResidentMapQueryKind::HasMapFields)
+            || matches!(
+                kind,
+                ResidentMapQueryKind::Bif { operation, .. } if operation.is_key_test()
+            )
+        {
+            let holder = self
+                .resident_get_map_elements
+                .as_mut()
+                .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+            holder.candidate_semantics.clear();
+            holder.semantic_roots.clear();
+            holder.next_pair = holder
+                .next_pair
+                .checked_add(1)
+                .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+            return if matches!(
+                holder.kind,
+                ResidentMapQueryKind::Bif { operation, .. } if operation.is_key_test()
+            ) {
+                Ok(GetMapElementsSettlementAction::BifBoolean(true))
+            } else if holder.next_pair == holder.keys.len() {
+                Ok(GetMapElementsSettlementAction::Completed)
+            } else {
+                Ok(GetMapElementsSettlementAction::Service {
+                    allocation_retry: false,
+                })
+            };
+        }
+        let selection = {
+            let holder = self
+                .resident_get_map_elements
+                .as_mut()
+                .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+            let roots =
+                PreparedMapUpdateResidentRootSet::new(&holder.roots, &holder.semantic_roots);
+            let capability = holder
+                .owner
+                .activated_module()
+                .lexical_semantic_capability();
+            match holder.source {
+                ResidentMapUpdateOperandLocus::Resident(role) => {
+                    let map = holder
+                        .category_word(role)
+                        .ok_or(GetMapElementsSettlementFailure::RootInventory)?;
+                    terms.finish_map_update_get_map_elements_selection(
+                        lease,
+                        request.generation.get(),
+                        &mut holder.candidate_semantics,
+                        roots,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Resident(map),
+                        Some(role),
+                        None,
+                    )
+                }
+                ResidentMapUpdateOperandLocus::Activated(ordinal) => {
+                    let map = holder
+                        .activated_values
+                        .get(ordinal)
+                        .and_then(|value| holder.owner.activated_module().operand(value).ok())
+                        .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+                    map.with_term_ref(|map| {
+                        terms.finish_map_update_get_map_elements_selection(
+                            lease,
+                            request.generation.get(),
+                            &mut holder.candidate_semantics,
+                            roots,
+                            &capability,
+                            PreparedLexicalSemanticOperandRef::Activated(&map),
+                            None,
+                            Some(ordinal),
+                        )
+                    })
+                    .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?
+                }
+            }
+        }
+        .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?;
+        let holder = self
+            .resident_get_map_elements
+            .as_mut()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?;
+        if holder.selection.is_some() || holder.semantic_root_admission.is_some() {
+            return Err(GetMapElementsSettlementFailure::StaleRequest);
+        }
+        holder.semantic_roots.clear();
+        holder.selection = Some(selection);
+        Ok(GetMapElementsSettlementAction::Ready)
     }
 
     /// Branch or request the exact `badmatch` exception for a missing key.
@@ -28099,6 +28137,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                     Err(MapUpdateSettlementFailure::InvalidInstruction)
                 }
@@ -28361,6 +28400,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
                 PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                     Err(MapUpdateSettlementFailure::InvalidInstruction)
@@ -28619,6 +28659,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. } => {
                     Err(MapUpdateSettlementFailure::InvalidInstruction)
                 }
@@ -28905,6 +28946,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
@@ -29249,6 +29291,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ..
                 }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                     Err(MapUpdateSettlementFailure::InvalidInstruction)
@@ -29604,6 +29647,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
@@ -29848,6 +29892,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
@@ -30209,6 +30254,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
@@ -30925,6 +30971,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
@@ -31183,6 +31230,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
@@ -31456,6 +31504,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
@@ -47078,6 +47127,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. },
                 ) => {
                     process.finish_resident_lexical_semantic();
@@ -47538,6 +47588,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(
                     PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. },
                 ) => {
                     process.finish_resident_lexical_semantic();

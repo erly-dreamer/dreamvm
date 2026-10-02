@@ -42252,7 +42252,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
                 })
             }
-            Progress::ReadyMembership { .. } => {
+            Progress::ReadyMembership { .. } | Progress::ReadyRoutedMembership { .. } => {
                 Err(dreamvm_error::YieldingResumeFailure::BackendInvariant)
             }
         }
