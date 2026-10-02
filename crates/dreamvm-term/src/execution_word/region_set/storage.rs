@@ -22612,12 +22612,13 @@ fn test_lifecycle() -> TestLifecycleSnapshot {
     TEST_LIFECYCLE.with(std::cell::Cell::get)
 }
 
-/// Initialized unpublished facts for one fitting resident term tail.
+// Move-only preparation carriers dispatched by the same checked tail writer.
 enum PreparedTermBuildTailRecord {
     Resident(ResidentDescriptorInput),
     Hamt(HamtDescriptor),
 }
 
+/// Initialized unpublished facts for one fitting resident term tail.
 struct PreparedTermBuildTail<'plan> {
     base: NonNull<u8>,
     allocation: Layout,
@@ -31450,7 +31451,7 @@ impl RegionSetOwner {
         {
             return Err(RegionSetMapUpdatePointRejection::OwnerStorage);
         }
-        // SAFETY: the private draft reserves this exact next Hamt record and
+        // the private draft reserves this exact next Hamt record and
         // the initialized prefix excludes it.
         write_hamt_descriptor_record(draft.base(), draft.layout, result_plan, replacement)
             .expect("the private draft reserves the checked HAMT extent");
@@ -31550,16 +31551,15 @@ impl RegionSetOwner {
             receipt.route,
             PreparedMapUpdatePointRoute::FlatPromote { .. }
         ) {
-            if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
-                return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
-            }
             return self.prepare_flat_map_promotion_candidate(
                 lease,
                 existing_roots,
                 receipt,
                 reference,
                 descriptor,
+                baseline,
                 faults,
+                root_coverage,
             );
         }
         let (replace, remove, position, replacement_pair_count) = match receipt.route {
@@ -31969,7 +31969,9 @@ impl RegionSetOwner {
         receipt: &PreparedMapUpdatePointReceipt,
         reference: DescriptorReference,
         descriptor: &ResidentFlatMapDescriptor,
+        baseline: Option<RegionSetFragmentInstallVHeapBase>,
         faults: &RelocationFaultSelector,
+        root_coverage: MapUpdatePointRootCoverage,
     ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
         const FLAT_MAP_LIMIT: usize = 32;
 
@@ -32050,7 +32052,8 @@ impl RegionSetOwner {
         let replacement_pair_count = pair_count
             .checked_add(1)
             .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-        let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_map_update_point_relocation_rejection)?;
         let new_result_index = source.descriptor.cold_len;
         let origin_start = new_result_index
             .checked_add(1)
@@ -32165,6 +32168,181 @@ impl RegionSetOwner {
             BinaryLeaseGeneration::Young,
         );
 
+        // A physical baseline covers every unchanged resident record. The
+        // promoted Store is empty; origins only alias already admitted words.
+        if let Some(baseline) = baseline
+            && !faults.is_selected()
+            && new_cold_len <= source.descriptor.cold_capacity
+            && replacement
+                .store
+                .external_lease_census()
+                .map_err(map_map_update_point_persistent_rejection)?
+                .observation
+                .retained_words
+                == 0
+        {
+            let last = source
+                .record_pointer(source.descriptor.cold_len - 1)
+                .map_err(map_map_update_point_relocation_rejection)?
+                .1;
+            let end = last
+                .offset
+                .checked_add(last.kind.layout().size())
+                .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+            let mut layout = Layout::from_size_align(end, source.allocation.align())
+                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            let mut plans = Vec::new();
+            let record_count = replacement_pair_count
+                .checked_add(1)
+                .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+            plans
+                .try_reserve_exact(record_count)
+                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+            if !has_exact_capacity(&plans, record_count) {
+                return Err(RegionSetMapUpdatePointRejection::Allocation);
+            }
+            for kind in core::iter::once(DescriptorRecordKind::HamtMap).chain(core::iter::repeat_n(
+                DescriptorRecordKind::ResidentMapOrigin,
+                replacement_pair_count,
+            )) {
+                let (next, offset) = layout
+                    .extend(kind.layout())
+                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                layout = next;
+                plans.push(DescriptorRecordPlan { kind, offset });
+            }
+            if layout.pad_to_align().size() <= source.allocation.size() {
+                let identity = self
+                    .root_scan_identity(lease)
+                    .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
+                let mut admission = self.root_admission_view();
+                let mut records = Vec::new();
+                records
+                    .try_reserve_exact(plans.len())
+                    .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+                if !has_exact_capacity(&records, record_count) {
+                    return Err(RegionSetMapUpdatePointRejection::Allocation);
+                }
+                // Resolve and validate every child before constructing the
+                // immutable origin records or publishing any descriptor slot.
+                for output_pair in 0..replacement_pair_count {
+                    let children = origin_children
+                        .get_mut(output_pair)
+                        .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                    if output_pair == insertion {
+                        children.push(
+                            *existing_roots
+                                .get(receipt.key_role)
+                                .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?,
+                        );
+                        children.push(
+                            *existing_roots
+                                .get(receipt.value_role)
+                                .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?,
+                        );
+                    } else {
+                        let pair = if output_pair > insertion {
+                            output_pair - 1
+                        } else {
+                            output_pair
+                        };
+                        let key = pair
+                            .checked_mul(2)
+                            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+                        children.push(
+                            *descriptor
+                                .children
+                                .slots
+                                .get(key)
+                                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
+                        );
+                        children.push(
+                            *descriptor
+                                .children
+                                .slots
+                                .get(key + 1)
+                                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
+                        );
+                    }
+                    for word in children.iter().copied() {
+                        admission
+                            .admit(&identity, word)
+                            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+                    }
+                }
+                drop(admission);
+                for (ordinal, plan) in plans.into_iter().enumerate() {
+                    validate_record_extent(
+                        plan.offset,
+                        plan.kind.layout(),
+                        source.allocation.size(),
+                    )
+                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                    let locator = PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
+                        .map_err(map_map_update_point_build_rejection)?;
+                    let record = if ordinal == 0 {
+                        None
+                    } else {
+                        let children = core::mem::take(&mut origin_children[ordinal - 1]);
+                        let origin = ResidentMapOriginDescriptor::new(
+                            finish_exact_box(children, ResidentMapOriginDescriptor::CHILD_COUNT)
+                                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
+                        )
+                        .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                        Some(PreparedTermBuildTailRecord::Resident(
+                            ResidentDescriptorInput::MapOrigin(origin),
+                        ))
+                    };
+                    records.push((
+                        plan,
+                        record,
+                        ColdDescriptorSlot {
+                            generation: DescriptorSlotGeneration::INITIAL,
+                            locator,
+                        },
+                    ));
+                }
+                records[0].1 = Some(PreparedTermBuildTailRecord::Hamt(replacement));
+                let result_word = ExecutionWord::external(
+                    ExternalKind::Boxed,
+                    u32::try_from(new_result_index + 1)
+                        .map_err(|_| RegionSetMapUpdatePointRejection::RootOrdinal)?,
+                    0,
+                )
+                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                faults
+                    .check(RelocationFaultPoint::BeforeCandidateValidation)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                faults
+                    .check(RelocationFaultPoint::AfterCandidateValidation)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                faults
+                    .check(RelocationFaultPoint::BeforeSwap)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                return Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
+                    tail: PreparedTermBuildTail {
+                        base: source.base,
+                        allocation: source.allocation,
+                        direct: source.direct,
+                        descriptor: source.descriptor,
+                        young_end: source.descriptor.young_len,
+                        cold_end: new_cold_len,
+                        words: Vec::new(),
+                        starts: &[],
+                        records,
+                    },
+                    result_word,
+                    result_root_ordinal: receipt.current_map_role,
+                    binary_vheap_words: (baseline.young_binary_words, baseline.old_binary_words),
+                });
+            }
+        }
+        if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
+            return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
+        }
+        drop(source);
+        let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
+
         let descriptor_layout = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
             young_capacity: source.descriptor.young_capacity,
@@ -32262,7 +32440,7 @@ impl RegionSetOwner {
         {
             return Err(RegionSetMapUpdatePointRejection::OwnerStorage);
         }
-        // SAFETY: the prepared result record is the exact next uninitialized
+        // the prepared result record is the exact next uninitialized
         // descriptor slot in the private draft.
         write_hamt_descriptor_record(draft.base(), draft.layout, result_plan, replacement)
             .expect("the private draft reserves the checked HAMT extent");
@@ -36972,7 +37150,7 @@ impl RegionSetOwner {
                         .ok_or(B5BuildRejection::MissingHamtDescriptor {
                             slot_index: input.hamt_descriptors[input_index].slot_index,
                         })?;
-                    // SAFETY: the checked record plan fixes the HamtMap kind,
+                    // the checked record plan fixes the HamtMap kind,
                     // alignment, extent, and one-time initialization.
                     write_hamt_descriptor_record(draft.base(), draft.layout, record_plan, record)
                         .expect("the private draft reserves the checked HAMT extent");
@@ -45907,7 +46085,7 @@ fn initialize_relocated_descriptors(
             ))?;
 
             let destination_plan = draft.plan.records[destination_index];
-            // SAFETY: the replacement plan reserves this exact detached record
+            // the replacement plan reserves this exact detached record
             // and the initialized prefix excludes it so far.
             write_hamt_descriptor_record(draft.base(), draft.layout, destination_plan, record)
                 .expect("the private draft reserves the checked HAMT extent");
@@ -46403,7 +46581,7 @@ fn initialize_fragment_hamt_descriptor(
     {
         return Err(FragmentHeapCopyRejection::InvalidReference);
     }
-    // SAFETY: the complete descriptor layout fixes this slot as HamtMap, the
+    // the complete descriptor layout fixes this slot as HamtMap, the
     // initialized prefix proves one-time construction, and `record` owns the
     // exact validated Store edge.
     write_hamt_descriptor_record(draft.base(), draft.layout, record_plan, record)

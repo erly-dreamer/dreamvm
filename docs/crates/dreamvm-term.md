@@ -488,3 +488,10 @@ an exact local source cohort. This preparation stops before every moving
 candidate, including Flat promotion. A miss retains its source-free receipt
 and original roles; complete admission must match their unchanged words before
 rebinding the receipt to moving ordinals.
+
+A Flat-to-HAMT point promotion shares its exact hash and rank witness with the
+fitting path. When the existing cold slots and typed record tail fit, its
+empty Store and resident origin children append through the same checked tail
+writer under the physical binary baseline. Every child is qualified before
+publication. Local misses retain the original witness and stop before full
+source validation or a moving candidate; complete fallback remains unchanged.
