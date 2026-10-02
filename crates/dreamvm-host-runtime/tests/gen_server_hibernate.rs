@@ -36,10 +36,10 @@ use dreamvm_host_runtime::{
     TypedCallReply, TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, SelectedEncodeContext};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm};
+use dreamvm_term::{BuiltTerm, Pid as DreamPid, Ref as DreamRef, RegionSetTermBuildRejection};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::runtime::Runtime;
@@ -168,20 +168,27 @@ fn send_gen_call(
     server: &DreamPid,
     caller: &DreamPid,
     mref: &DreamRef,
-    request: DreamTerm,
+    request: EtfTerm,
 ) {
-    let call = DreamTerm::tuple(vec![
-        DreamTerm::atom_indexed(AtomIndex::pack(atom("$gen_call"), 0, 0)),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller.clone()),
-            DreamTerm::reference(mref.clone()),
+    let call = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("$gen_call")),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(caller.to_erly()),
+            EtfTerm::Reference(mref.to_erly()),
         ]),
         request,
     ]);
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.send(server, call)),
-        "the gen_call call must enqueue into the server's mailbox"
-    );
+    let source =
+        dreamvm_node_substrate::SelectedHostSendSource::from_etf(&call, sched.vm_identity_domain())
+            .expect("classify gen_call in the receiving VM");
+    sched
+        .host_op_sender()
+        .send_selected_host_source(
+            server.clone(),
+            dreamvm_node_substrate::SendDest::LocalPid(server.clone()),
+            source,
+        )
+        .expect("the gen_call must enqueue into the server's mailbox");
 }
 
 fn poll_for_reply(
@@ -189,22 +196,28 @@ fn poll_for_reply(
     caller: &DreamPid,
     mref: &DreamRef,
     tries: usize,
-) -> DreamTerm {
+) -> EtfTerm {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(caller, |process| {
-                process.inbox.try_receive(|term| {
-                    matches!(term.view(), ReprView::Tuple(parts) if parts.len() == 2
-                        && matches!(parts[0].view(), ReprView::Ref(reference) if reference == mref))
-                })
-            })
-            .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
-            let ReprView::Tuple(pair) = msg.view() else {
-                unreachable!("matched a 2-tuple")
-            };
-            return pair[1].clone();
+        match sched.test_take_mailbox_message(caller) {
+            Ok(Some(message)) => {
+                let EtfTerm::Tuple(pair) = dreamvm_etf::owned_to_etf(message)
+                    .expect("project the exact tagged gen_call reply")
+                else {
+                    panic!("reply must be a tagged pair");
+                };
+                assert_eq!(pair.len(), 2, "reply must be a tagged pair");
+                assert!(
+                    matches!(&pair[0], EtfTerm::Reference(reference) if *reference == mref.to_erly()),
+                    "reply must retain its exact call reference"
+                );
+                return pair[1].clone();
+            }
+            Ok(None)
+            | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -212,23 +225,19 @@ fn poll_for_reply(
 }
 
 fn call_int(sched: &mut Scheduler, server: &DreamPid, request: &str, seq: u32) -> i64 {
-    call_term_int(
-        sched,
-        server,
-        DreamTerm::atom_indexed(AtomIndex::pack(atom(request), 0, 0)),
-        seq,
-    )
+    call_term_int(sched, server, EtfTerm::Atom(atom(request)), seq)
 }
 
-fn call_term_int(sched: &mut Scheduler, server: &DreamPid, request: DreamTerm, seq: u32) -> i64 {
+fn call_term_int(sched: &mut Scheduler, server: &DreamPid, request: EtfTerm, seq: u32) -> i64 {
     let caller = spawn_caller(sched);
     let mref = sched
         .vm_identity_domain()
         .mint_ref([seq, 0, 0])
         .expect("valid test ref");
     send_gen_call(sched, server, &caller, &mref, request);
-    match poll_for_reply(sched, &caller, &mref, 400).view() {
-        ReprView::Int(n) => n,
+    match poll_for_reply(sched, &caller, &mref, 400) {
+        EtfTerm::SmallInteger(n) => i64::from(n),
+        EtfTerm::Integer(n) => i64::from(n),
         other => panic!("expected an integer reply, got {other:?}"),
     }
 }
@@ -243,8 +252,11 @@ struct BumpAndHibernate {
 struct RawBump;
 
 impl Encode for RawBump {
-    fn encode(&self, builder: &mut TermBuilder) {
-        atom("bump").encode(builder);
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        atom("bump").encode_selected(context)
     }
 }
 
@@ -314,7 +326,7 @@ impl TypedHibernate for FailingResume {
     fn hibernate(self) -> Self::Dormant {}
 
     fn resume(_dormant: Self::Dormant) -> Result<Self, OwnedTerm> {
-        Err(OwnedTerm::encode_owned(atom("resume_failed")))
+        Err(OwnedTerm::portable_atom(atom("resume_failed")))
     }
 }
 
@@ -565,6 +577,6 @@ fn typed_resume_failure_preserves_its_owned_exit_reason() {
     assert!(matches!(
         result,
         Err(CallError::ServerDown(reason))
-            if reason.decode::<Atom>().is_ok_and(|reason| reason.as_str() == "resume_failed")
+            if reason.as_portable_atom().is_some_and(|reason| reason.as_str() == "resume_failed")
     ));
 }
