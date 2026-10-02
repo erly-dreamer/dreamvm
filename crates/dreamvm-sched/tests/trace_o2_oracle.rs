@@ -126,6 +126,10 @@ fn spawn_parked(sched: &mut Scheduler) -> DreamPid {
 /// Run `trace_o2_events:run(Other)` with the given trace flags, returning the
 /// ordered trace messages delivered to the tracer.
 fn run_scenario(extra_flags: u32) -> Vec<Term> {
+    run_scenario_with_exit_retry(extra_flags, false)
+}
+
+fn run_scenario_with_exit_retry(extra_flags: u32, refuse_exit_preparation: bool) -> Vec<Term> {
     let (mut sched, module) = build_sched();
 
     // A parked tracer (never consumes its mailbox) + a parked `Other` for the
@@ -178,6 +182,20 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
         );
     }
 
+    #[cfg(feature = "fault-inject")]
+    if refuse_exit_preparation {
+        sched.test_force_next_selected_owner_exit_monitor_tag_reservation_failure();
+    }
+    #[cfg(not(feature = "fault-inject"))]
+    assert!(
+        !refuse_exit_preparation,
+        "exit retry proof requires fault-inject"
+    );
+
+    // Refuse initial preparation, then one admitted cleanup slice. The second
+    // refusal proves a real in_exiting/out_exiting pair before final close.
+    #[cfg(feature = "fault-inject")]
+    let mut rearmed_exit_refusal = false;
     // Drive until the tracee exits.
     for _ in 0..50_000 {
         match sched.run_one() {
@@ -188,8 +206,27 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
             RunResult::Drained => break,
             _ => {}
         }
+        #[cfg(feature = "fault-inject")]
+        if refuse_exit_preparation
+            && !rearmed_exit_refusal
+            && !sched.test_selected_owner_exit_monitor_tag_reservation_failure_pending()
+        {
+            sched.test_force_next_selected_owner_exit_monitor_tag_reservation_failure();
+            rearmed_exit_refusal = true;
+        }
     }
 
+    #[cfg(feature = "fault-inject")]
+    if refuse_exit_preparation {
+        assert!(
+            rearmed_exit_refusal,
+            "the initial close refusal must precede cleanup retry"
+        );
+        assert!(
+            !sched.test_selected_owner_exit_monitor_tag_reservation_failure_pending(),
+            "the real tracee must reach the selected owner-exit reservation"
+        );
+    }
     take_messages(&mut sched, &tracer_pid)
 }
 
@@ -490,6 +527,71 @@ fn running_emits_in_out_scheduler_events() {
         saw_out,
         "expected at least one `out` event: {sched_events:?}"
     );
+
+    // OTP erl_process.c traces termination slices as in_exiting/out_exiting,
+    // then emits out_exited before deleting trace references. No exiting
+    // continuation has an executing MFA (erl_trace.c::trace_sched_session).
+    // Reuse the same real workload and the existing reservation refusal to
+    // make an actual selected owner-exit service slice observable.
+    let exiting = run_scenario_with_exit_retry(
+        trace_flags::TRACE_SCHED_EXIT,
+        cfg!(feature = "fault-inject"),
+    );
+    assert_eq!(procs_events(&exiting).len(), 5);
+    let mut entered = false;
+    let mut saw_exiting_pair = false;
+    let mut final_edges = 0;
+    let mut saw_exit = false;
+    for message in &exiting {
+        let Term::Tuple(fields) = message else {
+            panic!("expected trace tuple: {message:?}");
+        };
+        let Some(Term::Atom(tag)) = fields.get(2) else {
+            panic!("expected trace event atom: {message:?}");
+        };
+        match tag.as_str() {
+            "exit" => saw_exit = true,
+            "in_exiting" | "out_exiting" | "out_exited" => {
+                assert_eq!(fields.len(), 4, "exiting event arity: {message:?}");
+                assert_atom(&fields[0], "trace");
+                assert_is_pid(&fields[1]);
+                assert!(
+                    matches!(fields[3], Term::SmallInteger(0) | Term::Integer(0)),
+                    "exiting continuation MFA must be 0: {message:?}"
+                );
+                assert_eq!(final_edges, 0, "no exiting slice follows physical close");
+                match tag.as_str() {
+                    "in_exiting" => {
+                        assert!(!entered, "each exiting slice has one entry");
+                        entered = true;
+                    }
+                    "out_exiting" => {
+                        // The first executing slot may enter termination
+                        // after ordinary schedule-in, so OTP permits an
+                        // initial out_exiting without an in_exiting.
+                        saw_exiting_pair |= entered;
+                        entered = false;
+                    }
+                    "out_exited" => {
+                        assert!(saw_exit, "procs exit precedes final cleanup completion");
+                        final_edges += 1;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        final_edges, 1,
+        "physical close emits one final edge: {exiting:?}"
+    );
+    if cfg!(feature = "fault-inject") {
+        assert!(
+            saw_exiting_pair,
+            "the refused real close must park an exiting slice: {exiting:?}"
+        );
+    }
 }
 
 fn integer(value: &Term) -> i64 {
