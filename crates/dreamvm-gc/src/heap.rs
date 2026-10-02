@@ -4247,6 +4247,60 @@ impl ProcessTermScope<'_> {
             .charge_term_build_attempt(lease, complete_root_count, plan, charge)
     }
 
+    /// Charge a bounded local tuple/cons attempt before its nonmoving installer.
+    ///
+    /// Ineligible plans return `false` without charging and retain the ordinary
+    /// complete moving precharge requirement.
+    ///
+    /// # Errors
+    /// Returns an exact owner-lease or sealed-plan rejection before mutation.
+    #[doc(hidden)]
+    pub fn charge_bounded_term_tail_attempt(
+        &self,
+        lease: &SchedulerTermLease,
+        pin_count: usize,
+        plan: &PreparedTermBuildPlan,
+        charge: impl FnMut(usize),
+    ) -> Result<bool, RegionSetTermBuildRejection> {
+        self.heap
+            .region_set
+            .charge_bounded_term_tail_attempt(lease, pin_count, plan, charge)
+    }
+
+    /// Charge a retained tail miss before admitting its complete moving roots.
+    ///
+    /// The pending plan and local cohort remain borrowed and unchanged.
+    ///
+    /// # Errors
+    /// Rejects stale publication, root-count overflow or malformed source
+    /// payloads before inventory admission or owner withdrawal.
+    #[doc(hidden)]
+    pub fn charge_pending_term_tail_build_attempt(
+        &self,
+        lease: &SchedulerTermLease,
+        complete_root_count: usize,
+        pending: &PreparedProcessRegionTermTailBuild,
+        charge: impl FnMut(usize),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        if !identity.same_publication(&pending.identity) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let root_count = complete_root_count
+            .checked_add(pending.local_roots.len())
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.heap.region_set.charge_prepared_term_build_attempt(
+            lease,
+            root_count,
+            &pending.plan,
+            charge,
+        )
+    }
+
     /// Try a rootless PID before enumerating complete moving roots.
     ///
     /// # Errors

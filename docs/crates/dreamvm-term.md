@@ -477,3 +477,8 @@ comparison, descendant admission and collection refresh reuse the selected
 point-query machinery. A matched route imports its qualified base value or
 pins its current overlay value into the original GetMapElements selection.
 Flat maps and nested semantic ordering retain their existing paths.
+
+Bounded tuple/cons tail attempts precharge only their sealed local extents and
+transient pin scratch. No existing owner payload moves on that path. A retained
+miss pays the ordinary physical source, destination and deep-payload charge
+before complete moving-root admission, using the same borrowed plan charger.

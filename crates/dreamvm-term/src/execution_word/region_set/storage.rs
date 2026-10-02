@@ -3622,6 +3622,15 @@ pub struct PreparedTermBuildPlan {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+// Borrow-only inputs shared by original and destination-resolved precharge.
+struct TermBuildChargeView<'plan> {
+    nodes: &'plan [TermBuildNode],
+    values_len: usize,
+    direct_words: usize,
+    cold_descriptors: usize,
+    young_binary_words: usize,
+}
+
 /// Destination-resolved direct build consumed only by RegionSet installation.
 #[doc(hidden)]
 #[must_use = "a resolved term build must install or retire"]
@@ -25751,6 +25760,118 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_root_count: usize,
         plan: &PreparedTermBuildPlan,
+        charge: impl FnMut(usize),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        self.charge_term_build_view(
+            lease,
+            existing_root_count,
+            TermBuildChargeView {
+                nodes: &plan.nodes,
+                values_len: plan.values.len(),
+                direct_words: plan.direct_words,
+                cold_descriptors: plan.cold_descriptors,
+                young_binary_words: plan.young_binary_words,
+            },
+            charge,
+        )
+    }
+
+    /// Charge an eligible bounded tuple/cons tail without walking source payloads.
+    ///
+    /// An ineligible plan returns `false` without charging; it still requires
+    /// the ordinary complete build precharge. A tail miss likewise requires
+    /// complete moving precharge before inventory admission.
+    ///
+    /// # Errors
+    /// Returns a term-domain rejection for an unavailable exact owner lease.
+    #[doc(hidden)]
+    pub fn charge_bounded_term_tail_attempt(
+        &self,
+        lease: &SchedulerTermLease,
+        pin_count: usize,
+        plan: &PreparedTermBuildPlan,
+        mut charge: impl FnMut(usize),
+    ) -> Result<bool, RegionSetTermBuildRejection> {
+        self.root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        if pin_count > 64
+            || plan.local_root_count != pin_count
+            || plan.nodes.len() > 64
+            || plan.values.len() > 256
+            || plan.direct_words > 256
+            || plan.cold_descriptors != 0
+            || plan.young_binary_words != 0
+            || !plan.nodes.iter().all(|node| {
+                matches!(
+                    node,
+                    TermBuildNode::Tuple { .. } | TermBuildNode::Cons { .. }
+                )
+            })
+            || plan
+                .values
+                .iter()
+                .any(|value| matches!(value, TermBuildValue::Atom(_)))
+        {
+            return Ok(false);
+        }
+        let mut children = 0_usize;
+        for node in &plan.nodes {
+            children = children.saturating_add(node.selected_census_child_count()?);
+        }
+        if children > 256 {
+            return Ok(false);
+        }
+        // Local root/ordinal scratch, sealed values/placements, vacant starts,
+        // repeated shallow validation, output construction and final writes
+        // are bounded by these exact local extents. No old payload is copied.
+        let slots = pin_count
+            .saturating_add(plan.values.len())
+            .saturating_add(plan.nodes.len())
+            .saturating_add(plan.direct_words)
+            .saturating_add(children)
+            .saturating_add(1);
+        charge(
+            slots.saturating_mul(128).saturating_add(
+                plan.nodes
+                    .len()
+                    .saturating_mul(size_of::<TermBuildNode>())
+                    .saturating_mul(8),
+            ),
+        );
+        Ok(true)
+    }
+
+    /// Charge a destination-resolved plan before complete moving admission.
+    ///
+    /// # Errors
+    /// Rejects an unavailable source or malformed retained descriptor metadata.
+    #[doc(hidden)]
+    pub fn charge_prepared_term_build_attempt(
+        &self,
+        lease: &SchedulerTermLease,
+        existing_root_count: usize,
+        plan: &PreparedTermBuild,
+        charge: impl FnMut(usize),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        self.charge_term_build_view(
+            lease,
+            existing_root_count,
+            TermBuildChargeView {
+                nodes: &plan.nodes,
+                values_len: plan.values.len(),
+                direct_words: plan.direct_words,
+                cold_descriptors: plan.cold_descriptors,
+                young_binary_words: plan.young_binary_words,
+            },
+            charge,
+        )
+    }
+
+    fn charge_term_build_view(
+        &self,
+        lease: &SchedulerTermLease,
+        existing_root_count: usize,
+        plan: TermBuildChargeView<'_>,
         mut charge: impl FnMut(usize),
     ) -> Result<(), RegionSetTermBuildRejection> {
         self.root_scan_identity(lease)
@@ -25823,7 +25944,7 @@ impl RegionSetOwner {
                     ))
                     .saturating_add(existing_root_count.saturating_mul(8))
                     .saturating_add(plan.nodes.len().saturating_mul(8))
-                    .saturating_add(plan.values.len().saturating_mul(8)),
+                    .saturating_add(plan.values_len.saturating_mul(8)),
             );
         charge(
             source
@@ -25837,7 +25958,7 @@ impl RegionSetOwner {
                 .saturating_mul(8),
         );
         let mut plan_children = 0_usize;
-        for node in &plan.nodes {
+        for node in plan.nodes {
             plan_children = plan_children.saturating_add(node.selected_census_child_count()?);
         }
         charge(plan_children.saturating_mul(8));
@@ -74807,6 +74928,41 @@ mod tests {
         let record_bytes = size_of::<ColdDescriptorSlot>() + size_of::<ResidentFlatMapDescriptor>();
         assert!(charged >= source_bytes.saturating_add(record_bytes));
         assert_eq!(owner_projection_state(&owner), before);
+        let mut ineligible_charge = 0usize;
+        assert!(
+            !owner
+                .charge_bounded_term_tail_attempt(&domain.lease, 3, &plan, |work| {
+                    ineligible_charge = ineligible_charge.saturating_add(work);
+                })
+                .unwrap()
+        );
+        assert_eq!(ineligible_charge, 0);
+        let tail_plan = PreparedTermBuildPlan::build(3, |builder, roots| {
+            let key = builder.existing(roots.get(0).unwrap())?;
+            let value = builder.existing(roots.get(1).unwrap())?;
+            let accumulator = builder.existing(roots.get(2).unwrap())?;
+            let association = builder.tuple(&[key, value])?;
+            let result = builder.cons(association, accumulator)?;
+            builder.select_result(result)
+        })
+        .unwrap();
+        let mut local_charge = 0usize;
+        assert!(
+            owner
+                .charge_bounded_term_tail_attempt(&domain.lease, 3, &tail_plan, |work| {
+                    local_charge = local_charge.saturating_add(work);
+                })
+                .unwrap()
+        );
+        let mut full_charge = 0usize;
+        owner
+            .charge_term_build_attempt(&domain.lease, 3, &tail_plan, |work| {
+                full_charge = full_charge.saturating_add(work);
+            })
+            .unwrap();
+        assert!(local_charge > 0);
+        assert!(local_charge < full_charge);
+        assert_eq!(owner_projection_state(&owner), before);
         // Ordinary cons growth retains arbitrary source cohorts. Declaring
         // more source roles must not suppress its geometric destination charge.
         let cons_plan = |role_count| {
@@ -74845,10 +75001,17 @@ mod tests {
                 .is_err()
         );
         assert_eq!(foreign_charge, 0);
+        assert!(
+            owner
+                .charge_bounded_term_tail_attempt(&foreign.lease, 3, &tail_plan, |work| {
+                    foreign_charge = foreign_charge.saturating_add(work);
+                })
+                .is_err()
+        );
+        assert_eq!(foreign_charge, 0);
         assert_eq!(owner_projection_state(&owner), before);
         owner.close();
     }
-
     #[test]
     fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() {
         let scalar = PreparedTermBuildPlan::build(0, |builder, _| {
