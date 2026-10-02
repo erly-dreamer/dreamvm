@@ -5977,6 +5977,7 @@ enum ResidentStatelessBifTerminal {
     Exception,
     Trap(dreamvm_error::TrapFuture),
     Yielding(dreamvm_error::YieldingBifStart),
+    MailboxAwait,
 }
 
 struct ResidentStatelessBifCohort {
@@ -36994,6 +36995,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_resident_stateless_mailbox_destination(target, false)
+    }
+
+    fn validate_resident_stateless_mailbox_destination(
+        &self,
+        target: PreparedResidentStatelessBifTarget,
+        awaiting_return: bool,
+    ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
             .resident_stateless_bif
             .as_ref()
@@ -37011,7 +37020,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.destination != Register::X(0)
             || holder.fail != Label::NO_FAIL
             || !holder.literals_ready
-            || holder.terminal.is_some()
+            || if awaiting_return {
+                !matches!(
+                    holder.terminal,
+                    Some(ResidentStatelessBifTerminal::MailboxAwait)
+                )
+            } else {
+                holder.terminal.is_some()
+            }
             || holder.exception.is_some()
             || holder.once_terminal.is_some()
             || self.x_regs.is_empty()
@@ -37033,20 +37049,56 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Consume the validated stateless holder at mailbox send prepublication.
+    /// Mark the validated stateless holder at mailbox send prepublication.
     ///
-    /// The ordinary native trap return uses X0 and the same tail-return flags
-    /// as a selected stateless future. Admission retries retain the holder.
+    /// Its roots and exact return authority remain in the complete inventory
+    /// until the selected mailbox destination publishes a result.
     #[doc(hidden)]
     pub fn arm_resident_stateless_bif_mailbox_await(
         &mut self,
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_mailbox_await(target)?;
+        self.resident_stateless_bif
+            .as_mut()
+            .expect("a validated mailbox start retains its stateless holder")
+            .terminal = Some(ResidentStatelessBifTerminal::MailboxAwait);
+        Ok(())
+    }
+
+    /// Validate the retained stateless destination before mailbox return.
+    #[doc(hidden)]
+    pub fn validate_resident_stateless_mailbox_return_prepublication(
+        &self,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        let Some(holder) = self.resident_stateless_bif.as_ref() else {
+            return Ok(false);
+        };
+        self.validate_resident_stateless_mailbox_destination(
+            PreparedResidentStatelessBifTarget {
+                generation: holder.generation,
+                _thread_bound: core::marker::PhantomData,
+            },
+            true,
+        )?;
+        Ok(true)
+    }
+
+    /// Publish a previously validated mailbox result and its native continuation.
+    #[doc(hidden)]
+    pub fn publish_resident_stateless_mailbox_return(
+        &mut self,
+        result: dreamvm_gc::ProcessBuiltTerm,
+    ) {
         let holder = self
             .resident_stateless_bif
             .take()
-            .expect("a validated mailbox start retains its stateless holder");
+            .expect("a validated mailbox return retains its stateless holder");
+        result.publish_into(
+            self.x_regs
+                .first_mut()
+                .expect("a validated stateless mailbox destination retains X0"),
+        );
         if !holder.tail {
             self.ip += 1;
         } else {
@@ -37069,7 +37121,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 None => self.terminate_on_resume = true,
             }
         }
-        Ok(())
     }
 
     /// Retire an exact unpublished stateless-BIF request after failure.
@@ -59653,6 +59704,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 self.process.ip = resolve_label(&self.cur_module, holder.fail)?;
                 Ok(DispatchStep::Continue)
+            }
+            ResidentStatelessBifTerminal::MailboxAwait => {
+                self.process.resident_stateless_bif = Some(holder);
+                Err(ResidentStatelessBifFailure::StaleRequest.into())
             }
             ResidentStatelessBifTerminal::Exception => {
                 let exception = holder

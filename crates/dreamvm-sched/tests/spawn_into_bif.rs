@@ -141,6 +141,16 @@ fn drive_caller_with_bifs(dir: &Path, caller: &str, mut bifs: BifTable) -> EtfTe
                 return dreamvm_etf::owned_to_etf(value).expect("project owned exit result");
             }
             RunResult::Exception(pid, err) if pid == entry => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = err {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    let reason =
+                        dreamvm_etf::owned_to_etf(reason).expect("project owned exception reason");
+                    let stacktrace = dreamvm_etf::owned_to_etf(stacktrace)
+                        .expect("project owned exception stacktrace");
+                    panic!(
+                        "entry raised: class={class:?} flags={flags:?} reason={reason:?} stacktrace={stacktrace:?}"
+                    );
+                }
                 panic!("entry raised: {err:?}")
             }
             // A spawned native continuation can leave every BEAM task parked

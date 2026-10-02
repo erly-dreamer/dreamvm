@@ -1864,8 +1864,10 @@ dispatcher. Successful child-root admission therefore resumes the exact
 instruction that owns the retained comparison, not an earlier canonical IP.
 
 Selected external stateless mailbox awaits retain their exact argument holder
-until the common mailbox request send reaches prepublication. Generation,
-instruction, activated owner, and X0 return shape are revalidated there before
-the holder is consumed and the existing native trap continuation is armed.
+through both request send and result admission. Generation, instruction,
+activated owner, and X0 return shape are revalidated at send prepublication,
+which marks the holder for this mailbox purpose. Return prepublication checks
+the same holder before publishing X0, consuming its roots, and arming the
+existing native trap continuation.
 They share process-BIF alias, monitor, timeout, and mailbox settlement; admission
 retries retain the same call and protocol identities.

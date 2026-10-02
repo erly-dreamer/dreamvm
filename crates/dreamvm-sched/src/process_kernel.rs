@@ -21513,17 +21513,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
 
-        if task
+        let stateless_return = match task
             .interp
             .validate_parked_direct_process_bif_return_prepublication()
-            .ok()
-            != Some(true)
         {
-            return Err(Rejection::Failed(ResumeFailure::new(
-                ResumeFailureKind::DestinationUnavailable,
-                false,
-            )));
-        }
+            Ok(true) => false,
+            Ok(false)
+                if task
+                    .interp
+                    .validate_resident_stateless_mailbox_return_prepublication()
+                    .ok()
+                    == Some(true) =>
+            {
+                true
+            }
+            _ => {
+                return Err(Rejection::Failed(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                )));
+            }
+        };
 
         if let Some(delivery) = trace_delivery
             && let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
@@ -21553,12 +21563,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
 
-        task.interp.publish_parked_trap_return_build(built.built);
+        if stateless_return {
+            task.interp
+                .publish_resident_stateless_mailbox_return(built.built);
+        } else {
+            task.interp.publish_parked_trap_return_build(built.built);
+            let _ = task.interp.finish_parked_direct_process_bif_resume();
+        }
         report_running_resident_stateless_build_retirement(
             built.retirement_incident,
             "selected mailbox-await return",
         );
-        let _ = task.interp.finish_parked_direct_process_bif_resume();
         self.process_mut().trap_wants_mailbox = false;
         self.process_mut().status = ProcessStatus::Runnable;
         #[cfg(feature = "test-observability")]
