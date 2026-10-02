@@ -24618,19 +24618,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
             }
             Action::NeedResidentSemanticRoot { mut admission } => {
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let fulfilled = self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        inventory.fulfill_get_map_elements_semantic_root(
-                            heap_scope,
+                let term_lease = self.context.state.term_domain_lease();
+                let fulfilled = task.interp.with_get_map_elements_semantic_root_slots(
+                    &request,
+                    &mut admission,
+                    |generation, source_role, need, source, target| {
+                        heap_scope.fulfill_nonmoving_map_update_resident_semantic_root(
                             term_lease,
-                            &mut admission,
+                            source,
+                            generation,
+                            source_role,
+                            need,
+                            target,
                         )
                     },
                 );

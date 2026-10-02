@@ -25762,6 +25762,81 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Lend the exact retained source and nil tail placeholder for nonmoving
+    /// GetMapElements semantic projection under the current holder purpose.
+    #[doc(hidden)]
+    pub fn with_get_map_elements_semantic_root_slots<Error>(
+        &mut self,
+        request: &GetMapElementsSettlementRequest,
+        admission: &mut GetMapElementsSemanticRootAdmission,
+        project: impl FnOnce(
+            u64,
+            usize,
+            &PreparedMapUpdateResidentSemanticRootNeed,
+            ProcessWord,
+            &mut ProcessWord,
+        ) -> Result<(), Error>,
+    ) -> Result<Result<(), Error>, GetMapElementsSettlementFailure> {
+        use GetMapElementsSettlementFailure as Failure;
+        let holder = self
+            .resident_get_map_elements
+            .as_mut()
+            .ok_or(Failure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || holder.generation != admission.generation
+            || holder.resume_ip != admission.resume_ip
+            || self.ip != admission.resume_ip
+            || holder.selection.is_some()
+            || holder.missing
+            || admission.semantic_ordinal.checked_add(1) != Some(holder.semantic_roots.len())
+            || holder.semantic_root_admission != Some(admission.semantic_ordinal)
+            || admission.source_role != admission.source_category_ordinal
+            || admission.source_role != admission.need.source_role()
+            || admission.source_role >= admission.target_category_ordinal
+            || holder.roots.len().checked_add(admission.semantic_ordinal)
+                != Some(admission.target_category_ordinal)
+            || admission.fulfillment != MapUpdateSemanticRootFulfillmentState::Pending
+            || holder
+                .semantic_roots
+                .get(admission.semantic_ordinal)
+                .copied()
+                != Some(self.nil_word)
+            || admission.need.is_overlay_candidate()
+            || admission.need.flat_point_candidate().is_some()
+            || !holder
+                .candidate_semantics
+                .expects_resident_semantic_root(&admission.need)
+        {
+            return Err(Failure::StaleRequest);
+        }
+        let source = if admission.source_role < holder.roots.len() {
+            holder.roots.get(admission.source_role)
+        } else {
+            holder
+                .semantic_roots
+                .get(admission.source_role - holder.roots.len())
+        }
+        .copied()
+        .ok_or(Failure::StaleRequest)?;
+        if !admission.begin_fulfillment() {
+            return Err(Failure::StaleRequest);
+        }
+        let outcome = project(
+            admission.update_generation(),
+            admission.source_role,
+            &admission.need,
+            source,
+            &mut holder.semantic_roots[admission.semantic_ordinal],
+        );
+        match &outcome {
+            Ok(()) => admission.mark_fulfilled(),
+            Err(_) => admission.restore_unfulfilled(),
+        }
+        Ok(outcome)
+    }
+
     /// Commit one fulfilled GetMapElements descendant placeholder.
     #[doc(hidden)]
     pub fn finish_get_map_elements_semantic_root_admission(

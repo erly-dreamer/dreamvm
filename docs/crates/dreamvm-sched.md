@@ -3679,3 +3679,9 @@ snapshot qualification. A miss retains the prepared receipt for the original
 complete inventory and lexical snapshot refresh after any owner movement.
 Both attempts retain their existing physical work charges and publication
 uses the same atomic snapshot result partition.
+
+GetMapElements descendant projection uses the existing qualified nonmoving
+RegionSet resolver with the holder's exact source and destination slots.
+This boundary neither mutates nor moves heap storage, so it enumerates no
+complete root inventory. Allocation refusal retains the original cancellation
+and retry protocol; actual map-result construction retains its moving path.

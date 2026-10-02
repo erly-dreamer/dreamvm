@@ -3097,57 +3097,6 @@ impl<'roots> RunningRootInventory<'roots> {
         Self { scope, plan }
     }
 
-    /// Fulfill one GetMapElements semantic placeholder under its category.
-    pub(crate) fn fulfill_get_map_elements_semantic_root(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        admission: &mut dreamvm_interp::GetMapElementsSemanticRootAdmission,
-    ) -> Result<
-        (),
-        dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
-    > {
-        if !admission.begin_fulfillment() {
-            return Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal);
-        }
-        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
-            term_lease,
-            admission.update_generation(),
-            admission.source_role(),
-            admission.need(),
-            |owner_admission| {
-                let inventory = self.admit(owner_admission)?;
-                let category = RootCategory::ResidentGetMapElementsSource;
-                let source = inventory
-                    .category_global_ordinal(category, admission.source_category_ordinal())
-                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                        segment: RootCountSegment::Category(category),
-                        declared: admission.source_category_ordinal(),
-                        observed: inventory.ranges.ranges[category.index()].len,
-                    }))?;
-                let target = inventory
-                    .category_global_ordinal(category, admission.target_category_ordinal())
-                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                        segment: RootCountSegment::Category(category),
-                        declared: admission.target_category_ordinal(),
-                        observed: inventory.ranges.ranges[category.index()].len,
-                    }))?;
-                let (roots, zero) = inventory.into_process_region_install_parts();
-                Ok((roots, zero, source, target))
-            },
-        );
-        let retained = match retained {
-            Ok(retained) => retained,
-            Err(failure) => {
-                admission.restore_unfulfilled();
-                return Err(failure);
-            }
-        };
-        drop(retained);
-        admission.mark_fulfilled();
-        Ok(())
-    }
-
     /// Fulfill one yielding-map snapshot semantic placeholder under its
     /// verified `YieldingBif` category partition.
     pub(crate) fn fulfill_yielding_map_snapshot_semantic_root(

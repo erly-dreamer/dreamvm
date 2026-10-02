@@ -1889,3 +1889,8 @@ and ordinary accumulator as transaction-local pins. Snapshot generation,
 map and accumulator identities, ready entry, direction, cursor and admission
 state validate before projection. The existing result partition still commits
 the accumulator and snapshot progress together after the heap result commits.
+
+GetMapElements semantic descendant admission lends its original retained role
+and exact nil tail slot only after rechecking the current request owner,
+generation, IP, pending need and holder admission. Projection failure restores
+the same pending receipt; success marks it fulfilled before the existing bind.
