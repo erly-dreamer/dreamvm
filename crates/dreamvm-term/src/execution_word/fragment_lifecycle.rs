@@ -4765,6 +4765,37 @@ impl PreparedSharedModuleLiteralImport {
         })
     }
 
+    pub(super) fn into_nonmoving_copy_source(self) -> FragmentHeapCopySource {
+        FragmentHeapCopySource {
+            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
+            roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+                roots: self.roots,
+                hamt_states: self.hamt_states,
+                hamts: self.hamts,
+            },
+        }
+    }
+
+    pub(super) fn from_nonmoving_copy_source(mut source: FragmentHeapCopySource) -> Self {
+        let Some(FragmentHeapCopyBacking::Shared(fragment)) = source.backing.take() else {
+            unreachable!("a reversible module batch retains its original shared backing")
+        };
+        let FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+            roots,
+            hamt_states,
+            hamts,
+        } = core::mem::replace(&mut source.roots, FragmentHeapCopyRootSelection::All)
+        else {
+            unreachable!("a reversible module batch retains its selected literal roots")
+        };
+        Self {
+            fragment,
+            roots,
+            hamt_states,
+            hamts,
+        }
+    }
+
     pub(super) fn retire_contained(self) -> bool {
         FragmentHeapCopySource {
             backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),

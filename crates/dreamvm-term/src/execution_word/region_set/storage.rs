@@ -26208,6 +26208,264 @@ impl RegionSetOwner {
         }
     }
 
+    /// Consume a fitting activated tuple/cons batch through the existing vacant-tail writer.
+    ///
+    /// Shape and capacity misses return the original batch for complete-root
+    /// installation. No resident root moves, descriptor or binary lease changes,
+    /// or publication epoch advances. Refusal preserves the exact source batch.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "ready, unchanged fallback, and retained refusal have distinct ownership terminals"
+    )]
+    pub fn try_install_prepared_direct_module_literal_batch(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepared: PreparedModuleLiteralValueBatch,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<RegionSetOwnedTermCohortInstallCommit, PreparedModuleLiteralValueBatch>,
+        (
+            PreparedModuleLiteralValueBatch,
+            RegionSetFragmentInstallFailure,
+        ),
+    > {
+        self.try_install_prepared_direct_module_literal_batch_inner(
+            lease,
+            prepared,
+            binary_base,
+            OwnedTermImportBatchFaultSelector::default(),
+        )
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "every refusal retains the same original batch"
+    )]
+    fn try_install_prepared_direct_module_literal_batch_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepared: PreparedModuleLiteralValueBatch,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        faults: OwnedTermImportBatchFaultSelector,
+    ) -> Result<
+        Result<RegionSetOwnedTermCohortInstallCommit, PreparedModuleLiteralValueBatch>,
+        (
+            PreparedModuleLiteralValueBatch,
+            RegionSetFragmentInstallFailure,
+        ),
+    > {
+        let qualify = (|| {
+            if !prepared.matches_source_lease(lease) {
+                return Err(RegionSetFragmentInstallRejection::SourceVmMismatch);
+            }
+            self.root_scan_identity(lease)
+                .map_err(RegionSetFragmentInstallRejection::TermDomain)?;
+            Ok(())
+        })();
+        if let Err(rejection) = qualify {
+            return Err((
+                prepared,
+                RegionSetFragmentInstallFailure {
+                    rejection,
+                    retirement_incident: false,
+                },
+            ));
+        }
+        let (roles, shared, source_vm) = prepared.into_nonmoving_parts();
+        let mut shared = shared.into_vec();
+        let mut sources = Vec::new();
+        if sources.try_reserve_exact(shared.len()).is_err() {
+            return Err((
+                PreparedModuleLiteralValueBatch::from_nonmoving_parts(
+                    roles,
+                    shared.into_boxed_slice(),
+                    source_vm,
+                ),
+                RegionSetFragmentInstallFailure {
+                    rejection: map_fragment_install_rejection(
+                        FragmentHeapCopyRejection::Allocation,
+                    ),
+                    retirement_incident: false,
+                },
+            ));
+        }
+        sources.extend(
+            shared
+                .drain(..)
+                .map(PreparedSharedModuleLiteralImport::into_nonmoving_copy_source),
+        );
+        let copy_faults = faults.copy_selector();
+        let attempt = (|| {
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
+            faults.check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch)?;
+            let mut outputs = self.prepare_module_literal_batch_outputs(&roles)?;
+            let (destination, _binding) = self
+                .begin_fragment_heap_copy(lease)
+                .map_err(FragmentHeapCopyRejection::TermDomain)?;
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_fragment_relocation_rejection)?;
+            let mut plans = Vec::new();
+            plans
+                .try_reserve_exact(sources.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let mut next_direct = source.descriptor.young_len;
+            let mut root_count = 0usize;
+            for (index, fragment) in sources.iter().enumerate() {
+                faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
+                    index + 1,
+                ))?;
+                let plan = FragmentCopyPlan::prepare_module_literal(
+                    fragment,
+                    next_direct,
+                    source.descriptor.cold_len,
+                    &copy_faults,
+                )?;
+                if !plan.descriptor_inputs.is_empty()
+                    || plan.binary_inputs.iter().any(Option::is_some)
+                    || plan.direct_starts.len() != plan.direct_words
+                    || plan.objects().iter().any(|object| {
+                        object.binary_lease_slot.is_some()
+                            || !matches!(
+                                (object.root.shape(), object.placement),
+                                (
+                                    FragmentObjectShape::Tuple,
+                                    FragmentCopyPlacement::Direct {
+                                        kind: DirectKind::Boxed,
+                                        ..
+                                    }
+                                ) | (
+                                    FragmentObjectShape::Cons,
+                                    FragmentCopyPlacement::Direct {
+                                        kind: DirectKind::Cons,
+                                        ..
+                                    }
+                                )
+                            )
+                    })
+                {
+                    return Ok(None);
+                }
+                next_direct = next_direct
+                    .checked_add(plan.direct_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                root_count = root_count
+                    .checked_add(plan.exported().len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                plans.push(plan);
+                faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(index + 1))?;
+            }
+            if next_direct > source.descriptor.young_capacity {
+                return Ok(None);
+            }
+            for index in source.descriptor.young_len..next_direct {
+                if source
+                    .start(DirectSpace::Young, index)
+                    .map_err(map_fragment_relocation_rejection)?
+                    != DirectStartShape::Vacant
+                    || !matches!(
+                        source
+                            .word(DirectSpace::Young, index)
+                            .map_err(map_fragment_relocation_rejection)?
+                            .decode_control(),
+                        Ok(ObjectStorageControl::Uninitialized)
+                    )
+                {
+                    return Err(FragmentHeapCopyRejection::Destination);
+                }
+            }
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
+            faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+            let (tail, starts, exported) = Self::prepare_direct_literal_tail(
+                &source,
+                &sources,
+                &plans,
+                next_direct,
+                root_count,
+                &copy_faults,
+            )?;
+            for (output, role) in outputs.iter_mut().zip(roles.iter()) {
+                if let PreparedModuleLiteralValueBatchRole::SharedRoot { source, root } = role {
+                    let plan = plans
+                        .get(*source)
+                        .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                    if *root >= plan.exported().len() {
+                        return Err(FragmentHeapCopyRejection::InvalidRoot);
+                    }
+                    let offset = plans[..*source]
+                        .iter()
+                        .map(|plan| plan.exported().len())
+                        .sum::<usize>();
+                    *output = *exported
+                        .get(offset + *root)
+                        .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                }
+            }
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
+            self.publication_marker()
+                .expect("a borrowed destination retains its marker")
+                .validate_fragment_heap_copy_destination(&destination, lease)
+                .map_err(|rejection| {
+                    FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::Binding(rejection),
+                    )
+                })?;
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
+            Ok(Some((tail, starts, outputs)))
+        })();
+        match attempt {
+            Ok(Some((tail, starts, outputs))) => {
+                self.commit_prepared_term_tail(PreparedTermBuildTail {
+                    starts: &starts,
+                    ..tail
+                });
+                #[cfg(test)]
+                if copy_faults.panics_on_source_retirement() {
+                    arm_fragment_heap_copy_retire_panic_for_test();
+                }
+                let mut retirement_incident = false;
+                for source in sources {
+                    retirement_incident |= source.retire_contained();
+                }
+                Ok(Ok(RegionSetOwnedTermCohortInstallCommit {
+                    rewritten_existing_roots: None,
+                    exported_roots: outputs,
+                    report: RegionSetFragmentInstallReport {
+                        exported_roots: roles.len(),
+                        replacement_young_binary_words: binary_base.young_binary_words,
+                        replacement_old_binary_words: binary_base.old_binary_words,
+                        imported_young_binary_words: 0,
+                        imported_young_binary_leases: 0,
+                    },
+                    retirement_incident,
+                }))
+            }
+            other => {
+                shared.extend(
+                    sources
+                        .into_iter()
+                        .map(PreparedSharedModuleLiteralImport::from_nonmoving_copy_source),
+                );
+                let prepared = PreparedModuleLiteralValueBatch::from_nonmoving_parts(
+                    roles,
+                    shared.into_boxed_slice(),
+                    source_vm,
+                );
+                match other {
+                    Ok(None) => Ok(Err(prepared)),
+                    Err(rejection) => Err((
+                        prepared,
+                        RegionSetFragmentInstallFailure {
+                            rejection: map_fragment_install_rejection(rejection),
+                            retirement_incident: false,
+                        },
+                    )),
+                    Ok(Some(_)) => unreachable!("the committed direct result was handled"),
+                }
+            }
+        }
+    }
+
     /// Import one ordered activated-module value batch atomically.
     ///
     /// Exact activated backings enter the existing multi-source Fragment
@@ -36806,6 +37064,167 @@ impl RegionSetOwner {
     }
 
     #[allow(
+        clippy::type_complexity,
+        reason = "one checked tail retains packed starts and exported words until the sole writer commits"
+    )]
+    fn prepare_direct_literal_tail(
+        source: &LiveB5Source<'_>,
+        fragments: &[FragmentHeapCopySource],
+        plans: &[FragmentCopyPlan],
+        next_direct: usize,
+        output_root_count: usize,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+    ) -> Result<
+        (
+            PreparedTermBuildTail<'static>,
+            Box<[DirectStartShape]>,
+            Box<[ExecutionWord]>,
+        ),
+        FragmentHeapCopyRejection,
+    > {
+        let mut exported_roots = Vec::new();
+        exported_roots
+            .try_reserve_exact(output_root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let added_words = next_direct
+            .checked_sub(source.descriptor.young_len)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(added_words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut starts = Vec::new();
+        starts
+            .try_reserve_exact(added_words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for (fragment, plan) in fragments.iter().zip(plans) {
+            let plan_start = words.len();
+            for object in plan.objects() {
+                let FragmentCopyPlacement::Direct { index, kind } = object.placement else {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                };
+                let expected_index = source
+                    .descriptor
+                    .young_len
+                    .checked_add(words.len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                if index != expected_index {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+                let fields = fragment
+                    .storage()
+                    .object_fields(object.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                let start = match kind {
+                    DirectKind::Boxed => {
+                        let arity = u64::try_from(fields.len())
+                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                        words.push(
+                            ObjectStorageWord::header(ObjectKind::Tuple, arity)
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                        );
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                        DirectStartShape::Boxed
+                    }
+                    DirectKind::Cons if fields.len() == 2 => DirectStartShape::Cons,
+                    _ => return Err(FragmentHeapCopyRejection::InvalidReference),
+                };
+                let first_plan_word = source
+                    .descriptor
+                    .young_len
+                    .checked_add(plan_start)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let local_start = index
+                    .checked_sub(first_plan_word)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let width = fields
+                    .len()
+                    .checked_add(usize::from(kind == DirectKind::Boxed))
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let local_end = local_start
+                    .checked_add(width)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let object_starts = plan
+                    .direct_starts
+                    .get(local_start..local_end)
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                if object_starts.first() != Some(&start)
+                    || object_starts[1..]
+                        .iter()
+                        .any(|shape| *shape != DirectStartShape::Interior)
+                {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+                for field in fields.iter().copied() {
+                    words.push(ObjectStorageWord::execution(fragment_term_word(
+                        fragment,
+                        plan,
+                        field,
+                        source.base,
+                        &source.direct,
+                    )?));
+                    copy_faults
+                        .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                }
+            }
+            if words.len().checked_sub(plan_start) != Some(plan.direct_words) {
+                return Err(FragmentHeapCopyRejection::InvalidReference);
+            }
+            starts.extend_from_slice(&plan.direct_starts);
+            for index in plan.exported() {
+                let object = plan
+                    .objects()
+                    .get(*index)
+                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                exported_roots.push(fragment_root_word(
+                    plan,
+                    object.root,
+                    source.base,
+                    &source.direct,
+                )?);
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
+                    exported_roots.len(),
+                ))?;
+            }
+        }
+        if words.len() != added_words || starts.len() != added_words {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        }
+        // Preparation above already verifies the entire vacant young
+        // extent. Check all initialized start-byte fault ordinals before
+        // the live writer, matching replacement preparation chronology.
+        let first_imported_byte = source.descriptor.young_len / STARTS_PER_BYTE;
+        let imported_end_byte =
+            packed_start_bytes(next_direct).map_err(map_fragment_build_rejection)?;
+        for byte in first_imported_byte..imported_end_byte {
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedStartByte(
+                byte - first_imported_byte + 1,
+            ))?;
+        }
+        let starts = finish_exact_box(starts, added_words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let exported_roots = finish_exact_box(exported_roots, output_root_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
+        Ok((
+            PreparedTermBuildTail {
+                base: source.base,
+                allocation: source.allocation,
+                direct: source.direct,
+                descriptor: source.descriptor,
+                young_end: next_direct,
+                cold_end: source.descriptor.cold_len,
+                words,
+                starts: &[],
+                records: Vec::new(),
+            },
+            starts,
+            exported_roots,
+        ))
+    }
+
+    #[allow(
         clippy::too_many_arguments,
         reason = "the atomic multi-source plan keeps destination, roots, policy, output, and fault evidence explicit"
     )]
@@ -37267,127 +37686,14 @@ impl RegionSetOwner {
         {
             trace_b5_reachability(&source, existing_roots)
                 .map_err(map_fragment_import_scan_rejection)?;
-            let added_words = next_direct
-                .checked_sub(source.descriptor.young_len)
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let mut words = Vec::new();
-            words
-                .try_reserve_exact(added_words)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            let mut starts = Vec::new();
-            starts
-                .try_reserve_exact(added_words)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            for (fragment, plan) in fragments.iter().zip(&plans) {
-                let plan_start = words.len();
-                for object in plan.objects() {
-                    let FragmentCopyPlacement::Direct { index, kind } = object.placement else {
-                        return Err(FragmentHeapCopyRejection::InvalidReference);
-                    };
-                    let expected_index = source
-                        .descriptor
-                        .young_len
-                        .checked_add(words.len())
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    if index != expected_index {
-                        return Err(FragmentHeapCopyRejection::InvalidReference);
-                    }
-                    let fields = fragment
-                        .storage()
-                        .object_fields(object.root)
-                        .map_err(FragmentHeapCopyRejection::Projection)?;
-                    let start = match kind {
-                        DirectKind::Boxed => {
-                            let arity = u64::try_from(fields.len())
-                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                            words.push(
-                                ObjectStorageWord::header(ObjectKind::Tuple, arity)
-                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
-                            );
-                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
-                                words.len(),
-                            ))?;
-                            DirectStartShape::Boxed
-                        }
-                        DirectKind::Cons if fields.len() == 2 => DirectStartShape::Cons,
-                        _ => return Err(FragmentHeapCopyRejection::InvalidReference),
-                    };
-                    let first_plan_word = source
-                        .descriptor
-                        .young_len
-                        .checked_add(plan_start)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let local_start = index
-                        .checked_sub(first_plan_word)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let width = fields
-                        .len()
-                        .checked_add(usize::from(kind == DirectKind::Boxed))
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let local_end = local_start
-                        .checked_add(width)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let object_starts = plan
-                        .direct_starts
-                        .get(local_start..local_end)
-                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-                    if object_starts.first() != Some(&start)
-                        || object_starts[1..]
-                            .iter()
-                            .any(|shape| *shape != DirectStartShape::Interior)
-                    {
-                        return Err(FragmentHeapCopyRejection::InvalidReference);
-                    }
-                    for field in fields.iter().copied() {
-                        words.push(ObjectStorageWord::execution(fragment_term_word(
-                            fragment,
-                            plan,
-                            field,
-                            source.base,
-                            &source.direct,
-                        )?));
-                        copy_faults
-                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
-                    }
-                }
-                if words.len().checked_sub(plan_start) != Some(plan.direct_words) {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
-                }
-                starts.extend_from_slice(&plan.direct_starts);
-                for index in plan.exported() {
-                    let object = plan
-                        .objects()
-                        .get(*index)
-                        .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                    exported_roots.push(fragment_root_word(
-                        plan,
-                        object.root,
-                        source.base,
-                        &source.direct,
-                    )?);
-                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
-                        exported_roots.len(),
-                    ))?;
-                }
-            }
-            if words.len() != added_words || starts.len() != added_words {
-                return Err(FragmentHeapCopyRejection::InvalidReference);
-            }
-            // Preparation above already verifies the entire vacant young
-            // extent. Check all initialized start-byte fault ordinals before
-            // the live writer, matching replacement preparation chronology.
-            let first_imported_byte = source.descriptor.young_len / STARTS_PER_BYTE;
-            let imported_end_byte =
-                packed_start_bytes(next_direct).map_err(map_fragment_build_rejection)?;
-            for byte in first_imported_byte..imported_end_byte {
-                copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedStartByte(
-                    byte - first_imported_byte + 1,
-                ))?;
-            }
-            let starts = finish_exact_box(starts, added_words)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            let exported_roots = finish_exact_box(exported_roots, output_root_count)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let (tail, starts, exported_roots) = Self::prepare_direct_literal_tail(
+                &source,
+                fragments,
+                &plans,
+                next_direct,
+                output_root_count,
+                copy_faults,
+            )?;
             let mut retained_roots = Vec::new();
             retained_roots
                 .try_reserve_exact(existing_roots.len())
@@ -37397,20 +37703,9 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
             return Ok((
                 PreparedMultiFragmentHeapCopy::DirectGraphAppend(PreparedDirectLiteralAppend {
-                    tail: PreparedTermBuildTail {
-                        base: source.base,
-                        allocation: source.allocation,
-                        direct: source.direct,
-                        descriptor: source.descriptor,
-                        young_end: next_direct,
-                        cold_end: source.descriptor.cold_len,
-                        words,
-                        starts: &[],
-                        records: Vec::new(),
-                    },
+                    tail,
                     starts,
                     existing_roots: retained_roots,
                     exported_roots,
@@ -37419,6 +37714,7 @@ impl RegionSetOwner {
                 source_root_counts,
             ));
         }
+
         let faults = copy_faults.relocation();
         let (mut draft, direct) =
             begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
@@ -60824,6 +61120,58 @@ mod tests {
         let roots = grown.roots;
         let base = owner.scan_binary_vheap(&roots).unwrap();
         let before = owner_projection_state(&owner);
+        // A foreign destination retains the exact batch for its original VM.
+        let foreign = Domain::new();
+        let batch = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+        let (batch, refusal) = owner
+            .try_install_prepared_direct_module_literal_batch(
+                &foreign.lease,
+                batch,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .err()
+            .expect("a foreign destination must refuse");
+        assert_eq!(
+            refusal.rejection,
+            RegionSetFragmentInstallRejection::SourceVmMismatch
+        );
+        assert!(!refusal.retirement_incident);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(owner_projection_state(&owner), before);
+        assert!(!batch.retire_contained());
+
+        // Capacity refusal preserves the source for the ordinary complete-root
+        // transaction. This separate owner genuinely has no resident roots.
+        let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let empty_before = owner_projection_state(&empty);
+        let batch = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+        let batch = match empty.try_install_prepared_direct_module_literal_batch(
+            &domain.lease,
+            batch,
+            RegionSetFragmentInstallVHeapBase::default(),
+        ) {
+            Ok(Err(batch)) => batch,
+            _ => panic!("an empty owner needs the ordinary capacity fallback"),
+        };
+        assert_eq!(owner_projection_state(&empty), empty_before);
+        assert_eq!(batch.len(), 2);
+        let fallback = empty
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                batch,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            fallback.exported_roots[0].raw(),
+            fallback.exported_roots[1].raw()
+        );
+        empty
+            .with_term_ref(&domain.lease, fallback.exported_roots[0], |_| ())
+            .unwrap();
+        empty.close();
+
         for fault in [
             FragmentHeapCopyFaultPoint::AfterPlanning,
             FragmentHeapCopyFaultPoint::AfterImportedWord(1),
@@ -60834,6 +61182,40 @@ mod tests {
             FragmentHeapCopyFaultPoint::BeforeFinalMatch,
             FragmentHeapCopyFaultPoint::BeforeSwap,
         ] {
+            let batch = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+            let (batch, failure) = owner
+                .try_install_prepared_direct_module_literal_batch_inner(
+                    &domain.lease,
+                    batch,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: base.young_words,
+                        old_binary_words: base.old_words,
+                    },
+                    OwnedTermImportBatchFaultSelector::selected(
+                        OwnedTermImportBatchFaultPoint::Copy(fault),
+                    ),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("direct shortcut must refuse at {fault:?}"));
+            assert!(!failure.retirement_incident);
+            assert_eq!(owner_projection_state(&owner), before);
+            assert_eq!(batch.len(), 2);
+            // Retry the same returned receipt through the ordinary transaction.
+            assert!(
+                owner
+                    .install_prepared_same_vm_module_literal_batch_with_fault(
+                        &domain.lease,
+                        roots.clone(),
+                        batch,
+                        RegionSetFragmentInstallVHeapBase {
+                            young_binary_words: base.young_words,
+                            old_binary_words: base.old_words,
+                        },
+                        OwnedTermImportBatchFaultPoint::Copy(fault),
+                    )
+                    .is_err()
+            );
+            assert_eq!(owner_projection_state(&owner), before);
             assert!(
                 owner
                     .install_prepared_same_vm_module_literal_batch_with_fault(
@@ -60854,16 +61236,17 @@ mod tests {
         let prepared = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
         drop(cohort);
         let commit = owner
-            .install_prepared_same_vm_module_literal_batch(
+            .try_install_prepared_direct_module_literal_batch(
                 &domain.lease,
-                roots.clone(),
                 prepared,
                 RegionSetFragmentInstallVHeapBase {
                     young_binary_words: base.young_words,
                     old_binary_words: base.old_words,
                 },
             )
-            .unwrap();
+            .unwrap_or_else(|(_, failure)| panic!("direct install refused: {failure:?}"))
+            .unwrap_or_else(|_| panic!("the reserved direct tail must fit"));
+        assert!(commit.rewritten_existing_roots.is_none());
         let after = owner_projection_state(&owner);
         assert_eq!(after.base_address, before.base_address);
         assert_eq!(after.requested_bytes, before.requested_bytes);
@@ -60875,10 +61258,9 @@ mod tests {
                 assert_eq!(previous, current);
             }
         }
-        assert_eq!(
-            commit.rewritten_existing_roots.as_deref(),
-            Some(roots.as_ref())
-        );
+        for root in roots.iter().copied() {
+            owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
+        }
         assert_eq!(commit.exported_roots.len(), 2);
         assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
         assert_eq!(

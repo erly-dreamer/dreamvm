@@ -54,6 +54,16 @@ Refusal retains the original batch. Compound batches retain their ordinary
 complete-root import path and contained source retirement. Both paths share
 the same output encoding and output-scratch fault check.
 
+Activated tuple/cons-only batches can use the existing checked direct-tail
+writer before resident root admission when capacity fits. Complete source plans
+and exact destination qualification precede every write; initialized lengths
+publish last. Resident coordinates, scope epoch, descriptor ownership, and
+binary accounting stay unchanged. Shape or capacity misses return the same
+roles, backings, roots, HAMT cohort, and source-VM receipt to the complete-root
+fallback. Typed refusal likewise retains that batch; successful source
+retirement contains every final drop. This grants no literal identity cache,
+attachment, growth, or second physical reader.
+
 A stopped root admission borrows one lazy direct-layout view of its exact
 resident owner. Each word still checks the scan stamp and its own direct or
 cold locus. Immediate-only scans need no layout projection. The view retains

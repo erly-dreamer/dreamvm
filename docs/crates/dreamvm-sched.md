@@ -30,6 +30,13 @@ without counting or admitting unrelated roots. Compound cohorts retain the
 complete running inventory and ordinary import transaction. Both routes
 complete the same scalar comparison and same-instruction replay.
 
+Ordinary operand materialization prepares the exact activated batch after
+validating its holder target. Fitting tuple/cons graphs install through the
+qualified nonmoving heap path and publish under the same holder partition.
+Shape and capacity misses use the original complete running inventory; typed
+refusal retires the retained batch before aborting the request. The shortcut
+moves no resident root and does not admit a partial inventory.
+
 The crate has two build shapes:
 
 - The default `beam` feature provides the full BEAM scheduler, interpreter

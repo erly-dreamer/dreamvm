@@ -24,6 +24,13 @@ root enumeration. A capacity miss retains the opaque prepared plan and exact
 owner-publication stamp. Its fallback validates that stamp, admits every
 moving root, and uses the ordinary builder and binary accounting transaction.
 
+Fitting activated tuple/cons batches use the term owner's checked nonmoving
+tail writer before root enumeration. Ready results use the existing opaque
+thread-bound cohort and preserve resident roots and binary accounting. Shape
+and capacity misses retain the exact prepared batch for the ordinary
+complete-root installer. Refusal returns its source ownership for contained
+retirement; no empty inventory is manufactured for this path.
+
 ## Ownership and roots
 
 Each process owns one `ProcessHeap`. Only its scheduler owner may mutate or

@@ -1290,6 +1290,38 @@ impl PreparedModuleLiteralValueBatch {
         self.roles.is_empty()
     }
 
+    /// Retire every prepared source after a destination refusal, containing final drops.
+    #[doc(hidden)]
+    pub fn retire_contained(self) -> bool {
+        let mut incident = false;
+        for source in self.shared.into_vec() {
+            incident |= source.retire_contained();
+        }
+        incident
+    }
+
+    pub(in crate::execution_word) fn into_nonmoving_parts(
+        self,
+    ) -> (
+        Box<[PreparedModuleLiteralValueBatchRole]>,
+        Box<[PreparedSharedModuleLiteralImport]>,
+        Option<VmIdentityDomain>,
+    ) {
+        (self.roles, self.shared, self.source_vm)
+    }
+
+    pub(in crate::execution_word) fn from_nonmoving_parts(
+        roles: Box<[PreparedModuleLiteralValueBatchRole]>,
+        shared: Box<[PreparedSharedModuleLiteralImport]>,
+        source_vm: Option<VmIdentityDomain>,
+    ) -> Self {
+        Self {
+            roles,
+            shared,
+            source_vm,
+        }
+    }
+
     pub(in crate::execution_word) fn into_module_literal_batch_parts(
         self,
     ) -> (

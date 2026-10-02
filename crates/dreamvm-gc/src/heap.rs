@@ -5379,6 +5379,45 @@ impl ProcessTermScope<'_> {
             })
     }
 
+    /// Install a fitting tuple/cons literal cohort without moving resident roots.
+    ///
+    /// The exact prepared batch is returned on a shape or capacity miss. Only
+    /// its complete-root fallback may move storage; ready values retain the
+    /// ordinary opaque, thread-bound publication cohort.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "ready, fallback, and retained refusal carry distinct ownership"
+    )]
+    pub fn try_install_direct_module_literal_batch(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepared: PreparedModuleLiteralValueBatch,
+    ) -> Result<
+        Result<ProcessBuiltTermCohort, PreparedModuleLiteralValueBatch>,
+        (
+            PreparedModuleLiteralValueBatch,
+            RegionSetFragmentInstallFailure,
+        ),
+    > {
+        let base = self.heap.region_set_binary_vheap_base();
+        let commit = self
+            .heap
+            .region_set
+            .try_install_prepared_direct_module_literal_batch(lease, prepared, base)?;
+        match commit {
+            Ok(commit) => {
+                debug_assert!(commit.rewritten_existing_roots.is_none());
+                self.heap.settle_region_set_install_report(&commit.report);
+                Ok(Ok(ProcessBuiltTermCohort {
+                    words: commit.exported_roots,
+                    _thread_bound: core::marker::PhantomData,
+                }))
+            }
+            Err(prepared) => Ok(Err(prepared)),
+        }
+    }
+
     /// Prepare one ordered activated-module value batch and the complete
     /// destination root inventory.
     ///
