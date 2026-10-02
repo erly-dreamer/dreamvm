@@ -50,17 +50,16 @@ use dreamvm_bif_erlang::BifTable;
 #[cfg(feature = "test-observability")]
 use dreamvm_bif_traits::NifCallTermDocument;
 
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
-
-use dreamvm_error::BifVisibility;
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
+use dreamvm_bif_traits::{
+    BifArgs, BifCostMetadata, BifCostModel, BifRegistration, BifVisibility, ExceptionSpec,
+    NativeCall,
 };
+use dreamvm_ir::lower;
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 #[cfg(feature = "test-observability")]
 use dreamvm_sched::ProcessKernel;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, VmIdentityDomain};
+use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
 
 use dreamvm_term::{
     BifResolver, NativeResourceAllocationLease, NativeResourceAllocationManifest,
@@ -158,7 +157,7 @@ fn fixture_bif_table() -> BifTable {
             arity,
             cost_model: BifCostModel::Constant(1),
             func: unexpected_fixture_bif,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: BifCostMetadata::legacy(),
             capability: None,
             visibility: BifVisibility::Public,
             native_impl: env!("CARGO_PKG_NAME"),
@@ -169,65 +168,23 @@ fn fixture_bif_table() -> BifTable {
     table
 }
 
-/// A module that receives exactly one message and RETURNS it, so the scheduler's
-/// `Exited(_, Normal, value)` carries the message the process actually consumed.
-///
-/// ```text
-/// Label(1)
-///   LoopRec { fail: Label(2), dst: X(0) }   <- peek; X(0) <- matched message
-///   RemoveMessage                            <- consume it
-///   Return                                   <- return X(0) (the message)
-/// Label(2)
-///   Wait { start: Label(1) }                 <- park on a BARE receive if empty
-/// ```
-fn receive_return_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let module_atom: Atom = format!("xs_wake_recv_{suffix}")
-        .parse()
-        .expect("module atom");
-    let function_atom: Atom = "run".parse().expect("function atom");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let func = atoms.intern("run").expect("intern function name");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, func)
-}
-
-/// Spawn a `receive_return` process on `sched` and drive until it parks on its
-/// bare `receive` (run queue drained, process `Waiting`, mailbox empty).
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
-    let (module, func) = receive_return_module(sched.atom_table(), suffix);
+/// Spawn the committed `selected_send_destinations:receive_one/0` fixture and
+/// drive until it parks on its bare receive.
+fn spawn_parked_receiver(sched: &mut Scheduler) -> DreamPid {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .expect("parse real bare receive fixture");
+    let environment = sched.arc_environment();
+    let module =
+        lower(&repr, environment.bifs.bif_table.as_ref()).expect("lower real bare receive fixture");
     let module = sched
         .activate_portable_module(Arc::new(module))
-        .expect("activate exact receive owner");
+        .expect("activate real bare receive fixture");
+    let func = sched
+        .atom_table()
+        .intern("receive_one")
+        .expect("receive entry atom");
     let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
@@ -283,13 +240,13 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     let mut scheds = set.into_schedulers();
 
     // P: the bare-receive target on scheduler 0. Q: the sender on scheduler 1.
-    let p = spawn_parked_receiver(&mut scheds[SCHED_P], "p");
+    let p = spawn_parked_receiver(&mut scheds[SCHED_P]);
     let p_erly = p.clone();
     placement.lock().unwrap().insert(
         local_pid_key(&p_erly, scheds[SCHED_P].vm_identity_domain()),
         SCHED_P,
     );
-    let q = spawn_parked_receiver(&mut scheds[SCHED_Q], "q");
+    let q = spawn_parked_receiver(&mut scheds[SCHED_Q]);
     let q_erly = q;
     placement.lock().unwrap().insert(
         local_pid_key(&q_erly, scheds[SCHED_Q].vm_identity_domain()),
@@ -389,7 +346,6 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     // returning it as its normal-exit value.
     let value = run_until_exit_value(&mut scheds[SCHED_P], &p);
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     assert_eq!(
         value.as_portable_atom().map(Atom::as_str),
         Some("cross_sched_wake"),
@@ -628,7 +584,7 @@ fn idle_owner_park_wakes_on_actual_sibling_route() {
             .expect("owner runtime");
         let _runtime = runtime.enter();
         let mut owner = owner;
-        let victim = spawn_parked_receiver(&mut owner, "parked_event_victim");
+        let victim = spawn_parked_receiver(&mut owner);
         let victim_key = local_pid_key(&victim, owner.vm_identity_domain());
         owner_placement.lock().unwrap().insert(victim_key, SCHED_P);
         victim_tx
@@ -660,7 +616,7 @@ fn idle_owner_park_wakes_on_actual_sibling_route() {
     let routed_victim = victim.clone();
     let sender_worker = std::thread::spawn(move || {
         let mut sibling = sibling;
-        let sender = spawn_parked_receiver(&mut sibling, "parked_event_sender");
+        let sender = spawn_parked_receiver(&mut sibling);
         let sender_key = local_pid_key(&sender, sibling.vm_identity_domain());
         sibling_placement
             .lock()
