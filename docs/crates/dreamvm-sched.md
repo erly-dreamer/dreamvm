@@ -3586,3 +3586,10 @@ without enumerating complete process roots. A miss retains the prepared plan,
 local input cohort and exact owner publication; fallback rechecks that receipt,
 admits complete roots, and prepends their ordinals before the existing moving
 installer. No temporary empty inventory substitutes for complete moving roots.
+
+Lexical semantic child fulfillment lends the retained instruction's exact source
+and pending nil tail slot from its canonical interpreter holder. The existing
+RegionSet projection requalifies the scheduler owner, logical need and source
+before assigning that slot last. It performs no heap mutation or movement and
+therefore enumerates no complete root inventory. Other semantic consumers keep
+their existing complete-root transactions; refusal restores the same admission.

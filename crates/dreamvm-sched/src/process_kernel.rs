@@ -12477,6 +12477,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
+    /// Fill the exact lexical holder tail through the same nonmoving projection.
+    pub(crate) fn fulfill_running_lexical_semantic_root(
+        &self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &dreamvm_gc::ProcessTermScope<'_>,
+        admission: &mut dreamvm_interp::LexicalSemanticRootAdmission,
+    ) -> Result<
+        Result<
+            (),
+            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<core::convert::Infallible>,
+        >,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
+    > {
+        let lease = self.context.state.term_domain_lease();
+        task.interp.with_resident_lexical_semantic_root_slots(
+            admission,
+            |generation, source_role, need, source, target| {
+                heap_scope.fulfill_nonmoving_map_update_resident_semantic_root(
+                    lease,
+                    source,
+                    generation,
+                    source_role,
+                    need,
+                    target,
+                )
+            },
+        )
+    }
+
     /// Lend one complete selected running holder scope to a heap transaction.
     ///
     /// The callback receives only the scheduler lease and an unadmitted scope.

@@ -1820,3 +1820,10 @@ session in the interpreter until immutable publication succeeds. Each resumed
 slot observes that completed return before opcode dispatch, preserving its
 exact value through collection and capacity retry. Unpublished port sources
 and completed results retire under the existing native-destructor containment.
+
+Lexical semantic child fulfillment lends the retained instruction's exact source
+and pending nil tail slot from its canonical interpreter holder. The existing
+RegionSet projection requalifies the scheduler owner, logical need and source
+before assigning that slot last. It performs no heap mutation or movement and
+therefore enumerates no complete root inventory. Other semantic consumers keep
+their existing complete-root transactions; refusal restores the same admission.

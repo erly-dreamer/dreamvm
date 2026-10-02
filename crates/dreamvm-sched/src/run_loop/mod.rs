@@ -4774,25 +4774,8 @@ impl Scheduler {
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
                         }
-                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                        let root_plan = RootCountPlan::running(
-                            active_kernel.process(),
-                            &task.interp,
-                            x_extent,
-                            y_extent,
-                        );
-                        let fulfilled = active_kernel.with_running_root_inventory(
-                            task,
-                            x_extent,
-                            y_extent,
-                            root_plan,
-                            |term_lease, inventory| {
-                                inventory.fulfill_lexical_semantic_root(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    &mut admission,
-                                )
-                            },
+                        let fulfilled = active_kernel.fulfill_running_lexical_semantic_root(
+                            task, &heap_scope, &mut admission,
                         );
                         let allocation_retry = match fulfilled {
                             Ok(Ok(())) => match task

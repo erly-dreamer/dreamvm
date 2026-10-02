@@ -2669,6 +2669,36 @@ impl ProcessTermScope<'_> {
         Ok(retained)
     }
 
+    /// Fill one exact holder slot through the existing nonmoving projection.
+    ///
+    /// The caller lends its purpose-qualified source and nil destination under
+    /// one stopped turn; the lower owner requalifies the source and logical need.
+    ///
+    /// # Errors
+    /// Domain, role, route or source refusal leaves the destination unchanged.
+    #[doc(hidden)]
+    pub fn fulfill_nonmoving_map_update_resident_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        target: &mut ExecutionWord,
+    ) -> Result<(), ProcessRegionMapUpdateSemanticRootFailure<core::convert::Infallible>> {
+        self.heap
+            .region_set
+            .fulfill_map_update_resident_semantic_root(
+                lease,
+                source,
+                update_generation,
+                source_role,
+                need,
+                target,
+            )
+            .map_err(ProcessRegionMapUpdateSemanticRootFailure::Resolve)
+    }
+
     /// Resolve one lexical resident-map child through the complete stopped
     /// root inventory and exact current activated-module authority.
     #[doc(hidden)]

@@ -11893,7 +11893,66 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
-    /// Bind one root filled through the complete scheduler inventory.
+    /// Lend the exact logical lexical source and pending tail slot for a
+    /// synchronous semantic projection that does not move resident storage.
+    ///
+    /// # Errors
+    /// Invalid purpose, instruction, role or placeholder refuses before projection.
+    #[doc(hidden)]
+    pub fn with_resident_lexical_semantic_root_slots<Error>(
+        &mut self,
+        admission: &mut LexicalSemanticRootAdmission,
+        project: impl FnOnce(
+            u64,
+            usize,
+            &PreparedMapUpdateResidentSemanticRootNeed,
+            ProcessWord,
+            &mut ProcessWord,
+        ) -> Result<(), Error>,
+    ) -> Result<Result<(), Error>, PreparedLexicalSemanticWorkspaceRejection> {
+        let holder = &mut self.resident_lexical_semantic;
+        let resume_ip = match holder.identity {
+            Some(ResidentLexicalSemanticIdentity::Pair { resume_ip, .. })
+            | Some(ResidentLexicalSemanticIdentity::Hash { resume_ip, .. }) => resume_ip,
+            None => return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch),
+        };
+        if resume_ip != admission.resume_ip
+            || holder.semantic_root_admission != Some(admission.target_role)
+            || holder.roots.len() != admission.target_role.saturating_add(1)
+            || admission.source_role >= admission.target_role
+            || !holder
+                .semantics
+                .expects_resident_semantic_root(&admission.need)
+            || holder.roots.get(admission.target_role).copied() != Some(self.nil_word)
+        {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        let generation = u64::try_from(resume_ip)
+            .ok()
+            .and_then(|ip| ip.checked_add(1))
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        let source = *holder
+            .roots
+            .get(admission.source_role)
+            .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+        if !admission.begin_fulfillment() {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        let outcome = project(
+            generation,
+            admission.source_role,
+            &admission.need,
+            source,
+            &mut holder.roots[admission.target_role],
+        );
+        match &outcome {
+            Ok(()) => admission.mark_fulfilled(),
+            Err(_) => admission.restore_unfulfilled(),
+        }
+        Ok(outcome)
+    }
+
+    /// Bind one root filled by the selected nonmoving projection.
     #[doc(hidden)]
     pub fn finish_resident_lexical_semantic_root(
         &mut self,

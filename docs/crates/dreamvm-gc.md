@@ -565,3 +565,10 @@ nonmoving cohort after exact activated qualification and publication-stamped
 pin validation. This path does not construct a root inventory or mutate storage,
 epoch, or binary accounting. Mixed and imported selections retain the complete
 original moving installation path; refusals retain the original batch.
+
+Lexical semantic child fulfillment lends the retained instruction's exact source
+and pending nil tail slot from its canonical interpreter holder. The existing
+RegionSet projection requalifies the scheduler owner, logical need and source
+before assigning that slot last. It performs no heap mutation or movement and
+therefore enumerates no complete root inventory. Other semantic consumers keep
+their existing complete-root transactions; refusal restores the same admission.

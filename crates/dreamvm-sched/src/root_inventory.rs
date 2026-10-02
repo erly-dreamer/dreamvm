@@ -18,7 +18,7 @@ use dreamvm_interp::{
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
 
-use dreamvm_interp::{LexicalSemanticRootAdmission, MapUpdateSemanticRootAdmission};
+use dreamvm_interp::MapUpdateSemanticRootAdmission;
 
 use dreamvm_process::{
     OutboundDistributionRootAuthority, Process, ProcessStateDetachedRootAuthority,
@@ -3161,70 +3161,6 @@ impl<'roots> RunningRootInventory<'roots> {
         drop(retained);
         admission.mark_fulfilled();
         Ok(())
-    }
-
-    /// Fulfill one exact ordinary lexical descendant root.
-    pub(crate) fn fulfill_lexical_semantic_root(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        admission: &mut LexicalSemanticRootAdmission,
-    ) -> Result<
-        (),
-        dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
-    > {
-        if !admission.begin_fulfillment() {
-            return Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal);
-        }
-        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
-            term_lease,
-            u64::try_from(admission.resume_ip())
-                .ok()
-                .and_then(|ip| ip.checked_add(1))
-                .ok_or(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal)?,
-            admission.source_role(),
-            admission.need(),
-            |owner_admission| {
-                let inventory = self.admit(owner_admission)?;
-                let source = inventory
-                    .category_global_ordinal(
-                        RootCategory::ResidentLexicalSemantic,
-                        admission.source_role(),
-                    )
-                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                        segment: RootCountSegment::Category(RootCategory::ResidentLexicalSemantic),
-                        declared: admission.source_role(),
-                        observed: inventory.ranges.ranges
-                            [RootCategory::ResidentLexicalSemantic.index()]
-                        .len,
-                    }))?;
-                let target = inventory
-                    .category_global_ordinal(
-                        RootCategory::ResidentLexicalSemantic,
-                        admission.target_role(),
-                    )
-                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                        segment: RootCountSegment::Category(RootCategory::ResidentLexicalSemantic),
-                        declared: admission.target_role(),
-                        observed: inventory.ranges.ranges
-                            [RootCategory::ResidentLexicalSemantic.index()]
-                        .len,
-                    }))?;
-                let (roots, zero) = inventory.into_process_region_install_parts();
-                Ok((roots, zero, source, target))
-            },
-        );
-        match retained {
-            Ok(retained) => {
-                drop(retained);
-                admission.mark_fulfilled();
-                Ok(())
-            }
-            Err(failure) => {
-                admission.restore_unfulfilled();
-                Err(failure)
-            }
-        }
     }
 
     /// Fulfill one GetMapElements semantic placeholder under its category.

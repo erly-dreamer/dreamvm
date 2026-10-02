@@ -34643,10 +34643,11 @@ impl RegionSetOwner {
 
     /// Resolve one current overlay key into an opaque inventoried root.
     ///
-    /// The caller must obtain `source` from the exact running root inventory
-    /// and publish the result only into the placeholder admitted beside that
-    /// source. The logical need is safe to retain across collection because
-    /// this method rebuilds both routes and qualifies the rewritten origin
+    /// The caller must lend `source` and its purpose-qualified nil placeholder
+    /// from the same stopped holder or exact running root inventory. Only the
+    /// placeholder changes; no resident storage or other root can move. The
+    /// logical need is safe to retain across collection because this method
+    /// rebuilds both routes and qualifies the rewritten origin
     /// token under the current RegionSet owner.
     #[doc(hidden)]
     pub fn fulfill_map_update_resident_semantic_root(
@@ -72343,6 +72344,20 @@ mod tests {
         let tasks_before = workspace.semantic.pair_tasks.clone();
         let cursor_before = workspace.semantic.scalar_cursor;
         let mut resident_root = ExecutionWord::nil();
+        let before_fulfillment = owner_projection_state(&owner);
+        assert!(matches!(
+            owner.fulfill_map_update_resident_semantic_root(
+                &domain.lease,
+                source,
+                38,
+                0,
+                &need,
+                &mut resident_root,
+            ),
+            Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)
+        ));
+        assert_eq!(resident_root, ExecutionWord::nil());
+        assert_eq!(owner_projection_state(&owner), before_fulfillment);
         owner
             .fulfill_map_update_resident_semantic_root(
                 &domain.lease,
@@ -72354,6 +72369,7 @@ mod tests {
             )
             .unwrap();
         assert_ne!(resident_root, ExecutionWord::nil());
+        assert_eq!(owner_projection_state(&owner), before_fulfillment);
 
         let stale_source = source;
         let stale_resident_root = resident_root;
