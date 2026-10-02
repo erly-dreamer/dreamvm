@@ -2867,6 +2867,7 @@ impl FragmentVmDomain {
                 manifest: Some(manifest),
                 module_literal_map_lineage: None,
                 detached_module_literal_origins: Box::new([]),
+                activated_module_literal_origin: None,
                 registration,
             },
             _thread_bound: PhantomData,
@@ -3129,6 +3130,7 @@ pub(super) struct SealedFragmentBacking {
     manifest: Option<LocalFragmentManifest>,
     module_literal_map_lineage: Option<ModuleLiteralMapLineageOwner>,
     detached_module_literal_origins: Box<[DetachedModuleLiteralOrigin]>,
+    activated_module_literal_origin: Option<ModuleLiteralSourceOrigin>,
     registration: FragmentRegistration,
 }
 
@@ -3915,7 +3917,7 @@ impl ModuleLiteralSourceOrigin {
 
 /// Inert origin evidence for one object in an immutable detached Fragment.
 pub(super) struct DetachedModuleLiteralOrigin {
-    pub(super) detached_root: ResolvedFragmentRoot,
+    pub(super) detached_root: super::FragmentRootLocation,
     pub(super) origin: ModuleLiteralSourceOrigin,
     pub(super) source_root: ResolvedFragmentRoot,
 }
@@ -5072,21 +5074,48 @@ impl SelectedUniqueFragmentRootBatch {
 }
 
 impl SealedUniqueFragment {
+    /// Qualify the original immutable literal backing before any Store retains it.
+    pub(in crate::execution_word) fn stamp_activated_module_literal_origin(
+        mut self,
+        qualification: Arc<()>,
+        vm: VmIdentityDomain,
+    ) -> Result<Self, FragmentBuildRejection> {
+        if !self.backing.vm().same_vm(&vm)
+            || self.backing.activated_module_literal_origin.is_some()
+            || !self.backing.detached_module_literal_origins.is_empty()
+        {
+            return Err(FragmentBuildRejection::ManifestMetadata);
+        }
+        self.backing.activated_module_literal_origin = Some(ModuleLiteralSourceOrigin {
+            qualification,
+            vm,
+            fragment: self.backing.identity(),
+        });
+        Ok(self)
+    }
+
     /// Attach preallocated origin evidence before exposing this private owner.
     pub(super) fn install_detached_module_literal_origins(
         &mut self,
         entries: Box<[DetachedModuleLiteralOrigin]>,
     ) -> Result<(), FragmentBuildRejection> {
-        if !self.backing.detached_module_literal_origins.is_empty() {
+        if !self.backing.detached_module_literal_origins.is_empty()
+            || self.backing.activated_module_literal_origin.is_some()
+        {
             return Err(FragmentBuildRejection::ManifestMetadata);
         }
         for entry in entries.iter() {
             if !entry.origin.belongs_to_vm(self.backing.vm()) {
                 return Err(FragmentBuildRejection::ManifestMetadata);
             }
+            let resolved = self
+                .backing
+                .fragment_storage
+                .resolve_location(entry.detached_root)
+                .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
             self.backing
                 .fragment_storage
-                .object_fields(entry.detached_root)
+                .object_fields(resolved)
                 .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
         }
         let requested_bytes = entries
@@ -6138,8 +6167,11 @@ impl FragmentHeapCopySource {
         &self,
     ) -> Option<&ModuleLiteralSourceOrigin> {
         match &self.roots {
-            FragmentHeapCopyRootSelection::ModuleLiteralCohort { origin, .. } => origin.as_ref(),
-            _ => None,
+            FragmentHeapCopyRootSelection::ModuleLiteralCohort {
+                origin: Some(origin),
+                ..
+            } => Some(origin),
+            _ => self.backing().activated_module_literal_origin.as_ref(),
         }
     }
 
@@ -11034,7 +11066,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<FragmentBinarySourceGroup>(), 48);
         assert_eq!(std::mem::size_of::<FragmentManifestBuilder>(), 56);
         assert_eq!(std::mem::size_of::<FragmentRegistration>(), 16);
-        assert_eq!(std::mem::size_of::<SealedFragmentBacking>(), 136);
+        assert_eq!(std::mem::size_of::<SealedFragmentBacking>(), 184);
         assert_eq!(
             std::mem::size_of::<FragmentDomainCounters>(),
             (19 + 7) * std::mem::size_of::<AtomicU64>(),

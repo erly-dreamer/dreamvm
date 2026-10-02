@@ -2449,6 +2449,12 @@ where
         }
         .map_err(ModuleLiteralActivationRejection::Fragment)?;
         drop(schedule);
+        let fragment = fragment
+            .stamp_activated_module_literal_origin(
+                Arc::clone(&qualification),
+                self.lease.state.vm.clone(),
+            )
+            .map_err(ModuleLiteralActivationRejection::Fragment)?;
         let shared = fragment
             .into_shared()
             .map_err(ModuleLiteralActivationRejection::Share)?;

@@ -241,6 +241,13 @@ scheduler turn keeps its prepared source and roots until commit or contained
 retirement. RegionSet validates generation and provenance before dereference;
 no caller may turn an inert word into a Rust owner.
 
+Fragment lifecycle requested-byte telemetry measures retained structural
+storage, root tables, lineage storage, detached-origin arrays, and manifest
+payloads. It excludes the inline `SealedFragmentBacking` shell and its shared
+`Arc` allocation. An original activated-literal origin stamp occupies inline
+shell space and shares an existing qualification token; stamping introduces
+no additional allocation.
+
 Fragment storage has a separate move-only lifecycle. A detached root or
 immutable shared root retains its external manifests until the final owner
 retires. The manifest records binary, magic-reference, resource, and identity
