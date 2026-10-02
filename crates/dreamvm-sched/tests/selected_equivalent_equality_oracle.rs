@@ -8,13 +8,14 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 
-use dreamvm_process::{GcRequest, Signal, SystemTaskKind};
-use dreamvm_sched::{EntryPoint, Scheduler};
+#[cfg(feature = "test-observability")]
+use dreamvm_sched::EntryPoint;
+use dreamvm_sched::Scheduler;
 
 use dreamvm_sched::{RunResult, SchedulerExitReason};
 
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "compare";
@@ -56,80 +57,151 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-fn cases() -> Vec<(&'static str, Vec<Term>, bool)> {
-    let atom_a = || Term::atom(Atom::known("a"));
+fn etf_float(value: f64) -> EtfTerm {
+    EtfTerm::Float(erly_etf::EtfFloat::try_from(value).expect("finite comparison float"))
+}
+
+fn cases() -> Vec<(&'static str, Vec<EtfTerm>, bool)> {
+    let atom_a = || EtfTerm::Atom(Atom::known("a"));
     let operator = |name: &'static [u8]| {
-        Term::atom(Atom::from_utf8(name).expect("comparison operator is a valid atom"))
+        EtfTerm::Atom(Atom::from_utf8(name).expect("comparison operator is a valid atom"))
     };
     vec![
-        ("eq", vec![Term::int(1), Term::float(1.0)], true),
-        ("neq", vec![Term::int(1), Term::float(1.0)], false),
-        ("exact_eq", vec![Term::int(1), Term::float(1.0)], false),
-        ("exact_neq", vec![Term::int(1), Term::float(1.0)], true),
-        ("gt", vec![Term::int(2), Term::int(1)], true),
-        ("le", vec![Term::int(1), Term::int(1)], true),
+        ("eq", vec![EtfTerm::Integer(1), etf_float(1.0)], true),
+        ("neq", vec![EtfTerm::Integer(1), etf_float(1.0)], false),
+        ("exact_eq", vec![EtfTerm::Integer(1), etf_float(1.0)], false),
+        ("exact_neq", vec![EtfTerm::Integer(1), etf_float(1.0)], true),
+        ("gt", vec![EtfTerm::Integer(2), EtfTerm::Integer(1)], true),
+        ("le", vec![EtfTerm::Integer(1), EtfTerm::Integer(1)], true),
         (
             "eq",
             vec![
-                Term::tuple2(Term::int(1), Term::cons(Term::int(1), Term::nil())),
-                Term::tuple2(Term::float(1.0), Term::cons(Term::float(1.0), Term::nil())),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Integer(1),
+                    EtfTerm::List {
+                        elements: vec![EtfTerm::Integer(1)],
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ]),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Float(
+                        erly_etf::EtfFloat::try_from(1.0).expect("finite comparison float"),
+                    ),
+                    EtfTerm::List {
+                        elements: vec![EtfTerm::Float(
+                            erly_etf::EtfFloat::try_from(1.0).expect("finite comparison float"),
+                        )],
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ]),
             ],
             true,
         ),
         (
             "eq",
             vec![
-                Term::map_from_pairs(vec![(Term::int(1), Term::int(1))]),
-                Term::map_from_pairs(vec![(Term::float(1.0), Term::float(1.0))]),
+                EtfTerm::Map(vec![(EtfTerm::Integer(1), EtfTerm::Integer(1))]),
+                EtfTerm::Map(vec![(
+                    EtfTerm::Float(
+                        erly_etf::EtfFloat::try_from(1.0).expect("finite comparison float"),
+                    ),
+                    EtfTerm::Float(
+                        erly_etf::EtfFloat::try_from(1.0).expect("finite comparison float"),
+                    ),
+                )]),
             ],
             false,
         ),
         (
             "eq",
             vec![
-                Term::map_from_pairs(vec![(atom_a(), Term::int(1))]),
-                Term::map_from_pairs(vec![(atom_a(), Term::float(1.0))]),
+                EtfTerm::Map(vec![(atom_a(), EtfTerm::Integer(1))]),
+                EtfTerm::Map(vec![(
+                    atom_a(),
+                    EtfTerm::Float(
+                        erly_etf::EtfFloat::try_from(1.0).expect("finite comparison float"),
+                    ),
+                )]),
             ],
             true,
         ),
-        ("ge", vec![Term::int(1), Term::float(1.0)], true),
-        ("lt", vec![Term::int(1), Term::float(1.5)], true),
+        ("ge", vec![EtfTerm::Integer(1), etf_float(1.0)], true),
+        ("lt", vec![EtfTerm::Integer(1), etf_float(1.5)], true),
         (
             "ge",
             vec![
-                Term::int(9_007_199_254_740_993),
-                Term::float(9_007_199_254_740_992.0),
+                EtfTerm::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Positive,
+                    digits: vec![1, 0, 0, 0, 0, 0, 32],
+                }),
+                EtfTerm::Float(
+                    erly_etf::EtfFloat::try_from(9_007_199_254_740_992.0)
+                        .expect("finite comparison float"),
+                ),
             ],
             true,
         ),
-        ("lt", vec![Term::int(-2), Term::float(-1.5)], true),
         (
             "lt",
             vec![
-                Term::tuple2(Term::int(1), Term::cons(Term::int(1), Term::nil())),
-                Term::tuple2(Term::float(1.0), Term::cons(Term::int(2), Term::nil())),
+                EtfTerm::Integer(-2),
+                EtfTerm::Float(
+                    erly_etf::EtfFloat::try_from(-1.5).expect("finite comparison float"),
+                ),
             ],
             true,
         ),
         (
             "lt",
             vec![
-                Term::map_from_pairs(vec![(Term::int(1), Term::int(1))]),
-                Term::map_from_pairs(vec![(Term::float(1.0), Term::int(1))]),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Integer(1),
+                    EtfTerm::List {
+                        elements: vec![EtfTerm::Integer(1)],
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ]),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Float(
+                        erly_etf::EtfFloat::try_from(1.0).expect("finite comparison float"),
+                    ),
+                    EtfTerm::List {
+                        elements: vec![EtfTerm::Integer(2)],
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ]),
+            ],
+            true,
+        ),
+        (
+            "lt",
+            vec![
+                EtfTerm::Map(vec![(EtfTerm::Integer(1), EtfTerm::Integer(1))]),
+                EtfTerm::Map(vec![(
+                    EtfTerm::Float(
+                        erly_etf::EtfFloat::try_from(1.0).expect("finite comparison float"),
+                    ),
+                    EtfTerm::Integer(1),
+                )]),
             ],
             true,
         ),
         (
             "ge",
             vec![
-                Term::map_from_pairs(vec![(atom_a(), Term::int(1))]),
-                Term::map_from_pairs(vec![(atom_a(), Term::float(1.0))]),
+                EtfTerm::Map(vec![(atom_a(), EtfTerm::Integer(1))]),
+                EtfTerm::Map(vec![(
+                    atom_a(),
+                    EtfTerm::Float(
+                        erly_etf::EtfFloat::try_from(1.0).expect("finite comparison float"),
+                    ),
+                )]),
             ],
             true,
         ),
         (
             "apply_compare",
-            vec![operator(b"=="), Term::int(1), Term::float(1.0)],
+            vec![operator(b"=="), EtfTerm::Integer(1), etf_float(1.0)],
             true,
         ),
         ("nested_hybrid_eq", vec![], true),
@@ -205,7 +277,7 @@ fn decode_bool(value: OwnedTerm) -> bool {
     let mut visitor = BoolVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected compare result has one boolean atom");
+        .unwrap_or_else(|_| panic!("selected compare result has one boolean atom"));
     visitor.0.expect("selected compare result visits one atom")
 }
 
@@ -213,20 +285,16 @@ fn run_selected_bool(
     scheduler: &mut Scheduler,
     owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: &str,
-    args: Vec<Term>,
+    args: Vec<EtfTerm>,
 ) -> bool {
     let function_atom = scheduler
         .atom_table()
         .intern(function)
         .expect("intern compare function");
-    let entry = scheduler.spawn_activated_module(
-        Arc::clone(owner),
-        EntryPoint {
-            function: function_atom,
-            args,
-        },
-        SpawnOpts::default(),
-    );
+    let prepared = scheduler
+        .prepare_selected_direct_entry(function_atom, &args)
+        .expect("prepare comparison arguments in the destination VM");
+    let entry = scheduler.spawn_activated_module(Arc::clone(owner), prepared, SpawnOpts::default());
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
@@ -267,19 +335,18 @@ fn selected_compare_fixture_matches_beam_equivalent_equality() {
             &mut scheduler,
             &owner,
             function,
-            vec![Term::int(1), Term::float(1.0)],
+            vec![EtfTerm::Integer(1), etf_float(1.0)],
         ));
     }
 }
 
+#[cfg(feature = "test-observability")]
 fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     assert!(
-        scheduler.test_with_resident_ops(|residents| {
-            residents.send(requester, Term::atom(Atom::known("stop")))
-        }),
-        "comparison GC requester remains alive",
+        scheduler
+            .test_deliver_owned_message(requester, OwnedTerm::portable_atom(Atom::known("stop")),),
+        "comparison GC requester remains alive"
     );
-    scheduler.wake_for_signal(requester.clone());
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, _) if &pid == requester => return,
@@ -298,6 +365,7 @@ fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     panic!("comparison GC requester exceeded its cleanup budget")
 }
 
+#[cfg(feature = "test-observability")]
 #[test]
 fn selected_nested_hybrid_comparison_survives_collection_while_pair_is_live() {
     let (mut scheduler, owner) = scenario();
@@ -336,22 +404,12 @@ fn selected_nested_hybrid_comparison_survives_collection_while_pair_is_live() {
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Waiting(pid) | RunResult::Yielded(pid) if pid == entry => {
-                let pair_is_live = scheduler
-                    .test_with_resident(&entry, |process| process.has_resident_yielding_bif())
-                    .unwrap_or(false);
+                let pair_is_live = scheduler.test_has_resident_yielding_bif(&entry);
                 if pair_is_live && !requested {
-                    let reply_to = requester.clone();
-                    scheduler
-                        .test_with_resident_mut_preserving_membership(&entry, |process| {
-                            process.push_signal(Signal::SystemTask {
-                                request_id: Term::int(91_001),
-                                requester: reply_to,
-                                kind: SystemTaskKind::GarbageCollect {
-                                    mode: GcRequest::Major,
-                                },
-                            });
-                        })
-                        .expect("yielded comparison process remains resident");
+                    assert!(
+                        scheduler.test_request_major_gc(&entry, &requester, 91_001),
+                        "yielded comparison process accepts its major collection request"
+                    );
                     requested = true;
                 }
             }

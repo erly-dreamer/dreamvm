@@ -4078,6 +4078,34 @@ impl Scheduler {
         self.kernel.test_has_resident_yielding_bif(pid)
     }
 
+    /// Submit a major collection through the selected system-task protocol.
+    ///
+    /// The request identifier is imported by the destination, and the actual
+    /// requester receives the ordinary tagged completion message.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_request_major_gc(
+        &mut self,
+        target: &DreamPid,
+        requester: &DreamPid,
+        request_id: i64,
+    ) -> bool {
+        self.claim_test_resident_home();
+        self.kernel
+            .test_request_major_gc(target, requester, request_id)
+    }
+
+    /// Publish an owned test message through selected destination ingress.
+    ///
+    /// This uses a system-message source and preserves the receiver's current
+    /// sequential-trace token without manufacturing a sending process.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_deliver_owned_message(&mut self, target: &DreamPid, payload: OwnedTerm) -> bool {
+        self.claim_test_resident_home();
+        self.kernel.test_deliver_owned_message(target, payload)
+    }
+
     /// Project selected process-exit trace messages without exporting terms.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]

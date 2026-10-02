@@ -63212,6 +63212,70 @@ impl ProcessKernel {
             .unwrap_or(false)
     }
 
+    /// Stage a real selected major-GC request without exporting resident roots.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_request_major_gc(
+        &mut self,
+        target: &DreamPid,
+        requester: &DreamPid,
+        request_id: i64,
+    ) -> bool {
+        let route = self
+            .state
+            .prepare_resident_delivery_route(target)
+            .expect("reserve test GC delivery route");
+        let Some(route) = route else {
+            return false;
+        };
+        let mut roots = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
+            .expect("reserve test GC request identifier");
+        roots.push(OwnedTerm::portable_small(request_id).expect("small test GC request ID"));
+        let roots = dreamvm_term::OwnedTermCohort::from_preallocated(roots)
+            .expect("retain test GC request identifier");
+        let delivery = route
+            .prepare_system_task(
+                roots,
+                requester.clone(),
+                SystemTaskKind::GarbageCollect {
+                    mode: dreamvm_process::GcRequest::Major,
+                },
+                None,
+            )
+            .expect("prepare selected test GC request");
+        self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        })
+        .unwrap_or_else(|_| panic!("test GC request retirement panicked"))
+    }
+
+    /// Publish one owned test message through the real selected ingress.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_deliver_owned_message(
+        &mut self,
+        target: &DreamPid,
+        payload: OwnedTerm,
+    ) -> bool {
+        let route = self
+            .state
+            .prepare_resident_delivery_route(target)
+            .expect("reserve test message delivery route");
+        let Some(route) = route else {
+            return false;
+        };
+        let message = dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+            payload,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("test_driver")),
+        )
+        .unwrap_or_else(|_| panic!("reserve selected test message source"));
+        let delivery = route
+            .prepare_user_message(message)
+            .unwrap_or_else(|_| panic!("prepare selected test message delivery"));
+        self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        })
+        .unwrap_or_else(|_| panic!("test message retirement panicked"))
+    }
+
     /// Observe a callback-complete counters terminal without exporting it.
     #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_selected_once_terminal_observation(

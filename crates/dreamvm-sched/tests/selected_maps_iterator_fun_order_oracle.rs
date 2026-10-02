@@ -14,7 +14,7 @@ use dreamvm_process::SpawnOpts;
 
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "maps_iterator_fun";
 
@@ -70,7 +70,7 @@ fn decode_list(value: OwnedTerm) -> Vec<i64> {
     let mut visitor = ListVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected maps iterator result is one small-integer list");
+        .unwrap_or_else(|_| panic!("selected maps iterator result is one small-integer list"));
     visitor.0
 }
 
@@ -81,10 +81,24 @@ struct Scenario {
 
 impl Scenario {
     fn new() -> Self {
+        let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
             .expect("parse maps_iterator_fun.beam");
         let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower iterator fixture");
         let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        // Fun comparators run through the real OTP maps body and lists:sort/2.
+        for name in ["maps", "lists"] {
+            let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
+                .unwrap_or_else(|| panic!("committed pinned OTP {name} fixture"));
+            let repr = dreamvm_loader::parse_beam(bytes)
+                .unwrap_or_else(|error| panic!("parse pinned {name}.beam: {error:?}"));
+            let module = lower(&repr, &BifTable::new())
+                .unwrap_or_else(|error| panic!("lower pinned {name}.beam: {error:?}"));
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .unwrap_or_else(|error| panic!("activate pinned {name} owner: {error:?}"));
+        }
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact maps iterator owner");
@@ -101,7 +115,7 @@ impl Scenario {
             Arc::clone(&self.owner),
             EntryPoint {
                 function,
-                args: vec![Term::int(0)],
+                args: vec![OwnedTerm::portable_small(0).expect("small iterator argument")],
             },
             SpawnOpts::default(),
         );
@@ -114,6 +128,14 @@ impl Scenario {
                     panic!("selected maps iterator fixture exited abnormally: {reason:?}")
                 }
                 RunResult::Exception(pid, error) if pid == entry => {
+                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                        panic!(
+                            "selected maps iterator fixture raised {:?}: {:?}, stack {:?}",
+                            exception.class(),
+                            dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                            dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                        );
+                    }
                     panic!("selected maps iterator fixture raised: {error:?}")
                 }
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
