@@ -88689,6 +88689,62 @@ mod tests {
                     "a present candidate survives collection while its collision route is retained"
                 );
             }
+            if found && collect_pending {
+                let query = workspace
+                    .routed_lookup
+                    .as_ref()
+                    .expect("a match retains its route until selection");
+                let PreparedRoutedMapLookupStage::Matched { hash, candidate } = query.stage else {
+                    panic!("a found key retains the matched phase");
+                };
+                let before = (
+                    hash,
+                    candidate,
+                    query.generation,
+                    query.map_role,
+                    query.key,
+                    query.purpose,
+                    query.candidate_role,
+                );
+                owner
+                    .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+                    .unwrap();
+                owner
+                    .refresh_map_update_candidate_semantics_after_collection(
+                        &domain.lease,
+                        91,
+                        &mut workspace,
+                        &roots,
+                        &[],
+                    )
+                    .unwrap();
+                let query = workspace
+                    .routed_lookup
+                    .as_ref()
+                    .expect("collection retains the matched route");
+                let PreparedRoutedMapLookupStage::Matched { hash, candidate } = query.stage else {
+                    panic!("matched collection cannot restart lookup");
+                };
+                assert_eq!(
+                    (
+                        hash,
+                        candidate,
+                        query.generation,
+                        query.map_role,
+                        query.key,
+                        query.purpose,
+                        query.candidate_role
+                    ),
+                    before
+                );
+                assert!(
+                    workspace
+                        .resident_publication
+                        .as_ref()
+                        .expect("matched selection retains publication qualification")
+                        .same_publication(&owner.root_scan_identity(&domain.lease).unwrap())
+                );
+            }
             *map = roots[0];
             if !found {
                 return None;
