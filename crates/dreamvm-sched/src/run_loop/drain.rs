@@ -1069,7 +1069,7 @@ impl Scheduler {
         }
 
         if service_authority
-            && status == ProcessStatus::Waiting
+            && matches!(status, ProcessStatus::Waiting | ProcessStatus::Runnable)
             && self
                 .kernel
                 .with_resident(pid, dreamvm_process::Process::has_pending_signals)
@@ -1082,7 +1082,9 @@ impl Scheduler {
             // resident when a completed tail continuation reached its return
             // boundary. Settle that resident prefix before waking the same IP,
             // or the interpreter and General service can hand the unchanged
-            // signal back and forth forever.
+            // signal back and forth forever. Arrival publication can already
+            // have changed Waiting to Runnable; the same Service still owns
+            // that prefix and must fold it before ordinary dispatch resumes.
             match self.fold_parked_signals(pid) {
                 ParkedFoldOutcome::Drained => {}
                 ParkedFoldOutcome::Yielded => return false,
