@@ -24373,72 +24373,111 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     };
                     return RunningMapUpdateSettlement::Fatal(failure);
                 }
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let installed = self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let mut retained_zero_roots = None;
-                        let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
-                            term_lease,
-                            literals,
-                            |owner_admission| {
-                                let inventory = inventory.admit(owner_admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                            },
-                        );
-                        let prepared = match prepared {
-                            Ok(prepared) => prepared,
-                            Err(PreparationFailure::RootScratchAllocationFailure)
-                            | Err(PreparationFailure::Literal(
-                                ModuleLiteralValueBatchPreparationRejection::Storage,
-                            )) => return Err(AttemptFailure::Retry),
-                            Err(PreparationFailure::Inventory(_)) => {
-                                return Err(AttemptFailure::Fatal(Failure::RootInventory));
-                            }
-                            Err(
-                                PreparationFailure::Literal(_) | PreparationFailure::TermDomain(_),
-                            ) => {
-                                return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
-                            }
-                        };
-                        let retained_zero_roots = retained_zero_roots.expect(
-                            "an activated map-source install admitted its complete inventory",
-                        );
-                        let commit = prepared.install().map_err(|failure| {
-                            if !failure.retirement_incident
-                                && matches!(
-                                    failure.rejection,
-                                    RegionSetFragmentInstallRejection::AllocationFailure
-                                )
-                            {
-                                AttemptFailure::Retry
-                            } else {
-                                AttemptFailure::Fatal(Failure::InvalidInstruction)
-                            }
-                        })?;
-                        let (built, _report, retirement_incident) = commit.into_parts();
-                        drop(retained_zero_roots);
-                        if retirement_incident {
-                            return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
+                let term_lease = self.context.state.term_domain_lease();
+                let nonmoving = heap_scope
+                    .try_install_inline_module_literal_batch(term_lease, literals)
+                    .and_then(|attempt| match attempt {
+                        Ok(built) => Ok(Ok(built)),
+                        Err(literals) => {
+                            heap_scope.try_install_direct_module_literal_batch(term_lease, literals)
                         }
+                    });
+                let installed = match nonmoving {
+                    Ok(Ok(built)) => {
                         let mut values = built.into_values();
-                        let built = values
-                            .next()
-                            .ok_or(AttemptFailure::Fatal(Failure::InvalidInstruction))?;
-                        if values.next().is_some() {
-                            return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
-                        }
-                        Ok::<_, AttemptFailure>(built)
-                    },
-                );
+                        let sole = match (values.next(), values.next()) {
+                            (Some(built), None) => Ok(built),
+                            _ => Err(AttemptFailure::Fatal(Failure::InvalidInstruction)),
+                        };
+                        Ok(sole)
+                    }
+                    Err((literals, failure)) => {
+                        let retirement_incident = literals.retire_contained();
+                        let attempt = if !failure.retirement_incident
+                            && !retirement_incident
+                            && matches!(
+                                failure.rejection,
+                                RegionSetFragmentInstallRejection::AllocationFailure
+                            ) {
+                            AttemptFailure::Retry
+                        } else {
+                            AttemptFailure::Fatal(Failure::InvalidInstruction)
+                        };
+                        Ok(Err(attempt))
+                    }
+                    Ok(Err(literals)) => {
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let root_plan = RootCountPlan::running(
+                            self.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                        );
+                        self.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                let mut retained_zero_roots = None;
+                                let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                                    term_lease,
+                                    literals,
+                                    |owner_admission| {
+                                        let inventory = inventory.admit(owner_admission)?;
+                                        let (roots, zero_roots) =
+                                            inventory.into_process_region_install_parts();
+                                        retained_zero_roots = Some(zero_roots);
+                                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                                    },
+                                );
+                                let prepared = match prepared {
+                                    Ok(prepared) => prepared,
+                                    Err(PreparationFailure::RootScratchAllocationFailure)
+                                    | Err(PreparationFailure::Literal(
+                                        ModuleLiteralValueBatchPreparationRejection::Storage,
+                                    )) => return Err(AttemptFailure::Retry),
+                                    Err(PreparationFailure::Inventory(_)) => {
+                                        return Err(AttemptFailure::Fatal(Failure::RootInventory));
+                                    }
+                                    Err(
+                                        PreparationFailure::Literal(_) | PreparationFailure::TermDomain(_),
+                                    ) => {
+                                        return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
+                                    }
+                                };
+                                let retained_zero_roots = retained_zero_roots.expect(
+                                    "an activated map-source install admitted its complete inventory",
+                                );
+                                let commit = prepared.install().map_err(|failure| {
+                                    if !failure.retirement_incident
+                                        && matches!(
+                                            failure.rejection,
+                                            RegionSetFragmentInstallRejection::AllocationFailure
+                                        )
+                                    {
+                                        AttemptFailure::Retry
+                                    } else {
+                                        AttemptFailure::Fatal(Failure::InvalidInstruction)
+                                    }
+                                })?;
+                                let (built, _report, retirement_incident) = commit.into_parts();
+                                drop(retained_zero_roots);
+                                if retirement_incident {
+                                    return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
+                                }
+                                let mut values = built.into_values();
+                                let built = values
+                                    .next()
+                                    .ok_or(AttemptFailure::Fatal(Failure::InvalidInstruction))?;
+                                if values.next().is_some() {
+                                    return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
+                                }
+                                Ok::<_, AttemptFailure>(built)
+                            },
+                        )
+                    }
+                };
                 match installed {
                     Ok(Ok(built)) => match task
                         .interp

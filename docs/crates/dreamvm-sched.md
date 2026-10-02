@@ -3702,3 +3702,9 @@ publish only the holder result and preserve every other root coordinate. A
 miss retains its source-free receipt and promotion, then admits the complete
 inventory and binds the same source roles before the original moving install.
 The transient local word cohort is consumed before any owner replacement.
+
+Activated map-update operands use the existing qualified inline and fitting
+direct literal installers before complete root admission. Both publish the
+same sole-value admission result. A miss retains the exact batch for the
+ordinary moving transaction; typed refusal retires that batch under containment
+before the existing retry or abort protocol continues.
