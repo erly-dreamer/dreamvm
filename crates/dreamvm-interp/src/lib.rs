@@ -67142,7 +67142,6 @@ mod tests {
         PortableModuleAtomImage, Register, lower,
     };
     use dreamvm_loader::parse_beam;
-    use dreamvm_term::AtomIndex;
 
     fn portable_test_atoms<const N: usize>(
         atoms: [erly_symbols::Atom; N],
