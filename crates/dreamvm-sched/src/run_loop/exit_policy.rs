@@ -1185,13 +1185,116 @@ mod selected_port_owner_close_retry_tests {
             .port_table
             .fail_next_monitor_down_reservation_for_test();
 
+        let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = std::sync::Arc::clone(&outcomes);
+        let alias = scheduler
+            .vm_identity_domain()
+            .mint_ref([77, 0, 0])
+            .expect("mint the exact monitored channel alias");
+        scheduler
+            .kernel
+            .state
+            .try_insert_monitored_channel_alias(
+                alias,
+                owner.clone(),
+                dreamvm_process::CompletionSender::new_monitored_owned(move |outcome| {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(outcome.map(|_| "reply".to_owned()).map_err(|reason| {
+                            reason
+                                .as_portable_atom()
+                                .map(|atom| atom.as_str().to_owned())
+                        }));
+                }),
+            )
+            .unwrap_or_else(|_| panic!("admit the real owner channel monitor"));
+        let directory = scheduler.kernel.state().pid_directory_handle();
+
         scheduler.terminate_process_immediately(&owner, ExitReason::Normal);
 
         assert!(scheduler.test_contains_resident(&owner));
         assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
         assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 1);
+        let due = scheduler
+            .kernel
+            .pending_owner_exit_retry_deadline()
+            .expect("the original port refusal retains the prepared close");
+        let prepared = match scheduler.kernel.drive_due_pending_owner_exit(due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => prepared,
+            _ => panic!("the original selected terminal becomes prepared"),
+        };
+        let tracer = scheduler.test_admit_resident(SpawnOpts::default());
+        {
+            let vm = scheduler.vm_registries();
+            let mut sessions = vm.trace.write().unwrap();
+            let reservation = sessions.reserve_selected_tracee(0, 1).unwrap();
+            drop(
+                sessions
+                    .publish_selected_tracee(
+                        &reservation,
+                        owner.clone(),
+                        dreamvm_trace::registry::SelectedTraceePublication::Set {
+                            flags: dreamvm_trace::flags::TRACE_SCHED,
+                            association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                                dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                    tracer.clone(),
+                                ),
+                            ),
+                        },
+                    )
+                    .expect("publish the exact schedule trace destination"),
+            );
+        }
+        scheduler.pending_profile_events.push_capture(
+            crate::process_kernel::PendingSelectedScheduleCapture {
+                tracee: owner.clone(),
+                resume_generation: None,
+                operation: dreamvm_trace::registry::SelectedScheduleTraceOperation::Out,
+                mfa: None,
+                scheduler_id: scheduler.id.get(),
+            },
+        );
+        scheduler
+            .pending_profile_events
+            .push_completed_slot(crate::PendingSelectedCompletedSlot {
+                driven: crate::process_kernel::DrivenBeam {
+                    value: (
+                        crate::RunResult::Waiting(owner.clone()),
+                        super::super::PostBeamSlotEffect::None,
+                    ),
+                    prepared_terminal: Some(prepared),
+                    owner_exit_retry_delay_ms: None,
+                },
+                on_load_effect: None,
+            });
+        crate::process_kernel::ProcessKernel::test_refuse_next_schedule_trace_publication();
+        assert!(
+            !scheduler.drain_selected_profile_events(),
+            "the out publication remains refused"
+        );
+        assert!(scheduler.pending_profile_events.schedule_front().is_some());
+        assert!(scheduler.test_contains_resident(&owner));
+        assert!(
+            outcomes.lock().unwrap().is_empty(),
+            "the original close has not notified its monitor"
+        );
+        assert_eq!(
+            scheduler.test_with_resident(&tracer, |process| process.inbox.message_len()),
+            Some(0)
+        );
         drop(scheduler);
 
+        assert_eq!(
+            directory.directory_generation(&owner),
+            None,
+            "the retained original close reaches Dead"
+        );
+        assert_eq!(
+            *outcomes.lock().unwrap(),
+            vec![Err(Some("normal".to_owned()))],
+            "the original monitor tail publishes once without a halt replacement"
+        );
         assert!(services.name_of_port(&port).is_none());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !marker.is_file() {

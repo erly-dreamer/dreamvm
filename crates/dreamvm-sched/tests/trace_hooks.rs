@@ -517,7 +517,6 @@ fn native_receive_installs_and_resets_seq_trace_token() {
             RootRustHostConfig::new(SpawnOpts::default(), "seq-trace-sink"),
         )
         .expect("test process capacity");
-    let token_observer = load_token_observer(&mut sched);
     let _ = sched.run_one(); // Claim the selected resident home before ingress.
     let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
     let vm = sched.vm_registries();
@@ -547,8 +546,8 @@ fn native_receive_installs_and_resets_seq_trace_token() {
         1,
         dreamvm_resources::StagedToken::Install(arrived),
     );
-    let installed = observe_seq_token(&mut sched, &native_pid, token_observer.clone());
-    assert_token_snapshot(&installed);
+    let installed = observe_seq_token(&mut sched, &native_pid);
+    assert_eq!(installed, Some((77, (4, 5))), "exact arrived native token");
 
     let events = take_messages(&mut sched, &tracer_pid);
     let event = events
@@ -581,19 +580,20 @@ fn native_receive_installs_and_resets_seq_trace_token() {
         9,
         dreamvm_resources::StagedToken::Preserve,
     );
-    let preserved = observe_seq_token(&mut sched, &native_pid, token_observer.clone());
-    assert_token_snapshot(&preserved);
+    let preserved = observe_seq_token(&mut sched, &native_pid);
+    assert_eq!(
+        preserved,
+        Some((77, (4, 5))),
+        "undefined preserves native token"
+    );
     deliver_token_message(
         &mut sched,
         &native_pid,
         2,
         dreamvm_resources::StagedToken::Reset,
     );
-    let cleared = observe_seq_token(&mut sched, &native_pid, token_observer.clone());
-    assert!(
-        matches!(&cleared, Term::Tuple(fields) if matches!(&fields[1], Term::Nil)),
-        "explicit reset clears native receiver token: {cleared:?}"
-    );
+    let cleared = observe_seq_token(&mut sched, &native_pid);
+    assert_eq!(cleared, None, "explicit reset clears native token");
     *vm.system_seq_tracer.write().expect("seq tracer registry") = None;
 }
 
@@ -1324,70 +1324,26 @@ fn deliver_token_message(
     );
 }
 
-fn load_token_observer(scheduler: &mut Scheduler) -> Arc<ActivatedExecutionModule> {
-    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
-        "process_info_selected_transport",
-    ))
-    .expect("real process-info fixture");
-    let mut table = BifTable::new();
-    table.extend_process_bif_resolver();
-    let module = lower(&repr, &table).expect("lower process-info fixture");
-    scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate process-info fixture")
-}
-
 fn observe_seq_token(
     scheduler: &mut Scheduler,
     target: &dreamvm_term::Pid,
-    module: Arc<ActivatedExecutionModule>,
-) -> Term {
-    let target = owned_pid(scheduler, target.clone());
-    let function = scheduler
-        .atom_table()
-        .intern("probe_tail")
-        .expect("probe entry");
-    let pid = scheduler.spawn_activated_module(
-        module,
-        EntryPoint {
-            function,
-            args: vec![
-                target,
-                OwnedTerm::portable_atom(erly_symbols::Atom::known("sequential_trace_token")),
-            ],
-        },
-        SpawnOpts::default(),
-    );
-    for _ in 0..5_000 {
-        match scheduler.run_one() {
-            RunResult::Exited(exited, _, value) if exited == pid => {
-                return owned_to_etf(value).expect("token snapshot exports");
-            }
-            RunResult::Exception(exited, error) if exited == pid => {
-                panic!("token observation failed: {error:?}")
-            }
-            _ => {}
-        }
-    }
-    panic!("token observation exceeded scheduler budget");
-}
-
-fn assert_token_snapshot(snapshot: &Term) {
-    let Term::Tuple(reply) = snapshot else {
-        panic!("process-info reply: {snapshot:?}")
-    };
-    assert!(matches!(&reply[0], Term::Atom(atom) if atom.as_str() == "sequential_trace_token"));
-    let Term::Tuple(token) = &reply[1] else {
-        panic!("token snapshot: {snapshot:?}")
-    };
-    assert!(
-        matches!(&token[1], Term::SmallInteger(77)),
-        "label: {snapshot:?}"
-    );
-    assert!(
-        matches!(&token[4], Term::SmallInteger(4)),
-        "arrived LastCnt: {snapshot:?}"
-    );
+) -> Option<(i64, (i64, i64))> {
+    scheduler
+        .test_with_rust_host_term_scope(target, |process, scope| {
+            let snapshot = process
+                .selected_seq_trace_snapshot(scope)
+                .expect("token source belongs to exact host")
+                .expect("token label is pinnable");
+            snapshot.map(|(label, metadata)| {
+                let nil = scope.nil();
+                let label = scope
+                    .with_pinned_term_ref_pair(&label, nil, |label, _| label.as_small())
+                    .expect("qualified token label projects")
+                    .expect("fixture label is small");
+                (label, metadata.selected_serial_pair())
+            })
+        })
+        .expect("native token observation restores exact host owner")
 }
 
 fn register_tracee(

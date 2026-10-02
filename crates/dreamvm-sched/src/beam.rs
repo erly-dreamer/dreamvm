@@ -4220,6 +4220,21 @@ impl Scheduler {
         self.kernel.with_resident(pid, inspect)
     }
 
+    /// Observe one live Rust host under its exact owner-scoped heap loan.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_with_rust_host_term_scope<R>(
+        &mut self,
+        pid: &DreamPid,
+        inspect: impl for<'scope> FnOnce(
+            &'scope dreamvm_process::Process,
+            &mut dreamvm_gc::ProcessTermScope<'scope>,
+        ) -> R,
+    ) -> Option<R> {
+        self.claim_test_resident_home();
+        self.kernel.test_with_rust_host_term_scope(pid, inspect)
+    }
+
     /// Observe whether one selected BEAM task retains a resident yielding BIF.
     ///
     /// This scalar test projection exposes neither the interpreter nor task

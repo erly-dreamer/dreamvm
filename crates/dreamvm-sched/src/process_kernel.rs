@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, feature = "beam", feature = "fault-inject"))]
+thread_local! {
+    static TEST_SCHEDULE_TRACE_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
+}
+
 #[cfg(all(feature = "beam", feature = "fault-inject"))]
 thread_local! {
     static TEST_NIF_INIT_CURSOR_RESERVATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
@@ -47871,6 +47876,11 @@ impl ProcessKernel {
         });
     }
 
+    #[cfg(all(test, feature = "beam", feature = "fault-inject"))]
+    pub(crate) fn test_refuse_next_schedule_trace_publication() {
+        assert!(!TEST_SCHEDULE_TRACE_PREPUBLICATION_REFUSAL.replace(true));
+    }
+
     /// Retry the frozen source-free system FIFO without re-leasing its source.
     #[cfg(feature = "beam")]
     pub(crate) fn publish_schedule_trace(
@@ -47880,6 +47890,11 @@ impl ProcessKernel {
     ) -> Result<(usize, std::thread::Result<()>), ()> {
         let prepared = event.prepare(&mut self.state, port_table)?;
         let work = prepared.work_charged;
+        #[cfg(all(test, feature = "fault-inject"))]
+        if TEST_SCHEDULE_TRACE_PREPUBLICATION_REFUSAL.replace(false) {
+            return Err(());
+        }
+
         let published = self.with_resident_owner(|owner| {
             publish_selected_relationship_trace(owner, Some(port_table), prepared)
         });
@@ -65604,6 +65619,31 @@ impl ProcessKernel {
         self.claim_resident_home()
             .expect("test resident operations run on the scheduler home thread");
         self.with_resident_ops(run)
+    }
+
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_with_rust_host_term_scope<R>(
+        &mut self,
+        pid: &DreamPid,
+        inspect: impl for<'scope> FnOnce(
+            &'scope dreamvm_process::Process,
+            &mut dreamvm_gc::ProcessTermScope<'scope>,
+        ) -> R,
+    ) -> Option<R> {
+        let (directory, key) = self.host_attachments.active_identity(pid)?;
+        let (_state, residents, _native_owner) = self
+            .split_rust_host_gc_owner(
+                pid,
+                directory,
+                crate::host_attachment::RustHostEffectPurpose::Live,
+            )
+            .ok()?;
+        let mut lease = residents.lease_pid(pid).ok()??;
+        let observed = lease.with_rust_host_gc_scope(key, |process, mut scope, _store_roots| {
+            inspect(process, &mut scope)
+        });
+        lease.restore_origin().ok()?;
+        observed.ok()
     }
 
     #[cfg(all(test, not(feature = "beam")))]
