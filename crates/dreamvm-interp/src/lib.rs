@@ -40011,7 +40011,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &UpdateRecordMaterializationRequest,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<Vec<dreamvm_term::RegionSetPinnedTerm>, UpdateRecordMaterializationFailure> {
-        self.prepare_update_record_materialization_target(request)?;
+        let _prepared = self.prepare_update_record_materialization_target(request)?;
         let mut pins = Vec::new();
         pins.try_reserve_exact(request.registers.len())
             .map_err(|_| UpdateRecordMaterializationFailure::RootInventory)?;
