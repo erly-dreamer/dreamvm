@@ -48204,6 +48204,21 @@ impl ProcessKernel {
         Ok((work, published))
     }
 
+    /// Publish the immutable end snapshot without reacquiring the collected source.
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_gc_trace(
+        &mut self,
+        port_table: &mut dreamvm_port::PortTable,
+        event: &PendingSelectedGcTrace,
+    ) -> Result<(usize, std::thread::Result<()>), ()> {
+        let prepared = event.prepare(&mut self.state, port_table)?;
+        let work = prepared.work_charged;
+        let published = self.with_resident_owner(|owner| {
+            publish_selected_relationship_trace(owner, Some(port_table), prepared)
+        });
+        Ok((work, published))
+    }
+
     /// Publish one already-prepared rootless build into an exact mailbox.
     ///
     /// Port delivery uses this entry after cloning and preparing the guarded

@@ -799,7 +799,7 @@ pub enum RunResult {
 /// This has no allocator path at an activity edge. A refused front stays in
 /// place and stops the next BEAM dispatch until publication or target loss.
 pub(crate) struct PendingSelectedSystemProfiles {
-    entries: [Option<PendingSelectedSystemEvent>; 11],
+    entries: [Option<PendingSelectedSystemEvent>; 12],
     len: usize,
     vm: std::sync::Weak<dreamvm_bif_erlang::vm_registries::VmRegistries>,
 }
@@ -817,6 +817,7 @@ pub(crate) enum PendingSelectedSystemEvent {
     Profile(dreamvm_bif_erlang::system_profile::SelectedProfileEvent),
     Capture(crate::process_kernel::PendingSelectedScheduleCapture),
     Schedule(crate::process_kernel::PendingSelectedScheduleTrace),
+    GarbageCollection(crate::process_kernel::PendingSelectedGcTrace),
     CompletedSlot(PendingSelectedCompletedSlot),
 }
 
@@ -892,7 +893,7 @@ impl PendingSelectedSystemProfiles {
     }
 
     pub(crate) fn schedule_pair_fits(&self) -> bool {
-        self.entries.len().saturating_sub(self.len) >= 3
+        self.entries.len().saturating_sub(self.len) >= 4
     }
 
     pub(crate) fn push_schedule(
@@ -904,6 +905,22 @@ impl PendingSelectedSystemProfiles {
             "an admitted schedule edge owns its FIFO seat"
         );
         self.entries[self.len] = Some(PendingSelectedSystemEvent::Schedule(event));
+        self.len += 1;
+    }
+
+    pub(crate) fn gc_front(&self) -> Option<&crate::process_kernel::PendingSelectedGcTrace> {
+        match self.entries[0].as_ref() {
+            Some(PendingSelectedSystemEvent::GarbageCollection(event)) => Some(event),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn push_gc(&mut self, event: crate::process_kernel::PendingSelectedGcTrace) {
+        assert!(
+            self.len < self.entries.len(),
+            "one admitted collection owns its end seat"
+        );
+        self.entries[self.len] = Some(PendingSelectedSystemEvent::GarbageCollection(event));
         self.len += 1;
     }
 

@@ -475,10 +475,6 @@ pub(crate) enum PendingPostDispatchGcState {
         heap_capacity_request: Option<usize>,
         trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
     },
-    AfterCollection {
-        trace: crate::process_kernel::PendingSelectedGcTrace,
-        max_heap_killed: bool,
-    },
 }
 
 pub(crate) struct RunningGcSnapshot {
@@ -518,6 +514,32 @@ pub(crate) struct RunningGcSnapshot {
 /// Clears the snapshot collector's process-local heap-cap state at slot exit.
 ///
 /// The arena collector gets the same restoration from `ProcessArenaGuard`.
+fn selected_gc_trace_info(
+    heap: dreamvm_gc::ProcessHeapObservation,
+    stack_words: usize,
+    wordsize: usize,
+) -> dreamvm_process::inbox::ResidentGcTraceInfo {
+    // OTP erl_gc.c::erts_process_gc_info, preceded by erl_trace.c::trace_gc's
+    // requested/reclaimed word count. Selected inbox fragments are installed
+    // in the canonical process heap, so no separate mbuf allocation is counted.
+    dreamvm_process::inbox::ResidentGcTraceInfo {
+        values: [
+            wordsize,
+            heap.old_limit,
+            heap.young_limit,
+            0,
+            heap.young_len,
+            stack_words,
+            heap.old_len,
+            heap.young_len,
+            heap.bin_vheap,
+            heap.bin_vheap_size,
+            heap.bin_old_vheap,
+            heap.bin_old_vheap_size,
+        ],
+    }
+}
+
 struct SnapshotAllocPressureGuard;
 
 impl Drop for SnapshotAllocPressureGuard {
@@ -2026,6 +2048,22 @@ impl Scheduler {
                     .runtime_metrics
                     .add_reductions(work as u64);
                 self.kernel.finish_schedule_in_retry(event);
+                self.pending_profile_events.pop();
+                if let Err(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                continue;
+            }
+            if let Some(event) = self.pending_profile_events.gc_front() {
+                let Ok((work, incident)) =
+                    self.kernel.publish_gc_trace(&mut self.io.port_table, event)
+                else {
+                    return false;
+                };
+                self.env
+                    .vm_registries
+                    .runtime_metrics
+                    .add_reductions(work as u64);
                 self.pending_profile_events.pop();
                 if let Err(incident) = incident {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -4282,12 +4320,27 @@ impl Scheduler {
 
             let mut operand_materialization_elapsed = std::time::Duration::ZERO;
 
-            let mut owned_return_value = None;
+            let mut resumed_gc = task.pending_post_dispatch_gc.take();
+            if let Some(pending) = resumed_gc.as_ref() {
+                assert_eq!(pending.generation, active_kernel.schedule_directory_generation(),
+                    "a GC continuation remains in its exact resident task");
+                post_effect = std::mem::replace(&mut resumed_gc.as_mut().unwrap().post_effect, PostBeamSlotEffect::None);
+                on_load_returned = resumed_gc.as_ref().unwrap().on_load_returned;
+            }
+            let mut owned_return_value = resumed_gc.as_mut().and_then(|pending| pending.owned_return_value.take());
 
             let mut lexical_semantic_read_used = false;
 
-            let mut selected_native_fiber_wait = false;
+            let mut selected_native_fiber_wait = resumed_gc.as_ref().is_some_and(|pending| pending.selected_native_fiber_wait);
 
+            let resuming_gc = resumed_gc.is_some();
+            let mut saved_gc_state = None;
+            let (result, wakeups, signal_wakeups, mut deleted_modules, slot_elapsed) =
+                if let Some(pending) = resumed_gc.take() {
+                    saved_gc_state = Some(pending.state);
+                    (pending.result, slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
+                        std::mem::take(slot.deleted_modules_scratch), None)
+                } else {
             let (
                 result,
                 wakeups,
@@ -6723,6 +6776,9 @@ impl Scheduler {
                 ;
             };
 
+                    (result.map(|_| ()), wakeups, signal_wakeups, deleted_modules, slot_elapsed)
+                };
+
             let result = match result {
                 Err(InterpError::SelectedSendOptionsPending { resume_ip }) => {
                     Err(InterpError::Yielded { resume_ip })
@@ -6735,6 +6791,7 @@ impl Scheduler {
                 slot.authority_observation
                     .record_schedule_boundary(x_extent, y_extent);
             }
+            if !resuming_gc {
             let _post_slot_trace_flags = task.interp.trace_flags;
             let post_slot_ip = task.interp.ip;
 
@@ -7188,6 +7245,7 @@ impl Scheduler {
             slot.restore_default_message_wakes(wakeups);
             slot.restore_default_signal_wakes(signal_wakeups);
 
+            }
             // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
             //
             // Collect the interpreter's live register contents as GC roots, push them
@@ -7206,7 +7264,10 @@ impl Scheduler {
             // A BEAM heap-check instruction can also end the slot before the
             // following allocation. Its requested words travel in the arena's
             // thread-local context and are consumed exactly once by this owner.
-            let heap_capacity_request = dreamvm_gc::take_young_capacity_request();
+            let heap_capacity_request = match saved_gc_state.as_ref() {
+                Some(PendingPostDispatchGcState::BeforeCollection { heap_capacity_request, .. }) => *heap_capacity_request,
+                None => dreamvm_gc::take_young_capacity_request(),
+            };
             // Ordinary in-slot allocation can cross the combined heap/stack
             // boundary without carrying a future instruction reservation. In
             // particular, the physical young heap may still be below its limit
@@ -7214,7 +7275,10 @@ impl Scheduler {
             // words. Preserve that pressure edge after consuming any explicit
             // request so the boundary collector cannot mistake it for a plain
             // reduction-budget yield and immediately re-run the same process.
-            let allocation_pressure = dreamvm_gc::young_alloc_pressure();
+            let allocation_pressure = match saved_gc_state.as_ref() {
+                Some(PendingPostDispatchGcState::BeforeCollection { allocation_pressure, .. }) => *allocation_pressure,
+                None => dreamvm_gc::young_alloc_pressure(),
+            };
             //
             // Set by max_heap_size_do_kill inside the GC block below. Declared here
             // (outside the block) so the max_heap_size kill intercept after the block
@@ -7257,7 +7321,9 @@ impl Scheduler {
                 // the resume-op bound does not describe, so those take the
                 // conservative full scan. Flip-OFF ignores this entirely.
 
-                let (x_root_extent, y_gc_extent): (usize, usize) = {
+                let (x_root_extent, y_gc_extent): (usize, usize) = if let Some(
+                    PendingPostDispatchGcState::BeforeCollection { x_extent, y_extent, .. }
+                ) = saved_gc_state.as_ref() { (*x_extent, *y_extent) } else {
                         let live_hint = task.interp.take_gc_live_hint();
                         // The copying collectors root the full allocated X register
                         // file. An earlier narrowed-root experiment was unsound.
@@ -7356,7 +7422,11 @@ impl Scheduler {
                 };
 
                 let selected_heap_observation = heap_scope.observation();
-                let gc_snapshot: RunningGcSnapshot = active_kernel
+                let (retained_snapshot, mut gc_trace) = match saved_gc_state.take() {
+                    Some(PendingPostDispatchGcState::BeforeCollection { snapshot, trace, .. }) => (Some(snapshot), trace),
+                    None => (None, None),
+                };
+                let gc_snapshot: RunningGcSnapshot = if let Some(snapshot) = retained_snapshot { snapshot } else { active_kernel
                     .with_process(&erl_pid, |p| RunningGcSnapshot {
 
                         heap_before_gc: selected_heap_observation.young_len,
@@ -7399,7 +7469,7 @@ impl Scheduler {
 
                         message_queue_data_off_heap: p.flags.message_queue_data_off_heap,
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_default() };
 
                 // Prepare the complete inventory without charging its root
                 // slots as additional heap words. RegionSet occupancy already
@@ -7474,6 +7544,47 @@ impl Scheduler {
                 );
                 let _major_sweep =
                     explicit_major || reservation_without_mature_data || gc_snapshot.minor_escalates;
+
+                if will_gc && gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC != 0 {
+                    macro_rules! retain_gc_before_collection {
+                        () => {{
+                            task.pending_post_dispatch_gc = Some(PendingPostDispatchGc {
+                                generation: active_kernel.schedule_directory_generation(),
+                                result, owned_return_value, post_effect,
+                                on_load_returned, selected_native_fiber_wait,
+                                state: PendingPostDispatchGcState::BeforeCollection {
+                                    snapshot: gc_snapshot, x_extent: x_root_extent, y_extent: y_gc_extent,
+                                    allocation_pressure, heap_capacity_request, trace: gc_trace,
+                                },
+                            });
+                            task.pending_schedule_in = Some(active_kernel.schedule_directory_generation());
+                            schedule_trace_armed = false;
+                            active_kernel.process_mut().status = ProcessStatus::Runnable;
+                            post_effect = PostBeamSlotEffect::None;
+                            finish_slot!(RunResult::Yielded(erl_pid));
+                        }};
+                    }
+                    if gc_trace.is_none() {
+                        match crate::process_kernel::PendingSelectedGcTrace::capture(
+                            &slot.env.vm_registries, erl_pid.clone(), _major_sweep,
+                            selected_gc_trace_info(selected_heap_observation, task.interp.stack_words,
+                                heap_capacity_request.unwrap_or(0)),
+                        ) {
+                            Ok(event) => gc_trace = Some(event),
+                            Err(()) => retain_gc_before_collection!(),
+                        }
+                    }
+                    match active_kernel.publish_running_gc_trace(&mut slot.io.port_table,
+                        gc_trace.as_ref().expect("a captured collection owns its start edge")) {
+                        Err(()) => retain_gc_before_collection!(),
+                        Ok((work, incident)) => {
+                            slot.env.vm_registries.runtime_metrics.add_reductions(work as u64);
+                            if let Err(incident) = incident {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                    }
+                }
 
                 // The trace delivery above is a runtime mutation. In
                 // particular, a process tracing itself can gain an on-heap
@@ -7926,6 +8037,18 @@ impl Scheduler {
                 // after. `gc_trace_end_tag` is set on the branch that actually
                 // ran (`erl_gc.c:822`, `:835`); `major_sweep` is that same branch
                 // decision, so the pair is always minor/minor or major/major.
+
+                if gc_did_run && let Some(mut event) = gc_trace {
+                    let after = heap_scope.observation();
+                    let reclaimed = selected_heap_observation.young_len
+                        .saturating_add(selected_heap_observation.old_len)
+                        .saturating_sub(after.young_len.saturating_add(after.old_len));
+                    event.finish_collection(selected_gc_trace_info(after, task.interp.stack_words, reclaimed));
+                    slot.pending_profile_events.push_gc(event);
+                    // The existing completed-slot gate keeps the original result
+                    // and prepared close behind the end event, including max-heap kill.
+                    selected_schedule_out_retained.set(true);
+                }
 
                 // Truncate y_stack latent slots: anything above y_gc_extent is
                 // now unreachable (no active catch frame can restore y_top above
