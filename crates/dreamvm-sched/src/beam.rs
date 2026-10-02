@@ -4290,6 +4290,15 @@ impl Scheduler {
         self.kernel.test_has_resident_yielding_bif(pid)
     }
 
+    /// Observe whether one selected BEAM task retains a completed return.
+    ///
+    /// This scalar test projection exposes no task or value authority.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_has_completed_return(&self, pid: &DreamPid) -> bool {
+        self.kernel.test_has_completed_return(pid)
+    }
+
     /// Submit a major collection through the selected system-task protocol.
     ///
     /// The request identifier is imported by the destination, and the actual

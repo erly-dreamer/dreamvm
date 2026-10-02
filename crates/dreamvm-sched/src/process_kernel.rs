@@ -64856,6 +64856,13 @@ impl ProcessKernel {
             .unwrap_or(false)
     }
 
+    /// Observe only whether one BEAM task retains its completed return.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_has_completed_return(&self, pid: &DreamPid) -> bool {
+        self.with_beam_task(pid, |task| task.interp.completed_return_installed())
+            .unwrap_or(false)
+    }
+
     /// Stage a real selected major-GC request without exporting resident roots.
     #[cfg(all(feature = "beam", feature = "test-observability"))]
     pub(crate) fn test_request_major_gc(

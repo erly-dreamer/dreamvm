@@ -12,12 +12,12 @@
 //!
 //! This test drives a real `Scheduler` with two real `.beam` processes and
 //! measures the walk in the scheduler's own currency: **how many slot
-//! boundaries the walk crosses**. That is the load-bearing assertion. Exit
-//! ordering alone would not discriminate: unsliced, the walk still finishes
-//! its slot with a reduction debt and yields once before the co-runner runs, so
-//! the co-runner still exits first. What changes is that one uninterrupted
-//! 200,000-cell slot becomes four bounded slices. Verified by disabling the
-//! slice bound and re-running: the yield count drops from 4 to 1.
+//! boundaries the walk crosses** while its length continuation remains live.
+//! Startup and completed-return publication do not count toward that bound.
+//! A 200,000-cell walk at 64,000 cells per slice must release at least three
+//! times. Exit ordering corroborates that the co-runner makes progress.
+
+#![cfg(feature = "test-observability")]
 
 use std::sync::Arc;
 
@@ -109,15 +109,30 @@ fn length_over_a_long_list_does_not_starve_a_co_scheduled_process() {
 
     for slot in 0..256 {
         match sched.run_one() {
-            RunResult::Yielded(pid) if pid == walker => walker_yields += 1,
+            // Selected materialization and terminal service can retain a
+            // continuation between slots. These waits do not count as the
+            // length walk's reduction yields; the drive bound still applies.
+            RunResult::Waiting(pid) if pid == walker || pid == worker => {}
+            RunResult::Yielded(pid) if pid == walker => {
+                if sched.test_has_resident_yielding_bif(&walker) {
+                    walker_yields += 1;
+                }
+            }
             RunResult::Yielded(pid) if pid == worker => {
-                panic!("tick(16) fits in one slot; it must not yield")
+                // Completed-return detachment yields after the bytecode has
+                // finished. It is distinct from a workload reduction yield.
+                assert!(
+                    sched.test_has_completed_return(&worker),
+                    "tick(16) fits in one workload slot; only completed-return publication may yield"
+                );
             }
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == worker => {
                 worker_exited_at = Some(slot);
                 assert_eq!(
                     dreamvm_etf::owned_to_etf(value).expect("project worker result"),
-                    erly_etf::Term::Atom("done".into()),
+                    erly_etf::Term::Atom(
+                        erly_symbols::Atom::from_utf8(b"done").expect("worker result atom"),
+                    ),
                     "the co-runner must finish its own work, not a partial result"
                 );
             }
