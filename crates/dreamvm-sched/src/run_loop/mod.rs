@@ -766,6 +766,43 @@ impl PendingActiveBeamCompletion {
 }
 
 impl BeamSlotDriver<'_> {
+    fn retain_schedule_out(
+        &mut self,
+        active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        task: &Task<LatencyPolicy>,
+    ) -> bool {
+        use dreamvm_trace::registry::SelectedScheduleTraceOperation as Operation;
+        let exiting = active.has_selected_terminal();
+        let operation = if exiting {
+            Operation::OutExiting
+        } else {
+            Operation::Out
+        };
+        if active.process().flags.effective_trace_flags() & operation.flag() == 0 {
+            return false;
+        }
+        let mfa = if exiting {
+            None
+        } else {
+            let module = task
+                .interp
+                .current_dispatch_activated_module()
+                .unwrap_or(task.module.as_ref());
+            selected_profile_mfa_at_ip(module, task.interp.ip)
+                .map(|mfa| (mfa.module, mfa.function, mfa.arity))
+        };
+        self.pending_profile_events.push_capture(
+            crate::process_kernel::PendingSelectedScheduleCapture {
+                tracee: active.process().pid.clone(),
+                resume_generation: None,
+                operation,
+                mfa,
+                scheduler_id: self.id.get(),
+            },
+        );
+        true
+    }
+
     fn take_default_message_wakes(&mut self) -> Vec<dreamvm_interp::Wake> {
         Vec::new()
     }
@@ -3707,6 +3744,7 @@ impl Scheduler {
 
             let selected_introspect_retirement = std::cell::RefCell::new(None);
             let on_load_terminal_effect = std::cell::RefCell::new(None);
+            let selected_schedule_out_retained = std::cell::Cell::new(false);
             let driven = kernel.drive_next_beam(|scope| {
 
                 let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
@@ -3722,6 +3760,7 @@ impl Scheduler {
                 slot.apply_autoload_completion(&active_kernel, task, &erl_pid);
                 let mut post_effect = PostBeamSlotEffect::None;
                 let mut on_load_returned = false;
+                let mut schedule_trace_armed = false;
                 // `finish_slot!` is also used by selected service boundaries
                 // that return before the ordinary schedule-out epilogue. Arm
                 // accounting only after the true slot budget is installed, and
@@ -3741,6 +3780,9 @@ impl Scheduler {
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
+                        if schedule_trace_armed {
+                            selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task));
+                        }
                         if active_kernel.has_selected_terminal() {
                             // A receive candidate can request post-slot
                             // removal before the same iteration selects this
@@ -4047,6 +4089,51 @@ impl Scheduler {
             // Reset reduction budget for this slot.
             task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
             reduction_accounting.open();
+
+            // Admission of the in edge gates the body, even when the tracer
+            // destination needs a later capacity retry. A published exact
+            // generation marker prevents another in on that resumed slot.
+            let schedule_generation = active_kernel.schedule_directory_generation();
+            let schedule_in_published = task.pending_schedule_in.take() == Some(schedule_generation);
+            if !slot.pending_profile_events.schedule_pair_fits() {
+                active_kernel.process_mut().status = ProcessStatus::Runnable;
+                finish_slot!(RunResult::Yielded(erl_pid));
+            }
+            if !schedule_in_published
+                && active_kernel.process().flags.effective_trace_flags()
+                    & dreamvm_trace::registry::SelectedScheduleTraceOperation::In.flag() != 0
+            {
+                let module = task.interp.current_dispatch_activated_module().unwrap_or(task.module.as_ref());
+                let request = crate::process_kernel::PendingSelectedScheduleCapture {
+                    tracee: erl_pid.clone(),
+                    resume_generation: Some(schedule_generation),
+                    operation: dreamvm_trace::registry::SelectedScheduleTraceOperation::In,
+                    mfa: selected_profile_mfa_at_ip(module, task.interp.ip).map(|mfa| (mfa.module, mfa.function, mfa.arity)),
+                    scheduler_id: slot.id.get(),
+                };
+                let event = match request.capture(&slot.env.vm_registries) {
+                    Err(()) => {
+                        slot.pending_profile_events.push_capture(request);
+                        active_kernel.process_mut().status = ProcessStatus::Runnable;
+                        finish_slot!(RunResult::Yielded(erl_pid));
+                    }
+                    Ok(event) => event,
+                };
+                if let Some(event) = event {
+                    match active_kernel.publish_running_schedule_trace(&mut slot.io.port_table, &event) {
+                        Err(()) => {
+                            slot.pending_profile_events.push_schedule(event);
+                            active_kernel.process_mut().status = ProcessStatus::Runnable;
+                            finish_slot!(RunResult::Yielded(erl_pid));
+                        }
+                        Ok((work, incident)) => {
+                            task.interp.fcalls = task.interp.fcalls.saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
+                            if let Err(incident) = incident { crate::host_attachment::retire_panic_contained(incident); }
+                        }
+                    }
+                }
+            }
+            schedule_trace_armed = true;
 
             // Emit the scheduler `running` trace at the true schedule-in edge.
             // Emit `{trace, Pid, in, MFA}` at the schedule-IN boundary when the
@@ -6674,6 +6761,13 @@ impl Scheduler {
             // because `fcalls` only reaches < 0 after consuming the full budget.
             fold_slot_reductions!();
 
+            if schedule_trace_armed {
+                if !matches!(&result, Ok(_) | Err(InterpError::ResidentExceptionUncaughtReady { .. })) {
+                    selected_schedule_out_retained.set(slot.retain_schedule_out(&active_kernel, task));
+                }
+                schedule_trace_armed = false;
+            }
+
             // Emit the matching scheduler `running` trace at schedule-out.
             // Paired with the schedule-IN emit above: `{trace, Pid, out, MFA}` at
             // the schedule-OUT boundary (or `out_exiting` under the `exiting`
@@ -8398,10 +8492,22 @@ impl Scheduler {
                 }
             }
 
-            return self.finish_selected_system_slot(crate::PendingSelectedCompletedSlot {
+            let completed = crate::PendingSelectedCompletedSlot {
                 driven,
                 on_load_effect: on_load_terminal_effect.borrow_mut().take(),
-            });
+            };
+            if selected_schedule_out_retained.get() {
+                self.pending_profile_events.push_completed_slot(completed);
+                if !self.drain_selected_profile_events() {
+                    return RunResult::ProfileDeliveryWait;
+                }
+                let completed = self
+                    .pending_profile_events
+                    .take_completed_slot()
+                    .expect("the admitted out edge retains its original slot completion");
+                return self.finish_selected_system_slot(completed);
+            }
+            return self.finish_selected_system_slot(completed);
         }
     }
 

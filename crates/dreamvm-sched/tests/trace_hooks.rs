@@ -120,6 +120,17 @@ fn drive_until_target_exit(
     tracer_pid: &dreamvm_term::Pid,
     max_slots: usize,
 ) -> Option<Term> {
+    drive_until_target_exit_messages(sched, target_pid, tracer_pid, max_slots)
+        .into_iter()
+        .next()
+}
+
+fn drive_until_target_exit_messages(
+    sched: &mut Scheduler,
+    target_pid: &dreamvm_term::Pid,
+    tracer_pid: &dreamvm_term::Pid,
+    max_slots: usize,
+) -> Vec<Term> {
     let mut target_done = false;
     let mut tracer_result: Option<Term> = None;
 
@@ -142,7 +153,7 @@ fn drive_until_target_exit(
         }
 
         if target_done {
-            return take_messages(sched, tracer_pid).into_iter().next();
+            return take_messages(sched, tracer_pid);
         }
     }
 
@@ -627,8 +638,15 @@ fn spawn_trace_event_emitted() {
 
     // Drive the spawner to exit; it will also drain the child's single slot.
     // The tracer collects the spawn event.
-    let result = drive_until_target_exit(&mut sched, &spawner_pid, &tracer_pid, 5_000);
-    let msg = result.expect("tracer must receive spawn event");
+    let events = drive_until_target_exit_messages(&mut sched, &spawner_pid, &tracer_pid, 5_000);
+    let msg = events
+        .iter()
+        .find(|event| {
+            matches!(event,
+        Term::Tuple(fields) if fields.len() >= 3
+            && matches!(&fields[2], Term::Atom(tag) if tag.as_str() == "spawn"))
+        })
+        .unwrap_or_else(|| panic!("spawn trace absent from ordered events: {events:?}"));
 
     // Shape: {trace, Parent, spawn, Child, {M, F, Args}}
     if let Term::Tuple(elems) = &msg {
@@ -1276,8 +1294,34 @@ fn deliver_token_message(
         });
     scheduler.wake_for_signal(target.clone());
     for _ in 0..100 {
-        let _ = scheduler.run_one();
+        match scheduler.run_one() {
+            RunResult::Exited(exited, reason, value) if &exited == target => panic!(
+                "native token recipient exited during delivery: {reason:?}, {:?}",
+                owned_to_etf(value)
+            ),
+            RunResult::Exception(
+                exited,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if &exited == target => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "native token recipient raised {class:?}: {:?}, stacktrace {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(exited, error) if &exited == target => {
+                panic!("native token recipient failed: {error:?}")
+            }
+            _ => {}
+        }
     }
+    assert!(
+        scheduler
+            .test_with_resident(target, |process| process.status.clone())
+            .is_some(),
+        "native token recipient retired before observation"
+    );
 }
 
 fn load_token_observer(scheduler: &mut Scheduler) -> Arc<ActivatedExecutionModule> {
