@@ -7131,6 +7131,9 @@ fn seed_init_script_name(
     args: &DaemonArgs,
     bundle: &dreamvm_code_server::RuntimeBundle,
 ) -> Result<(), DaemonError> {
+    let boot_cwd = std::env::current_dir().map_err(|error| {
+        DaemonError::load(format!("cannot resolve boot working directory: {error}"))
+    })?;
     let otp = resolve_otp_source(args, bundle)?;
     let requested = args.boot.as_deref().unwrap_or_else(|| Path::new("start"));
     let script_name = if requested.is_file() {
@@ -7144,6 +7147,16 @@ fn seed_init_script_name(
         })?
     };
 
+    // OTP init:script_name/0 resolves the selected path against its saved
+    // boot cwd. Resolve once here, before scheduler execution can change cwd.
+    let script_name = if script_name.is_absolute() {
+        script_name
+    } else {
+        boot_cwd.join(script_name)
+    };
+    // filename:absname/2 removes dot components and repeated separators,
+    // but retains parent components and does not resolve filesystem symlinks.
+    let script_name: PathBuf = script_name.components().collect();
     let current = Arc::clone(&*scheduler.init_args());
     let updated = current
         .as_ref()
@@ -15848,6 +15861,17 @@ mod tests {
         assert_eq!(
             scheduler.init_args().script_name(),
             Some(start.to_string_lossy().as_ref())
+        );
+        let cwd = std::env::current_dir().unwrap();
+        let existing_file = cwd.join("Cargo.toml");
+        assert!(existing_file.is_file());
+        // Seed resolution accepts an existing file without loading it. Use
+        // this readonly file to prove relative normalization without scratch.
+        args.boot = Some(PathBuf::from("./Cargo.toml"));
+        seed_init_script_name(&mut scheduler, &args, &bundle).unwrap();
+        assert_eq!(
+            scheduler.init_args().script_name(),
+            Some(existing_file.to_string_lossy().as_ref())
         );
     }
 

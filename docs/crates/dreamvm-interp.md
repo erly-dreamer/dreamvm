@@ -54,6 +54,10 @@ performing cache, import or detach effects. Ordinary stateless BIF cohorts
 retain only an optional pointer for this configuration-specific state. The same
 mutable root visitor, retries and terminal retirement reach the retained call.
 
+`init:script_name/0` builds the seeded boot path through the selected charlist
+terminal, including normal and tail-call replay. A missing startup seed is a
+typed dispatch refusal; the interpreter does not fabricate a boot filename.
+
 ## Runtime boundary
 
 The interpreter runs a process slot. It does not own the run queue or decide

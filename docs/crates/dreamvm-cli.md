@@ -11,6 +11,10 @@ It is not a special kind of VM. Another Rust application can use the embeddable
 [`dreamvm`](dreamvm.md) API, expose the same commands or different ones, and
 still run the same VM implementation.
 
+The launcher resolves the selected `init:script_name/0` boot path against the
+boot working directory before BEAM execution. Later directory changes do not
+alter this startup value, matching OTP's saved boot-directory semantics.
+
 ## Targets and public assembly seam
 
 The Cargo package has two targets:

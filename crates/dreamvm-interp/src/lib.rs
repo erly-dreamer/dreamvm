@@ -507,6 +507,9 @@ impl InitArgs {
     }
 
     /// Attach the concrete `.boot` path returned by `init:script_name/0`.
+    ///
+    /// Resolve a relative path against the boot working directory before
+    /// attaching it, so later working-directory changes do not affect the result.
     pub fn with_script_name(mut self, script_name: impl Into<String>) -> Self {
         self.script_name = Some(script_name.into());
         self
@@ -53112,6 +53115,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             domain,
                             func_name == "set_configfd",
                         )
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
+            if func_name == "script_name" && arity == 0 {
+                let site = if is_tail {
+                    ResidentStatelessBifSite::CallExtOnly
+                } else {
+                    ResidentStatelessBifSite::CallExt
+                };
+                let owner = self.cur_module.owner().dispatch_borrow();
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                if self
+                    .process
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner)
+                {
+                    return Some(
+                        self.process
+                            .replay_selected_compatibility_build(site, is_tail, owner)
+                            .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                    );
+                }
+                let Some(script_name) = self
+                    .proc_ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.init_args.as_deref())
+                    .and_then(InitArgs::script_name)
+                else {
+                    return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
+                };
+                let answer = ResidentCompatibilityBuildAnswer::Charlist(script_name.to_owned());
+                return Some(
+                    self.process
+                        .prepare_selected_compatibility_build(site, is_tail, owner, answer)
                         .and_then(|()| self.finish_resident_stateless_bif_replay()),
                 );
             }
