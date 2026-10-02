@@ -2,6 +2,11 @@
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
+Selected record materialization qualifies its exact execution owner, IP and
+destination before lending register inputs as local pins. The same request
+and allocation-free destination credit settle both fitting append and moving
+fallback; no literal intermediate becomes an execution root.
+
 ## Purpose
 
 `dreamvm-interp` executes lowered `DreamModule` instructions for one BEAM

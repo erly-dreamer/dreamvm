@@ -40001,6 +40001,48 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Pin only the exact register cohort of an unpublished record request.
+    ///
+    /// # Errors
+    /// Returns a stale target, allocation, or owner-projection refusal before mutation.
+    #[doc(hidden)]
+    pub fn pin_update_record_materialization_roots(
+        &self,
+        request: &UpdateRecordMaterializationRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<Vec<dreamvm_term::RegionSetPinnedTerm>, UpdateRecordMaterializationFailure> {
+        self.prepare_update_record_materialization_target(request)?;
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(request.registers.len())
+            .map_err(|_| UpdateRecordMaterializationFailure::RootInventory)?;
+        for register in &request.registers {
+            let word = match *register {
+                Register::X(index)
+                    if usize::from(index) < self.x_regs.len()
+                        || usize::from(index) < X_REG_COUNT =>
+                {
+                    self.x_regs
+                        .get(usize::from(index))
+                        .copied()
+                        .unwrap_or(self.nil_word)
+                }
+                Register::Y(index) if usize::from(index) < self.y_top => {
+                    self.y_stack[self.y_top - 1 - usize::from(index)]
+                }
+                _ => return Err(UpdateRecordMaterializationFailure::StaleRequest),
+            };
+            pins.push(
+                scope
+                    .with_term_ref(word, |value| {
+                        dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                    })
+                    .map_err(|_| UpdateRecordMaterializationFailure::ForeignLocus)?
+                    .map_err(|_| UpdateRecordMaterializationFailure::ForeignLocus)?,
+            );
+        }
+        Ok(pins)
+    }
+
     /// Retire one exact unpublished tuple-update request.
     #[doc(hidden)]
     pub fn abort_update_record_materialization(

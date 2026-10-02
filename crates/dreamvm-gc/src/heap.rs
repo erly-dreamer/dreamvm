@@ -5082,6 +5082,171 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Try a qualified shallow record append before complete-root enumeration.
+    ///
+    /// # Errors
+    /// Returns the exact preparation or append refusal before owner mutation.
+    #[doc(hidden)]
+    pub fn try_native_record_term_build<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        imported: PreparedModuleLiteralValueBatch,
+        plan: PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+    ) -> Result<ProcessRegionRecordBuildAttempt, ProcessRegionRecordBuildFailure<ResolveError>>
+    {
+        let qualification = (|| {
+            let identity = self
+                .heap
+                .region_set
+                .root_scan_identity(lease)
+                .map_err(ProcessRegionRecordBuildFailure::TermDomain)?;
+            let count = pins.len();
+            let local_roots = self
+                .heap
+                .region_set
+                .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
+                .map_err(ProcessRegionRecordBuildFailure::Pins)?;
+            let mut ordinals = Vec::new();
+            ordinals.try_reserve_exact(count).map_err(|_| {
+                ProcessRegionRecordBuildFailure::Pins(RegionSetPinnedTermBatchRejection::Allocation)
+            })?;
+            if ordinals.capacity() != count {
+                return Err(ProcessRegionRecordBuildFailure::Pins(
+                    RegionSetPinnedTermBatchRejection::Allocation,
+                ));
+            }
+            ordinals.extend(0..count);
+            let map = TermBuildRootMap::from_complete_inventory_ordinals(
+                count,
+                ordinals.into_boxed_slice(),
+            )
+            .expect("identity local record ordinals are unique and in range");
+            Ok((identity, local_roots, map))
+        })();
+        let (identity, local_roots, map) = match qualification {
+            Ok(qualified) => qualified,
+            Err(failure) => {
+                return Err(if imported.retire_contained() {
+                    ProcessRegionRecordBuildFailure::Retirement
+                } else {
+                    failure
+                });
+            }
+        };
+        let prepared = plan
+            .prepare_same_vm_native_record_term_build(imported, resolve_atom, map)
+            .map_err(ProcessRegionRecordBuildFailure::Build)?;
+        let base = self.heap.region_set_binary_vheap_base();
+        match self.heap.region_set.try_install_prepared_record_build(
+            lease,
+            &local_roots,
+            prepared,
+            base,
+        ) {
+            Ok(Ok(commit)) => {
+                self.heap.settle_region_set_binary_usage(
+                    commit.replacement_young_binary_words,
+                    commit.replacement_old_binary_words,
+                );
+                Ok(ProcessRegionRecordBuildAttempt::Appended(
+                    ProcessBuiltTerm {
+                        word: commit.exported_root,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                ))
+            }
+            Ok(Err(prepared)) => Ok(ProcessRegionRecordBuildAttempt::NeedsInventory(
+                PreparedProcessRegionRecordBuild {
+                    identity,
+                    local_roots,
+                    prepared,
+                },
+            )),
+            Err((prepared, rejection)) => Err(ProcessRegionRecordBuildFailure::Install {
+                pending: PreparedProcessRegionRecordBuild {
+                    identity,
+                    local_roots,
+                    prepared,
+                },
+                rejection,
+            }),
+        }
+    }
+
+    /// Rebind the same record cohort after admitting complete moving roots.
+    ///
+    /// # Errors
+    /// A stale publication, root word, or mapping returns the retained cohort unchanged.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact prepared cohort"
+    )]
+    pub fn prepare_native_record_build_with_inventory<'heap, 'roots, InventoryError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        mut pending: PreparedProcessRegionRecordBuild,
+        root_map: TermBuildRootMap,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionModuleLiteralTermBuildInstaller<'heap, 'roots>,
+        (
+            PreparedProcessRegionRecordBuild,
+            ProcessRegionTermTailInventoryFailure<InventoryError>,
+        ),
+    > {
+        let preparation = (|| {
+            let identity = self
+                .heap
+                .region_set
+                .root_scan_identity(lease)
+                .map_err(ProcessRegionTermBuildPreparationFailure::TermDomain)?;
+            if !identity.same_publication(&pending.identity) {
+                return Err(ProcessRegionTermTailInventoryFailure::Build(
+                    RegionSetTermBuildRejection::InvalidBuiltTerm,
+                ));
+            }
+            let mut admission = ProcessRegionRootAdmission {
+                view: self.heap.region_set.root_admission_view(),
+                identity,
+                _thread_bound: core::marker::PhantomData,
+            };
+            let roots = build(&mut admission)
+                .map_err(ProcessRegionTermBuildPreparationFailure::Inventory)?;
+            drop(admission);
+            let mut words = Vec::new();
+            words.try_reserve_exact(roots.len()).map_err(|_| {
+                ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure
+            })?;
+            if words.capacity() != roots.len() {
+                return Err(
+                    ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure.into(),
+                );
+            }
+            words.extend(roots.iter().copied());
+            pending
+                .prepared
+                .rebind_record_roots(&pending.local_roots, &words, root_map)
+                .map_err(ProcessRegionTermTailInventoryFailure::Build)?;
+            Ok((roots, words.into_boxed_slice()))
+        })();
+        match preparation {
+            Ok((roots, root_words)) => Ok(ProcessRegionModuleLiteralTermBuildInstaller {
+                heap: self.heap,
+                lease,
+                roots,
+                root_words,
+                prepared: pending.prepared,
+                _thread_bound: core::marker::PhantomData,
+            }),
+            Err(failure) => Err((pending, failure)),
+        }
+    }
+
     /// Prepare one fused resident-root and activated-default record build.
     #[doc(hidden)]
     pub fn prepare_same_vm_native_record_term_build<'heap, 'roots, InventoryError, ResolveError>(
@@ -7204,6 +7369,53 @@ pub enum ProcessRegionTermTailBuildAttempt {
     Appended(ProcessBuiltTerm),
     /// The original plan requires the complete moving-root inventory.
     NeedsInventory(PreparedProcessRegionTermTailBuild),
+}
+
+/// A qualified record append result or its unchanged moving fallback.
+#[doc(hidden)]
+#[must_use = "a record attempt must publish or retire"]
+pub enum ProcessRegionRecordBuildAttempt {
+    /// The same owner appended the result without moving roots.
+    Appended(ProcessBuiltTerm),
+    /// The unchanged prepared cohort requires complete moving roots.
+    NeedsInventory(PreparedProcessRegionRecordBuild),
+}
+
+/// Exact publication and local input receipt for a record append miss.
+#[doc(hidden)]
+#[must_use = "the retained record cohort must install or retire"]
+pub struct PreparedProcessRegionRecordBuild {
+    identity: RegionRootScanIdentity,
+    local_roots: Box<[ExecutionWord]>,
+    prepared: PreparedModuleLiteralTermBuild,
+}
+
+impl PreparedProcessRegionRecordBuild {
+    /// Retire the unpublished cohort through its existing contained source owners.
+    #[doc(hidden)]
+    pub fn retire_contained(self) -> bool {
+        self.prepared.retire_contained()
+    }
+}
+
+/// A record attempt refused before mutation.
+#[doc(hidden)]
+pub enum ProcessRegionRecordBuildFailure<ResolveError> {
+    /// A retained literal source panicked while retiring under containment.
+    Retirement,
+    /// The exact owner lease rejected.
+    TermDomain(TermDomainClockRejection),
+    /// Local input pin qualification or scratch allocation rejected.
+    Pins(RegionSetPinnedTermBatchRejection),
+    /// The enclosing literal recipe rejected before mutation.
+    Build(ModuleLiteralTermBuildPreparationRejection<ResolveError>),
+    /// The append refused with every prepared source retained.
+    Install {
+        /// Original unpublished source cohort.
+        pending: PreparedProcessRegionRecordBuild,
+        /// Exact lower prepublication refusal.
+        rejection: dreamvm_term::RegionSetFragmentInstallRejection,
+    },
 }
 
 /// Same-publication transient-input preparation for one term-tail miss.

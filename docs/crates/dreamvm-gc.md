@@ -7,6 +7,12 @@ ADR 0049 selects the C1 heap authority. Every `ProcessHeap` owns one B5
 inventories. The arena and snapshot collectors are deleted. Attachment remains
 a separate schema opening.
 
+Shallow record append attempts retain exact publication identity, qualified
+local inputs and the prepared literal cohort. Fitting results preserve physical
+binary accounting and all resident roots. A moving fallback validates the same
+publication and original source words before rebinding complete-root ordinals.
+Unpublished sources retire through their existing containment on refusal.
+
 ## Purpose
 
 `dreamvm-gc` owns the per-process heap, generational collection policy, mutable

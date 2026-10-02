@@ -25898,10 +25898,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Build one shallow selected tuple update under complete running roots.
+    /// Build one shallow tuple update over qualified local inputs before moving roots.
     ///
     /// Destination and continuation admission, semantic plan allocation, the
-    /// exact register-root map, and activated-source qualification all precede
+    /// exact register cohort, and activated-source qualification all precede
     /// RegionSet mutation. Capacity refusal retains the rootless request. Once
     /// the fused build commits, register and IP publication are infallible.
     pub(crate) fn install_running_update_record_materialization(
@@ -25913,7 +25913,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         dreamvm_interp::UpdateRecordMaterializationRequest,
         dreamvm_interp::UpdateRecordMaterializationFailure,
     > {
-        use dreamvm_gc::ProcessRegionModuleLiteralTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_gc::{
+            ProcessRegionRecordBuildAttempt as Attempt, ProcessRegionRecordBuildFailure as Failure,
+        };
         use dreamvm_interp::UpdateRecordMaterializationFailure;
 
         let transaction = (|| {
@@ -25921,71 +25923,111 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .interp
                 .prepare_update_record_materialization_target(&request)?;
             let plan = request.prepare_plan()?;
+            let pins = task
+                .interp
+                .pin_update_record_materialization_roots(&request, heap_scope)?;
+            let atom_table = self.context.state.arc_atom_table();
+            let mut pending = None;
+            let appended = {
+                let term_lease = self.context.state.term_domain_lease();
+                let literals = request
+                    .prepare_literal_batch(term_lease)
+                    .map_err(|rejection| match rejection {
+                        dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
+                            UpdateRecordMaterializationFailure::RootInventory
+                        }
+                        _ => UpdateRecordMaterializationFailure::ForeignLocus,
+                    })?;
+                match heap_scope.try_native_record_term_build(
+                    term_lease,
+                    literals,
+                    plan,
+                    pins,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                ) {
+                    Ok(Attempt::Appended(built)) => Some(built),
+                    Ok(Attempt::NeedsInventory(receipt)) => {
+                        pending = Some(receipt);
+                        None
+                    }
+                    Err(Failure::Build(_)) => {
+                        return Err(UpdateRecordMaterializationFailure::BuildPlan);
+                    }
+                    Err(Failure::Pins(
+                        dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
+                    )) => {
+                        return Err(UpdateRecordMaterializationFailure::RootInventory);
+                    }
+                    Err(Failure::Pins(_)) => {
+                        return Err(UpdateRecordMaterializationFailure::ForeignLocus);
+                    }
+                    Err(Failure::Install { pending, .. }) => {
+                        pending.retire_contained();
+                        return Err(UpdateRecordMaterializationFailure::HeapInstall);
+                    }
+                    Err(Failure::TermDomain(_) | Failure::Retirement) => {
+                        return Err(UpdateRecordMaterializationFailure::HeapInstall);
+                    }
+                }
+            };
+            if let Some(built) = appended {
+                return Ok((target, built));
+            }
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-            let root_map = root_plan
-                .update_record_term_build_root_map(
-                    request.registers(),
-                    task.interp.initialized_y_root_extent(),
-                )
-                .map_err(|_| UpdateRecordMaterializationFailure::RootInventory)?;
-            let atom_table = self.context.state.arc_atom_table();
-            let built = self
-                .with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let literals = request.prepare_literal_batch(term_lease).map_err(
-                            |rejection| match rejection {
-                                dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
-                                    UpdateRecordMaterializationFailure::RootInventory
-                                }
-                                _ => UpdateRecordMaterializationFailure::ForeignLocus,
-                            },
-                        )?;
-                        let mut retained_zero_roots = None;
-                        let prepared = heap_scope.prepare_same_vm_native_record_term_build(
-                            term_lease,
-                            literals,
-                            plan,
-                            root_map,
-                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                            |admission| {
-                                let inventory = inventory.admit(admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                            },
-                        );
-                        let prepared = match prepared {
-                            Ok(prepared) => prepared,
-                            Err(PreparationFailure::Inventory(_))
-                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
-                                return Err(UpdateRecordMaterializationFailure::RootInventory);
-                            }
-                            Err(PreparationFailure::Build(_)) => {
-                                return Err(UpdateRecordMaterializationFailure::BuildPlan);
-                            }
-                            Err(PreparationFailure::TermDomain(_)) => {
-                                return Err(UpdateRecordMaterializationFailure::HeapInstall);
-                            }
-                        };
-                        let retained_zero_roots = retained_zero_roots
-                            .expect("an update_record build admitted its complete inventory");
-                        let commit = prepared
-                            .install()
-                            .map_err(|_| UpdateRecordMaterializationFailure::HeapInstall)?;
-                        let (built, _report, _objects, _words, _retirement_incident) =
-                            commit.into_parts();
-                        drop(retained_zero_roots);
-                        Ok::<_, UpdateRecordMaterializationFailure>(built)
-                    },
-                )
-                .map_err(|_| UpdateRecordMaterializationFailure::RootInventory)??;
+            let root_map = root_plan.update_record_term_build_root_map(
+                request.registers(),
+                task.interp.initialized_y_root_extent(),
+            );
+            let root_map = match root_map {
+                Ok(map) => map,
+                Err(_) => {
+                    let incident = pending
+                        .take()
+                        .expect("record miss retains its receipt")
+                        .retire_contained();
+                    return Err(if incident {
+                        UpdateRecordMaterializationFailure::HeapInstall
+                    } else {
+                        UpdateRecordMaterializationFailure::RootInventory
+                    });
+                }
+            };
+            let built = self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let prepared = heap_scope.prepare_native_record_build_with_inventory(
+                        term_lease, pending.take().expect("record append miss retains its receipt"), root_map,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    );
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err((receipt, failure)) => {
+                            let incident = receipt.retire_contained();
+                            return Err(if incident { UpdateRecordMaterializationFailure::HeapInstall }
+                                else { match failure {
+                                    dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(_) => UpdateRecordMaterializationFailure::RootInventory,
+                                    dreamvm_gc::ProcessRegionTermTailInventoryFailure::Build(_) => UpdateRecordMaterializationFailure::HeapInstall,
+                                }});
+                        }
+                    };
+                    let commit = prepared.install().map_err(|_| UpdateRecordMaterializationFailure::HeapInstall)?;
+                    let (built, _report, _objects, _words, _retirement_incident) = commit.into_parts();
+                    drop(retained_zero_roots);
+                    Ok::<_, UpdateRecordMaterializationFailure>(built)
+                });
+            if let Some(receipt) = pending.take() {
+                if receipt.retire_contained() {
+                    return Err(UpdateRecordMaterializationFailure::HeapInstall);
+                }
+            }
+            let built = built.map_err(|_| UpdateRecordMaterializationFailure::RootInventory)??;
             Ok::<_, UpdateRecordMaterializationFailure>((target, built))
         })();
 

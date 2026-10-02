@@ -57,6 +57,12 @@ same nonmoving literal writer as ordinary operands and publish through the
 existing stateless partition. A miss retains that batch for the complete
 running inventory; typed refusal retires it without replaying the source.
 
+Shallow record materialization tries the checked inline tuple writer before
+complete-root enumeration. A miss retains the same prepared cohort and exact
+publication receipt; the ordinary moving installer receives it only after
+source-word and complete-ordinal qualification. Both paths publish through
+the original request target once, with unchanged retry and terminal handling.
+
 The crate has two build shapes:
 
 - The default `beam` feature provides the full BEAM scheduler, interpreter

@@ -19109,6 +19109,52 @@ impl PreparedTermBuildRootBinding {
 }
 
 impl PreparedModuleLiteralTermBuild {
+    /// Retire all retained literal sources under their existing containment.
+    #[doc(hidden)]
+    pub fn retire_contained(self) -> bool {
+        self.imported
+            .shared
+            .into_vec()
+            .into_iter()
+            .fold(false, |incident, source| {
+                source.retire_contained() || incident
+            })
+    }
+
+    /// Rebind a retained local record recipe after exact complete-root admission.
+    ///
+    /// Every mapping and original word is checked before any plan index changes.
+    ///
+    /// # Errors
+    /// Returns an invalid-build refusal if a mapping, source word, or plan index differs.
+    #[doc(hidden)]
+    pub fn rebind_record_roots(
+        &mut self,
+        local: &[ExecutionWord],
+        complete: &[ExecutionWord],
+        map: TermBuildRootMap,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let ordinals = map.complete_inventory_ordinals;
+        if ordinals.len() != local.len()
+            || ordinals
+                .iter()
+                .zip(local)
+                .any(|(ordinal, word)| complete.get(*ordinal) != Some(word))
+            || self.imported.plan.values.iter().any(|value| {
+                matches!(value,
+                PreparedTermBuildValue::ExistingRoot(index) if *index >= ordinals.len())
+            })
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        for value in &mut self.imported.plan.values {
+            if let PreparedTermBuildValue::ExistingRoot(index) = value {
+                *index = ordinals[*index];
+            }
+        }
+        Ok(())
+    }
+
     fn into_imported(self) -> PreparedImportedTermBuild {
         self.imported
     }
@@ -27859,6 +27905,56 @@ impl RegionSetOwner {
                     retirement_incident: failure.retirement_incident.is_some(),
                 })
             }
+        }
+    }
+
+    /// Try the existing shallow tuple writer with qualified local record inputs.
+    /// A shape or capacity miss retains the same prepared literal cohort.
+    ///
+    /// # Errors
+    /// Returns the original cohort beside an exact lease, source, or build refusal.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact prepared cohort"
+    )]
+    pub fn try_install_prepared_record_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        prepared: PreparedModuleLiteralTermBuild,
+        base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<RegionSetTermBuildCommit, PreparedModuleLiteralTermBuild>,
+        (
+            PreparedModuleLiteralTermBuild,
+            RegionSetFragmentInstallRejection,
+        ),
+    > {
+        let attempt = (|| {
+            let identity = self
+                .root_scan_identity(lease)
+                .map_err(FragmentHeapCopyRejection::TermDomain)?;
+            for word in roots {
+                self.shallow_validate_root_word(&identity, *word)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+            }
+            if !prepared.imported.shared.is_empty() {
+                return Ok(None);
+            }
+            self.try_install_inline_imported_tuple_update(
+                lease,
+                roots,
+                &prepared.imported.roles,
+                &prepared.imported.plan,
+                base,
+                &OwnedTermImportBatchFaultSelector::default(),
+            )
+        })();
+        match attempt {
+            Ok(Some(commit)) => Ok(Ok(commit)),
+            Ok(None) => Ok(Err(prepared)),
+            Err(rejection) => Err((prepared, map_fragment_install_rejection(rejection))),
         }
     }
 

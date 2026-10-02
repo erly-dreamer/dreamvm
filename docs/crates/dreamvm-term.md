@@ -8,6 +8,12 @@ owner lease, result shape, and PID domain; a capacity miss returns the
 unmodified prepared plan. The ordinary moving installer still requires its
 complete root cohort.
 
+Shallow record updates can try the existing inline tuple writer over qualified
+local inputs. A miss retains the same prepared literal cohort. Before moving
+installation, every original source word and local-to-complete ordinal is
+validated before the prepared plan is rebound. Compound imported roles retain
+the complete-root transaction.
+
 ## Purpose
 
 `dreamvm-term` owns DREAM's BEAM value representation and VM identity
