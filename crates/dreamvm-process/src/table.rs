@@ -15201,6 +15201,92 @@ mod selected_tests {
     }
 
     #[test]
+    fn local_prepared_message_restamps_pending_spawn_activation_once() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atoms);
+        let raw_pairs: Vec<_> = (0..2).map(|_| Channel::<CrossSchedSignal>::new()).collect();
+        table.install_cross_sched_outbox(
+            0,
+            raw_pairs.iter().map(|(sender, _)| sender.clone()).collect(),
+            Box::new(|_| 0),
+        );
+        let directory = table.pid_directory_handle().enable_inbox_routes();
+        table.install_inbox_directory(directory);
+        let arrival_pairs: Vec<_> = (0..2)
+            .map(|_| Channel::<crate::ArrivalWakeNotice>::new())
+            .collect();
+        table.install_arrival_cross_sched_outbox(
+            arrival_pairs
+                .iter()
+                .map(|(sender, _)| sender.clone())
+                .collect(),
+        );
+        let target = {
+            let reserved = table
+                .reserve_child_process(SpawnOpts::default())
+                .expect("one real pending child seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut table), pid);
+            pid
+        };
+        let observed = table
+            .pid_directory
+            .resolve_route(&target)
+            .expect("the pending child has a real route");
+        assert!(matches!(
+            observed.state(),
+            ResolvedPidRouteState::PendingSpawn { home: 0 }
+        ));
+        let route = table
+            .state
+            .prepare_resident_delivery_route(&target)
+            .expect("the exact route prepares")
+            .expect("the child remains live");
+        let message = crate::ResidentStagedMessage::try_from_selected_system_payload(
+            OwnedTerm::portable_atom(Atom::known("request")),
+            dreamvm_resources::SelectedMessageFrom::Atom(Atom::known("system")),
+        )
+        .expect("the message reserves its source role");
+        let delivery = route
+            .prepare_user_message(message)
+            .expect("the retained local message prepares before activation");
+        let generation = table
+            .pid_directory
+            .directory_generation(&target)
+            .expect("the child retains its directory generation");
+        table
+            .activate_child_process(&target, generation, ProcessStatus::Runnable)
+            .expect("the same pending child activates");
+        assert!(matches!(table.re_resolve_pid_route(&observed),
+            crate::PidRouteRelation::Superseded { current }
+                if matches!(current.state(), ResolvedPidRouteState::Active { home: 0 })));
+        assert!(
+            commit_prepared_resident_signal_delivery(&mut table, delivery)
+                .expect("the accepted local message restamps without replay")
+        );
+        let process = table
+            .get_mut(&target)
+            .expect("the active child remains resident");
+        let claim = process
+            .take_arrival_owner_claim()
+            .expect("one current route installs one owner claim");
+        assert!(process.take_arrival_owner_claim().is_none());
+        assert_eq!(claim.pending_message_len(), 1);
+        assert_eq!(claim.pending_signal_len(), 0);
+        assert!(claim.has_staged());
+        process.restore_arrival_owner_claim(claim);
+        assert_eq!(process.pending_message_len(), 1);
+        for (_, receiver) in &arrival_pairs {
+            assert!(
+                receiver.drain_owned().next().is_none(),
+                "local delivery posts no duplicate transport wake"
+            );
+        }
+    }
+
+    #[test]
     fn transferable_response_routes_reserve_a_notice_even_to_the_preparation_home() {
         use dreamvm_resources::cross_sched::Channel;
 
