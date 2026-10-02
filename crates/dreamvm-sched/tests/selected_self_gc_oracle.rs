@@ -217,7 +217,22 @@ fn drive_invalid_to_exit(scenario: &mut Scenario, function: &str) {
                 panic!("invalid selected self-GC entry raised outside its catcher: {error:?}")
             }
             RunResult::Yielded(pid) if pid == entry => {
-                panic!("a rejected selected self-GC mode yielded")
+                // Completed-return detachment of the caught badarg retains its
+                // source before yielding. It must not arm or perform self-GC.
+                assert!(
+                    scenario
+                        .scheduler
+                        .test_with_resident(&entry, |process| {
+                            process.flags.gc_request.is_none()
+                        })
+                        .expect("yielded entry remains resident"),
+                    "a rejected self-GC mode must not arm a collection",
+                );
+                assert_eq!(
+                    scenario.scheduler.vm_registries().gc_accounting.totals().0,
+                    collections_before,
+                    "a rejected self-GC mode must not collect at a yield boundary",
+                );
             }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while closing invalid selected self-GC entry")
@@ -258,10 +273,16 @@ fn drive_entry_result(scenario: &mut Scenario, entry: &Pid) -> RunResult {
 }
 
 fn drive_valid_to_exit(scenario: &mut Scenario, entry: &Pid) -> OwnedTerm {
+    let collections_after_gc = scenario.scheduler.vm_registries().gc_accounting.totals().0;
     for _ in 0..DRIVE_BUDGET {
         let result = scenario.scheduler.run_one();
         match result {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                assert_eq!(
+                    scenario.scheduler.vm_registries().gc_accounting.totals().0,
+                    collections_after_gc,
+                    "continuation completion must not replay the completed collection",
+                );
                 return value;
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -271,7 +292,20 @@ fn drive_valid_to_exit(scenario: &mut Scenario, entry: &Pid) -> OwnedTerm {
                 panic!("selected self-GC continuation raised: {error:?}")
             }
             RunResult::Yielded(pid) if &pid == entry => {
-                panic!("selected self-GC continuation yielded more than twice")
+                // Completed-return detachment retains its exact source before
+                // yielding; publication resumes without replaying self-GC.
+                assert!(
+                    scenario
+                        .scheduler
+                        .test_with_resident(entry, |process| { process.flags.gc_request.is_none() })
+                        .expect("yielded continuation remains resident"),
+                    "the completed self-GC continuation must not arm another collection",
+                );
+                assert_eq!(
+                    scenario.scheduler.vm_registries().gc_accounting.totals().0,
+                    collections_after_gc,
+                    "continuation publication must not replay the completed collection",
+                );
             }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while closing selected self-GC entry")
