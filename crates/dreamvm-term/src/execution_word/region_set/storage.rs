@@ -64758,142 +64758,197 @@ mod tests {
         // The ordinary Move literal contains a tuple and two distinct empty
         // map objects. Their direct and cold tails publish together.
         let empty_maps = EtfTerm::Tuple(vec![EtfTerm::Map(Vec::new()), EtfTerm::Map(Vec::new())]);
+        let nonempty_map = EtfTerm::Map(vec![(
+            EtfTerm::SmallInteger(0),
+            EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(0)],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        )]);
         let cohort = domain
             .lease
             .activate_module_literal_image(
-                &[ModuleLiteralInput::etf(&empty_maps)],
+                &[
+                    ModuleLiteralInput::etf(&empty_maps),
+                    ModuleLiteralInput::etf(&nonempty_map),
+                ],
                 module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
             .unwrap();
-        for refuse_before_swap in [false, true] {
-            let fixture = binary_graph_fixture(&domain);
-            let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
-            // Ordinary growth reserves typed record bytes as well as cold slots.
-            let grown = match fixture.owner.grow_stopped(
-                fixture.roots,
-                B5Growth {
-                    young_capacity: descriptor.young_capacity + 3,
-                    old_capacity: descriptor.old_capacity,
-                    cold_capacity: descriptor.cold_capacity + 2,
-                },
-            ) {
-                Ok(grown) => grown,
-                Err(failure) => panic!("literal fixture growth refused: {:?}", failure.rejection),
-            };
-            let mut owner = grown.owner;
-            let roots = grown.roots;
-            let base = owner.scan_binary_vheap(&roots).unwrap();
-            let binary_base = RegionSetFragmentInstallVHeapBase {
-                young_binary_words: base.young_words,
-                old_binary_words: base.old_words,
-            };
-            let before = owner_projection_state(&owner);
-            let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
-            let commit = if refuse_before_swap {
-                let (prepared, failure) = owner
-                    .try_install_prepared_direct_module_literal_batch_inner(
-                        &domain.lease,
-                        prepared,
-                        binary_base,
-                        OwnedTermImportBatchFaultSelector::selected(
-                            OwnedTermImportBatchFaultPoint::Copy(
-                                FragmentHeapCopyFaultPoint::BeforeSwap,
-                            ),
-                        ),
-                        |_| {},
-                    )
-                    .err()
-                    .expect("the combined literal tail observes BeforeSwap");
-                assert!(!failure.retirement_incident);
-                assert_eq!(prepared.len(), 1);
-                assert_eq!(owner_projection_state(&owner), before);
-                owner
-                    .install_prepared_same_vm_module_literal_batch(
-                        &domain.lease,
-                        roots.clone(),
-                        prepared,
-                        binary_base,
-                    )
-                    .unwrap()
+        for literal_index in 0..2 {
+            let faults = if literal_index == 0 {
+                vec![None, Some(FragmentHeapCopyFaultPoint::BeforeSwap)]
             } else {
-                let commit = owner
-                    .try_install_prepared_direct_module_literal_batch(
-                        &domain.lease,
-                        prepared,
-                        binary_base,
-                        |_| {},
-                    )
-                    .unwrap_or_else(|(_, failure)| panic!("combined literal refused: {failure:?}"))
-                    .unwrap_or_else(|_| panic!("the reserved combined literal tail fits"));
-                assert!(commit.rewritten_existing_roots.is_none());
-                commit
+                vec![
+                    None,
+                    Some(FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox),
+                    Some(FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
+                        map: 1,
+                        child: 2,
+                    }),
+                    Some(FragmentHeapCopyFaultPoint::BeforeSwap),
+                ]
             };
-            assert!(!commit.retirement_incident);
-            let after = owner_projection_state(&owner);
-            if !refuse_before_swap {
-                assert_eq!(after.base_address, before.base_address);
-                assert_eq!(after.requested_bytes, before.requested_bytes);
-                assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 3);
-                assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 2);
-                assert_eq!(
-                    &after.descriptors[..before.descriptors.len()],
-                    before.descriptors.as_ref()
+            for fault in faults {
+                let refuse_before_swap = fault.is_some();
+                let fixture = binary_graph_fixture(&domain);
+                let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+                // Ordinary growth reserves typed record bytes as well as cold slots.
+                let grown = match fixture.owner.grow_stopped(
+                    fixture.roots,
+                    B5Growth {
+                        young_capacity: descriptor.young_capacity + 3,
+                        old_capacity: descriptor.old_capacity,
+                        cold_capacity: descriptor.cold_capacity + 2,
+                    },
+                ) {
+                    Ok(grown) => grown,
+                    Err(failure) => {
+                        panic!("literal fixture growth refused: {:?}", failure.rejection)
+                    }
+                };
+                let mut owner = grown.owner;
+                let roots = grown.roots;
+                let base = owner.scan_binary_vheap(&roots).unwrap();
+                let binary_base = RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                };
+                let before = owner_projection_state(&owner);
+                let prepared = prepare_module_literal_batch(
+                    &cohort,
+                    &[literal_index, literal_index],
+                    &domain.lease,
                 );
-                let retained_words: Vec<_> = after
-                    .direct_words
-                    .iter()
-                    .filter(|word| {
-                        word.0 == DirectSpace::Old || word.1 < before.descriptor.young_len
+                let commit = if refuse_before_swap {
+                    let (prepared, failure) = owner
+                        .try_install_prepared_direct_module_literal_batch_inner(
+                            &domain.lease,
+                            prepared,
+                            binary_base,
+                            OwnedTermImportBatchFaultSelector::selected(
+                                OwnedTermImportBatchFaultPoint::Copy(
+                                    fault.expect("the refusal case selects one precommit fault"),
+                                ),
+                            ),
+                            |_| {},
+                        )
+                        .err()
+                        .expect("the combined literal tail observes its selected precommit fault");
+                    assert!(!failure.retirement_incident);
+                    assert_eq!(prepared.len(), 2);
+                    assert_eq!(owner_projection_state(&owner), before);
+                    owner
+                        .install_prepared_same_vm_module_literal_batch(
+                            &domain.lease,
+                            roots.clone(),
+                            prepared,
+                            binary_base,
+                        )
+                        .unwrap()
+                } else {
+                    let commit = owner
+                        .try_install_prepared_direct_module_literal_batch(
+                            &domain.lease,
+                            prepared,
+                            binary_base,
+                            |_| {},
+                        )
+                        .unwrap_or_else(|(_, failure)| {
+                            panic!("combined literal refused: {failure:?}")
+                        })
+                        .unwrap_or_else(|_| panic!("the reserved combined literal tail fits"));
+                    assert!(commit.rewritten_existing_roots.is_none());
+                    commit
+                };
+                assert!(!commit.retirement_incident);
+                let after = owner_projection_state(&owner);
+                if !refuse_before_swap {
+                    assert_eq!(after.base_address, before.base_address);
+                    assert_eq!(after.requested_bytes, before.requested_bytes);
+                    assert_eq!(
+                        after.descriptor.young_len,
+                        before.descriptor.young_len + if literal_index == 0 { 3 } else { 2 }
+                    );
+                    assert_eq!(
+                        after.descriptor.cold_len,
+                        before.descriptor.cold_len + if literal_index == 0 { 2 } else { 1 }
+                    );
+                    assert_eq!(
+                        &after.descriptors[..before.descriptors.len()],
+                        before.descriptors.as_ref()
+                    );
+                    let retained_words: Vec<_> = after
+                        .direct_words
+                        .iter()
+                        .filter(|word| {
+                            word.0 == DirectSpace::Old || word.1 < before.descriptor.young_len
+                        })
+                        .copied()
+                        .collect();
+                    let initialized_before: Vec<_> = before
+                        .direct_words
+                        .iter()
+                        .filter(|word| {
+                            word.0 == DirectSpace::Old || word.1 < before.descriptor.young_len
+                        })
+                        .copied()
+                        .collect();
+                    assert_eq!(retained_words, initialized_before);
+                }
+                let current_roots = if refuse_before_swap {
+                    commit
+                        .rewritten_existing_roots
+                        .as_deref()
+                        .expect("the complete-root fallback returns rewritten roots")
+                } else {
+                    roots.as_ref()
+                };
+                assert_eq!(current_roots.len(), roots.len());
+                assert_eq!(current_roots[0], current_roots[1]);
+                for root in current_roots.iter().copied() {
+                    owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
+                }
+                owner
+                    .with_term_ref(&domain.lease, current_roots[0], |tuple| {
+                        assert_eq!(tuple.tuple_arity().unwrap(), Some(4));
                     })
-                    .copied()
-                    .collect();
-                let initialized_before: Vec<_> = before
-                    .direct_words
-                    .iter()
-                    .filter(|word| {
-                        word.0 == DirectSpace::Old || word.1 < before.descriptor.young_len
-                    })
-                    .copied()
-                    .collect();
-                assert_eq!(retained_words, initialized_before);
-            }
-            let current_roots = if refuse_before_swap {
-                commit
-                    .rewritten_existing_roots
-                    .as_deref()
-                    .expect("the complete-root fallback returns rewritten roots")
-            } else {
-                roots.as_ref()
-            };
-            assert_eq!(current_roots.len(), roots.len());
-            assert_eq!(current_roots[0], current_roots[1]);
-            for root in current_roots.iter().copied() {
-                owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
-            }
-            owner
-                .with_term_ref(&domain.lease, current_roots[0], |tuple| {
-                    assert_eq!(tuple.tuple_arity().unwrap(), Some(4));
-                })
-                .unwrap();
-            assert_eq!(owner.scan_binary_vheap(current_roots).unwrap(), base);
-            assert_eq!(
-                commit.report.replacement_young_binary_words,
-                base.young_words
-            );
-            assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
-            assert_eq!(commit.report.imported_young_binary_words, 0);
-            assert_eq!(commit.exported_roots.len(), 1);
-            owner.with_owner_term_ref(commit.exported_roots[0], |tuple| {
-                assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
-                for index in 0..2 {
-                    tuple.with_tuple_element(index, |map| {
-                        assert!(matches!(map.external_descriptor().unwrap(),
-                            Some(ResidentDescriptorView::FlatMap(map)) if map.pair_count == 0 && map.children.slots.is_empty()));
-                    }).unwrap().unwrap();
+                    .unwrap();
+                assert_eq!(owner.scan_binary_vheap(current_roots).unwrap(), base);
+                assert_eq!(
+                    commit.report.replacement_young_binary_words,
+                    base.young_words
+                );
+                assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
+                assert_eq!(commit.report.imported_young_binary_words, 0);
+                assert_eq!(commit.exported_roots.len(), 2);
+                assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+                owner.with_owner_term_ref(commit.exported_roots[0], |value| {
+                if literal_index == 0 {
+                    assert_eq!(value.tuple_arity().unwrap(), Some(2));
+                    for index in 0..2 {
+                        value.with_tuple_element(index, |map| {
+                            assert!(matches!(map.external_descriptor().unwrap(),
+                                Some(ResidentDescriptorView::FlatMap(map)) if map.pair_count == 0 && map.children.slots.is_empty()));
+                        }).unwrap().unwrap();
+                    }
+                } else {
+                    let Some(ResidentDescriptorView::FlatMap(map)) = value.external_descriptor().unwrap() else {
+                        panic!("the frozen nonempty map retains its Flat descriptor");
+                    };
+                    assert_eq!(map.pair_count, 1);
+                    assert_eq!(map.children.slots[0], ExecutionWord::small(0).unwrap());
+                    owner.with_owner_term_ref(map.children.slots[1], |list| {
+                        list.with_cons(|head, tail| {
+                            assert_eq!(head.as_small(), Some(0));
+                            assert!(tail.is_nil());
+                        }).unwrap().unwrap();
+                    }).unwrap();
                 }
             }).unwrap();
-            owner.close();
+                owner.close();
+            }
         }
         drop(cohort);
 
