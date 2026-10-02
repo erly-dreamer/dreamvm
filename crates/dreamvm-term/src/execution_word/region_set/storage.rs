@@ -12212,15 +12212,15 @@ impl RegionSetTermRef<'_> {
         else {
             return Ok(None);
         };
-        let source = LiveB5Source::open(self.owner)
+        let source = LiveB5Source::open_region_set_detach(self.owner)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         source
             .validate_external(reference, RelocationWordLocation::Root(0))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let one_based_slot = NonZeroU32::new(reference.owner_slot())
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        // The complete immutable source already checks the canonical directory.
-        // Reuse it for both qualification and the typed payload projection.
+        // Qualify only this descriptor through the immutable checked source.
+        // Its slot, record extent and payload remain checked at each projection.
         let qualified = self
             .owner
             .descriptor_reference_in_source(one_based_slot, Some(&source))

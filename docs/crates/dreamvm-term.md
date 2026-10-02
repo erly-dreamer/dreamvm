@@ -38,8 +38,9 @@ extent, owner identity, generation, kind and payload; unrelated cold prefixes
 need no second traversal. Ordinary descriptor projection retains its complete
 canonical-prefix validation. A source from another owner cannot qualify a
 payload, and no borrowed projection survives owner mutation.
-Callable metadata reuses one complete checked directory view for external-word
-validation, descriptor qualification, and its typed payload projection.
+Callable metadata reuses the immutable source view for external-word validation,
+exact descriptor qualification, and its typed payload projection. It checks the
+selected slot and record without walking unrelated cold-directory entries.
 A callable environment projection likewise lends one complete immutable source
 for the fun and every captured child. It validates the exact output length and
 all children before copying any root, then drops the reader at the call boundary.
