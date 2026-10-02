@@ -426,3 +426,14 @@ result after same-VM root validation and result resolution. Immediate results
 and existing-root aliases require no backing mutation; header-only owners use
 the audited empty-tail return. Refusals retain the original prepared plan,
 while nonempty all-cons graphs keep their dedicated bounded construction path.
+
+A fitting fused tuple update admits each staged child against the unchanged
+owner before appending its new header and fields. Published resident graphs
+already have validated descendants; the append preserves their coordinates
+and lease ownership. It does not repeat descendant reachability validation or
+claim collection completion. Capacity misses retain the ordinary complete-root
+installation, and faults leave the original owner and roots unchanged.
+
+HAMT point append carries the existing baseline only when its new Store
+contains no retained binary words. Unchanged Store binaries require the
+ordinary replacement accounting even when incoming origin roles are immediate.

@@ -27603,7 +27603,8 @@ impl RegionSetOwner {
         };
         let copy_faults = import_faults.copy_selector();
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
-        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_fragment_relocation_rejection)?;
         let descriptor = source.descriptor;
         let young_end = descriptor
             .young_len
@@ -27701,16 +27702,10 @@ impl RegionSetOwner {
         words
             .try_reserve_exact(plan.direct_words)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        let mut validated_roots = Vec::new();
-        validated_roots
-            .try_reserve_exact(
-                roots
-                    .len()
-                    .checked_add(fields.len())
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-            )
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        validated_roots.extend_from_slice(roots);
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(FragmentHeapCopyRejection::TermDomain)?;
+        let mut admission = self.root_admission_view();
         words.push(header);
         let mut work = B5RelocationWork::default();
         for (offset, update) in fields.iter().copied().enumerate() {
@@ -27752,12 +27747,15 @@ impl RegionSetOwner {
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
             };
             words.push(ObjectStorageWord::execution(word));
-            validated_roots.push(word);
+            admission
+                .admit(&identity, word)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
         }
-        // All references still name the original owner. Validate the complete
-        // resident cohort and staged children before publishing any new cell.
-        trace_b5_reachability(&source, &validated_roots)
-            .map_err(map_fragment_import_scan_rejection)?;
+        // Published resident graphs already retain validated descendants.
+        // This nonmoving append introduces only a tuple header and admitted
+        // child edges. Their exact owner loci suffice; no descendant moves,
+        // lease is added or retired, or collection proof is claimed.
+        drop(admission);
         let exported_root = resolve_term_build_value(
             plan,
             roots,
@@ -30832,6 +30830,15 @@ impl RegionSetOwner {
         if no_binary_delta
             && !faults.is_selected()
             && new_cold_len <= source.descriptor.cold_capacity
+            // A new young HAMT descriptor separately retains its Store's
+            // external leases. Immediate origin children do not prove that
+            // unchanged Store values are binary-free.
+            && replacement_store
+                .external_lease_census()
+                .map_err(map_map_update_point_persistent_rejection)?
+                .observation
+                .retained_words
+                == 0
         {
             let last_record = source
                 .record_pointer(source.descriptor.cold_len - 1)
@@ -71913,6 +71920,21 @@ mod tests {
             },
         )
         .unwrap();
+        // Spare cold slots and record storage would otherwise admit the
+        // immediate-only point append, despite the unchanged binary in Store.
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([external_word(1)]),
+                B5Growth {
+                    young_capacity: 0,
+                    old_capacity: 0,
+                    cold_capacity: 4,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("binary map reserve: {:?}", failure.rejection));
+        owner = grown.owner;
         let source = external_word(1);
         let key = ExecutionWord::small(2).unwrap();
         let value = ExecutionWord::small(29).unwrap();
@@ -71956,14 +71978,21 @@ mod tests {
                 old_leases: 1,
             }
         );
+        let before = owner.owner_identity().unwrap();
         let commit = owner
-            .install_prepared_map_update_point(
+            .install_prepared_map_update_point_with_binary_baseline(
                 &domain.lease,
                 101,
                 failure.existing_roots,
                 failure.receipt,
+                None,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 0,
+                    old_binary_words: 65 / BEAM_WORD_BYTES,
+                },
             )
             .unwrap();
+        assert_ne!(owner.owner_identity().unwrap(), before);
         let RegionSetMapUpdatePointCommit::Changed {
             rewritten_existing_roots,
             result_root_ordinal,
