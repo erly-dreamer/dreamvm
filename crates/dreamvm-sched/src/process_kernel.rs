@@ -15479,6 +15479,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
         start: dreamvm_error::MailboxAwaitStart,
     ) -> crate::task::PendingResidentMailboxAwaitSeed {
+        self.seed_selected_mailbox_await_start(
+            crate::task::PendingResidentMailboxAwaitCall::Process(call),
+            start,
+        )
+    }
+
+    fn seed_selected_mailbox_await_start(
+        &mut self,
+        call: crate::task::PendingResidentMailboxAwaitCall,
+        start: dreamvm_error::MailboxAwaitStart,
+    ) -> crate::task::PendingResidentMailboxAwaitSeed {
         let (target, timeout_ms, recipe) = start.into_parts();
         let reply_alias = self.context.state.mint_ref();
         let monitor_ref = self.context.state.mint_ref();
@@ -20735,9 +20746,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let Some(call) = completion.call.take() else {
             return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
         };
-        if let Err((_failure, call)) = task.interp.arm_direct_process_bif_trap(call) {
-            drop(call);
-            return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
+        match call {
+            crate::task::PendingResidentMailboxAwaitCall::Process(call) => {
+                if let Err((_failure, call)) = task.interp.arm_direct_process_bif_trap(call) {
+                    drop(call);
+                    return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
+                }
+            }
+            crate::task::PendingResidentMailboxAwaitCall::Stateless(target) => {
+                if task
+                    .interp
+                    .arm_resident_stateless_bif_mailbox_await(target)
+                    .is_err()
+                {
+                    return SelectedNativeFiberPrepublication::Fatal(Failure::StaleRequest);
+                }
+            }
         }
 
         let caller = self.process().pid.clone();
@@ -28634,9 +28658,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             match invocation {
                 ResidentStatelessBifInvocation::NotHandled
-                | ResidentStatelessBifInvocation::MailboxAwait(_)
                 | ResidentStatelessBifInvocation::ExitBuild(_) => {
                     Err(ResidentStatelessBifFailure::Dispatch)
+                }
+                ResidentStatelessBifInvocation::MailboxAwait(start) => {
+                    if task.pending_resident_materialization.is_some() {
+                        return Err(ResidentStatelessBifFailure::StaleRequest);
+                    }
+                    task.interp
+                        .validate_resident_stateless_bif_mailbox_await(target)?;
+                    let pending = self.seed_selected_mailbox_await_start(
+                        crate::task::PendingResidentMailboxAwaitCall::Stateless(target),
+                        start,
+                    );
+                    task.pending_resident_materialization = Some(
+                        crate::task::PendingResidentMaterialization::MailboxAwaitStart(pending),
+                    );
+                    Ok(())
                 }
                 ResidentStatelessBifInvocation::Trap(future) => task
                     .interp

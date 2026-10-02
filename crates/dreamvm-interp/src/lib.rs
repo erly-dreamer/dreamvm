@@ -737,6 +737,7 @@ impl<'a> From<&'a ProcessServices> for ProcessServicesCtx<'a> {
 enum NativeEntryInterceptKind {
     Apply2,
     Apply3,
+    Send,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -747,7 +748,7 @@ struct NativeEntryIntercept {
     kind: NativeEntryInterceptKind,
 }
 
-const NATIVE_ENTRY_INTERCEPTS: [NativeEntryIntercept; 2] = [
+const NATIVE_ENTRY_INTERCEPTS: [NativeEntryIntercept; 5] = [
     NativeEntryIntercept {
         module: "erlang",
         function: "apply",
@@ -759,6 +760,24 @@ const NATIVE_ENTRY_INTERCEPTS: [NativeEntryIntercept; 2] = [
         function: "apply",
         arity: 3,
         kind: NativeEntryInterceptKind::Apply3,
+    },
+    NativeEntryIntercept {
+        module: "erlang",
+        function: "send",
+        arity: 2,
+        kind: NativeEntryInterceptKind::Send,
+    },
+    NativeEntryIntercept {
+        module: "erlang",
+        function: "send",
+        arity: 3,
+        kind: NativeEntryInterceptKind::Send,
+    },
+    NativeEntryIntercept {
+        module: "erlang",
+        function: "!",
+        arity: 2,
+        kind: NativeEntryInterceptKind::Send,
     },
 ];
 
@@ -793,7 +812,16 @@ mod native_entry_intercept_inventory_tests {
     #[test]
     fn enumerable_rows_are_the_dispatch_selector_authority() {
         let rows: Vec<_> = iter_native_entry_intercept_mfas().collect();
-        assert_eq!(rows, vec![("erlang", "apply", 2), ("erlang", "apply", 3)]);
+        assert_eq!(
+            rows,
+            vec![
+                ("erlang", "apply", 2),
+                ("erlang", "apply", 3),
+                ("erlang", "send", 2),
+                ("erlang", "send", 3),
+                ("erlang", "!", 2),
+            ]
+        );
         for (module, function, arity) in rows {
             assert!(native_entry_intercept_kind(module, function, arity).is_some());
         }
@@ -35145,8 +35173,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Ok(SelectedNativeOutcome::YieldingBifStart(start)) => {
                 Some(ResidentStatelessBifInvocation::Yielding(start))
             }
-            Ok(SelectedNativeOutcome::MailboxAwaitStart(_))
-            | Ok(SelectedNativeOutcome::ExitBuild(_)) => {
+            Ok(SelectedNativeOutcome::MailboxAwaitStart(start)) => {
+                Some(ResidentStatelessBifInvocation::MailboxAwait(start))
+            }
+            Ok(SelectedNativeOutcome::ExitBuild(_)) => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
             }
             Err(_) => return Err(ResidentStatelessBifFailure::Dispatch),
@@ -36955,6 +36985,90 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         holder.terminal = Some(ResidentStatelessBifTerminal::Yielding(start));
+        Ok(())
+    }
+
+    /// Validate the exact external stateless call retained by a mailbox start.
+    #[doc(hidden)]
+    pub fn validate_resident_stateless_bif_mailbox_await(
+        &self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let site_matches = match holder.site {
+            ResidentStatelessBifSite::CallExt => !holder.tail,
+            ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::NifStartBifIntercept => holder.tail,
+            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => false,
+        };
+        if holder.generation != target.generation
+            || holder.resume_ip != self.ip
+            || !matches!(holder.target, ResidentBifTarget::Stateless(_))
+            || !site_matches
+            || holder.destination != Register::X(0)
+            || holder.fail != Label::NO_FAIL
+            || !holder.literals_ready
+            || holder.terminal.is_some()
+            || holder.exception.is_some()
+            || holder.once_terminal.is_some()
+            || self.x_regs.is_empty()
+            || self.parked_direct_process_bif_trap.is_some()
+            || self.direct_tail_return_pending
+            || self.direct_tail_return_after_yielding
+            || self.terminate_on_resume
+            || self.resume_via_sentinel_return
+            || (!holder.tail && self.ip.checked_add(1).is_none())
+            || !self.dispatch_module.as_ref().is_some_and(|owner| {
+                holder.owner.same_owner(owner)
+                    && holder
+                        .owner
+                        .same_activated_generation(&owner.dispatch_borrow())
+            })
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Consume the validated stateless holder at mailbox send prepublication.
+    ///
+    /// The ordinary native trap return uses X0 and the same tail-return flags
+    /// as a selected stateless future. Admission retries retain the holder.
+    #[doc(hidden)]
+    pub fn arm_resident_stateless_bif_mailbox_await(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_resident_stateless_bif_mailbox_await(target)?;
+        let holder = self
+            .resident_stateless_bif
+            .take()
+            .expect("a validated mailbox start retains its stateless holder");
+        if !holder.tail {
+            self.ip += 1;
+        } else {
+            match self.call_stack.pop() {
+                Some(frame)
+                    if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
+                        || frame.return_trace.is_some() =>
+                {
+                    self.call_stack.push(frame);
+                    self.resume_via_sentinel_return = true;
+                }
+                Some(frame) => {
+                    self.y_top = frame.caller_y_top;
+                    self.restore_stack_words(frame.caller_stack_words);
+                    self.ip = frame.return_ip;
+                    if let Some(module) = frame.return_module {
+                        self.dispatch_module = Some(module);
+                    }
+                }
+                None => self.terminate_on_resume = true,
+            }
+        }
         Ok(())
     }
 
@@ -58618,13 +58732,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.dispatch_selected_pdict_intercept(func_name, arity, is_tail),
             ));
         }
-        if let Some(intercept) = native_entry_intercept_kind(module_name, func_name, arity) {
+        if let Some(intercept) = native_entry_intercept_kind(module_name, func_name, arity)
+            && intercept != NativeEntryInterceptKind::Send
+        {
             let result = match intercept {
                 NativeEntryInterceptKind::Apply2 => {
                     self.try_intercept_apply2(module_name, func_name, arity, is_tail)
                 }
                 NativeEntryInterceptKind::Apply3 => {
                     self.try_intercept_apply3(module_name, func_name, arity, is_tail)
+                }
+                NativeEntryInterceptKind::Send => {
+                    unreachable!("send retains its ordered intercept position")
                 }
             };
             return Some(Handled(result.expect(
@@ -58704,8 +58823,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Some(Handled(res));
         }
-        if let Some(res) =
-            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail, site)
+        if native_entry_intercept_kind(module_name, func_name, arity)
+            == Some(NativeEntryInterceptKind::Send)
+            && let Some(res) =
+                self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail, site)
         {
             return Some(Handled(res));
         }

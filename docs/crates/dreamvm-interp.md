@@ -1135,6 +1135,14 @@ are retained through destination allocation retries without another read.
 BIFs. Their call transition costs one reduction through the normal CallExt
 baseline; the target BIF, when there is one, adds its own registered cost.
 
+The interpreter's canonical intercept inventory includes `erlang:apply/2,3`,
+`erlang:send/2,3`, and callable `erlang:'!'/2`. The scheduler uses those exact
+rows alongside registered BIF entries to activate hidden native entry
+trampolines. A spawned native MFA therefore enters the same selected call
+transaction as an ordinary external call, including send publication, without
+entering a preloaded module's native stub. Send retains its position in the
+ordered intercept chain.
+
 The selected persistent-term intercept restores the pre-instruction reduction
 budget when it first requests scheduler settlement. Bounded detach, snapshot,
 and measurement work carries its own explicit charge. Every nonterminal stage
@@ -1854,3 +1862,10 @@ Hot comparisons publish their loop-local instruction position and charged
 reductions before either semantic Service or child-root admission leaves the
 dispatcher. Successful child-root admission therefore resumes the exact
 instruction that owns the retained comparison, not an earlier canonical IP.
+
+Selected external stateless mailbox awaits retain their exact argument holder
+until the common mailbox request send reaches prepublication. Generation,
+instruction, activated owner, and X0 return shape are revalidated there before
+the holder is consumed and the existing native trap continuation is armed.
+They share process-BIF alias, monitor, timeout, and mailbox settlement; admission
+retries retain the same call and protocol identities.

@@ -496,11 +496,17 @@ pub(crate) enum PendingResidentFiberMonitorAdmission {
     },
 }
 
+/// Exact issuing call retained until mailbox send prepublication.
+pub(crate) enum PendingResidentMailboxAwaitCall {
+    Process(dreamvm_interp::ResidentProcessBifCall),
+    Stateless(dreamvm_interp::PreparedResidentStatelessBifTarget),
+}
+
 /// Rootless, once-minted selected mailbox-await seed retained before request
 /// send admission. Retries keep the same alias, monitor, timeout identity,
 /// lexical call, and recipe, so no visible protocol identity can be reminted.
 pub(crate) struct PendingResidentMailboxAwaitSeed {
-    call: Option<dreamvm_interp::ResidentProcessBifCall>,
+    call: Option<PendingResidentMailboxAwaitCall>,
     target: Option<Pid>,
     timeout_ms: Option<u64>,
     recipe: Option<Box<dyn dreamvm_error::MailboxResumeRecipe + Send>>,
@@ -513,7 +519,7 @@ pub(crate) struct PendingResidentMailboxAwaitSeed {
 impl PendingResidentMailboxAwaitSeed {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        call: dreamvm_interp::ResidentProcessBifCall,
+        call: PendingResidentMailboxAwaitCall,
         target: Pid,
         timeout_ms: Option<u64>,
         recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
@@ -539,7 +545,7 @@ impl PendingResidentMailboxAwaitSeed {
     pub(crate) fn into_parts(
         mut self,
     ) -> (
-        dreamvm_interp::ResidentProcessBifCall,
+        PendingResidentMailboxAwaitCall,
         Pid,
         Option<u64>,
         Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
@@ -598,13 +604,13 @@ pub(crate) enum PendingResidentMailboxAwaitMonitor {
     },
 }
 
-/// One fully admitted selected `dreamvm_native:get_state` start transaction.
+/// One fully admitted selected native mailbox-await start transaction.
 ///
 /// Every field is rootless. The process holder, alias, monitor, timer, direct
 /// BIF continuation, and request send remain invisible until the common send
 /// terminal reaches its allocation-free prepublication boundary.
 pub(crate) struct PendingResidentMailboxAwaitStart {
-    pub(crate) call: Option<dreamvm_interp::ResidentProcessBifCall>,
+    pub(crate) call: Option<PendingResidentMailboxAwaitCall>,
     pub(crate) admission: Option<dreamvm_process::SelectedMailboxAwaitAdmission>,
     pub(crate) alias: Option<dreamvm_process::SelectedProcessAliasReservation>,
     pub(crate) monitor: PendingResidentMailboxAwaitMonitor,
