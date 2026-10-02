@@ -41286,15 +41286,11 @@ impl RunningYieldingResumeDestination<'_, '_> {
                     Failure::Build(_) => dreamvm_error::YieldingResumeFailure::Build,
                 });
         }
-        // The existing lexical pin cohort is bounded. Larger valid builds
-        // retain the original complete-inventory route without a new limit.
-        if local_roots.len() > 65 {
-            let ordinals = self
-                .task
-                .interp
-                .resident_yielding_root_category_ordinals(local_roots)?;
-            return self.build_plan_from_yielding_category_ordinals(plan, ordinals);
-        }
+        // Charge the selected holder walk before qualifying its local pins.
+        // The same cohort may fit without admitting unrelated owner roots.
+        self.task.interp.charge_resident_yielding_reductions(
+            u32::try_from(local_roots.len().saturating_mul(2).div_ceil(32)).unwrap_or(u32::MAX),
+        );
         let pins = match self
             .task
             .interp
@@ -41461,96 +41457,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
             }
         }
         outcome.map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
-    }
-
-    fn build_plan_from_yielding_category_ordinals(
-        &mut self,
-        plan: PreparedTermBuildPlan,
-        ordinals: Box<[usize]>,
-    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
-        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
-
-        let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(
-            self.resident.process(),
-            &self.task.interp,
-            x_extent,
-            y_extent,
-        );
-        let slab_extent = self.task.interp.resident_yielding_root_storage_extent()?;
-        let process = self.resident.process();
-        let process_walk_extent = process
-            .inbox
-            .entry_count()
-            .saturating_add(process.inbox.pending_signal_len())
-            .saturating_add(
-                process
-                    .rare_opt()
-                    .map_or(0, |rare| rare.deferred_message_builders.len()),
-            );
-        let inventory_work = x_extent
-            .saturating_add(y_extent)
-            .saturating_add(root_plan.capacity())
-            .saturating_add(slab_extent)
-            .saturating_add(process_walk_extent.saturating_mul(2));
-        self.task.interp.charge_resident_yielding_reductions(
-            u32::try_from(inventory_work.saturating_mul(2).div_ceil(32)).unwrap_or(u32::MAX),
-        );
-        let lease = self.resident.context.state.term_domain_lease();
-        self.heap_scope
-            .charge_term_build_attempt(lease, root_plan.capacity(), &plan, |work| {
-                self.task.interp.charge_resident_yielding_reductions(
-                    u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                );
-            })
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-        let root_map = root_plan
-            .yielding_bif_term_build_root_map(ordinals)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
-        let atom_table = self.resident.context.state.arc_atom_table();
-        self.resident
-            .with_running_root_inventory(
-                self.task,
-                x_extent,
-                y_extent,
-                root_plan,
-                |term_lease, inventory| {
-                    let mut retained_zero_roots = None;
-                    let prepared = self.heap_scope.prepare_term_build(
-                        term_lease,
-                        plan,
-                        root_map,
-                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                        |admission| {
-                            let inventory = inventory.admit(admission)?;
-                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                            retained_zero_roots = Some(zero_roots);
-                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                        },
-                    );
-                    let prepared = match prepared {
-                        Ok(prepared) => prepared,
-                        Err(PreparationFailure::Inventory(_)) => {
-                            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
-                        }
-                        Err(
-                            PreparationFailure::TermDomain(_)
-                            | PreparationFailure::Plan(_)
-                            | PreparationFailure::Pins(_)
-                            | PreparationFailure::RootScratchAllocationFailure,
-                        ) => return Err(dreamvm_error::YieldingResumeFailure::Build),
-                    };
-                    let retained_zero_roots = retained_zero_roots
-                        .ok_or(dreamvm_error::YieldingResumeFailure::RootInventory)?;
-                    let commit = prepared
-                        .build()
-                        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-                    let (built, _objects, _words, _retirement_incident) = commit.into_parts();
-                    drop(retained_zero_roots);
-                    Ok(built)
-                },
-            )
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
     }
 
     fn build_plan_with_lexical_yielding_map_refresh(

@@ -3708,3 +3708,10 @@ direct literal installers before complete root admission. Both publish the
 same sole-value admission result. A miss retains the exact batch for the
 ordinary moving transaction; typed refusal retires that batch under containment
 before the existing retry or abort protocol continues.
+
+Yielding result construction qualifies its complete selected local root cohort
+for the existing tail attempt, including canonical maps with many key and value
+roles. The holder walk is charged before pinning. Fitting publication preserves
+all existing coordinates; a miss retains the same prepared receipt for complete
+root admission and the original moving installer. Cohort size does not select
+an inventory-first construction authority.

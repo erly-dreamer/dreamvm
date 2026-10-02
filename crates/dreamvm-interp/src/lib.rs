@@ -42370,19 +42370,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .release(root)
     }
 
-    /// Capture a bounded selected cohort as opaque transaction-local pins.
+    /// Capture a selected cohort as opaque transaction-local pins.
     ///
     /// Generations validate before any projection. The slab keeps every source
-    /// live until the same stopped cons transaction publishes its result.
+    /// live until the same stopped term transaction publishes its result.
+    /// Pin storage reserves fallibly for the validated cohort's actual length.
     #[doc(hidden)]
     pub fn pin_resident_yielding_roots(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         roots: &[dreamvm_error::YieldingRootId],
     ) -> Result<Vec<dreamvm_term::RegionSetPinnedTerm>, dreamvm_error::YieldingResumeFailure> {
-        if roots.len() > 65 {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
         let slab = &self
             .yielding_bif
             .as_ref()

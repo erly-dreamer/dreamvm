@@ -1226,8 +1226,10 @@ selects reusable slots without scanning retained values. An occupancy index
 bounds category-rank and mutation work by the machine index width while
 preserving stable slot identities and collector order. Take/restore rollback
 unlinks the exact vacancy without allocating, and exhausted generations never
-reenter reuse. Bounded cons builds capture opaque source pins from this same
-slab; only geometric growth asks for its complete mutable root inventory.
+reenter reuse. Selected term builds capture opaque source pins from this same
+slab. Every requested ID validates before fallible storage reservation for the
+actual cohort length; each pin still qualifies its word through the process
+term scope. Only a moving fallback asks for the complete mutable root inventory.
 Binary-length, bounded
 binary-window, and small-integer requests validate the wrapper and slot
 generations before joining the process term scope, while the complete root
