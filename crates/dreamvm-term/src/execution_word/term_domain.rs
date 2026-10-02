@@ -1651,6 +1651,9 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
         let (owner, first) = runtime_owner.claim_term_domain_owner().unwrap();
+        let marker = first.mint_publication_target_marker().unwrap();
+        assert_eq!(marker.validate_domain_liveness(), Ok(()));
+        assert!(marker.current_vm_wire_identity().is_ok());
         let second = owner.acquire_scheduler_lease().unwrap();
         assert!(owner.state.fragment_domain.empty_local_manifest().is_ok());
         drop(first);
@@ -1668,6 +1671,9 @@ mod tests {
         let terminal = owner.lifecycle_snapshot();
         assert_eq!(terminal.phase, TermPublicationPhase::Terminal);
         assert_eq!(terminal.terminalizations, 1);
+        // Publication terminalization does not retire the still-owned domain.
+        assert_eq!(marker.validate_domain_liveness(), Ok(()));
+        assert!(marker.current_vm_wire_identity().is_ok());
         assert!(
             vm.accepts_fragment_publication(),
             "term terminalization must not terminalize VM identity"
@@ -1690,9 +1696,21 @@ mod tests {
 
         drop(runtime_owner);
         assert!(!vm.accepts_fragment_publication());
+        assert_eq!(marker.validate_domain_liveness(), Ok(()));
+        assert!(marker.current_vm_wire_identity().is_ok());
         assert_eq!(
             owner.acquire_scheduler_lease().unwrap_err(),
             SchedulerTermLeaseRejection::Terminal
+        );
+        // Neither marker validation retains the domain after its last owner.
+        drop(owner);
+        assert_eq!(
+            marker.validate_domain_liveness(),
+            Err(TermDomainClockRejection::Terminal)
+        );
+        assert_eq!(
+            marker.current_vm_wire_identity(),
+            Err(TermDomainClockRejection::Terminal)
         );
     }
 
