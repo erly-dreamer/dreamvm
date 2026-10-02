@@ -9163,3 +9163,53 @@ fn selected_maps_find_matches_pinned_otp_for_values_missing_and_badmap() {
     let expected = erly_etf::decode_with_prefix(&output.stdout).expect("maps:find oracle ETF");
     assert_eq!(etf_list(actual), expected);
 }
+
+#[test]
+fn selected_literal_identity_across_calls_and_gc_matches_pinned_otp() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP literal identity oracle");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}}=code:load_abs(\"{}\"), \
+         {{beam_file,_,_,_,_,Functions}}=beam_disasm:file(\"{}.beam\"), \
+         {{value,{{function,literal_identity_across_gc,0,_,Code}}}}= \
+             lists:search(fun({{function,N,A,_,_}})-> \
+                 N=:=literal_identity_across_gc andalso A=:=0 end,Functions), \
+         3=length([ok || {{call,0,{{map_ops_test,literal_tuple,0}}}}<-Code]), \
+         Result=map_ops_test:literal_identity_across_gc(), \
+         ok=file:write_file(\"/dev/stdout\",term_to_binary(Result)),halt().",
+        fixture.display(),
+        fixture.display(),
+    );
+    let output = Command::new(otp.root().join("bin/erl"))
+        .env("ERL_FLAGS", "+S 1:1 +SDcpu 1 +SDio 1")
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned literal identity oracle");
+    assert!(
+        output.status.success(),
+        "literal identity oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let expected =
+        erly_etf::decode_with_prefix(&output.stdout).expect("literal identity oracle ETF");
+    assert_eq!(
+        expected,
+        EtfTerm::Tuple(vec![etf_atom("true"), etf_atom("true")])
+    );
+    let mut scenario = Scenario::new(FIXTURE);
+    // OTP implements garbage_collect/0 in erlang.beam over the selected GC provider.
+    let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+        .expect("committed pinned OTP erlang fixture");
+    let erlang = dreamvm_loader::parse_beam(erlang).expect("parse pinned erlang.beam");
+    let erlang = lower(&erlang, &fixture_bif_table()).expect("lower real OTP GC wrapper");
+    scenario
+        .scheduler
+        .activate_portable_module(Arc::new(erlang))
+        .expect("activate pinned erlang owner for forced collection");
+    assert_eq!(
+        scenario.run_etf("literal_identity_across_gc", vec![]),
+        expected
+    );
+}

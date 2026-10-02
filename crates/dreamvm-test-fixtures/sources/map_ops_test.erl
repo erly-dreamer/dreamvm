@@ -5,7 +5,9 @@
 %%   put_map_assoc / put_map_exact: erts_maps_put / badkey error
 -module(map_ops_test).
 -compile([{nowarn_possibly_unsafe_function, {erlang, list_to_atom, 1}}]).
+-compile({no_inline, [literal_tuple/0]}).
 -export([
+    literal_identity_across_gc/0,
     get_key/2,
     assoc_key/3,
     assoc_guarded/3,
@@ -1478,3 +1480,15 @@ maps_find_error(Key, Map) ->
                                      erl_stdlib_errors}}
             end
     end.
+
+%% Keep each literal fetch as a separate real call in the same process.
+literal_tuple() ->
+    {c1_literal_identity, [17,23]}.
+
+literal_identity_across_gc() ->
+    A = literal_tuple(),
+    B = literal_tuple(),
+    Before = erts_debug:same(A, B),
+    true = erlang:garbage_collect(),
+    C = literal_tuple(),
+    {Before, erts_debug:same(A, C)}.
