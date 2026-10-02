@@ -3544,11 +3544,11 @@ pub(super) struct CanonicalFragmentMapSchedule {
     map_indices: SemanticTable<ResolvedFragmentRoot, usize>,
     orders: Box<[CanonicalFragmentMapOrder]>,
     pair_indices: Box<[usize]>,
-    /// Purpose-only OTP loader order for nested Flat map comparisons.
+    /// OTP Flat-map order for physical import and nested loader comparisons.
     ///
     /// Ordinary map comparison, hashing, and enumeration continue to use
-    /// `pair_indices`. This sibling schedule changes only the virtual key and
-    /// value arrays observed by `beam_load_map_key_sort` exact fallback.
+    /// `pair_indices`. Physical Flat descriptor copies use this sibling order,
+    /// as do the virtual arrays observed by `beam_load_map_key_sort` fallback.
     loader_pair_indices: Box<[usize]>,
     postorder: Box<[usize]>,
     report: CanonicalFragmentMapScheduleReport,
@@ -4119,7 +4119,37 @@ impl CanonicalFragmentMapSchedule {
         object: ResolvedFragmentRoot,
         index: usize,
     ) -> Result<(FragmentStorageWord, FragmentStorageWord), PersistentMapRejection> {
-        self.ordered_pair(source, object, index)
+        if source.fragment_identity() != self.identity {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        if !source.uses_loader_flat_map_order(object)? {
+            return self.ordered_pair(source, object, index);
+        }
+        let map = self
+            .map_index(object)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let order = self
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if index >= order.pair_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        // Copying publishes a runtime Flat descriptor. Its atom keys use
+        // the prepared registry order, rather than semantic name order.
+        let physical = *self
+            .loader_pair_indices
+            .get(
+                order
+                    .order_start
+                    .checked_add(index)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        source
+            .fragment_backing()?
+            .structural_map_projection(object)?
+            .pair(physical)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
 }
 

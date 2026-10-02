@@ -66,6 +66,13 @@ result. This follows pinned OTP `utils.c::eq` and `erts_cmp_compound`, which
 skip identical terms before descendant comparison. Activated, Store, Hybrid
 and candidate namespaces retain their ordinary comparison path.
 
+Detached flat-map import copies pairs in its already prepared runtime key
+order before publishing a canonical resident descriptor. Direct atom keys use
+VM registry order, as in OTP `erts_cmp_flatmap_keys`; other keys use the
+existing exact fallback. Semantic comparison and hashing retain their
+separate prepared order. Import does not claim runtime order over pairs copied
+in lexical atom order.
+
 Resident and Hybrid binding preflight borrow pending left, right and hash
 task loci in that order. Resident child probes copy only role and field
 coordinates. Only an actual Hybrid child copies its retained checkpoint for
