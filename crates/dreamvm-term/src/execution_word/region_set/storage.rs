@@ -72408,21 +72408,38 @@ mod tests {
             .prepare_map_remove_point_receipt(
                 &domain.lease,
                 75,
-                1,
+                0,
                 source,
-                2,
+                1,
                 key,
                 hash,
                 PreparedMapUpdatePointRoute::BaseRemove { candidate: 0 },
             )
             .unwrap();
-        let commit = owner
-            .install_prepared_map_update_point(
+        let before_miss = owner_projection_state(&owner);
+        let (local_roots, mut receipt) = match owner
+            .try_install_prepared_nonmoving_map_update_point(
                 &domain.lease,
                 75,
-                vec![source, source, key].into_boxed_slice(),
+                vec![source, key].into_boxed_slice(),
                 receipt,
+                None,
+                RegionSetFragmentInstallVHeapBase::default(),
             )
+            .unwrap()
+        {
+            Err(pending) => pending,
+            Ok(_) => panic!("the exhausted removal source needs complete roots"),
+        };
+        assert_eq!(owner_projection_state(&owner), before_miss);
+        assert_eq!(local_roots.as_ref(), &[source, key]);
+        let complete_roots = vec![source, source, key].into_boxed_slice();
+        receipt
+            .rebind_root_roles(&local_roots, &complete_roots, [1, 2, 2])
+            .unwrap();
+        drop(local_roots);
+        let commit = owner
+            .install_prepared_map_update_point(&domain.lease, 75, complete_roots, receipt)
             .unwrap();
         let RegionSetMapUpdatePointCommit::Changed {
             rewritten_existing_roots: roots,
@@ -72452,50 +72469,42 @@ mod tests {
             0
         );
 
-        let missing = owner
-            .prepare_map_remove_point_receipt(
-                &domain.lease,
-                76,
-                1,
-                roots[1],
-                2,
-                roots[2],
-                hash,
-                PreparedMapUpdatePointRoute::RemoveMissing,
-            )
-            .unwrap();
-        let missing = owner
-            .install_prepared_map_update_point(&domain.lease, 76, roots, missing)
-            .unwrap();
-        let RegionSetMapUpdatePointCommit::NoOp {
-            rewritten_existing_roots: roots,
-            ..
-        } = missing
-        else {
-            panic!("missing key must return the same map root")
-        };
-        let aliased = owner
-            .prepare_map_remove_point_receipt(
-                &domain.lease,
-                76,
-                1,
-                roots[1],
-                1,
-                roots[1],
-                0,
-                PreparedMapUpdatePointRoute::RemoveMissing,
-            )
-            .unwrap();
-        let aliased = owner
-            .install_prepared_map_update_point(&domain.lease, 76, roots, aliased)
-            .unwrap();
-        let RegionSetMapUpdatePointCommit::NoOp {
-            rewritten_existing_roots: roots,
-            ..
-        } = aliased
-        else {
-            panic!("a map used as its own absent key must preserve the map")
-        };
+        let before_no_op = owner_projection_state(&owner);
+        for aliased_key in [roots[2], roots[1]] {
+            let missing = owner
+                .prepare_map_remove_point_receipt(
+                    &domain.lease,
+                    76,
+                    0,
+                    roots[1],
+                    1,
+                    aliased_key,
+                    hash,
+                    PreparedMapUpdatePointRoute::RemoveMissing,
+                )
+                .unwrap();
+            let missing = owner
+                .try_install_prepared_nonmoving_map_update_point(
+                    &domain.lease,
+                    76,
+                    vec![roots[1], aliased_key].into_boxed_slice(),
+                    missing,
+                    None,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap()
+                .unwrap_or_else(|_| panic!("a missing removal needs no moving roots"));
+            let RegionSetMapUpdatePointCommit::NoOp {
+                rewritten_existing_roots,
+                result_root_ordinal,
+            } = missing
+            else {
+                panic!("a missing key must preserve the map, including itself as key");
+            };
+            assert_eq!(result_root_ordinal, 0);
+            assert_eq!(rewritten_existing_roots.as_ref(), &[roots[1], aliased_key]);
+            assert_eq!(owner_projection_state(&owner), before_no_op);
+        }
 
         let value = ExecutionWord::small(11).unwrap();
         let replacement = owner
