@@ -13493,7 +13493,7 @@ impl RegionSetTermRef<'_> {
         if reference.kind() != DirectKind::Cons {
             return Ok(None);
         }
-        let source = LiveB5Source::open(self.owner)
+        let source = LiveB5Source::open_region_set_detach(self.owner)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let (space, start, kind) = source
             .direct_coordinate(reference, RelocationWordLocation::Root(0))
@@ -13545,6 +13545,7 @@ impl RegionSetTermRef<'_> {
         let mut word = self.word;
         let mut elements = 0usize;
         let mut visited = HashSet::new();
+        let mut source = None;
 
         loop {
             match word
@@ -13558,8 +13559,14 @@ impl RegionSetTermRef<'_> {
                     if elements == element_limit {
                         return Ok(RegionSetListVisit::Limit { elements });
                     }
-                    let source = LiveB5Source::open(self.owner)
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if source.is_none() {
+                        source = Some(LiveB5Source::open_region_set_detach(self.owner).map_err(
+                            |_| RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                        )?);
+                    }
+                    let source = source
+                        .as_ref()
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                     let (space, start, kind) = source
                         .direct_coordinate(reference, RelocationWordLocation::Root(0))
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -13743,7 +13750,7 @@ impl RegionSetTermRef<'_> {
         if reference.kind() != expected {
             return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
         }
-        let source = LiveB5Source::open(self.owner)
+        let source = LiveB5Source::open_region_set_detach(self.owner)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let (space, start, kind) = source
             .direct_coordinate(reference, RelocationWordLocation::Root(0))
@@ -13767,7 +13774,7 @@ impl RegionSetTermRef<'_> {
         if reference.kind() != DirectKind::Cons {
             return Ok(None);
         }
-        let source = LiveB5Source::open(self.owner)
+        let source = LiveB5Source::open_region_set_detach(self.owner)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let (space, start, kind) = source
             .direct_coordinate(reference, RelocationWordLocation::Root(0))

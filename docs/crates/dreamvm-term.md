@@ -48,6 +48,11 @@ Dynamic BIF costing uses that same immutable source for its bounded list
 spine, tuple header, binary range and selected map descriptor. Structural
 length reads preserve their original limits and fallback values without
 validating unrelated cold records again.
+Cons head/tail loans, list visits and selected tuple/cons walks qualify their
+direct coordinates through that published source. A list visit reuses one
+immutable reader for its current owner loan. Child-word decoding, list limits,
+cycle identities and higher-ranked callback boundaries stay unchanged; these
+reads do not allocate an unrelated cold-record prefix.
 Callable metadata reuses the immutable source view for external-word validation,
 exact descriptor qualification, and its typed payload projection. It checks the
 selected slot and record without walking unrelated cold-directory entries.
