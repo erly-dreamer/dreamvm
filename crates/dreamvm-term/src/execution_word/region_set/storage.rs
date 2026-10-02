@@ -7899,6 +7899,30 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         {
             return Ok(None);
         }
+        if let Some((reference, map)) = owner.map_update_flat_descriptor(word) {
+            // The targeted projection qualifies this owner's live header and
+            // exact descriptor. Its marker is the same semantic source marker.
+            owner
+                .live_header()
+                .map_err(|_| {
+                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+                })?
+                .marker
+                .current_vm_wire_identity()
+                .map_err(|_| {
+                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+                })?;
+            if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+                return Err(map_map_update_plan_rejection(
+                    PersistentMapRejection::SemanticContract {
+                        message: "live resident flat map is not canonical at build",
+                    },
+                ));
+            }
+            return Ok(Some(LiveSemanticObject::Resident(
+                LiveResidentSemanticObject::Descriptor(reference),
+            )));
+        }
         let source =
             LiveRegionSemanticSource::new(owner, word).map_err(map_map_update_plan_rejection)?;
         source
