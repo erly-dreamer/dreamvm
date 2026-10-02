@@ -200,7 +200,7 @@ impl SelectedScheduleTraceOperation {
     #[must_use]
     pub fn flag(self) -> u32 {
         match self {
-            Self::In | Self::Out => crate::flags::TRACE_SCHED,
+            Self::In | Self::Out => crate::flags::TRACE_SCHED | crate::flags::TRACE_SCHED_PROCS,
             _ => crate::flags::TRACE_SCHED_EXIT,
         }
     }

@@ -1922,6 +1922,23 @@ impl Scheduler {
         use dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget;
 
         loop {
+            if let Some(event) = self.pending_profile_events.schedule_front() {
+                let published = self
+                    .kernel
+                    .publish_schedule_trace(&mut self.io.port_table, event);
+                let Ok((work, incident)) = published else {
+                    return false;
+                };
+                self.env
+                    .vm_registries
+                    .runtime_metrics
+                    .add_reductions(work as u64);
+                self.pending_profile_events.pop();
+                if let Err(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                continue;
+            }
             let port_edge = self.io.port_table.selected_port_profile_front();
             let port_first = match (self.pending_profile_events.front(), port_edge.as_ref()) {
                 (None, None) => break,

@@ -2175,10 +2175,75 @@ enum PreparedSelectedCallerLinkRoute {
     Immediate(dreamvm_process::PreparedResidentSignalDelivery),
 }
 
+/// Frozen source-free scheduler edge. Destination admission may retry without
+/// resampling the trace sessions, timestamp, or suspended function.
+#[cfg(feature = "beam")]
+pub(crate) struct PendingSelectedScheduleTrace {
+    pub(crate) tracee: DreamPid,
+    operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
+    mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    timestamps: Vec<dreamvm_trace::message::TraceTimestampSnapshot>,
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedScheduleTrace {
+    pub(crate) fn capture(
+        vm: &dreamvm_bif_erlang::VmRegistries,
+        tracee: DreamPid,
+        operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
+        mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    ) -> Result<Option<Self>, ()> {
+        let routes = vm
+            .trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected_schedule_routes(&tracee, operation)
+            .map_err(|_| ())?;
+        if routes.is_empty() {
+            return Ok(None);
+        }
+        let mut timestamps = Vec::new();
+        timestamps.try_reserve_exact(routes.len()).map_err(|_| ())?;
+        timestamps.extend(routes.iter().map(|route| {
+            dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags))
+        }));
+        Ok(Some(Self {
+            tracee,
+            operation,
+            mfa,
+            routes,
+            timestamps,
+        }))
+    }
+
+    fn prepare(
+        &self,
+        state: &mut ProcessState,
+        port_table: &mut dreamvm_port::PortTable,
+    ) -> Result<PreparedSelectedRelationshipTrace, ()> {
+        prepare_selected_rootless_trace(
+            state,
+            Some(port_table),
+            &self.tracee,
+            &self.routes,
+            |index, _| {
+                let timestamp = self.timestamps[index];
+                dreamvm_process::ResidentCallTraceRecipe::schedule_event(
+                    self.tracee.clone(),
+                    self.operation,
+                    self.mfa.clone(),
+                    timestamp,
+                )
+            },
+        )
+    }
+}
+
 #[cfg(feature = "beam")]
 fn prepare_selected_relationship_trace(
     state: &mut ProcessState,
-    mut port_table: Option<&mut dreamvm_port::PortTable>,
+    port_table: Option<&mut dreamvm_port::PortTable>,
     tracee: &DreamPid,
     routes: &[dreamvm_trace::registry::SelectedProcTraceRoute],
     operation: dreamvm_process::inbox::ResidentRelationshipTraceOperation,
@@ -2186,19 +2251,8 @@ fn prepare_selected_relationship_trace(
     authored: Option<&OwnedTerm>,
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     use dreamvm_process::inbox::ResidentRelationshipTraceTarget as Target;
-    use dreamvm_trace::registry::SelectedTraceDestination as Destination;
-    let mut events = Vec::new();
-    let mut payloads = Vec::new();
-    events.try_reserve_exact(routes.len()).map_err(|_| ())?;
-    payloads.try_reserve_exact(routes.len()).map_err(|_| ())?;
-    let mut work_charged = 0usize;
-    for route in routes {
-        let Some(destination) =
-            selected_builtin_tracer_destination(&route.destination, tracee, port_table.as_deref())?
-        else {
-            continue;
-        };
-        let recipe = dreamvm_process::ResidentCallTraceRecipe::relationship_event(
+    prepare_selected_rootless_trace(state, port_table, tracee, routes, |_, route| {
+        dreamvm_process::ResidentCallTraceRecipe::relationship_event(
             tracee.clone(),
             operation,
             authored.map_or_else(
@@ -2206,7 +2260,34 @@ fn prepare_selected_relationship_trace(
                 |source| Target::Owned(source.clone()),
             ),
             dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags)),
-        );
+        )
+    })
+}
+
+#[cfg(feature = "beam")]
+fn prepare_selected_rootless_trace(
+    state: &mut ProcessState,
+    mut port_table: Option<&mut dreamvm_port::PortTable>,
+    tracee: &DreamPid,
+    routes: &[dreamvm_trace::registry::SelectedProcTraceRoute],
+    mut recipe: impl FnMut(
+        usize,
+        &dreamvm_trace::registry::SelectedProcTraceRoute,
+    ) -> dreamvm_process::ResidentCallTraceRecipe,
+) -> Result<PreparedSelectedRelationshipTrace, ()> {
+    use dreamvm_trace::registry::SelectedTraceDestination as Destination;
+    let mut events = Vec::new();
+    let mut payloads = Vec::new();
+    events.try_reserve_exact(routes.len()).map_err(|_| ())?;
+    payloads.try_reserve_exact(routes.len()).map_err(|_| ())?;
+    let mut work_charged = 0usize;
+    for (index, route) in routes.iter().enumerate() {
+        let Some(destination) =
+            selected_builtin_tracer_destination(&route.destination, tracee, port_table.as_deref())?
+        else {
+            continue;
+        };
+        let recipe = recipe(index, route);
         match destination {
             Destination::Process(tracer) => {
                 let Some(route) = state.prepare_resident_delivery_route(&tracer)? else {
@@ -11914,6 +11995,20 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    /// Admit and publish one frozen rootless schedule edge under this lease.
+    pub(crate) fn publish_running_schedule_trace(
+        &mut self,
+        port_table: &mut dreamvm_port::PortTable,
+        event: &PendingSelectedScheduleTrace,
+    ) -> Result<(usize, std::thread::Result<()>), ()> {
+        let prepared = event.prepare(self.context.state, port_table)?;
+        let work = prepared.work_charged;
+        Ok((
+            work,
+            publish_selected_relationship_trace(&mut self.context, Some(port_table), prepared),
+        ))
+    }
+
     /// Whether this exact active slot has committed its resident terminal.
     ///
     /// The task remains borrowed until the outer lease finishes the prepared
@@ -47518,6 +47613,21 @@ impl ProcessKernel {
                 retirement_incident,
             },
         }
+    }
+
+    /// Retry the frozen source-free system FIFO without re-leasing its source.
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_schedule_trace(
+        &mut self,
+        port_table: &mut dreamvm_port::PortTable,
+        event: &PendingSelectedScheduleTrace,
+    ) -> Result<(usize, std::thread::Result<()>), ()> {
+        let prepared = event.prepare(&mut self.state, port_table)?;
+        let work = prepared.work_charged;
+        let published = self.with_resident_owner(|owner| {
+            publish_selected_relationship_trace(owner, Some(port_table), prepared)
+        });
+        Ok((work, published))
     }
 
     /// Publish one already-prepared rootless build into an exact mailbox.

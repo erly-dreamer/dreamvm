@@ -792,14 +792,21 @@ pub enum RunResult {
     HaltRequested(i32),
 }
 
-/// One scheduler slot's uncommitted profile events in source order.
+/// One scheduler slot's source-free system events in publication order.
+/// The profile seats retain their existing bound; a slot admits its schedule
+/// pair before dispatch, so the out edge cannot exhaust the queue.
 ///
 /// This has no allocator path at an activity edge. A refused front stays in
 /// place and stops the next BEAM dispatch until publication or target loss.
 pub(crate) struct PendingSelectedSystemProfiles {
-    entries: [Option<dreamvm_bif_erlang::system_profile::SelectedProfileEvent>; 8],
+    entries: [Option<PendingSelectedSystemEvent>; 10],
     len: usize,
     vm: std::sync::Weak<dreamvm_bif_erlang::vm_registries::VmRegistries>,
+}
+
+enum PendingSelectedSystemEvent {
+    Profile(dreamvm_bif_erlang::system_profile::SelectedProfileEvent),
+    Schedule(crate::process_kernel::PendingSelectedScheduleTrace),
 }
 
 impl PendingSelectedSystemProfiles {
@@ -816,14 +823,42 @@ impl PendingSelectedSystemProfiles {
             self.len < self.entries.len(),
             "one slot exceeded its profile event seats"
         );
-        self.entries[self.len] = Some(event);
+        self.entries[self.len] = Some(PendingSelectedSystemEvent::Profile(event));
         self.len += 1;
     }
 
     pub(crate) fn front(
         &self,
     ) -> Option<&dreamvm_bif_erlang::system_profile::SelectedProfileEvent> {
-        self.entries[0].as_ref()
+        match self.entries[0].as_ref() {
+            Some(PendingSelectedSystemEvent::Profile(event)) => Some(event),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn schedule_front(
+        &self,
+    ) -> Option<&crate::process_kernel::PendingSelectedScheduleTrace> {
+        match self.entries[0].as_ref() {
+            Some(PendingSelectedSystemEvent::Schedule(event)) => Some(event),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn schedule_pair_fits(&self) -> bool {
+        self.entries.len().saturating_sub(self.len) >= 2
+    }
+
+    pub(crate) fn push_schedule(
+        &mut self,
+        event: crate::process_kernel::PendingSelectedScheduleTrace,
+    ) {
+        assert!(
+            self.len < self.entries.len(),
+            "an admitted schedule edge owns its FIFO seat"
+        );
+        self.entries[self.len] = Some(PendingSelectedSystemEvent::Schedule(event));
+        self.len += 1;
     }
 
     pub(crate) fn pop(&mut self) {
@@ -840,7 +875,9 @@ impl Drop for PendingSelectedSystemProfiles {
     fn drop(&mut self) {
         if let Some(vm) = self.vm.upgrade() {
             for event in self.entries.iter().flatten() {
-                vm.cancel_selected_system_profile_delivery(event.sequence);
+                if let PendingSelectedSystemEvent::Profile(event) = event {
+                    vm.cancel_selected_system_profile_delivery(event.sequence);
+                }
             }
         }
     }
