@@ -2341,8 +2341,16 @@ impl PendingSelectedPortTrace {
                 ..
             } => (tracee, *timestamp, 4, operation.atom_name()),
             Parts::Spawn {
-                tracee, timestamp, ..
-            } => (tracee, *timestamp, 5, "spawn"),
+                tracee,
+                timestamp,
+                spawned,
+                ..
+            } => (
+                tracee,
+                *timestamp,
+                5,
+                if *spawned { "spawned" } else { "spawn" },
+            ),
             Parts::Relationship {
                 tracee,
                 timestamp,

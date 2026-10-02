@@ -1057,6 +1057,13 @@ pub struct PreparedSelectedLinkTraceTarget {
 }
 
 impl PreparedSelectedLinkTraceTarget {
+    /// Derived process event gate for the admitted destination rows.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn aggregate_flags(&self) -> u32 {
+        self.aggregate_flags
+    }
+
     #[must_use]
     pub fn routes(&self) -> &[SelectedProcTraceRoute] {
         &self.routes
@@ -1137,6 +1144,74 @@ impl SessionMap {
         Ok(SelectedLinkTraceInheritance { changes })
     }
 
+    /// Freeze local spawn inheritance and future-process defaults.
+    ///
+    /// Parent SOS or linked SOL memberships replace the corresponding child's
+    /// default session row. One-shot flags clear in both the admitted child
+    /// snapshot and the parent only after successful child publication.
+    ///
+    /// # Errors
+    /// Returns allocation refusal before mutating either process membership.
+    pub fn prepare_selected_spawn_trace_source(
+        &self,
+        source: &ErlPid,
+        linked: bool,
+    ) -> Result<SelectedLinkTraceInheritance, SelectedTraceePublicationRejection> {
+        use crate::flags::{TRACE_SOL, TRACE_SOL1, TRACE_SOS, TRACE_SOS1, TRACEE_FLAGS};
+        let mut changes = Vec::new();
+        changes
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        for (&session_id, row) in &self.0 {
+            let inherited = row.selected_tracees.get(source).filter(|(flags, _, _)| {
+                flags & (TRACE_SOS | TRACE_SOS1) != 0
+                    || linked && flags & (TRACE_SOL | TRACE_SOL1) != 0
+            });
+            let (flags_on, flags_off, association, registration_order) =
+                if let Some((flags, association, order)) = inherited {
+                    let clear_spawn = if flags & TRACE_SOS1 != 0 {
+                        TRACE_SOS | TRACE_SOS1
+                    } else {
+                        0
+                    };
+                    let clear_link = if linked && flags & TRACE_SOL1 != 0 {
+                        TRACE_SOL | TRACE_SOL1
+                    } else {
+                        0
+                    };
+                    (
+                        *flags & TRACEE_FLAGS,
+                        clear_spawn | clear_link,
+                        association,
+                        *order,
+                    )
+                } else if let Some((flags, association)) = row.selected_new_process_trace.as_ref() {
+                    (*flags & TRACEE_FLAGS, 0, association, session_id)
+                } else {
+                    continue;
+                };
+            let session_handle = if session_id == SESSION_DEFAULT {
+                None
+            } else {
+                let Some(handle) = row.selected_session_handle.as_ref().and_then(Weak::upgrade)
+                else {
+                    continue;
+                };
+                Some(handle)
+            };
+            changes.push(SelectedLinkTraceChange {
+                session_id,
+                flags_on,
+                flags_off,
+                association: association.clone(),
+                registration_order,
+                session_handle,
+            });
+        }
+        changes.sort_unstable_by_key(|change| change.registration_order);
+        Ok(SelectedLinkTraceInheritance { changes })
+    }
+
     /// Clear one-shot source flags only after the ordered link is admitted.
     /// The same guard that froze the source excludes intervening trace changes.
     ///
@@ -1186,6 +1261,27 @@ impl SessionMap {
         target: &ErlPid,
         inheritance: &SelectedLinkTraceInheritance,
     ) -> Result<PreparedSelectedLinkTraceTarget, SelectedTraceePublicationRejection> {
+        self.prepare_selected_trace_target(target, inheritance, false)
+    }
+
+    /// Reserve the exact local spawn rows and their child process-event routes.
+    ///
+    /// # Errors
+    /// Returns allocation refusal before child or registry publication.
+    pub fn prepare_selected_spawn_trace_target(
+        &mut self,
+        target: &ErlPid,
+        inheritance: &SelectedLinkTraceInheritance,
+    ) -> Result<PreparedSelectedLinkTraceTarget, SelectedTraceePublicationRejection> {
+        self.prepare_selected_trace_target(target, inheritance, true)
+    }
+
+    fn prepare_selected_trace_target(
+        &mut self,
+        target: &ErlPid,
+        inheritance: &SelectedLinkTraceInheritance,
+        replace_target: bool,
+    ) -> Result<PreparedSelectedLinkTraceTarget, SelectedTraceePublicationRejection> {
         use crate::flags::TRACE_PROCS;
         let mut changes = Vec::new();
         let mut retired = Vec::new();
@@ -1213,9 +1309,12 @@ impl SessionMap {
                 continue;
             }
             let previous = row.selected_tracees.get(target);
-            let flags =
-                (previous.map_or(0, |(flags, _, _)| *flags) | change.flags_on) & !change.flags_off;
-            let association = if change.association.destination().is_some() {
+            let flags = if replace_target {
+                change.flags_on & !change.flags_off
+            } else {
+                (previous.map_or(0, |(flags, _, _)| *flags) | change.flags_on) & !change.flags_off
+            };
+            let association = if replace_target || change.association.destination().is_some() {
                 change.association.clone()
             } else {
                 previous.map_or_else(

@@ -1278,6 +1278,7 @@ pub enum ResidentRelationshipTraceTarget {
 #[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
     Spawn {
+        spawned: bool,
         child: dreamvm_term::Pid,
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
@@ -1326,6 +1327,7 @@ enum ResidentCallTraceRecipeKind {
 #[derive(Clone, Debug)]
 enum ResidentCallTraceShape {
     Spawn {
+        spawned: bool,
         child: dreamvm_term::Pid,
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
@@ -1464,6 +1466,7 @@ impl ResidentSendTraceRecipe {
 pub enum ResidentTracePortParts {
     /// `{trace, Parent, spawn, Child, {Module, Function, Arguments}}`.
     Spawn {
+        spawned: bool,
         tracee: dreamvm_term::Pid,
         child: dreamvm_term::Pid,
         module: erly_symbols::Atom,
@@ -2485,11 +2488,13 @@ impl ResidentCallTraceRecipe {
                 }
             }
             ResidentCallTraceRecipeKind::Spawn {
+                spawned,
                 child,
                 module,
                 function,
                 arguments,
             } => ResidentTracePortParts::Spawn {
+                spawned,
                 tracee: self.tracee,
                 child,
                 module,
@@ -2518,16 +2523,36 @@ impl ResidentCallTraceRecipe {
         arguments: OwnedTerm,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
+        let spawned = false;
         Self {
             tracee,
             timestamp,
             kind: ResidentCallTraceRecipeKind::Spawn {
+                spawned,
                 child,
                 module,
                 function,
                 arguments,
             },
         }
+    }
+
+    /// Retain the exact MFA for the child's selected `spawned` event.
+    #[doc(hidden)]
+    pub fn spawned_event(
+        tracee: dreamvm_term::Pid,
+        parent: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arguments: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        let mut recipe = Self::spawn_event(tracee, parent, module, function, arguments, timestamp);
+        let ResidentCallTraceRecipeKind::Spawn { spawned, .. } = &mut recipe.kind else {
+            unreachable!("the spawn constructor retains its exact recipe kind")
+        };
+        *spawned = true;
+        recipe
     }
 
     /// Freeze one collection edge without retaining source process words.
@@ -2762,11 +2787,13 @@ impl ResidentCallTraceRecipe {
                 }
             }
             ResidentCallTraceRecipeKind::Spawn {
+                spawned,
                 child,
                 module,
                 function,
                 ..
             } => ResidentCallTraceShape::Spawn {
+                spawned: *spawned,
                 child: child.clone(),
                 module: module.clone(),
                 function: function.clone(),
@@ -2812,7 +2839,13 @@ impl ResidentCallTraceRecipe {
                     }
                 }
                 ResidentCallTraceShape::Schedule { operation, .. } => operation.atom_name(),
-                ResidentCallTraceShape::Spawn { .. } => "spawn",
+                ResidentCallTraceShape::Spawn { spawned, .. } => {
+                    if *spawned {
+                        "spawned"
+                    } else {
+                        "spawn"
+                    }
+                }
                 ResidentCallTraceShape::Call { .. } => "call",
                 ResidentCallTraceShape::Return { value, .. } => {
                     if *value {
@@ -3008,7 +3041,9 @@ impl ResidentCallTraceRecipe {
             return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
         }
         match self.kind {
-            ResidentCallTraceRecipeKind::Spawn { arguments, .. } => roots.push(arguments),
+            ResidentCallTraceRecipeKind::Spawn {
+                spawned, arguments, ..
+            } => roots.push(arguments),
             ResidentCallTraceRecipeKind::Call {
                 arguments, result, ..
             } => {
@@ -3034,6 +3069,7 @@ impl ResidentCallTraceRecipe {
     ) -> Self {
         let kind = match shape {
             ResidentCallTraceShape::Spawn {
+                spawned,
                 child,
                 module,
                 function,
@@ -3042,6 +3078,7 @@ impl ResidentCallTraceRecipe {
                 let arguments = roots.next().expect("one spawn argument list is retained");
                 debug_assert!(roots.next().is_none());
                 ResidentCallTraceRecipeKind::Spawn {
+                    spawned,
                     child,
                     module,
                     function,
