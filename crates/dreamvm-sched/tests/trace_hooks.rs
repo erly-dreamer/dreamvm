@@ -808,6 +808,52 @@ fn gc_trace_event_emitted() {
     }
 }
 
+/// A fullsweep limit chooses an already-needed collection's kind; it does not
+/// request collection (OTP erl_gc.h:132 and erl_gc.c:800).
+#[test]
+fn fullsweep_after_zero_does_not_request_gc_without_pressure() {
+    let (mut sched, module) = build_sched_with_trace_events();
+    let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
+    let function = sched.atom_table().intern("do_nothing_exit").unwrap();
+    let target_pid = sched.spawn_activated_module(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts {
+            min_heap_size: Some(4_096),
+            fullsweep_after: Some(0),
+            ..SpawnOpts::default()
+        },
+    );
+    sched
+        .test_with_resident_mut_preserving_membership(&target_pid, |process| {
+            process.flags.trace_flags |= trace_flags::TRACE_GC;
+            process.flags.tracer = Some(tracer_pid.clone());
+        })
+        .expect("target exists before first schedule");
+    register_tracee(&mut sched, &target_pid, &tracer_pid, trace_flags::TRACE_GC);
+    let mut exited = false;
+    for _ in 0..5_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == target_pid => {
+                exited = true;
+                break;
+            }
+            RunResult::Exception(pid, error) if pid == target_pid => {
+                panic!("allocation-free target raised: {error:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        exited,
+        "allocation-free target must exit within its slot bound"
+    );
+    assert_eq!(take_messages(&mut sched, &tracer_pid), Vec::<Term>::new());
+}
+
 /// F5 fix: the gc start event must arrive in the tracer mailbox BEFORE the end
 /// event, i.e. start is emitted before the sweep runs, end after.
 ///
