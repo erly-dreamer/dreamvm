@@ -66,8 +66,9 @@ result. This follows pinned OTP `utils.c::eq` and `erts_cmp_compound`, which
 skip identical terms before descendant comparison. Activated, Store, Hybrid
 and candidate namespaces retain their ordinary comparison path.
 
-Hybrid binding preflight borrows pending left, right and hash task loci in
-that order. Only an actual Hybrid child copies its retained checkpoint for
+Resident and Hybrid binding preflight borrow pending left, right and hash
+task loci in that order. Resident child probes copy only role and field
+coordinates. Only an actual Hybrid child copies its retained checkpoint for
 exact source and pending-need validation; unrelated task variants do not
 materialize a child cohort. Binding admission leaves the task loci unchanged.
 

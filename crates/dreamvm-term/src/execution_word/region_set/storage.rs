@@ -7883,9 +7883,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         let word = roots
             .word(role)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
-        // A Hybrid map is already an exact published descriptor object. The
-        // generic semantic projection below rebuilds the cold directory to
-        // discover that same object on every snapshot or candidate step.
+        // A Hybrid map is already an exact published descriptor object.
+        // Qualify its targeted authority directly rather than projecting the
+        // same object again through the generic semantic view.
         if let Some((reference, descriptor)) = owner.map_update_hamt_descriptor_with_reference(word)
             && matches!(&descriptor.semantic, HamtSemanticAuthority::Hybrid { .. })
         {
@@ -10327,14 +10327,14 @@ impl PreparedLexicalSemanticWorkspace {
     fn pending_rooted_resident_children(
         &self,
     ) -> [Option<(PreparedMapUpdateResidentSemanticTaskSide, usize, usize)>; 3] {
-        let pair = match self.pair_tasks.last().copied() {
+        let pair = match self.pair_tasks.last() {
             Some(PreparedLexicalSemanticPairTask::Values { left, right, .. }) => [
                 Some((PreparedMapUpdateResidentSemanticTaskSide::PairLeft, left)),
                 Some((PreparedMapUpdateResidentSemanticTaskSide::PairRight, right)),
             ],
             _ => [None, None],
         };
-        let hash = match self.hash_tasks.last().copied() {
+        let hash = match self.hash_tasks.last() {
             Some(PreparedLexicalSemanticHashTask::Value(locus)) => {
                 Some((PreparedMapUpdateResidentSemanticTaskSide::HashValue, locus))
             }
@@ -10349,7 +10349,7 @@ impl PreparedLexicalSemanticWorkspace {
             else {
                 return None;
             };
-            Some((task, parent_role, index))
+            Some((task, *parent_role, *index))
         })
     }
 
