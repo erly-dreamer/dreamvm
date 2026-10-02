@@ -140,6 +140,13 @@ does not enumerate unrelated execution roots. Capacity misses retain their
 prepared receipt, precharge the existing moving transaction, and admit the
 complete running inventory before growth and semantic refresh.
 
+Yielding non-cons results qualify their retained local roots before trying
+the existing nonmoving term-tail writer. Fitting results publish without
+enumerating unrelated roots. Shape and capacity misses retain that prepared
+receipt and admit the complete running inventory before moving installation.
+Larger pin cohorts retain the original complete-inventory route. Preparation
+and inventory work remain conservatively charged before fallible admission.
+
 The selected yielding map snapshot keeps each prepared resident key or value
 root in the complete running inventory while the heap appends its result cons.
 On B5 growth the same inventory rewrites every holder and refreshes the
