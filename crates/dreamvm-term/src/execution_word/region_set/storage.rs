@@ -64830,21 +64830,29 @@ mod tests {
                 tail: Box::new(EtfTerm::Nil),
             },
         )]);
+        let external_fun = EtfTerm::Export(erly_etf::Export {
+            module: Atom::known("maps"),
+            function: Atom::known("remove"),
+            arity: 2,
+        });
+        let mixed_literal = EtfTerm::Tuple(vec![nonempty_map.clone(), external_fun.clone()]);
         let cohort = domain
             .lease
             .activate_module_literal_image(
                 &[
                     ModuleLiteralInput::etf(&empty_maps),
                     ModuleLiteralInput::etf(&nonempty_map),
+                    ModuleLiteralInput::etf(&external_fun),
+                    ModuleLiteralInput::etf(&mixed_literal),
                 ],
                 module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
             .unwrap();
-        for literal_index in 0..2 {
+        for literal_index in 0..4 {
             let faults = if literal_index == 0 {
                 vec![None, Some(FragmentHeapCopyFaultPoint::BeforeSwap)]
-            } else {
+            } else if literal_index == 1 {
                 vec![
                     None,
                     Some(FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox),
@@ -64852,6 +64860,12 @@ mod tests {
                         map: 1,
                         child: 2,
                     }),
+                    Some(FragmentHeapCopyFaultPoint::BeforeSwap),
+                ]
+            } else {
+                vec![
+                    None,
+                    Some(FragmentHeapCopyFaultPoint::BeforeFunDestinationChildrenBox),
                     Some(FragmentHeapCopyFaultPoint::BeforeSwap),
                 ]
             };
@@ -64863,7 +64877,7 @@ mod tests {
                 let grown = match fixture.owner.grow_stopped(
                     fixture.roots,
                     B5Growth {
-                        young_capacity: descriptor.young_capacity + 3,
+                        young_capacity: descriptor.young_capacity + 5,
                         old_capacity: descriptor.old_capacity,
                         cold_capacity: descriptor.cold_capacity + 2,
                     },
@@ -64934,11 +64948,11 @@ mod tests {
                     assert_eq!(after.requested_bytes, before.requested_bytes);
                     assert_eq!(
                         after.descriptor.young_len,
-                        before.descriptor.young_len + if literal_index == 0 { 3 } else { 2 }
+                        before.descriptor.young_len + [3, 2, 0, 5][literal_index]
                     );
                     assert_eq!(
                         after.descriptor.cold_len,
-                        before.descriptor.cold_len + if literal_index == 0 { 2 } else { 1 }
+                        before.descriptor.cold_len + [2, 1, 1, 2][literal_index]
                     );
                     assert_eq!(
                         &after.descriptors[..before.descriptors.len()],
@@ -64998,7 +65012,7 @@ mod tests {
                                 Some(ResidentDescriptorView::FlatMap(map)) if map.pair_count == 0 && map.children.slots.is_empty()));
                         }).unwrap().unwrap();
                     }
-                } else {
+                } else if literal_index == 1 {
                     let Some(ResidentDescriptorView::FlatMap(map)) = value.external_descriptor().unwrap() else {
                         panic!("the frozen nonempty map retains its Flat descriptor");
                     };
@@ -65009,6 +65023,40 @@ mod tests {
                             assert_eq!(head.as_small(), Some(0));
                             assert!(tail.is_nil());
                         }).unwrap().unwrap();
+                    }).unwrap();
+                } else {
+                    let fun_word = if literal_index == 3 {
+                        assert_eq!(value.tuple_arity().unwrap(), Some(2));
+                        value.with_tuple_element(0, |map| {
+                            let Some(ResidentDescriptorView::FlatMap(map)) = map.external_descriptor().unwrap() else {
+                                panic!("the mixed literal retains its Flat map");
+                            };
+                            assert_eq!(map.pair_count, 1);
+                            assert_eq!(map.children.slots[0], ExecutionWord::small(0).unwrap());
+                            owner.with_owner_term_ref(map.children.slots[1], |list| {
+                                list.with_cons(|head, tail| {
+                                    assert_eq!(head.as_small(), Some(0));
+                                    assert!(tail.is_nil());
+                                }).unwrap().unwrap();
+                            }).unwrap();
+                        }).unwrap().unwrap();
+                        value.tuple_element_word(1).unwrap().unwrap()
+                    } else {
+                        commit.exported_roots[0]
+                    };
+                    owner.with_owner_term_ref(fun_word, |fun| {
+                        let Some(fun) = fun.fun_metadata().unwrap() else {
+                            panic!("the literal retains its external fun descriptor");
+                        };
+                        assert_eq!(fun.kind, FunKind::External);
+                        assert_eq!(fun.module.atom().as_str(), "maps");
+                        assert_eq!(fun.function.atom().as_str(), "remove");
+                        assert_eq!(fun.arity, 2);
+                        assert_eq!(fun.environment_len, 0);
+                        assert!(fun.creator.is_none());
+                        assert!(fun.new_uniq.is_none());
+                        assert_eq!(fun.fun_label, u32::MAX);
+                        assert_eq!((fun.index, fun.old_index, fun.old_uniq), (0, 0, 0));
                     }).unwrap();
                 }
             }).unwrap();
