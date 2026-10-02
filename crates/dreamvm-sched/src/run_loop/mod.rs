@@ -4867,6 +4867,7 @@ impl Scheduler {
                         }
                     }
                 }
+                let pre_iteration_fcalls = task.interp.fcalls;
                 let (
                     iteration_result,
                     iteration_wakeups,
@@ -5143,6 +5144,16 @@ impl Scheduler {
                                 continue;
                             }
                         };
+                        // The scoped read loan has ended and this exact root
+                        // admission committed. Renew only after positive work,
+                        // preserving the remaining canonical reduction budget.
+                        if !allocation_retry
+                            && task.interp.fcalls > 0
+                            && task.interp.fcalls < pre_iteration_fcalls
+                        {
+                            lexical_semantic_read_used = false;
+                            continue;
+                        }
                         let attempt = if allocation_retry {
                             active_kernel
                                 .lexical_semantic_service_attempt()

@@ -3746,3 +3746,9 @@ frame and need qualify the existing source and nil tail; no complete process
 inventory is built for this projection. Allocation refusal retains the pending
 need and original charged retry, while collection keeps visiting and refreshing
 the same session roots.
+
+A completed lexical semantic root admission may continue in the same run slot
+only when its ended scoped read loan spent positive canonical reductions and
+leaves budget remaining. Only that successful admission renews the local read
+allowance. Pending work, capacity service, allocation refusal and zero-spend
+steps keep the original nominated service boundary and unchanged budget.

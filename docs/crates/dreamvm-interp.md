@@ -1863,9 +1863,12 @@ A successful lexical equality, ordering, or hash terminal releases its completed
 read allowance only after charging exact work and ending the scoped term loan.
 The resident holder and workspace must be fully clear, with no instruction
 barrier and positive remaining reductions. Pending work, capacity or child-root
-requests, duplicate-root retirement, and errors retain the allowance. Map
-membership and map-element selection retain their instruction barriers and
-therefore keep their original resume precedence.
+requests, duplicate-root retirement, and errors retain the allowance. After
+an exact child-root admission finishes, the scheduler can renew it for the
+same instruction only when the ended scoped loan spent positive reductions
+and leaves budget remaining. Zero-spend admission keeps its service boundary.
+Map membership and map-element selection retain their instruction barriers
+and therefore keep their original resume precedence.
 
 A committed exception unwind retires the abandoned instruction's resident
 semantic holder and task-owned workspace barrier before the caught execution
