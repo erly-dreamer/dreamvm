@@ -24965,6 +24965,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         )])?;
         let pair_order = boxed([0usize])?;
         let pair_scratch = boxed([0usize])?;
+        // The shared selected-group consumer publishes into pre-admitted
+        // selection storage, just as it does for opcode-authored pairs.
+        let mut selections = Vec::new();
+        selections
+            .try_reserve_exact(1)
+            .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+        if selections.capacity() != 1 {
+            return Err(MapUpdateSettlementFailure::Allocation);
+        }
         let dst = self
             .reserve_operand_destination(Register::X(0))
             .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
@@ -25000,7 +25009,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             result_initialized: false,
             pair_order,
             pair_scratch,
-            selections: Vec::new(),
+            selections,
             semantic_plan: None,
             source_kind: None,
             candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
