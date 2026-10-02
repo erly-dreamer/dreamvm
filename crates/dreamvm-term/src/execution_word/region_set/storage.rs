@@ -19554,7 +19554,7 @@ enum PreparedMultiFragmentHeapCopy {
 }
 
 struct PreparedEmptyMapAppend {
-    literal_origins: Vec<ResidentLiteralOrigin>,
+    literal_origins: Option<Vec<ResidentLiteralOrigin>>,
     tail: PreparedTermBuildTail<'static>,
     map: PreparedFragmentFlatMap,
     existing_roots: Box<[ExecutionWord]>,
@@ -19563,7 +19563,7 @@ struct PreparedEmptyMapAppend {
 }
 
 struct PreparedDirectLiteralAppend {
-    literal_origins: Vec<ResidentLiteralOrigin>,
+    literal_origins: Option<Vec<ResidentLiteralOrigin>>,
     tail: PreparedTermBuildTail<'static>,
     starts: Box<[DirectStartShape]>,
     existing_roots: Box<[ExecutionWord]>,
@@ -20561,14 +20561,11 @@ impl<'owner> LiveB5Source<'owner> {
         Ok(None)
     }
 
-    fn append_prepared_literal_origins(
-        origins: &mut Vec<ResidentLiteralOrigin>,
+    fn count_new_literal_origins(
         lease: &SchedulerTermLease,
         fragments: &[FragmentHeapCopySource],
         plans: &[FragmentCopyPlan],
-        destination_base: NonNull<u8>,
-        destination: &DirectLayout,
-    ) -> Result<(), FragmentHeapCopyRejection> {
+    ) -> Result<usize, FragmentHeapCopyRejection> {
         if fragments.len() != plans.len() {
             return Err(FragmentHeapCopyRejection::InvalidRoot);
         }
@@ -20593,6 +20590,18 @@ impl<'owner> LiveB5Source<'owner> {
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
             }
         }
+        Ok(additional)
+    }
+
+    fn append_prepared_literal_origins(
+        origins: &mut Vec<ResidentLiteralOrigin>,
+        lease: &SchedulerTermLease,
+        fragments: &[FragmentHeapCopySource],
+        plans: &[FragmentCopyPlan],
+        destination_base: NonNull<u8>,
+        destination: &DirectLayout,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        let additional = Self::count_new_literal_origins(lease, fragments, plans)?;
         if additional == 0 {
             return Ok(());
         }
@@ -20628,7 +20637,10 @@ impl<'owner> LiveB5Source<'owner> {
         lease: &SchedulerTermLease,
         fragments: &[FragmentHeapCopySource],
         plans: &[FragmentCopyPlan],
-    ) -> Result<Vec<ResidentLiteralOrigin>, FragmentHeapCopyRejection> {
+    ) -> Result<Option<Vec<ResidentLiteralOrigin>>, FragmentHeapCopyRejection> {
+        if Self::count_new_literal_origins(lease, fragments, plans)? == 0 {
+            return Ok(None);
+        }
         let mut origins = self
             .prepare_literal_origin_relocation(self.base, &self.direct, None)
             .map_err(map_fragment_relocation_rejection)?;
@@ -20640,7 +20652,7 @@ impl<'owner> LiveB5Source<'owner> {
             self.base,
             &self.direct,
         )?;
-        Ok(origins)
+        Ok(Some(origins))
     }
 
     fn prepare_literal_origin_relocation(
@@ -26746,7 +26758,7 @@ impl RegionSetOwner {
                         starts: &starts,
                         ..tail
                     },
-                    Some(literal_origins),
+                    literal_origins,
                 );
                 #[cfg(test)]
                 if copy_faults.panics_on_source_retirement() {
@@ -29471,10 +29483,7 @@ impl RegionSetOwner {
                     starts: &prepared.starts,
                     ..prepared.tail
                 };
-                self.commit_prepared_term_tail_with_literal_origins(
-                    tail,
-                    Some(prepared.literal_origins),
-                );
+                self.commit_prepared_term_tail_with_literal_origins(tail, prepared.literal_origins);
                 (
                     prepared.existing_roots,
                     prepared.exported_roots,
@@ -29497,7 +29506,7 @@ impl RegionSetOwner {
                 prepared.tail.records[0].1 = Some(ResidentDescriptorInput::FlatMap(record));
                 self.commit_prepared_term_tail_with_literal_origins(
                     prepared.tail,
-                    Some(prepared.literal_origins),
+                    prepared.literal_origins,
                 );
                 (
                     prepared.existing_roots,
@@ -61801,7 +61810,53 @@ mod tests {
             })
             .unwrap();
         assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
-        owner.close();
+        let origins = owner.live_header().unwrap().literal_origins.clone();
+        assert!(!origins.is_empty());
+        let original_root_count = roots.len();
+        let mut all_roots = roots.into_vec();
+        all_roots.extend(commit.exported_roots.iter().copied());
+        let collected = owner
+            .collect_stopped(all_roots.into_boxed_slice())
+            .ok()
+            .expect("complete roots preserve literal origins through collection");
+        assert_eq!(collected.retirement_incident, None);
+        assert_eq!(
+            collected.roots[original_root_count],
+            collected.roots[original_root_count + 1]
+        );
+        let forwarded = &collected.owner.live_header().unwrap().literal_origins;
+        assert_eq!(forwarded.len(), origins.len());
+        for origin in &origins {
+            let current = forwarded
+                .iter()
+                .find(|current| {
+                    current.origin.same_source(&origin.origin)
+                        && current.source_root == origin.source_root
+                })
+                .expect("each surviving exact source coordinate is forwarded");
+            collected
+                .owner
+                .with_term_ref(&domain.lease, current.word, |_| ())
+                .expect("forwarded metadata names the current owner");
+        }
+        let original_roots = collected.roots[..original_root_count]
+            .to_vec()
+            .into_boxed_slice();
+        let collected = collected
+            .owner
+            .collect_stopped(original_roots)
+            .ok()
+            .expect("dropping literal roots collects their weak origins");
+        assert_eq!(collected.retirement_incident, None);
+        assert!(
+            collected
+                .owner
+                .live_header()
+                .unwrap()
+                .literal_origins
+                .is_empty()
+        );
+        collected.owner.close();
     }
 
     #[test]

@@ -185,6 +185,7 @@ jobs:
             execution_word::region_set::storage::tests::b5_repacked_roots_and_unreachable_writable_retire_exactly
             execution_word::region_set::storage::tests::b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct
             execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners
+            execution_word::region_set::storage::tests::activated_direct_literal_graph_appends_without_relocating_retained_roots
             execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement
             execution_word::region_set::storage::tests::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement
             execution_word::region_set::storage::tests::b5_miri_fragment_resource_copy_alias_fault_relocation_and_retirement
