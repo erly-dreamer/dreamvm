@@ -533,8 +533,11 @@ point-query machinery. A matched route imports its qualified base value or
 pins its current overlay value into the original GetMapElements selection.
 Flat maps and nested semantic ordering retain their existing paths.
 
-Bounded tuple/cons tail attempts precharge only their sealed local extents and
-transient pin scratch, including atom-name bytes before canonical resolution.
+Bounded tuple/cons/FlatMap tail attempts precharge only their sealed local
+extents and transient pin scratch, including atom-name bytes before canonical
+resolution. Already ordered FlatMap children also charge typed record, slot
+and child scratch work. Exact pair/child and cold-record counts retain the
+same local bounds; no key comparison, Store walk or binary lease is added.
 Resolved atoms retain the ordinary identity checks and inline publication.
 No existing owner payload moves on that path. A retained miss pays the ordinary
 physical source, destination and deep-payload charge

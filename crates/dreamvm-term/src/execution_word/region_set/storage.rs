@@ -25895,14 +25895,15 @@ impl RegionSetOwner {
         )
     }
 
-    /// Charge an eligible bounded tuple/cons tail without walking source payloads.
+    /// Charge an eligible bounded tuple/cons/FlatMap tail without source payload walks.
     ///
     /// An ineligible plan returns `false` without charging; it still requires
     /// the ordinary complete build precharge. A tail miss likewise requires
     /// complete moving precharge before inventory admission.
     ///
     /// # Errors
-    /// Returns a term-domain rejection for an unavailable exact owner lease.
+    /// Returns a term-domain rejection for an unavailable exact owner lease,
+    /// or a capacity/invalid-build rejection for inconsistent map counts.
     #[doc(hidden)]
     pub fn charge_bounded_term_tail_attempt(
         &self,
@@ -25918,20 +25919,39 @@ impl RegionSetOwner {
             || plan.nodes.len() > 64
             || plan.values.len() > 256
             || plan.direct_words > 256
-            || plan.cold_descriptors != 0
             || plan.young_binary_words != 0
             || !plan.nodes.iter().all(|node| {
                 matches!(
                     node,
-                    TermBuildNode::Tuple { .. } | TermBuildNode::Cons { .. }
+                    TermBuildNode::Tuple { .. }
+                        | TermBuildNode::Cons { .. }
+                        | TermBuildNode::FlatMap { .. }
                 )
             })
         {
             return Ok(false);
         }
         let mut children = 0_usize;
+        let mut map_records = 0_usize;
         for node in &plan.nodes {
+            if let TermBuildNode::FlatMap {
+                pair_count,
+                children,
+            } = node
+            {
+                if pair_count
+                    .checked_mul(2)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?
+                    != children.len()
+                {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                map_records += 1;
+            }
             children = children.saturating_add(node.selected_census_child_count()?);
+        }
+        if map_records != plan.cold_descriptors {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         if children > 256 {
             return Ok(false);
@@ -25953,10 +25973,19 @@ impl RegionSetOwner {
                 _ => 0,
             })
         });
+        // FlatMap tails resolve already ordered children and create only
+        // their typed descriptor, slot and scratch. No Store walk is required.
+        let map_bytes = map_records.saturating_mul(
+            size_of::<ResidentFlatMapDescriptor>()
+                .saturating_add(size_of::<ColdDescriptorSlot>())
+                .saturating_add(size_of::<DescriptorRecordPlan>())
+                .saturating_add(size_of::<Option<PreparedTermBuildTailRecord>>()),
+        );
         charge(
             slots
                 .saturating_add(atom_bytes)
                 .saturating_mul(128)
+                .saturating_add(map_bytes.saturating_mul(128))
                 .saturating_add(
                     plan.nodes
                         .len()
