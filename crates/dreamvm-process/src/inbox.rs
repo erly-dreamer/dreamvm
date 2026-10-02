@@ -291,6 +291,24 @@ impl ResidentSeqTraceMetadata {
         (self.serial_prev, self.serial_curr)
     }
 
+    /// Prepare the local child's synthetic reply hop from its inherited serial.
+    #[doc(hidden)]
+    pub fn selected_spawn_reply(&self, child: dreamvm_term::Pid) -> Self {
+        let mut reply = self.clone();
+        reply.serial_prev = self.serial_curr;
+        reply.serial_curr = seq_trace_serial_from_counter(
+            seq_trace_counter_from_serial(self.serial_curr).wrapping_add(1),
+        );
+        reply.sender = Some(child);
+        reply
+    }
+
+    /// Join an immutable detached label to this exact stamped snapshot.
+    #[doc(hidden)]
+    pub fn with_owned_label(self, label: OwnedTerm) -> OwnedSeqTraceToken {
+        OwnedSeqTraceToken::new(label, self)
+    }
+
     /// Replace the direct call's validated signed sixty-bit serials.
     #[doc(hidden)]
     pub fn selected_replace_serial(&mut self, previous: i64, current: i64) {

@@ -931,6 +931,8 @@ pub struct SelectedLocalSpawnRequest {
     pub function: erly_symbols::Atom,
     /// Zero-based lexical argument containing the child argument list.
     pub args_argument: usize,
+    /// Original option-list argument, or default options for spawn/3.
+    pub options_argument: Option<usize>,
     /// Validated length of the child argument list.
     pub arity: usize,
     /// Classify the private child before runtime publication.

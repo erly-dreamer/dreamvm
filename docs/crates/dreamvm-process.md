@@ -2158,3 +2158,11 @@ VM raises `badarg` instead of naming a resident.
 Selected process registrations retain canonical public or private-NIF
 visibility beside their lexical callback and cost metadata. Visibility changes
 lookup admission, not the process-context ownership or effect contract.
+
+Local spawn retains the original option-list argument coordinate for the
+synthetic sequential request. The exact stamped request snapshot derives the
+child reply snapshot with the existing signed serial projection; both bind
+detached labels to ordinary SEND and RECEIVE recipes. Child token import uses
+the reply snapshot, while the parent keeps its request token and applies the
+reply receive counters only after successful child publication. Reset stamps
+remain authoritative throughout preparation and pending activation.

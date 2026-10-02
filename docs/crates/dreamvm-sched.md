@@ -3638,3 +3638,11 @@ prepared destination stage can import an inbox cohort. The original move-only
 carrier crosses this boundary unchanged, including retries and early terminal
 outcomes. Sibling source-preparation temporaries therefore do not remain on
 the scheduler stack during destination graph admission.
+
+A local spawn with an active sequential token prepares the OTP
+`spawn_request` and `spawn_reply` graphs off the parent heap, together with
+the existing system-tracer delivery recipes. The private reference is minted
+once and reused by both graphs (and the monitor when present). Successful
+child publication emits request SEND and RECEIVE, ordinary spawn tracing,
+then reply SEND and RECEIVE through existing destination cohorts. Refusal
+occurs before publication; no partial child effect is replayed.

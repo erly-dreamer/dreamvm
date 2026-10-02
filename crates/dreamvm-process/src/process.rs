@@ -5767,6 +5767,24 @@ impl Process {
         self.commit_resident_seq_trace_for_bounded_send(prepared);
     }
 
+    /// Apply the synthetic spawn reply's receive counters after child publication.
+    #[doc(hidden)]
+    pub fn commit_selected_spawn_reply_counters(
+        &mut self,
+        metadata: &crate::inbox::ResidentSeqTraceMetadata,
+    ) {
+        if !metadata.is_current() {
+            self.retire_stale_seq_trace_state();
+            return;
+        }
+        let current =
+            crate::inbox::seq_trace_counter_from_serial(metadata.selected_serial_pair().1);
+        let rare = self.rare_mut();
+        rare.seq_trace_counter_generation = metadata.generation_stamp();
+        rare.seq_trace_clock = current;
+        rare.seq_trace_lastcnt = current;
+    }
+
     /// Install the child's imported label without borrowing the parent's word.
     #[doc(hidden)]
     pub fn commit_selected_spawn_seq_trace(
@@ -5775,15 +5793,9 @@ impl Process {
         metadata: crate::inbox::ResidentSeqTraceMetadata,
         owner_nil: ExecutionWord,
     ) {
-        let current = metadata.selected_serial_pair().1;
-        let is_current = metadata.is_current();
+        // The local synthetic reply already advances the child's token once.
+        // Its LastCnt remains the inherited request Serial, as in OTP.
         self.commit_selected_seq_trace_token(label, metadata, owner_nil, true);
-        if is_current {
-            // OTP erl_process.c initializes the child's private counters from
-            // the inherited serial, preserving the token's wire LastCnt.
-            self.rare_mut().seq_trace_lastcnt =
-                crate::inbox::seq_trace_counter_from_serial(current);
-        }
     }
 
     /// Prepare print serial state without advancing the caller's counters.

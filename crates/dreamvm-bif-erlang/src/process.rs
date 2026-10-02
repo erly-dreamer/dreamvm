@@ -1342,6 +1342,7 @@ fn selected_spawn_mfa<'call>(
         module,
         function,
         args_argument: 2,
+        options_argument,
         arity,
         system_process,
         opts: SpawnOpts::default(),

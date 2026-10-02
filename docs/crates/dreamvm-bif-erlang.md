@@ -351,6 +351,10 @@ with default spawn options. Its system classification is written into the
 private child before publication, so the first scheduler slot observes the
 final classification. The raw system-spawn callback is retired.
 
+The local spawn recipe retains the original validated option-list coordinate
+for the scheduler's sequential request graph; scalar options alone do not
+reconstruct the authored list.
+
 Selected `erlang:spawn_opt/4` validates the module and function atoms, proper
 argument list, and OTP's local spawn-option grammar through lexical term
 projections. The row retains only canonical atom identities, scalar process
