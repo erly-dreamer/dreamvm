@@ -1589,12 +1589,24 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
                 continue;
             }
+            // ReceiveRemoval also serves mailbox-aware trap waits. Its
+            // coalesced nomination can remain after that holder completes,
+            // while an ordinary arrival still needs its destination fold.
+            // Drain that exact prefix before applying the existing trap wake
+            // policy rather than trying to queue a plain TrapWaiting process.
+            let receive_arrival_pending = observed.retry.kind
+                == crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
+                && self
+                    .kernel
+                    .with_resident(&pid, dreamvm_process::Process::has_staged_arrival)
+                    .unwrap_or(false);
             if matches!(
                 observed.retry.kind,
                 crate::resident_store::PendingResidentServiceKind::LexicalSemantic
                     | crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
-            ) && !(self.kernel.resident_has_staged_high_priority_signal(&pid)
-                || self.kernel.resident_has_staged_system_task_request(&pid))
+            ) && !receive_arrival_pending
+                && !(self.kernel.resident_has_staged_high_priority_signal(&pid)
+                    || self.kernel.resident_has_staged_system_task_request(&pid))
             {
                 if self.wake_lexical_semantic_service(&pid) {
                     let _ = self.kernel.complete_pending_resident_service(&observed);

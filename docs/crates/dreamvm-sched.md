@@ -1814,7 +1814,10 @@ only for:
 
 A plain asynchronous-I/O `TrapWaiting` process is not woken by an unrelated
 message or monitor signal. The arrival is still delivered, but only trap
-completion may supply the BIF result and resume the instruction stream.
+completion may supply the BIF result and resume the instruction stream. A
+coalesced receive-removal service with a queued arrival drains that exact prefix
+through the selected destination installer before applying this wake policy,
+even when its earlier mailbox-await holder has already completed.
 Observable exit signals are the exception: they interrupt or terminate parked
 work through the exit path rather than leaving it stuck behind an I/O future.
 
