@@ -7893,40 +7893,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 LiveResidentSemanticObject::Descriptor(reference),
             )));
         }
-        // Canonicalization needs no owned semantic view for an immediate, but
-        // keeps the same owner and VM checks before validating its scalar value.
-        if matches!(
-            word.decode(),
-            Ok(DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::Nil
-                | DecodedExecutionWord::NonValue)
-        ) {
-            let source = LiveB5Source::open_region_set_detach(owner).map_err(|_| {
-                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
-            })?;
-            source.marker().current_vm_wire_identity().map_err(|_| {
-                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
-            })?;
-            match word.decode().map_err(|_| {
-                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentWord)
-            })? {
-                DecodedExecutionWord::Small(value) => {
-                    CanonicalSmall::new(value).map_err(map_map_update_plan_rejection)?;
-                }
-                DecodedExecutionWord::Atom(index) => {
-                    crate::atom_registry::resolve(index)
-                        .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })
-                        .map_err(map_map_update_plan_rejection)?;
-                }
-                DecodedExecutionWord::Nil => {}
-                DecodedExecutionWord::NonValue => {
-                    return Err(map_map_update_plan_rejection(
-                        PersistentMapRejection::InvalidFragmentWord,
-                    ));
-                }
-                _ => unreachable!("the selected immediate retains its decoded kind"),
-            }
+        if qualified_immediate_term_class(owner, word)
+            .map_err(map_map_update_plan_rejection)?
+            .is_some()
+        {
             return Ok(None);
         }
         let source =
@@ -11487,6 +11457,11 @@ impl RegionSetTermRef<'_> {
     /// Returns a projection rejection if the owner-joined source is malformed
     /// or semantic projection scratch cannot be allocated.
     pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
+        if let Some(class) = qualified_immediate_term_class(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?
+        {
+            return Ok(class);
+        }
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
@@ -42307,6 +42282,44 @@ enum LiveSemanticObject {
         descriptor: DescriptorReference,
         object: PreparedSemanticObject,
     },
+}
+
+/// Classify only immediate families after the same owner and VM checks used
+/// by semantic projection. Other words retain the full projection path.
+fn qualified_immediate_term_class(
+    owner: &RegionSetOwner,
+    word: ExecutionWord,
+) -> Result<Option<LexicalTermClass>, PersistentMapRejection> {
+    let Ok(
+        decoded @ (DecodedExecutionWord::Small(_)
+        | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::Nil
+        | DecodedExecutionWord::NonValue),
+    ) = word.decode()
+    else {
+        return Ok(None);
+    };
+    let source = LiveB5Source::open_region_set_detach(owner)
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+    source
+        .marker()
+        .current_vm_wire_identity()
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+    let class = match decoded {
+        DecodedExecutionWord::Small(value) => {
+            CanonicalSmall::new(value)?;
+            LexicalTermClass::Integer
+        }
+        DecodedExecutionWord::Atom(index) => {
+            crate::atom_registry::resolve(index)
+                .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
+            LexicalTermClass::Atom
+        }
+        DecodedExecutionWord::Nil => LexicalTermClass::Nil,
+        DecodedExecutionWord::NonValue => return Err(PersistentMapRejection::InvalidFragmentWord),
+        _ => unreachable!("only selected immediate kinds enter classification"),
+    };
+    Ok(Some(class))
 }
 
 /// One operation-scoped semantic source over a single live resident root.

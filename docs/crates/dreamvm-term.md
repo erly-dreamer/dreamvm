@@ -112,9 +112,9 @@ Refusal retains the original batch. Compound batches retain their ordinary
 complete-root moving import path and contained source retirement. Both paths share
 the same output encoding and output-scratch fault check.
 
-Resident semantic role canonicalization classifies small integers, atoms and
-nil without constructing an owned semantic source whose scalar result would
-be discarded. It retains targeted owner and current VM marker qualification
+Resident semantic role canonicalization and BEAM family classification share
+an immediate classifier for small integers, atoms and nil without constructing
+an owned semantic source whose scalar result would be discarded. It retains targeted owner and current VM marker qualification
 before scalar validation, including canonical atom admission. Object roles
 continue through the existing semantic projection and identity binding.
 
