@@ -28353,7 +28353,7 @@ impl RegionSetOwner {
                 DirectSpace::Young,
                 tuple_start,
             )
-            .map_err(map_fragment_relocation_rejection)?;
+            .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
             let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             let literal_origins =
