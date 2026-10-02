@@ -3,7 +3,7 @@
 //! `length/1` is the one guard BIF that is not constant-time. OTP slices it:
 //! `erts_trapping_length_1` (`erts/emulator/beam/erl_bif_guard.c`) walks at most
 //! `ERTS_BIF_REDS_LEFT(p) * 16` cons cells per activation and then reschedules,
-//! so no `length/1` call -- on any list -- occupies a scheduler for more than
+//! so no `length/1` call, on any list, occupies a scheduler for more than
 //! one slot. DREAM walked the whole cons spine inside one uninterrupted native
 //! BIF body, so every other process on that scheduler waited for the walk to
 //! finish. That is a scheduler-visible divergence, which
@@ -13,7 +13,7 @@
 //! This test drives a real `Scheduler` with two real `.beam` processes and
 //! measures the walk in the scheduler's own currency: **how many slot
 //! boundaries the walk crosses**. That is the load-bearing assertion. Exit
-//! ordering alone would not discriminate -- unsliced, the walk still finishes
+//! ordering alone would not discriminate: unsliced, the walk still finishes
 //! its slot with a reduction debt and yields once before the co-runner runs, so
 //! the co-runner still exits first. What changes is that one uninterrupted
 //! 200,000-cell slot becomes four bounded slices. Verified by disabling the
@@ -25,9 +25,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::lower;
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::Term;
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan};
 
 /// One slice is 4,000 reductions x 16 cells = 64,000 cells, so 200,000 cells
 /// takes four slices and the walk must cross at least three slot boundaries.
@@ -46,8 +46,32 @@ fn build_scheduler() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     (sched, module)
 }
 
-fn long_list(cells: i64) -> Term {
-    (0..cells).fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc))
+fn long_list(scheduler: &mut Scheduler, cells: i64) -> OwnedTerm {
+    let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+        assert!(roots.is_empty());
+        let mut tail = builder.nil()?;
+        for n in 0..cells {
+            let head = builder.small(n)?;
+            tail = builder.cons(head, tail)?;
+        }
+        builder.select_result(tail)
+    })
+    .expect("prepare the long list in the selected builder");
+    let (list, retirement_incident) = scheduler
+        .test_with_resident_ops(|residents| {
+            residents.with_term_domain_lease(|lease| {
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    lease,
+                    plan,
+                    |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                        unreachable!("the list contains only integers")
+                    },
+                )
+            })
+        })
+        .expect("build the long list in the scheduler's term domain");
+    assert!(!retirement_incident);
+    list
 }
 
 #[test]
@@ -59,12 +83,14 @@ fn length_over_a_long_list_does_not_starve_a_co_scheduled_process() {
         .expect("intern measure");
     let tick = sched.atom_table().intern("tick").expect("intern tick");
 
+    let list = long_list(&mut sched, CELLS);
+
     // The walker is spawned first, so it holds the head of the run queue.
     let walker = sched.spawn_activated_module(
         Arc::clone(&module),
         EntryPoint {
             function: measure,
-            args: vec![long_list(CELLS)],
+            args: vec![list],
         },
         SpawnOpts::default(),
     );
@@ -72,7 +98,7 @@ fn length_over_a_long_list_does_not_starve_a_co_scheduled_process() {
         module,
         EntryPoint {
             function: tick,
-            args: vec![Term::int(16)],
+            args: vec![OwnedTerm::portable_small(16).expect("portable worker count")],
         },
         SpawnOpts::default(),
     );
@@ -87,19 +113,19 @@ fn length_over_a_long_list_does_not_starve_a_co_scheduled_process() {
             RunResult::Yielded(pid) if pid == worker => {
                 panic!("tick(16) fits in one slot; it must not yield")
             }
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == worker => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == worker => {
                 worker_exited_at = Some(slot);
                 assert_eq!(
-                    value,
-                    Term::atom(erly_symbols::Atom::from_utf8(b"done").expect("atom")),
+                    dreamvm_etf::owned_to_etf(value).expect("project worker result"),
+                    erly_etf::Term::Atom("done".into()),
                     "the co-runner must finish its own work, not a partial result"
                 );
             }
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == walker => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == walker => {
                 walker_exited_at = Some(slot);
                 assert_eq!(
-                    value,
-                    Term::int(CELLS),
+                    dreamvm_etf::owned_to_etf(value).expect("project walker result"),
+                    erly_etf::Term::Integer(CELLS as i32),
                     "slicing must not change length/1's answer"
                 );
             }
