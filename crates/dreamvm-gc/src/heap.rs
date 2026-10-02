@@ -5102,6 +5102,7 @@ impl ProcessTermScope<'_> {
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
         resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        charge: impl FnMut(usize),
     ) -> Result<ProcessRegionRecordBuildAttempt, ProcessRegionRecordBuildFailure<ResolveError>>
     {
         let qualification = (|| {
@@ -5152,6 +5153,7 @@ impl ProcessTermScope<'_> {
             &local_roots,
             prepared,
             base,
+            charge,
         ) {
             Ok(Ok(commit)) => {
                 self.heap.settle_region_set_binary_usage(

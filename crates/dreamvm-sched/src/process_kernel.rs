@@ -25944,6 +25944,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     plan,
                     pins,
                     |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |work| {
+                        task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                    },
                 ) {
                     Ok(Attempt::Appended(built)) => Some(built),
                     Ok(Attempt::NeedsInventory(receipt)) => {
