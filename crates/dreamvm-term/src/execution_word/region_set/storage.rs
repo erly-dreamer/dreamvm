@@ -91,14 +91,14 @@ use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningR
 use super::super::fragment_lifecycle::{
     DetachedInlineTerm, DetachedTerm, DetachedTermStorage, FragmentHeapCopyAdmissionFailure,
     FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource, FragmentHeapCopyTransferFailure,
-    FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit, OwnedTerm,
-    OwnedTermCohortAtomResolver, OwnedTermImportBatchPreparationRejection, PreparedOwnedTerm,
-    PreparedOwnedTermCohort, PreparedOwnedTermCohortRole, PreparedOwnedTermImportBatch,
-    PreparedOwnedTermImportRole, PreparedOwnedTermStorage, PreparedSharedModuleLiteralImport,
-    PreparedSharedOwnedTermCohort, PreparedSharedOwnedTermImport,
-    RegionSetDetachBinaryManifestEntry, SealedUniqueFragment, SelectedUniqueFragmentRoot,
-    SelectedUniqueFragmentRootBatch, SharedFragmentRoot, SharedRootPublicationRejection,
-    UniqueFragmentTransferRejection,
+    FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit, ModuleLiteralSourceOrigin,
+    OwnedTerm, OwnedTermCohortAtomResolver, OwnedTermImportBatchPreparationRejection,
+    PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermCohortRole,
+    PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
+    PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermCohort,
+    PreparedSharedOwnedTermImport, RegionSetDetachBinaryManifestEntry, SealedUniqueFragment,
+    SelectedUniqueFragmentRoot, SelectedUniqueFragmentRootBatch, SharedFragmentRoot,
+    SharedRootPublicationRejection, UniqueFragmentTransferRejection,
 };
 #[cfg(test)]
 use super::super::fragment_lifecycle::{
@@ -1800,6 +1800,15 @@ struct B5Handle(NonNull<B5Header>);
 #[doc(hidden)]
 pub struct RegionSetOwner {
     handle: Option<B5Handle>,
+    // These coordinates are weak metadata, never additional collection roots.
+    literal_origins: Vec<ResidentLiteralOrigin>,
+}
+
+#[derive(Clone)]
+struct ResidentLiteralOrigin {
+    origin: ModuleLiteralSourceOrigin,
+    source_root: ResolvedFragmentRoot,
+    word: ExecutionWord,
 }
 
 /// Seal one opaque Store edge as one canonical detached HAMT Fragment root.
@@ -20314,6 +20323,7 @@ struct LiveB5Source<'owner> {
     descriptor: CanonicalDescriptor,
     direct: DirectLayout,
     records: Option<Box<[DescriptorRecordPlan]>>,
+    literal_origins: &'owner [ResidentLiteralOrigin],
     _owner: PhantomData<&'owner RegionSetOwner>,
 }
 
@@ -20333,6 +20343,7 @@ impl<'owner> LiveB5Source<'owner> {
                 descriptor: CanonicalDescriptor::default(),
                 direct: DirectLayout::reconstruct(CanonicalDescriptor::default())?,
                 records: Some(Box::new([])),
+                literal_origins: &owner.literal_origins,
                 _owner: PhantomData,
             });
         }
@@ -20389,6 +20400,7 @@ impl<'owner> LiveB5Source<'owner> {
                 finish_exact_box(records, descriptor.cold_len)
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
             ),
+            literal_origins: &owner.literal_origins,
             _owner: PhantomData,
         })
     }
@@ -20404,6 +20416,7 @@ impl<'owner> LiveB5Source<'owner> {
                 descriptor: CanonicalDescriptor::default(),
                 direct: DirectLayout::reconstruct(CanonicalDescriptor::default())?,
                 records: None,
+                literal_origins: &owner.literal_origins,
                 _owner: PhantomData,
             });
         }
@@ -20418,8 +20431,77 @@ impl<'owner> LiveB5Source<'owner> {
             descriptor,
             direct,
             records: None,
+            literal_origins: &owner.literal_origins,
             _owner: PhantomData,
         })
+    }
+
+    fn prepare_literal_origin_relocation(
+        &self,
+        destination_base: NonNull<u8>,
+        destination: &DirectLayout,
+        collection: Option<&B5CollectionPlan>,
+    ) -> Result<Vec<ResidentLiteralOrigin>, B5RelocationRejection> {
+        let mut origins = Vec::new();
+        origins
+            .try_reserve_exact(self.literal_origins.len())
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        origins
+            .capacity()
+            .checked_mul(size_of::<ResidentLiteralOrigin>())
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+        let mut work = B5RelocationWork::default();
+        for (ordinal, entry) in self.literal_origins.iter().enumerate() {
+            let location = RelocationWordLocation::Root(ordinal);
+            let word = if let Some(collection) = collection {
+                let mapped = match entry.word.decode().map_err(|error| {
+                    B5RelocationRejection::InvalidExecutionWord { location, error }
+                })? {
+                    DecodedExecutionWord::Direct(reference) => {
+                        let (space, index, _) = self.direct_coordinate(reference, location)?;
+                        collection
+                            .direct(space)
+                            .destination_by_source_start
+                            .get(index)
+                            .copied()
+                    }
+                    DecodedExecutionWord::External(reference) => {
+                        self.validate_external(reference, location)?;
+                        collection
+                            .cold
+                            .destination_by_source_slot
+                            .get((reference.owner_slot() - 1) as usize)
+                            .copied()
+                    }
+                    _ => return Err(B5BuildRejection::InvalidAllocationLayout.into()),
+                };
+                if mapped == Some(COLLECTION_UNMAPPED) {
+                    continue;
+                }
+                self.rewrite_collected_execution_word(
+                    entry.word,
+                    location,
+                    destination_base,
+                    destination,
+                    collection,
+                    &mut work,
+                )?
+            } else {
+                self.rewrite_execution_word(
+                    entry.word,
+                    location,
+                    destination_base,
+                    destination,
+                    &mut work,
+                )?
+            };
+            origins.push(ResidentLiteralOrigin {
+                origin: entry.origin.clone(),
+                source_root: entry.source_root,
+                word,
+            });
+        }
+        Ok(origins)
     }
 
     fn record_kinds(&self) -> impl ExactSizeIterator<Item = DescriptorRecordKind> + '_ {
@@ -22170,6 +22252,7 @@ struct PreparedTermBuildTail<'plan> {
 }
 
 struct B5Draft {
+    literal_origins: Vec<ResidentLiteralOrigin>,
     base: Option<NonNull<u8>>,
     layout: Layout,
     plan: B5LayoutPlan,
@@ -22186,6 +22269,7 @@ struct B5Draft {
 impl B5Draft {
     fn new(base: NonNull<u8>, plan: B5LayoutPlan) -> Self {
         Self {
+            literal_origins: Vec::new(),
             base: Some(base),
             layout: plan.allocation,
             plan,
@@ -22298,6 +22382,7 @@ impl B5Draft {
         let handle = B5Handle(base.cast::<B5Header>());
         RegionSetOwner {
             handle: Some(handle),
+            literal_origins: core::mem::take(&mut self.literal_origins),
         }
     }
 }
@@ -30492,6 +30577,7 @@ impl RegionSetOwner {
             Some(descriptor_layout),
             layout,
             faults,
+            None,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
@@ -30734,6 +30820,7 @@ impl RegionSetOwner {
             Some(descriptor_layout),
             layout,
             faults,
+            None,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
@@ -31128,6 +31215,7 @@ impl RegionSetOwner {
             Some(descriptor_layout),
             layout,
             faults,
+            None,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
@@ -35611,6 +35699,7 @@ impl RegionSetOwner {
         );
         candidate.handle = None;
         self.handle = Some(replacement);
+        self.literal_origins = core::mem::take(&mut candidate.literal_origins);
         B5RetirementGuard::new(previous, retirement).finish()
     }
 
@@ -35668,8 +35757,14 @@ impl RegionSetOwner {
             reserve,
         )?;
 
-        let (mut draft, destination) =
-            begin_stopped_replacement(lease, &source, Some(replacement_descriptor), plan, faults)?;
+        let (mut draft, destination) = begin_stopped_replacement(
+            lease,
+            &source,
+            Some(replacement_descriptor),
+            plan,
+            faults,
+            None,
+        )?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,
@@ -35852,9 +35947,15 @@ impl RegionSetOwner {
         )
         .map_err(map_term_build_build_rejection)?;
         let faults = RelocationFaultSelector::default();
-        let (mut draft, destination) =
-            begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
-                .map_err(map_term_build_relocation_rejection)?;
+        let (mut draft, destination) = begin_stopped_replacement(
+            Some(lease),
+            &source,
+            Some(descriptor),
+            layout,
+            &faults,
+            None,
+        )
+        .map_err(map_term_build_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,
@@ -36956,9 +37057,15 @@ impl RegionSetOwner {
         )
         .map_err(map_fragment_build_rejection)?;
         let faults = copy_faults.relocation();
-        let (mut draft, direct) =
-            begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
-                .map_err(map_fragment_relocation_rejection)?;
+        let (mut draft, direct) = begin_stopped_replacement(
+            Some(lease),
+            &source,
+            Some(descriptor),
+            layout,
+            &faults,
+            None,
+        )
+        .map_err(map_fragment_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,
@@ -37716,9 +37823,15 @@ impl RegionSetOwner {
         }
 
         let faults = copy_faults.relocation();
-        let (mut draft, direct) =
-            begin_stopped_replacement(Some(lease), &source, Some(descriptor), layout, &faults)
-                .map_err(map_fragment_relocation_rejection)?;
+        let (mut draft, direct) = begin_stopped_replacement(
+            Some(lease),
+            &source,
+            Some(descriptor),
+            layout,
+            &faults,
+            None,
+        )
+        .map_err(map_fragment_relocation_rejection)?;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,
@@ -38404,8 +38517,14 @@ impl RegionSetOwner {
             reserve,
         )?;
 
-        let (mut draft, destination) =
-            begin_stopped_replacement(lease, &source, descriptor_for_layout, plan, faults)?;
+        let (mut draft, destination) = begin_stopped_replacement(
+            lease,
+            &source,
+            descriptor_for_layout,
+            plan,
+            faults,
+            Some(&collection),
+        )?;
         let mut work = B5RelocationWork::default();
         initialize_collected_direct_space(
             &mut draft,
@@ -39316,6 +39435,7 @@ fn begin_stopped_replacement(
     descriptor: Option<CanonicalDescriptor>,
     plan: B5LayoutPlan,
     faults: &RelocationFaultSelector,
+    collection: Option<&B5CollectionPlan>,
 ) -> Result<(B5Draft, DirectLayout), B5RelocationRejection> {
     faults.check(RelocationFaultPoint::BeforeAllocation)?;
     let layout_format = LayoutFormatWord::encode(plan.allocation)?;
@@ -39366,6 +39486,8 @@ fn begin_stopped_replacement(
         faults.check(RelocationFaultPoint::AfterDescriptor)?;
     }
     let destination = DirectLayout::reconstruct(descriptor.unwrap_or_default())?;
+    draft.literal_origins =
+        source.prepare_literal_origin_relocation(draft.base(), &destination, collection)?;
     Ok((draft, destination))
 }
 

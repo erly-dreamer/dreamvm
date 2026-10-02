@@ -2866,6 +2866,7 @@ impl FragmentVmDomain {
                 root_group,
                 manifest: Some(manifest),
                 module_literal_map_lineage: None,
+                detached_module_literal_origins: Box::new([]),
                 registration,
             },
             _thread_bound: PhantomData,
@@ -3127,6 +3128,7 @@ pub(super) struct SealedFragmentBacking {
     root_group: RootGroup,
     manifest: Option<LocalFragmentManifest>,
     module_literal_map_lineage: Option<ModuleLiteralMapLineageOwner>,
+    detached_module_literal_origins: Box<[DetachedModuleLiteralOrigin]>,
     registration: FragmentRegistration,
 }
 
@@ -3207,6 +3209,9 @@ impl SealedFragmentBacking {
                         .map(|lineage| lineage[0].retained_requested_allocations())
                         .unwrap_or(0),
                 )
+            })
+            .and_then(|total| {
+                total.checked_add(u64::from(!self.detached_module_literal_origins.is_empty()))
             })
             .and_then(|total| total.checked_add(manifest_requested_allocations))
             .expect("registered Fragment total allocation accounting was preflighted")
@@ -3534,6 +3539,9 @@ impl Drop for SealedFragmentBacking {
                         .map(|lineage| lineage[0].retained_requested_allocations())
                         .unwrap_or(0),
                 )
+            })
+            .and_then(|total| {
+                total.checked_add(u64::from(!self.detached_module_literal_origins.is_empty()))
             })
             .expect("registered Fragment backing allocation accounting remains exact");
         let manifest = self
@@ -3903,6 +3911,13 @@ impl ModuleLiteralSourceOrigin {
     pub(in crate::execution_word) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
         self.vm.same_vm(vm)
     }
+}
+
+/// Inert origin evidence for one object in an immutable detached Fragment.
+pub(super) struct DetachedModuleLiteralOrigin {
+    pub(super) detached_root: ResolvedFragmentRoot,
+    pub(super) origin: ModuleLiteralSourceOrigin,
+    pub(super) source_root: ResolvedFragmentRoot,
 }
 
 /// One exact activated-module backing and its selected public roots.
@@ -5057,6 +5072,55 @@ impl SelectedUniqueFragmentRootBatch {
 }
 
 impl SealedUniqueFragment {
+    /// Attach preallocated origin evidence before exposing this private owner.
+    pub(super) fn install_detached_module_literal_origins(
+        &mut self,
+        entries: Box<[DetachedModuleLiteralOrigin]>,
+    ) -> Result<(), FragmentBuildRejection> {
+        if !self.backing.detached_module_literal_origins.is_empty() {
+            return Err(FragmentBuildRejection::ManifestMetadata);
+        }
+        for entry in entries.iter() {
+            if !entry.origin.belongs_to_vm(self.backing.vm()) {
+                return Err(FragmentBuildRejection::ManifestMetadata);
+            }
+            self.backing
+                .fragment_storage
+                .object_fields(entry.detached_root)
+                .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+        }
+        let requested_bytes = entries
+            .len()
+            .checked_mul(core::mem::size_of::<DetachedModuleLiteralOrigin>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        let requested_allocations = u64::from(!entries.is_empty());
+        let total_bytes = self
+            .backing
+            .registration
+            .backing_requested_bytes
+            .checked_add(requested_bytes)
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        let counters = &self.backing.registration.domain.0.counters;
+        if !try_add(
+            &counters.live_backing_requested_allocations,
+            requested_allocations,
+        ) {
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(&counters.live_backing_requested_bytes, requested_bytes) {
+            subtract(
+                &counters.live_backing_requested_allocations,
+                requested_allocations,
+                "detached literal origin allocation rollback",
+            );
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        self.backing.registration.backing_requested_bytes = total_bytes;
+        self.backing.detached_module_literal_origins = entries;
+        Ok(())
+    }
+
     pub(super) fn into_detached_root(
         self,
         index: usize,
@@ -6049,6 +6113,10 @@ impl FragmentHeapCopySource {
             FragmentHeapCopyRootSelection::OwnedCohort(roots) => roots.len(),
             FragmentHeapCopyRootSelection::ModuleLiteralCohort { roots, .. } => roots.len(),
         }
+    }
+
+    pub(super) fn detached_module_literal_origins(&self) -> &[DetachedModuleLiteralOrigin] {
+        &self.backing().detached_module_literal_origins
     }
 
     pub(in crate::execution_word) fn module_literal_source_origin(
