@@ -163,6 +163,7 @@ core_affinity = { version = "0.8.3", optional = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+inventory = { workspace = true }
 rustler = { path = "../dreamvm-rustler-shim" }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }

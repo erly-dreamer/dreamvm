@@ -2364,6 +2364,7 @@ dependencies = [
  "erly-io-lib",
  "erly-symbols",
  "futures-util",
+ "inventory",
  "num-bigint",
  "proptest",
  "rustix",

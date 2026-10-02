@@ -5,7 +5,8 @@
 //! bytecode bodies both add one. This test overlays native registrations for
 //! those same MFAs and proves two runtime properties:
 //!
-//! - dirty metadata stages the callback through the scheduler, so its Trap
+//! - a generated Rustler dirty callback stages its worker through the scheduler,
+//!   so its trap
 //!   parks and resumes the surrounding maps continuation without running the
 //!   native body twice;
 //! - a stateless Normal registration in the direct BIF table is staged once
@@ -15,63 +16,64 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BifFn, BifTable};
-use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_error::{
-    BifCostMetadata, BifRegistration, BifSchedule, NativeOutcome, ReductionChargeOwner,
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{
+    BifArgs, BifCostMetadata, BifCostModel, BifRegistration, BifVisibility, NativeCall,
+    NativeOutcome,
 };
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_error::TrapCompletion;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::Term;
+use dreamvm_term::OwnedTerm;
+use erly_etf::Term as EtfTerm;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static DIRTY_CALLS: AtomicUsize = AtomicUsize::new(0);
 static NORMAL_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-fn dirty_callback(args: &[Term]) -> NativeOutcome {
-    DIRTY_CALLS.fetch_add(1, Ordering::SeqCst);
-    let value = args[0]
-        .as_int()
-        .expect("fixture callback receives an integer");
-    NativeOutcome::Trap(Box::pin(async move { Ok(Term::int(value + 1)) }))
+fn callback_value(args: BifArgs<'_>) -> i64 {
+    args.with_term_ref(0, |value| value.as_small())
+        .expect("fixture argument projection")
+        .expect("fixture callback receives an integer")
 }
 
-fn normal_callback(args: &[Term]) -> NativeOutcome {
+#[rustler::nif(name = "dirty", schedule = "DirtyCpu")]
+fn dirty_callback(value: i64) -> i64 {
+    DIRTY_CALLS.fetch_add(1, Ordering::SeqCst);
+    value + 1
+}
+
+rustler::init!("native_ho_native_target");
+
+fn normal_callback<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     NORMAL_CALLS.fetch_add(1, Ordering::SeqCst);
-    let value = args[0]
-        .as_int()
-        .expect("fixture callback receives an integer");
-    NativeOutcome::Return(Term::int(value + 1))
+    let value = callback_value(args);
+    call.return_small(args, value + 1)
+        .expect("install callback answer")
 }
 
 fn bif_table() -> BifTable {
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
-    table.extend_entries([
-        BifRegistration::manual(
-            "native_ho_native_target",
-            "dirty",
-            1,
-            1,
-            dirty_callback as BifFn,
-            BifCostMetadata::defaulted(
-                ReductionChargeOwner::DispatchDescriptorAndContinuation,
-                BifSchedule::DirtyCpu,
-            ),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-        BifRegistration::manual(
-            "native_ho_native_target",
-            "normal",
-            1,
-            1,
-            normal_callback as BifFn,
-            BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-    ]);
+    table.extend_process_bif_resolver();
+    table.extend_entries([BifRegistration {
+        module: "native_ho_native_target",
+        function: "normal",
+        arity: 1,
+        func: normal_callback,
+        cost_model: BifCostModel::Constant(1),
+        cost_metadata: BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }]);
     table
 }
 
@@ -87,9 +89,48 @@ fn scheduler_and_driver() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let target = lower_fixture("native_ho_native_target", &bifs);
     let driver = lower_fixture("native_ho_native_callback", &bifs);
     let mut scheduler = Scheduler::new(atoms, bifs);
-    scheduler
+    // Higher-order maps and lists calls execute the pinned OTP wrappers.
+    for name in ["erlang", "maps", "lists"] {
+        let bytes =
+            dreamvm_test_fixtures::otp_fixture_bytes(name).expect("committed pinned OTP module");
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse pinned wrapper");
+        let module = lower(&repr, &bif_table()).expect("lower pinned wrapper");
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate pinned wrapper");
+    }
+    let target = scheduler
         .activate_portable_module(Arc::new(target))
         .expect("activate exact target owner");
+    let load = scheduler.atom_table().intern("load").expect("load entry");
+    let loader = scheduler.spawn_activated_module(
+        target,
+        EntryPoint {
+            function: load,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let mut loaded = false;
+    for _ in 0..2_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if pid == loader =>
+            {
+                assert!(
+                    matches!(dreamvm_etf::owned_to_etf(value).expect("project load result"), EtfTerm::Atom(ref atom) if atom.as_str() == "ok")
+                );
+                loaded = true;
+                break;
+            }
+            RunResult::Exception(pid, error) if pid == loader => {
+                panic!("real NIF activation failed: {error:?}")
+            }
+            RunResult::Drained => std::thread::yield_now(),
+            _ => {}
+        }
+    }
+    assert!(loaded, "real NIF activation did not finish in 2000 slots");
     let driver = scheduler
         .activate_portable_module(Arc::new(driver))
         .expect("activate exact driver owner");
@@ -108,7 +149,7 @@ fn spawn_args(
     scheduler: &mut Scheduler,
     driver: Arc<ActivatedExecutionModule>,
     function: &str,
-    args: Vec<Term>,
+    args: Vec<OwnedTerm>,
 ) -> dreamvm_term::Pid {
     let function = scheduler
         .atom_table()
@@ -117,45 +158,114 @@ fn spawn_args(
     scheduler.spawn_activated_module(driver, EntryPoint { function, args }, SpawnOpts::default())
 }
 
-fn expected_map() -> Term {
-    let key = erly_symbols::Atom::from_utf8(b"value").expect("static atom");
-    Term::map_from_pairs(vec![(Term::atom(key), Term::int(42))])
+fn expected_integer(value: i32) -> EtfTerm {
+    if let Ok(value) = u8::try_from(value) {
+        EtfTerm::SmallInteger(value)
+    } else {
+        EtfTerm::Integer(value)
+    }
 }
 
-fn expected_sequential_maps() -> Term {
+fn expected_map() -> EtfTerm {
     let key = erly_symbols::Atom::from_utf8(b"value").expect("static atom");
-    Term::tuple(vec![
-        Term::map_from_pairs(vec![(Term::atom(key.clone()), Term::int(42))]),
-        Term::map_from_pairs(vec![(Term::atom(key), Term::int(43))]),
+    EtfTerm::Map(vec![(EtfTerm::Atom(key), expected_integer(42))])
+}
+
+fn expected_sequential_maps() -> EtfTerm {
+    let key = erly_symbols::Atom::from_utf8(b"value").expect("static atom");
+    EtfTerm::Tuple(vec![
+        expected_map(),
+        EtfTerm::Map(vec![(EtfTerm::Atom(key), expected_integer(43))]),
     ])
 }
 
-fn expected_caught_then_map() -> Term {
+fn expected_caught_then_map() -> EtfTerm {
     let caught = erly_symbols::Atom::from_utf8(b"caught").expect("static atom");
-    Term::tuple(vec![Term::atom(caught), expected_map()])
+    EtfTerm::Tuple(vec![EtfTerm::Atom(caught), expected_map()])
 }
 
-fn ascending_list(count: usize) -> Term {
-    (0..count).rev().fold(Term::nil(), |tail, value| {
-        Term::cons(Term::int(value as i64), tail)
-    })
-}
-
-fn assert_descending_list(value: &Term, count: usize) {
-    let mut current = value;
-    for expected in (0..count).rev() {
-        let (head, tail) = current
-            .as_cons()
-            .unwrap_or_else(|| panic!("reversed list ended before element {expected}"));
-        assert_eq!(head.as_int(), Some(expected as i64));
-        current = tail;
+fn ascending_list(scheduler: &mut Scheduler, count: usize) -> OwnedTerm {
+    let coroutine = dreamvm_fiber::TestCoroutine::new(move |_yielder, ()| {
+        TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+            let mut tail = builder.nil()?;
+            for value in (0..count).rev() {
+                let head = builder.small(value as i64)?;
+                tail = builder.cons(head, tail)?;
+            }
+            builder.select_result(tail)
+        }))
+    });
+    let pid = dreamvm_sched::fiber::spawn_fiber(
+        scheduler,
+        dreamvm_fiber::FiberFuture::new(coroutine, "callback-input".to_owned()),
+    );
+    for _ in 0..2_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if exited == pid =>
+            {
+                return value;
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("input producer raised: {error:?}")
+            }
+            _ => {}
+        }
     }
-    assert!(current.is_nil(), "reversed list retained an improper tail");
+    panic!("canonical input producer did not complete in 2000 slots");
+}
+
+fn assert_descending_list(value: &EtfTerm, count: usize) {
+    let EtfTerm::List { elements, tail } = value else {
+        panic!("reversed result is not a list: {value:?}")
+    };
+    assert_eq!(elements.len(), count);
+    for (value, expected) in elements.iter().zip((0..count).rev()) {
+        assert_eq!(*value, expected_integer(expected as i32));
+    }
+    assert!(
+        matches!(tail.as_ref(), EtfTerm::Nil),
+        "reversed list retained an improper tail"
+    );
+}
+
+fn drive_dirty_admission(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid) {
+    loop {
+        let result = scheduler.run_one();
+        match result {
+            RunResult::Waiting(ref waiting)
+                if waiting == pid && scheduler.test_has_parked_direct_process_bif_trap(pid) =>
+            {
+                return;
+            }
+            RunResult::Yielded(ref yielded) | RunResult::Waiting(ref yielded) if yielded == pid => {
+            }
+            RunResult::Exception(
+                ref failed,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if failed == pid => {
+                let (class, flags, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "dirty callback admission raised {class:?} ({flags:?}): {:?}, stacktrace: {:?}",
+                    dreamvm_etf::owned_to_etf(reason),
+                    dreamvm_etf::owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Drained => std::thread::yield_now(),
+            other => panic!("dirty callback did not install its selected trap: {other:?}"),
+        }
+    }
 }
 
 #[test]
 fn dirty_callback_parks_once_while_stateless_normal_callback_is_staged_once() {
     let _guard = TEST_LOCK.lock().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("dirty worker runtime");
+    let _entered = runtime.enter();
     DIRTY_CALLS.store(0, Ordering::SeqCst);
     NORMAL_CALLS.store(0, Ordering::SeqCst);
 
@@ -163,17 +273,23 @@ fn dirty_callback_parks_once_while_stateless_normal_callback_is_staged_once() {
     let dirty_pid = spawn(&mut scheduler, driver.clone(), "run_dirty");
 
     // The outer maps BIF first stages its callback without invoking the body.
-    assert!(matches!(scheduler.run_one(), RunResult::Yielded(pid) if pid == dirty_pid));
+    let first = scheduler.run_one();
+    assert!(
+        matches!(&first, RunResult::Yielded(pid) if pid == &dirty_pid),
+        "dirty callback initial staging: {first:?}"
+    );
     assert_eq!(DIRTY_CALLS.load(Ordering::SeqCst), 0);
 
-    // The next slot invokes the staged dirty callback once and installs its
-    // trap future. A retry here would duplicate native side effects.
-    assert!(matches!(scheduler.run_one(), RunResult::Waiting(pid) if pid == dirty_pid));
-    assert_eq!(DIRTY_CALLS.load(Ordering::SeqCst), 1);
+    // Drive the real wrapper until the generated worker owns its selected trap.
+    // The worker can start after this slot; completion proves exactly one call.
+    drive_dirty_admission(&mut scheduler, &dirty_pid);
+    assert!(DIRTY_CALLS.load(Ordering::SeqCst) <= 1);
 
     let dirty_result = loop {
         match scheduler.run_one() {
-            RunResult::Exited(pid, _, value) if pid == dirty_pid => break value,
+            RunResult::Exited(pid, _, value) if pid == dirty_pid => {
+                break dreamvm_etf::owned_to_etf(value).expect("project callback result");
+            }
             RunResult::Exception(pid, exception) if pid == dirty_pid => {
                 panic!("dirty callback raised unexpectedly: {exception:?}")
             }
@@ -191,39 +307,73 @@ fn dirty_callback_parks_once_while_stateless_normal_callback_is_staged_once() {
         "Normal static callback was not staged exactly once: {normal_stage:?}"
     );
     assert_eq!(NORMAL_CALLS.load(Ordering::SeqCst), 0);
-    let normal_result = scheduler.run_one();
-    assert!(
-        matches!(normal_result, RunResult::Exited(ref pid, _, ref value)
-            if pid == &normal_pid && value == &expected_map()),
-        "Normal native callback did not return through its staged continuation: \
-         {normal_result:?}"
-    );
+    loop {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, _, value) if pid == normal_pid => {
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(value).expect("project normal result"),
+                    expected_map()
+                );
+                break;
+            }
+            RunResult::Yielded(pid) | RunResult::Waiting(pid) if pid == normal_pid => {}
+            RunResult::Drained => std::thread::yield_now(),
+            other => {
+                panic!("Normal native callback did not return through its continuation: {other:?}")
+            }
+        }
+    }
     assert_eq!(NORMAL_CALLS.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn sequential_dirty_callbacks_pop_each_continuation_before_reusing_the_stack() {
     let _guard = TEST_LOCK.lock().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("dirty worker runtime");
+    let _entered = runtime.enter();
     DIRTY_CALLS.store(0, Ordering::SeqCst);
 
     let (mut scheduler, driver) = scheduler_and_driver();
     let pid = spawn(&mut scheduler, driver, "run_dirty_twice");
 
-    assert!(matches!(scheduler.run_one(), RunResult::Yielded(ref yielded) if yielded == &pid));
+    let first = scheduler.run_one();
+    assert!(
+        matches!(&first, RunResult::Yielded(yielded) if yielded == &pid),
+        "callback initial staging: {first:?}"
+    );
     assert_eq!(DIRTY_CALLS.load(Ordering::SeqCst), 0);
-    assert!(matches!(scheduler.run_one(), RunResult::Waiting(ref waiting) if waiting == &pid));
-    assert_eq!(DIRTY_CALLS.load(Ordering::SeqCst), 1);
+    drive_dirty_admission(&mut scheduler, &pid);
+    assert!(DIRTY_CALLS.load(Ordering::SeqCst) <= 1);
 
     // Completing the first callback resumes its maps continuation, pops that
     // apply-fun frame, and stages the second independent callback.
-    assert!(matches!(scheduler.run_one(), RunResult::Yielded(ref yielded) if yielded == &pid));
+    loop {
+        match scheduler.run_one() {
+            RunResult::Yielded(yielded)
+                if yielded == pid
+                    && DIRTY_CALLS.load(Ordering::SeqCst) == 1
+                    && !scheduler.test_has_parked_direct_process_bif_trap(&pid) =>
+            {
+                break;
+            }
+            RunResult::Yielded(yielded) | RunResult::Waiting(yielded) if yielded == pid => {}
+            RunResult::Drained => std::thread::yield_now(),
+            other => panic!("first dirty continuation did not stage its successor: {other:?}"),
+        }
+    }
     assert_eq!(DIRTY_CALLS.load(Ordering::SeqCst), 1);
-    assert!(matches!(scheduler.run_one(), RunResult::Waiting(ref waiting) if waiting == &pid));
-    assert_eq!(DIRTY_CALLS.load(Ordering::SeqCst), 2);
+    drive_dirty_admission(&mut scheduler, &pid);
+    assert!(DIRTY_CALLS.load(Ordering::SeqCst) <= 2);
 
     let result = loop {
         match scheduler.run_one() {
-            RunResult::Exited(exited, _, value) if exited == pid => break value,
+            RunResult::Exited(exited, _, value) if exited == pid => {
+                break dreamvm_etf::owned_to_etf(value).expect("project callback result");
+            }
             RunResult::Exception(failed, exception) if failed == pid => {
                 panic!("sequential dirty callback raised unexpectedly: {exception:?}")
             }
@@ -238,25 +388,37 @@ fn sequential_dirty_callbacks_pop_each_continuation_before_reusing_the_stack() {
 #[test]
 fn yielding_static_bif_callback_uses_the_same_staged_continuation_path() {
     let _guard = TEST_LOCK.lock().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("dirty worker runtime");
+    let _entered = runtime.enter();
     const COUNT: usize = 160_003;
 
     let (mut scheduler, driver) = scheduler_and_driver();
-    let pid = spawn_args(
-        &mut scheduler,
-        driver,
-        "run_reverse",
-        vec![ascending_list(COUNT)],
-    );
+    let input = ascending_list(&mut scheduler, COUNT);
+    let pid = spawn_args(&mut scheduler, driver, "run_reverse", vec![input]);
 
     // The higher-order maps BIF stages lists:reverse/1 uniformly.
-    assert!(matches!(scheduler.run_one(), RunResult::Yielded(ref yielded) if yielded == &pid));
+    let first = scheduler.run_one();
+    assert!(
+        matches!(&first, RunResult::Yielded(yielded) if yielded == &pid),
+        "callback initial staging: {first:?}"
+    );
     // The first native activation exhausts its bounded CPU slice.
-    assert!(matches!(scheduler.run_one(), RunResult::Yielded(ref yielded) if yielded == &pid));
+    let first = scheduler.run_one();
+    assert!(
+        matches!(&first, RunResult::Yielded(yielded) if yielded == &pid),
+        "callback initial staging: {first:?}"
+    );
 
     let result = loop {
         match scheduler.run_one() {
-            RunResult::Exited(exited, _, value) if exited == pid => break value,
-            RunResult::Yielded(yielded) if yielded == pid => {}
+            RunResult::Exited(exited, _, value) if exited == pid => {
+                break dreamvm_etf::owned_to_etf(value).expect("project callback result");
+            }
+            RunResult::Yielded(yielded) | RunResult::Waiting(yielded) if yielded == pid => {}
             RunResult::Exception(failed, exception) if failed == pid => {
                 panic!("yielding static callback raised unexpectedly: {exception:?}")
             }
@@ -270,6 +432,12 @@ fn yielding_static_bif_callback_uses_the_same_staged_continuation_path() {
 #[test]
 fn resume_hook_exception_cleans_up_before_the_catch_handler_runs() {
     let _guard = TEST_LOCK.lock().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("dirty worker runtime");
+    let _entered = runtime.enter();
     NORMAL_CALLS.store(0, Ordering::SeqCst);
 
     let (mut scheduler, driver) = scheduler_and_driver();
@@ -277,8 +445,10 @@ fn resume_hook_exception_cleans_up_before_the_catch_handler_runs() {
 
     let result = loop {
         match scheduler.run_one() {
-            RunResult::Exited(exited, _, value) if exited == pid => break value,
-            RunResult::Yielded(yielded) if yielded == pid => {}
+            RunResult::Exited(exited, _, value) if exited == pid => {
+                break dreamvm_etf::owned_to_etf(value).expect("project callback result");
+            }
+            RunResult::Yielded(yielded) | RunResult::Waiting(yielded) if yielded == pid => {}
             RunResult::Exception(failed, exception) if failed == pid => {
                 panic!("caught resume-hook exception escaped unexpectedly: {exception:?}")
             }
