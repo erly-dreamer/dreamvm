@@ -508,3 +508,9 @@ Resident tuple-element projection reuses one immutable published source for
 the tuple coordinate, header and selected child qualification. Every check
 finishes before assigning the caller-owned output slot. The source remains
 local to that projection and does not survive a scheduler boundary.
+
+Flatmap semantic descendant fulfillment borrows one published source and one
+qualified flatmap descriptor for its header and selected child. Source role,
+publication identity, descriptor generation and extent, canonical order,
+child count and requested pair bounds remain checked before the nil target
+is assigned. The borrow ends within the call and retains no projection cache.

@@ -36233,45 +36233,9 @@ impl RegionSetOwner {
                 parent_role,
                 pair,
                 pair_count,
-                side,
-            } => {
-                if *parent_role != source_role || *pair >= *pair_count {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
-                }
-                let semantic = LiveRegionSemanticSource::new(self, source)
-                    .map_err(map_map_update_plan_rejection)?;
-                let SemanticValue::Object(LiveSemanticObject::Resident(
-                    parent @ LiveResidentSemanticObject::Descriptor(reference),
-                )) = semantic
-                    .root_value()
-                    .map_err(map_map_update_plan_rejection)?
-                else {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
-                };
-                if reference.kind != DescriptorRecordKind::ResidentFlatMap
-                    || !matches!(
-                        semantic
-                            .resident_object_header(parent)
-                            .map_err(map_map_update_plan_rejection)?,
-                        SemanticObjectHeader::Map {
-                            pair_count: observed,
-                            ..
-                        } if observed == *pair_count
-                    )
-                {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
-                }
-                let field = match side {
-                    PreparedMapUpdateHybridEntrySide::Key => *pair,
-                    PreparedMapUpdateHybridEntrySide::Value => pair_count
-                        .checked_add(*pair)
-                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
-                };
-                semantic
-                    .resident_field_word(parent, field)
-                    .map_err(map_map_update_plan_rejection)?
+                ..
             }
-            PreparedMapUpdateResidentSemanticRootLocus::FlatEntry {
+            | PreparedMapUpdateResidentSemanticRootLocus::FlatEntry {
                 parent_role,
                 pair,
                 pair_count,
@@ -36279,32 +36243,57 @@ impl RegionSetOwner {
                 if *parent_role != source_role || *pair >= *pair_count {
                     return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
                 }
-                let semantic = LiveRegionSemanticSource::new(self, source)
-                    .map_err(map_map_update_plan_rejection)?;
-                let SemanticValue::Object(LiveSemanticObject::Resident(
-                    parent @ LiveResidentSemanticObject::Descriptor(reference),
-                )) = semantic
-                    .root_value()
-                    .map_err(map_map_update_plan_rejection)?
+                let live = LiveB5Source::open_region_set_detach(self).map_err(|_| {
+                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+                })?;
+                let DecodedExecutionWord::External(external) = source.decode().map_err(|_| {
+                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentWord)
+                })?
                 else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 };
-                if reference.kind != DescriptorRecordKind::ResidentFlatMap
-                    || !matches!(
-                        semantic
-                            .resident_object_header(parent)
-                            .map_err(map_map_update_plan_rejection)?,
-                        SemanticObjectHeader::Map {
-                            pair_count: observed,
-                            ..
-                        } if observed == *pair_count
-                    )
-                {
+                let reference =
+                    LiveRegionSemanticSource::qualified_descriptor(self, &live, external)
+                        .map_err(map_map_update_plan_rejection)?;
+                if reference.kind != DescriptorRecordKind::ResidentFlatMap {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 }
-                semantic
-                    .resident_field_word(parent, *pair)
-                    .map_err(map_map_update_plan_rejection)?
+                let ResidentDescriptorView::FlatMap(map) = self
+                    .project_descriptor_in_source(reference, Some(&live))
+                    .map_err(|_| {
+                        map_map_update_plan_rejection(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        )
+                    })?
+                else {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                };
+                if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+                    return Err(map_map_update_plan_rejection(
+                        PersistentMapRejection::SemanticContract {
+                            message: "live resident flat map is not canonical at build",
+                        },
+                    ));
+                }
+                if map.pair_count != *pair_count {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                }
+                let value = matches!(
+                    &need.locus,
+                    PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+                        side: PreparedMapUpdateHybridEntrySide::Value,
+                        ..
+                    }
+                );
+                let physical = pair
+                    .checked_mul(2)
+                    .and_then(|offset| offset.checked_add(usize::from(value)))
+                    .ok_or_else(|| {
+                        map_map_update_plan_rejection(PersistentMapRejection::CounterOverflow)
+                    })?;
+                map.children.slots.get(physical).copied().ok_or_else(|| {
+                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+                })?
             }
         };
         *placeholder = word;
