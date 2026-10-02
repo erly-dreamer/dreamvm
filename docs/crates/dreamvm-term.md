@@ -520,3 +520,8 @@ qualified flatmap descriptor for its header and selected child. Source role,
 publication identity, descriptor generation and extent, canonical order,
 child count and requested pair bounds remain checked before the nil target
 is assigned. The borrow ends within the call and retains no projection cache.
+
+Map-update source classification retains its existing lease and lexical-kind
+checks, then borrows one published source for the selected descriptor reference
+and payload projection. These exact slot, generation, extent and payload checks
+reuse the same immutable source without reconstructing unrelated cold records.

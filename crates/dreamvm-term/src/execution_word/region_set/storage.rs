@@ -30153,13 +30153,15 @@ impl RegionSetOwner {
         }
         let one_based = NonZeroU32::new(reference.owner_slot())
             .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let published = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let descriptor = self
-            .descriptor_reference(one_based)
+            .descriptor_reference_in_source(one_based, Some(&published))
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         match descriptor.kind {
             DescriptorRecordKind::ResidentFlatMap => {
                 let ResidentDescriptorView::FlatMap(_) = self
-                    .project_descriptor(descriptor)
+                    .project_descriptor_in_source(descriptor, Some(&published))
                     .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
                 else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
@@ -30167,7 +30169,7 @@ impl RegionSetOwner {
                 Ok(PreparedMapUpdateSourceKind::Flat)
             }
             DescriptorRecordKind::HamtMap => {
-                self.project_hamt_descriptor(descriptor)
+                self.project_hamt_descriptor_in_source(descriptor, Some(&published))
                     .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
                 Ok(PreparedMapUpdateSourceKind::Hamt)
             }
@@ -85993,6 +85995,13 @@ mod tests {
             },
         )
         .unwrap();
+
+        assert_eq!(
+            owner
+                .map_update_source_kind(&domain.lease, external_word(2))
+                .unwrap(),
+            PreparedMapUpdateSourceKind::Flat,
+        );
 
         let finish = |workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
                       roots: &[ExecutionWord],
