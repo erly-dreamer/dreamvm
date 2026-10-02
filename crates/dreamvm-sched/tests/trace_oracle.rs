@@ -282,8 +282,22 @@ fn install_tracee(sched: &mut Scheduler, tracee: &DreamPid, flags: u32, tracer: 
         .expect("tracee exists");
     let vm = sched.vm_registries();
     let mut map = vm.trace.write().unwrap();
-    let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
-    reg.tracees.insert(tracee.clone(), (flags, tracer.clone()));
+    let reservation = map
+        .reserve_selected_tracee(0, 1)
+        .expect("reserve selected tracee");
+    drop(
+        map.publish_selected_tracee(
+            &reservation,
+            tracee.clone(),
+            dreamvm_trace::registry::SelectedTraceePublication::Set {
+                flags,
+                association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                    dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
+                ),
+            },
+        )
+        .expect("publish exact selected tracee"),
+    );
 }
 
 /// Read the tracer mailbox in arrival order and render each message.

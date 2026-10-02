@@ -282,12 +282,26 @@ impl Scenario {
             })
             .expect("send tracee is resident");
         let vm = self.scheduler.vm_registries();
-        vm.trace
-            .write()
-            .expect("trace registry")
-            .get_or_default_mut(0)
-            .tracees
-            .insert(tracee.clone(), (flags, tracer.clone()));
+        let mut trace = vm.trace.write().expect("trace registry");
+        let reservation = trace
+            .reserve_selected_tracee(0, 1)
+            .expect("reserve selected tracee");
+        drop(
+            trace
+                .publish_selected_tracee(
+                    &reservation,
+                    tracee.clone(),
+                    dreamvm_trace::registry::SelectedTraceePublication::Set {
+                        flags,
+                        association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                            dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                tracer.clone(),
+                            ),
+                        ),
+                    },
+                )
+                .expect("publish exact selected tracee"),
+        );
     }
 
     fn deliver_tokenized_go(&mut self, target: &dreamvm_term::Pid) {

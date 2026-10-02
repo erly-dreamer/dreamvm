@@ -117,10 +117,25 @@ fn run_fixture_exit(
             .trace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        trace
-            .get_or_default_mut(0)
-            .tracees
-            .insert(tracee.clone(), (flags, tracer.clone()));
+        let reservation = trace
+            .reserve_selected_tracee(0, 1)
+            .expect("reserve selected tracee");
+        drop(
+            trace
+                .publish_selected_tracee(
+                    &reservation,
+                    tracee.clone(),
+                    dreamvm_trace::registry::SelectedTraceePublication::Set {
+                        flags,
+                        association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                            dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                tracer.clone(),
+                            ),
+                        ),
+                    },
+                )
+                .expect("publish exact selected tracee"),
+        );
     }
 
     let reason = (0..50_000)

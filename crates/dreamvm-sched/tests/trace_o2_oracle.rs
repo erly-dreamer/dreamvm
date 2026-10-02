@@ -160,9 +160,24 @@ fn run_scenario(extra_flags: u32) -> Vec<Term> {
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
-        let reg = map.get_or_default_mut(0);
-        reg.tracees
-            .insert(tracee_pid.clone(), (flags, tracer_pid.clone()));
+        let reservation = map
+            .reserve_selected_tracee(0, 1)
+            .expect("reserve selected tracee");
+        drop(
+            map.publish_selected_tracee(
+                &reservation,
+                tracee_pid.clone(),
+                dreamvm_trace::registry::SelectedTraceePublication::Set {
+                    flags,
+                    association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                        dreamvm_trace::registry::SelectedTraceDestination::Process(
+                            tracer_pid.clone(),
+                        ),
+                    ),
+                },
+            )
+            .expect("publish exact selected tracee"),
+        );
     }
 
     // Drive until the tracee exits.

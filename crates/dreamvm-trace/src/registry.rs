@@ -659,21 +659,9 @@ pub struct TraceRegistry {
     /// OTP analog: `erts_trace_call_acc` with the `ERTS_PSD_CALL_MEMORY_BP`
     /// slot; `accum` is `get_allocated_words(c_p, pbt->allocated)`.
     pub call_memory_cursors: HashMap<ErlPid, CallMemoryFrame>,
-    /// Per-process tracee membership for this session.
-    ///
-    /// Maps tracee pid -> `(flags_mask, tracer_pid)` for every process that
-    /// was registered with this session via `erlang:trace/3` or
-    /// `erts_internal:trace/4`.  The `flags_mask` mirrors what was stored on
-    /// the process PCB at registration time (so we can re-check TRACE_CALLS
-    /// without re-reading the PCB during call dispatch).
-    ///
-    /// OTP analog: the `ErtsTracerRef` linked-list on `ErtsPTabElementCommon`,
-    /// which chains one ref per session for each traced process.
-    pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
-    /// Sole selected per-session tracee authority. The inverse `tracees`
-    /// field above remains for the old profile and is never read by selected
-    /// event snapshots or selected session publication. The last tuple field
-    /// records when this tracee joined the session; updates retain that order.
+    /// Sole per-session tracee membership, effective flags, and exact tracer association.
+    /// The last tuple field records when this tracee joined the session;
+    /// updates retain that registration order.
     pub selected_tracees: HashMap<ErlPid, (u32, SelectedTraceeAssociation, u64)>,
     /// Future process membership for this session. A new process imports this
     /// exact association at spawn; keeping it separate from the inverse
@@ -1819,13 +1807,6 @@ impl SessionMap {
     /// (the session exists from create until destroy).
     pub fn all_custom_sessions(&self) -> Vec<(String, u64)> {
         self.custom_sessions_where(|_, _| true)
-    }
-
-    /// `(Name, Index)` for every custom session tracing `pid`: the
-    /// `session_info(Pid)` probe. A session traces `pid` when `pid` is in its
-    /// `tracees` membership map.
-    pub fn custom_sessions_tracing(&self, pid: &ErlPid) -> Vec<(String, u64)> {
-        self.custom_sessions_where(|_, reg| reg.tracees.contains_key(pid))
     }
 
     /// `(Name, Index)` for every custom session with an active call pattern on

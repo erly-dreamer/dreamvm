@@ -77,13 +77,6 @@ fn tuple(elems: Vec<Term>) -> Term {
     Term::Tuple(elems)
 }
 
-fn cons(head: Term, tail: Term) -> Term {
-    Term::List {
-        elements: vec![head],
-        tail: Box::new(tail),
-    }
-}
-
 fn list(items: Vec<Term>) -> Term {
     Term::List {
         elements: items,
@@ -109,7 +102,8 @@ fn build_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
 /// Install a `trace_pattern({trace_matchspec, classify, 1}, MatchSpec, [local])`
 /// pattern in the scheduler's VM registry (the same registry the interpreter
 /// reads during dispatch).
-fn install_pattern(sched: &Scheduler, ms_term: Term) {
+fn install_pattern(sched: &mut Scheduler, ms_term: Term) {
+    let program = compile_pattern(sched, ms_term);
     let vm = sched.vm_registries();
     {
         let mut map = vm.trace.write().unwrap();
@@ -119,10 +113,8 @@ fn install_pattern(sched: &Scheduler, ms_term: Term) {
             function: "classify".to_string(),
             arity: 1,
         };
-        reg.local_patterns.insert(
-            key,
-            MatchSpecValue::MatchSpec(dreamvm_term::OffHeapTerm::detach(&ms_term)),
-        );
+        reg.local_patterns
+            .insert(key, MatchSpecValue::MatchSpec(program));
     }
     // Bump the "sessions with patterns" fast-path counter ON THIS SCHEDULER'S
     // VM. We must write to `sched.vm_registries()` directly rather than via the
@@ -150,7 +142,7 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
     // directly after the run.
     let tracer_pid = spawn_parked(&mut sched);
 
-    install_pattern(&sched, ms_term);
+    install_pattern(&mut sched, ms_term);
 
     let run_fn = sched.atom_table().intern("run_classify").expect("intern");
     let tracee_pid = sched.spawn_activated_module(
@@ -174,23 +166,77 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
-        let reg = map.get_or_default_mut(0);
-        reg.tracees
-            .insert(tracee_pid.clone(), (flags, tracer_pid.clone()));
+        publish_tracee(&mut map, &tracee_pid, &tracer_pid, flags);
     }
 
+    let routes = dreamvm_bif_erlang::trace::snapshot_selected_call_routes(
+        &sched.vm_registries(),
+        &tracee_pid,
+        "trace_matchspec",
+        "classify",
+        1,
+    );
+    assert_eq!(routes.len(), 1, "exact classify trace route is registered");
+    eprintln!("trace route before workload: {routes:?}");
+    eprintln!(
+        "tracee flags before workload: {:?}",
+        sched.test_with_resident(&tracee_pid, |process| process.flags.effective_trace_flags())
+    );
+
     // Drive until the tracee exits.
+    let mut completed = false;
     for _ in 0..50_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, _) if pid == tracee_pid => break,
-            RunResult::Exception(pid, err) if pid == tracee_pid => {
-                panic!("tracee raised: {err:?}");
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if pid == tracee_pid =>
+            {
+                let result = owned_to_etf(value).expect("portable tracee result");
+                assert_eq!(
+                    result,
+                    tuple(vec![atom("positive"), atom("zero"), atom("negative")]),
+                    "trace workload completes"
+                );
+                completed = true;
+                break;
             }
-            RunResult::Drained => break,
+            RunResult::Exited(pid, reason, value) if pid == tracee_pid => {
+                panic!("tracee exited {reason:?}: {:?}", owned_to_etf(value))
+            }
+            RunResult::Exception(
+                pid,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if pid == tracee_pid => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "tracee raised {class:?}: {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(pid, err) if pid == tracee_pid => panic!("tracee raised: {err:?}"),
+            RunResult::Drained => {
+                panic!(
+                    "trace workload drained before terminal: alive={}, resident={:?}",
+                    sched.is_alive(&tracee_pid),
+                    sched.test_with_resident(&tracee_pid, |process| process.status.clone())
+                );
+            }
             _ => {}
         }
     }
+    assert!(
+        completed,
+        "trace workload exceeded its existing scheduler budget"
+    );
 
+    eprintln!(
+        "tracer after workload (visible, staged, pending): {:?}",
+        sched.test_with_resident(&tracer_pid, |process| (
+            process.inbox.message_len(),
+            process.has_staged_arrival(),
+            process.pending_signal_len()
+        ))
+    );
     // Read the tracer's mailbox in order (it never consumed).
     take_trace_messages(&mut sched, &tracer_pid)
 }
@@ -198,56 +244,49 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
 /// Spawn a process that parks immediately (waits forever), so its mailbox
 /// accumulates trace messages without being consumed.
 fn spawn_parked(sched: &mut Scheduler) -> Pid {
-    use dreamvm_ir::{
-        FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
-    };
-
-    let module_atom: erly_symbols::Atom = "parked_tracer".parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let func_name = atom_image.locus_of(&function_atom).expect("function locus");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        // Never remove: jump back to wait. (LoopRec fail -> Label 2 -> Wait.)
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-    let m = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_name,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    let m = sched
-        .activate_portable_module(Arc::new(m))
-        .expect("activate exact parked tracer owner");
-    let function = sched.atom_table().intern("run").expect("intern run");
-    sched.spawn_activated_module(
-        m,
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .expect("parse real waiting fixture");
+    let module = lower(&repr, &BifTable::new()).expect("lower real waiting fixture");
+    let owner = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate real tracer owner");
+    let function = sched
+        .atom_table()
+        .intern("watched")
+        .expect("intern waiting entry");
+    let pid = sched.spawn_activated_module(
+        owner,
         EntryPoint {
             function,
             args: vec![],
         },
         SpawnOpts::default(),
-    )
+    );
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Waiting(waiting) if waiting == pid => return pid,
+            RunResult::Exited(exited, reason, value) if exited == pid => panic!(
+                "tracer startup exited {reason:?}: {:?}",
+                owned_to_etf(value)
+            ),
+            RunResult::Exception(
+                exited,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if exited == pid => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "tracer startup raised {class:?}: {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("tracer startup failed: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("real tracer did not reach its receive park");
 }
 
 // ---------------------------------------------------------------------------
@@ -269,7 +308,7 @@ fn assert_atom(t: &Term, expected: &str) {
 /// Assert a `{trace, Pid, call, {trace_matchspec, classify, [Arg]}}` tuple,
 /// returning nothing -- just validates the shape + the single integer arg.
 fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
-    let Term::Tuple(elems) = &t else {
+    let Term::Tuple(elems) = t else {
         panic!("expected trace tuple, got {t:?}");
     };
     let want_len = if expected_appended.is_some() { 5 } else { 4 };
@@ -286,7 +325,7 @@ fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
     assert_atom(&mfa[1], "classify");
     // args list [Arg]
     let (cell_h, cell_t) = single_arg(&mfa[2]);
-    assert!(integer(&cell_h) == expected_arg, "arg: {:?}", cell_h);
+    assert!(integer(cell_h) == expected_arg, "arg: {:?}", cell_h);
     assert!(matches!(cell_t, Term::Nil), "args must be single-element");
     if let Some(app) = expected_appended {
         assert_atom(&elems[4], app);
@@ -297,7 +336,7 @@ fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
 /// -- the `return_to` event the traced classify/1 produces when it returns to
 /// its caller `run_classify/0`.
 fn assert_return_to(t: &Term) {
-    let Term::Tuple(elems) = &t else {
+    let Term::Tuple(elems) = t else {
         panic!("expected return_to tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 4, "return_to tuple arity: {t:?}");
@@ -308,7 +347,7 @@ fn assert_return_to(t: &Term) {
 }
 
 fn assert_return_from(t: &Term, expected_ret: &str) {
-    let Term::Tuple(elems) = &t else {
+    let Term::Tuple(elems) = t else {
         panic!("expected return_from tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 5, "return_from tuple arity: {t:?}");
@@ -329,7 +368,7 @@ fn assert_return_from(t: &Term, expected_ret: &str) {
 /// 5-tuple, validating the leading 4 elements and the integer arg, and
 /// returning the appended (5th) element for the caller to assert.
 fn call_appended(t: &Term, expected_arg: i64) -> Term {
-    let Term::Tuple(elems) = &t else {
+    let Term::Tuple(elems) = t else {
         panic!("expected trace tuple, got {t:?}");
     };
     assert_eq!(
@@ -347,13 +386,13 @@ fn call_appended(t: &Term, expected_arg: i64) -> Term {
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "classify");
     let (cell_h, _) = single_arg(&mfa[2]);
-    assert!(integer(&cell_h) == expected_arg, "arg: {cell_h:?}");
+    assert!(integer(cell_h) == expected_arg, "arg: {cell_h:?}");
     elems[4].clone()
 }
 
 /// Assert an `{M, F, Arity}` caller MFA tuple equals `{Mod, Fun, Arity}`.
 fn assert_caller_mfa(t: &Term, m: &str, f: &str, a: i64) {
-    let Term::Tuple(mfa) = &t else {
+    let Term::Tuple(mfa) = t else {
         panic!("expected caller MFA tuple, got {t:?}");
     };
     assert_eq!(mfa.len(), 3, "caller MFA must be a 3-tuple: {t:?}");
@@ -614,7 +653,7 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
         ])]);
         list(vec![tuple(vec![head, guard, body])])
     };
-    install_pattern(&sched, ms_term);
+    install_pattern(&mut sched, ms_term);
 
     let run_fn = sched.atom_table().intern("run_classify").expect("intern");
     let tracee_pid = sched.spawn_activated_module(
@@ -634,10 +673,11 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
-        let reg = map.get_or_default_mut(0);
-        reg.tracees.insert(
-            tracee_pid.clone(),
-            (dreamvm_trace::flags::TRACE_CALLS, tracer_pid.clone()),
+        publish_tracee(
+            &mut map,
+            &tracee_pid,
+            &tracer_pid,
+            dreamvm_trace::flags::TRACE_CALLS,
         );
     }
 
@@ -766,7 +806,7 @@ fn oracle_fprof_cp_annotation_and_return_to() {
     let mut calls = Vec::new();
     let mut return_tos = Vec::new();
     for m in &msgs {
-        let Term::Tuple(elems) = &m else {
+        let Term::Tuple(elems) = m else {
             panic!("trace event must be a tuple; got {m:?}");
         };
         match elems.get(2).and_then(|e| match e {
@@ -886,6 +926,7 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
     let (mut sched, module) = build_sched();
     let tracer_pid = spawn_parked(&mut sched);
 
+    let program = compile_pattern(&mut sched, ms_exception_trace());
     // Install the exception_trace pattern on boom/1.
     {
         let vm = sched.vm_registries();
@@ -898,7 +939,7 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
                     function: "boom".to_string(),
                     arity: 1,
                 },
-                MatchSpecValue::MatchSpec(dreamvm_term::OffHeapTerm::detach(&ms_exception_trace())),
+                MatchSpecValue::MatchSpec(program),
             );
         }
         vm.sessions_with_patterns.fetch_add(1, Ordering::Relaxed);
@@ -923,10 +964,11 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
-        let reg = map.get_or_default_mut(0);
-        reg.tracees.insert(
-            tracee_pid.clone(),
-            (dreamvm_trace::flags::TRACE_CALLS, tracer_pid.clone()),
+        publish_tracee(
+            &mut map,
+            &tracee_pid,
+            &tracer_pid,
+            dreamvm_trace::flags::TRACE_CALLS,
         );
     }
 
@@ -946,7 +988,7 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
 
 /// Assert `t` is `{trace, Pid, call, {trace_matchspec, boom, [Arg]}}`.
 fn assert_boom_call(t: &Term, expected_arg: i64) {
-    let Term::Tuple(elems) = &t else {
+    let Term::Tuple(elems) = t else {
         panic!("expected trace tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 4, "call tuple arity: {t:?}");
@@ -960,14 +1002,14 @@ fn assert_boom_call(t: &Term, expected_arg: i64) {
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "boom");
     let (h, t2) = single_arg(&mfa[2]);
-    assert!(integer(&h) == expected_arg, "arg: {h:?}");
+    assert!(integer(h) == expected_arg, "arg: {h:?}");
     assert!(matches!(t2, Term::Nil), "single-arg list");
 }
 
 /// Assert `t` is `{trace, Pid, exception_from, {trace_matchspec, boom, 1},
 /// {error, {boom, N}}}` -- the OTP 29.0.5 shape.
 fn assert_boom_exception_from(t: &Term, expected_n: i64) {
-    let Term::Tuple(elems) = &t else {
+    let Term::Tuple(elems) = t else {
         panic!("expected exception_from tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 5, "exception_from arity: {t:?}");
@@ -1084,4 +1126,99 @@ fn take_trace_messages(scheduler: &mut Scheduler, tracer: &Pid) -> Vec<Term> {
         messages.push(owned_to_etf(message).expect("portable trace message"));
     }
     messages
+}
+
+/// Produce the match-spec source in this scheduler's real destination heap,
+/// then use the same selected compiler whose program the interpreter accepts.
+fn compile_pattern(
+    scheduler: &mut Scheduler,
+    term: Term,
+) -> dreamvm_trace::registry::SelectedTraceMatchProgramRef {
+    struct PreparedInput(dreamvm_etf::SelectedEtfTermBuildRecipe);
+    impl dreamvm_error::ResumeRecipe for PreparedInput {
+        fn resume(
+            self: Box<Self>,
+            context: &mut dreamvm_error::ResumeContext<'_>,
+        ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+            let plan = self.0.prepare_plan().map_err(|_| {
+                dreamvm_error::ResumeFailure::new(dreamvm_error::ResumeFailureKind::Build, false)
+            })?;
+            context.return_prepared_term(plan)
+        }
+    }
+    let recipe = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+        &term,
+        scheduler.vm_identity_domain(),
+        dreamvm_etf::SelectedEtfTermBuildLimits::new(100_000, 4 * 1024 * 1024),
+    )
+    .expect("prepare exact VM match-spec input");
+    let coroutine = dreamvm_fiber::TestCoroutine::new(move |_yielder, ()| {
+        dreamvm_error::TrapCompletion::Resume(Box::new(PreparedInput(recipe)))
+    });
+    let pid = dreamvm_sched::fiber::spawn_fiber(
+        scheduler,
+        dreamvm_fiber::FiberFuture::new(coroutine, "match-spec-input".to_owned()),
+    );
+    let mut source = None;
+    for _ in 0..2_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if exited == pid =>
+            {
+                source = Some(value);
+                break;
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("match-spec input producer raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    let mut compiler = dreamvm_ets::SelectedTraceMatchCompileWorkspace::new(
+        source.expect("match-spec input producer completes"),
+        dreamvm_bif_traits::TraceMatchSpecTarget::Call,
+    );
+    loop {
+        match compiler.resume(64).expect("compile actual match-spec") {
+            dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { .. } => {}
+            dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity { required, .. } => {
+                compiler
+                    .reserve_capacity(required)
+                    .expect("reserve canonical compiler storage")
+            }
+            dreamvm_ets::SelectedTraceMatchCompileProgress::Ready { program, .. } => {
+                return dreamvm_trace::registry::SelectedTraceMatchProgramRef::new(program);
+            }
+        }
+    }
+}
+
+fn publish_tracee(
+    registries: &mut dreamvm_trace::registry::SessionMap,
+    tracee: &Pid,
+    tracer: &Pid,
+    flags: u32,
+) {
+    use dreamvm_trace::registry::{
+        SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
+    };
+    let reservation = registries
+        .reserve_selected_tracee(0, 1)
+        .expect("reserve selected tracee membership");
+    let displaced = registries
+        .publish_selected_tracee(
+            &reservation,
+            tracee.clone(),
+            SelectedTraceePublication::Set {
+                flags,
+                association: SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
+                    tracer.clone(),
+                )),
+            },
+        )
+        .expect("publish selected tracee membership");
+    assert!(
+        displaced.is_none(),
+        "fresh tracee has no previous association"
+    );
 }
