@@ -88352,7 +88352,26 @@ mod tests {
                 match progress {
                     Progress::Pending { work_charged } => {
                         assert!(work_charged <= 1);
-                        if collect_pending && !collected {
+                        let collision = workspace.routed_lookup.as_ref().and_then(|query| {
+                            let PreparedRoutedMapLookupStage::Collision { hash, candidate } =
+                                query.stage
+                            else {
+                                return None;
+                            };
+                            Some((
+                                hash,
+                                candidate,
+                                query.generation,
+                                query.map_role,
+                                query.key,
+                                query.purpose,
+                                query.candidate_role,
+                            ))
+                        });
+                        if collect_pending
+                            && !collected
+                            && let Some(before) = collision
+                        {
                             owner
                                 .compact_stopped_roots(
                                     &domain.lease,
@@ -88369,6 +88388,27 @@ mod tests {
                                     &[],
                                 )
                                 .unwrap();
+                            let query = workspace
+                                .routed_lookup
+                                .as_ref()
+                                .expect("collection retains the exact lookup");
+                            let PreparedRoutedMapLookupStage::Collision { hash, candidate } =
+                                query.stage
+                            else {
+                                panic!("collection cannot restart the hash phase");
+                            };
+                            assert_eq!(
+                                (
+                                    hash,
+                                    candidate,
+                                    query.generation,
+                                    query.map_role,
+                                    query.key,
+                                    query.purpose,
+                                    query.candidate_role
+                                ),
+                                before
+                            );
                             collected = true;
                         }
                     }
@@ -88420,10 +88460,12 @@ mod tests {
                 }
             }
             let found = found.expect("one routed lookup remains bounded");
-            assert_eq!(
-                collected, collect_pending,
-                "collection occurs while the route is retained"
-            );
+            if collect_pending && matches!(key, 1 | 2) {
+                assert!(
+                    collected,
+                    "a present candidate survives collection while its collision route is retained"
+                );
+            }
             *map = roots[0];
             if !found {
                 return None;
