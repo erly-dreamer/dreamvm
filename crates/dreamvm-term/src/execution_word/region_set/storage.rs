@@ -19112,13 +19112,11 @@ impl PreparedModuleLiteralTermBuild {
     /// Retire all retained literal sources under their existing containment.
     #[doc(hidden)]
     pub fn retire_contained(self) -> bool {
-        self.imported
-            .shared
-            .into_vec()
-            .into_iter()
-            .fold(false, |incident, source| {
-                source.retire_contained() || incident
-            })
+        let mut incident = false;
+        for source in self.imported.shared.into_vec() {
+            incident |= source.retire_contained();
+        }
+        incident
     }
 
     /// Rebind a retained local record recipe after exact complete-root admission.
@@ -30825,6 +30823,10 @@ impl RegionSetOwner {
         self.commit_prepared_map_update_point(existing_roots, receipt, prepared)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact point receipt and source roots"
+    )]
     fn commit_prepared_map_update_point(
         &mut self,
         existing_roots: Box<[ExecutionWord]>,
@@ -35644,6 +35646,14 @@ impl RegionSetOwner {
         Ok(selection)
     }
 
+    /// Consume the qualified completed map selection without replaying lookup.
+    ///
+    /// # Errors
+    /// Rejects changed publication, source roles, or semantic completion state.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the terminal qualifies each retained source and root role"
+    )]
     pub fn finish_map_update_get_map_elements_selection(
         &self,
         lease: &SchedulerTermLease,
@@ -36031,16 +36041,15 @@ impl RegionSetOwner {
         workspace: &PreparedMapUpdateCandidateSemanticWorkspace,
         roots: &PreparedMapUpdateResidentRootSet<'_>,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
-        if let Some(query) = &workspace.routed_lookup {
-            if query.generation != update_generation
+        if let Some(query) = &workspace.routed_lookup
+            && (query.generation != update_generation
                 || roots.word(query.map_role).is_none()
                 || matches!(query.key, PreparedMapUpdateSemanticReceiptSource::ResidentRole(role) if roots.word(role).is_none())
                 || query
                     .candidate_role
-                    .is_some_and(|role| roots.word(role).is_none())
-            {
-                return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
-            }
+                    .is_some_and(|role| roots.word(role).is_none()))
+        {
+            return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
         }
         if workspace
             .receipt_update_generation

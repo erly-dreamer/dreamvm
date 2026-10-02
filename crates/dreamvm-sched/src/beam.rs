@@ -814,6 +814,10 @@ pub(crate) struct PendingSelectedCompletedSlot {
     pub(crate) on_load_effect: Option<crate::task::OnLoadCoordinatorTerminalEffect>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "completed slot retains its terminal effect without allocating at suspension"
+)]
 pub(crate) enum PendingSelectedSystemEvent {
     Profile(dreamvm_bif_erlang::system_profile::SelectedProfileEvent),
     Capture(crate::process_kernel::PendingSelectedScheduleCapture),

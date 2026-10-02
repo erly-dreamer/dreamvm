@@ -11093,6 +11093,10 @@ impl RuntimeResidentCandidate {
     /// terminal remain unpublished until the scheduler has a prepared resident
     /// seat and an exact caller destination.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the private child transaction admits all caller-owned relationships together"
+    )]
     pub fn prepare_selected_local_spawn_child(
         &mut self,
         parent: Pid,

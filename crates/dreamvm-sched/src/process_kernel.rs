@@ -24348,14 +24348,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 )
                             },
                         );
-                        if let Some(pending) = pending_slot {
-                            if let Some(incident) = retire_selected_send_values(pending) {
-                                crate::host_attachment::retire_panic_contained(incident);
-                                report_running_resident_stateless_build_retirement(
-                                    true,
-                                    "map removal outer inventory refusal",
-                                );
-                            }
+                        if let Some(pending) = pending_slot
+                            && let Some(incident) = retire_selected_send_values(pending)
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            report_running_resident_stateless_build_retirement(
+                                true,
+                                "map removal outer inventory refusal",
+                            );
                         }
                         result
                     }
@@ -26022,10 +26022,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     drop(retained_zero_roots);
                     Ok::<_, UpdateRecordMaterializationFailure>(built)
                 });
-            if let Some(receipt) = pending.take() {
-                if receipt.retire_contained() {
-                    return Err(UpdateRecordMaterializationFailure::HeapInstall);
-                }
+            if let Some(receipt) = pending.take()
+                && receipt.retire_contained()
+            {
+                return Err(UpdateRecordMaterializationFailure::HeapInstall);
             }
             let built = built.map_err(|_| UpdateRecordMaterializationFailure::RootInventory)??;
             Ok::<_, UpdateRecordMaterializationFailure>((target, built))
@@ -28167,14 +28167,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             )
             .map_err(|_| ResidentStatelessBifFailure::RootInventory);
         // The outer inventory may refuse before invoking its callback.
-        if let Some(pending) = pending {
-            if let Some(incident) = retire_selected_send_values(pending) {
-                crate::host_attachment::retire_panic_contained(incident);
-                report_running_resident_stateless_build_retirement(
-                    true,
-                    "term tail outer inventory refusal",
-                );
-            }
+        if let Some(pending) = pending
+            && let Some(incident) = retire_selected_send_values(pending)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            report_running_resident_stateless_build_retirement(
+                true,
+                "term tail outer inventory refusal",
+            );
         }
         outcome?
     }
@@ -41571,14 +41571,11 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 Ok(built)
             },
         );
-        if let Some(pending) = pending {
-            if let Some(incident) = retire_selected_send_values(pending) {
-                crate::host_attachment::retire_panic_contained(incident);
-                report_running_resident_stateless_build_retirement(
-                    true,
-                    "yielding tail outer refusal",
-                );
-            }
+        if let Some(pending) = pending
+            && let Some(incident) = retire_selected_send_values(pending)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            report_running_resident_stateless_build_retirement(true, "yielding tail outer refusal");
         }
         outcome.map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
     }
@@ -41762,10 +41759,10 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 )
             })
             .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory);
-        if let Some(pending) = pending {
-            if let Some(incident) = retire_selected_send_values(pending) {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
+        if let Some(pending) = pending
+            && let Some(incident) = retire_selected_send_values(pending)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
         }
         outcome?
     }

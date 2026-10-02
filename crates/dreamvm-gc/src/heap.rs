@@ -2723,6 +2723,10 @@ impl ProcessTermScope<'_> {
     /// # Errors
     /// Domain, capability, role or source refusal leaves the tail unchanged.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fulfillment qualifies each exact source and pending role"
+    )]
     pub fn fulfill_nonmoving_lexical_map_update_resident_semantic_root(
         &self,
         lease: &SchedulerTermLease,
@@ -5087,6 +5091,10 @@ impl ProcessTermScope<'_> {
     /// # Errors
     /// Returns the exact preparation or append refusal before owner mutation.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains its exact cohort without another allocation"
+    )]
     pub fn try_native_record_term_build<ResolveError>(
         &mut self,
         lease: &SchedulerTermLease,
@@ -7374,6 +7382,10 @@ pub enum ProcessRegionTermTailBuildAttempt {
 /// A qualified record append result or its unchanged moving fallback.
 #[doc(hidden)]
 #[must_use = "a record attempt must publish or retire"]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the miss retains its exact cohort without another allocation"
+)]
 pub enum ProcessRegionRecordBuildAttempt {
     /// The same owner appended the result without moving roots.
     Appended(ProcessBuiltTerm),
@@ -7400,6 +7412,10 @@ impl PreparedProcessRegionRecordBuild {
 
 /// A record attempt refused before mutation.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "refusal retains its exact cohort without another allocation"
+)]
 pub enum ProcessRegionRecordBuildFailure<ResolveError> {
     /// A retained literal source panicked while retiring under containment.
     Retirement,
