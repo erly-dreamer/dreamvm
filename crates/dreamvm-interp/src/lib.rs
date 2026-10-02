@@ -27391,6 +27391,118 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Lend the exact map-update source and pending nil tail to a nonmoving projection.
+    ///
+    /// The settlement request, holder stage and logical need are requalified
+    /// before either word is lent. The projector must assign the destination
+    /// only after its checks succeed and must not move resident storage.
+    #[doc(hidden)]
+    pub fn with_resident_map_update_semantic_root_slots<Error>(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+        admission: &mut MapUpdateSemanticRootAdmission,
+        project: impl FnOnce(
+            u64,
+            usize,
+            &PreparedMapUpdateResidentSemanticRootNeed,
+            ProcessWord,
+            &mut ProcessWord,
+        ) -> Result<(), Error>,
+    ) -> Result<Result<(), Error>, MapUpdateSettlementFailure> {
+        let holder = self
+            .resident_map_update
+            .as_mut()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || holder.y_extent != request.y_extent
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || holder.generation != admission.generation
+            || holder.resume_ip != admission.resume_ip
+            || self.ip != admission.resume_ip
+            || admission.semantic_ordinal.checked_add(1) != Some(holder.semantic_roots.len())
+            || holder.semantic_root_admission != Some(admission.semantic_ordinal)
+            || admission.source_role != admission.source_category_ordinal
+            || admission.source_role != admission.need.source_role()
+            || admission.source_role >= admission.target_category_ordinal
+            || admission.fulfillment != MapUpdateSemanticRootFulfillmentState::Pending
+            || holder.roots.len().checked_add(admission.semantic_ordinal)
+                != Some(admission.target_category_ordinal)
+            || !admission.appended_placeholder
+            || holder
+                .semantic_roots
+                .get(admission.semantic_ordinal)
+                .copied()
+                != Some(self.nil_word)
+            || !holder
+                .candidate_semantics
+                .expects_resident_semantic_root(&admission.need)
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        let stage_source = match holder.stage {
+            ResidentMapUpdateStage::Query { .. } => {
+                let ResidentMapUpdateOperandLocus::Resident(role) = holder.source else {
+                    return Err(MapUpdateSettlementFailure::InvalidInstruction);
+                };
+                Some(role)
+            }
+            ResidentMapUpdateStage::PointQuery { .. }
+            | ResidentMapUpdateStage::PointInsertion { .. }
+            | ResidentMapUpdateStage::PointFlatQuery { .. }
+            | ResidentMapUpdateStage::PointFlatInsertion { .. }
+            | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
+            | ResidentMapUpdateStage::PointFlatPromotionOrder { .. } => {
+                Some(holder.current_result_category_ordinal()?)
+            }
+            ResidentMapUpdateStage::Hash { .. }
+            | ResidentMapUpdateStage::Ordering(_)
+            | ResidentMapUpdateStage::Grouping { .. } => None,
+            _ => return Err(MapUpdateSettlementFailure::StaleRequest),
+        };
+        if admission.need.is_overlay_candidate()
+            && (stage_source != Some(admission.source_role)
+                || holder.resident_candidate_root.is_some())
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        if let Some(candidate) = admission.need.flat_point_candidate()
+            && (!matches!(holder.stage,
+                ResidentMapUpdateStage::PointFlatInsertion { candidate: active, .. }
+                | ResidentMapUpdateStage::PointFlatPromotionHash { pair: active, .. }
+                    if active == candidate)
+                || stage_source != Some(admission.source_role)
+                || holder.resident_candidate_root.is_some())
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        let source = if admission.source_role < holder.roots.len() {
+            holder.roots.get(admission.source_role)
+        } else {
+            holder
+                .semantic_roots
+                .get(admission.source_role - holder.roots.len())
+        }
+        .copied()
+        .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        if !admission.begin_fulfillment() {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        let outcome = project(
+            admission.update_generation(),
+            admission.source_role,
+            &admission.need,
+            source,
+            &mut holder.semantic_roots[admission.semantic_ordinal],
+        );
+        match &outcome {
+            Ok(()) => admission.mark_fulfilled(),
+            Err(_) => admission.restore_unfulfilled(),
+        }
+        Ok(outcome)
+    }
+
     /// Commit one fulfilled tail placeholder to its holder root ordinal.
     #[doc(hidden)]
     pub fn finish_map_update_semantic_root_admission(

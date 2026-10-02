@@ -1833,8 +1833,12 @@ Lexical semantic child fulfillment lends the retained instruction's exact source
 and pending nil tail slot from its canonical interpreter holder. The existing
 RegionSet projection requalifies the scheduler owner, logical need and source
 before assigning that slot last. It performs no heap mutation or movement and
-therefore enumerates no complete root inventory. Other semantic consumers keep
-their existing complete-root transactions; refusal restores the same admission.
+therefore enumerates no complete root inventory. Map-update semantic child
+fulfillment uses the same projection after validating its settlement request,
+activated owner, generation, stage, logical need and pending nil tail. Its
+source and destination remain in the canonical holder, and refusal restores
+the same admission. Semantic transactions that can move storage retain their
+complete-root inventory.
 
 Selected ETS hashing can finish a resident tuple containing two canonical atoms
 through an owner-qualified lexical projection before acquiring graph semantic
