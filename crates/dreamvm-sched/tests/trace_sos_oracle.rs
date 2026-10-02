@@ -7,12 +7,12 @@
 //!
 //!   * `set_on_spawn` (SOS): a parent traced with SOS propagates its trace
 //!     flags + tracer to EVERY child it spawns.
-//!   * `set_on_first_spawn` (SOS1): same, but only the FIRST child inherits --
+//!   * `set_on_first_spawn` (SOS1): same, but only the FIRST child inherits,
 //!     SOS1|SOS clear on the parent after the first spawn.
 //!   * `set_on_link` (SOL): a process traced with SOL propagates flags + tracer
 //!     to a process it `link/1`s.
 //!   * `set_on_first_link` (SOL1): same, but only the FIRST linked process
-//!     inherits -- SOL1|SOL clear on the linker after the first link.
+//!     inherits, SOL1|SOL clear on the linker after the first link.
 //!
 //! ## Why this is a real-`.beam` oracle, not a mock
 //!
@@ -53,80 +53,84 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_etf::owned_to_etf;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::{OwnedTerm, Pid};
 use dreamvm_trace::flags as trace_flags;
+use erly_etf::Term;
 
 /// Build a scheduler with the named inheritance fixture loaded.
 fn build_sched(fixture: &str) -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::new(atom_table, bif_table.clone());
+    let erlang = dreamvm_loader::parse_beam(
+        dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
+    )
+    .expect("parse pinned erlang wrapper");
+    sched
+        .activate_portable_module(Arc::new(
+            lower(&erlang, &bif_table).expect("lower erlang wrapper"),
+        ))
+        .expect("activate pinned erlang wrapper");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("trace inheritance fixture activates");
     (sched, module)
 }
 
-/// Spawn a process that parks forever, accumulating its mailbox -- used as the
+/// Spawn a process that parks forever, accumulating its mailbox, used as the
 /// tracer so we can read back the trace messages it received.
 fn spawn_parked_tracer(sched: &mut Scheduler) -> Pid {
-    use dreamvm_ir::{
-        FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
-    };
-
-    let at = sched.atom_table();
-    let module_atom: erly_symbols::Atom = "sos_tracer".parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let atom_image =
-        PortableModuleAtomImage::deduplicated([module_atom.clone(), function_atom.clone()])
-            .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let func_name = at.intern("run").expect("intern");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-    let m = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    let m = sched
-        .activate_portable_module(Arc::new(m))
-        .expect("tracer fixture activates");
-    sched.spawn_activated_module(
-        m,
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .expect("parse real waiting fixture");
+    let module = lower(&repr, &BifTable::new()).expect("lower real waiting fixture");
+    let owner = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate real tracer owner");
+    let function = sched
+        .atom_table()
+        .intern("watched")
+        .expect("intern waiting entry");
+    let pid = sched.spawn_activated_module(
+        owner,
         EntryPoint {
-            function: func_name,
+            function,
             args: vec![],
         },
         SpawnOpts::default(),
-    )
+    );
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Waiting(waiting) if waiting == pid => return pid,
+            RunResult::Exited(exited, reason, value) if exited == pid => panic!(
+                "tracer startup exited {reason:?}: {:?}",
+                owned_to_etf(value)
+            ),
+            RunResult::Exception(
+                exited,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if exited == pid => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "tracer startup raised {class:?}: {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("tracer startup failed: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("real tracer did not reach its receive park");
 }
 
 /// Run `<fixture>:run(ignore)` with `[procs | extra_flag]` + a dedicated tracer
@@ -138,7 +142,7 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
     let tracer_pid = spawn_parked_tracer(&mut sched);
 
     let run_fn = sched.atom_table().intern("run").expect("intern");
-    let ignore = Term::atom_indexed(sched.atom_table().intern("ignore").expect("intern"));
+    let ignore = OwnedTerm::portable_atom(erly_symbols::Atom::known("ignore"));
     let root_pid = sched.spawn_activated_module(
         module,
         EntryPoint {
@@ -153,19 +157,29 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
     sched
         .test_with_resident_mut_preserving_membership(&root_pid, |proc| {
             proc.flags.trace_flags |= flags;
-            proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("root exists");
-    // NOTE: procs events (spawn / register / unregister / exit) gate purely on
-    // the PCB `trace_flags` + tracer (`process_trace_pair`), NOT on the global
-    // session `tracees` map -- so this oracle does NOT touch `vm.trace`. That
-    // keeps the four scenarios independent of the process-global session
-    // registry, which would otherwise race when the tests run in parallel.
+    {
+        let vm = sched.vm_registries();
+        let mut registries = vm.trace.write().expect("trace registry");
+        publish_tracee(&mut registries, &root_pid, &tracer_pid, flags);
+    }
 
     // Drive to quiescence (all spawned children/targets drain).
     for _ in 0..200_000 {
         match sched.run_one() {
             RunResult::Drained => break,
+            RunResult::Exception(
+                pid,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if pid == root_pid => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "root raised {class:?}: {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
             RunResult::Exception(pid, err) if pid == root_pid => {
                 panic!("root raised: {err:?}");
             }
@@ -173,9 +187,7 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
         }
     }
 
-    sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists")
+    take_trace_messages(&mut sched, &tracer_pid)
 }
 
 /// Extract `(tracee_pid, name_atom)` for every `register` event in the tracer
@@ -186,24 +198,23 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
 fn register_events(msgs: &[Term]) -> Vec<((u32, u32), String)> {
     let mut out = Vec::new();
     for t in msgs {
-        let ReprView::Tuple(e) = t.view() else {
+        let Term::Tuple(e) = t else {
             continue;
         };
         if e.len() != 4 {
             continue;
         }
-        let is_register =
-            matches!(e[2].view(), ReprView::Atom(a) if a.atom().as_str() == "register");
+        let is_register = matches!(&e[2], Term::Atom(a) if a.as_str() == "register");
         if !is_register {
             continue;
         }
-        let ReprView::Pid(p) = e[1].view() else {
+        let Term::Pid(p) = &e[1] else {
             continue;
         };
-        let ReprView::Atom(name) = e[3].view() else {
+        let Term::Atom(name) = &e[3] else {
             continue;
         };
-        out.push(((p.id(), p.serial()), name.atom().as_str().to_string()));
+        out.push(((p.id(), p.serial()), name.as_str().to_string()));
     }
     out
 }
@@ -242,17 +253,17 @@ fn inheriting_tracee_count(msgs: &[Term]) -> usize {
 fn spawned_events(msgs: &[Term]) -> Vec<((u32, u32), String)> {
     let mut out = Vec::new();
     for t in msgs {
-        let ReprView::Tuple(e) = t.view() else {
+        let Term::Tuple(e) = t else {
             continue;
         };
         if e.len() != 5 {
             continue;
         }
-        let is_spawned = matches!(e[2].view(), ReprView::Atom(a) if a.atom().as_str() == "spawned");
+        let is_spawned = matches!(&e[2], Term::Atom(a) if a.as_str() == "spawned");
         if !is_spawned {
             continue;
         }
-        let ReprView::Pid(p) = e[1].view() else {
+        let Term::Pid(p) = &e[1] else {
             continue;
         };
         out.push(((p.id(), p.serial()), render_term(&e[4])));
@@ -263,35 +274,26 @@ fn spawned_events(msgs: &[Term]) -> Vec<((u32, u32), String)> {
 /// Render a term into a compact canonical string for assertion (atoms bare,
 /// ints decimal, pids `$pid`, tuples `{..}`, lists `[..]`).
 fn render_term(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        ReprView::Int(n) => n.to_string(),
-        ReprView::Pid(_) => "$pid".to_string(),
-        ReprView::Ref(_) => "$ref".to_string(),
-        ReprView::Nil => "[]".to_string(),
-        ReprView::Tuple(elems) => {
-            let inner: Vec<String> = elems.iter().map(render_term).collect();
-            format!("{{{}}}", inner.join(","))
-        }
-        _ => {
-            // Cons / list: walk the proper-list spine.
-            let mut items = Vec::new();
-            let mut cur = t.clone();
-            loop {
-                match cur.view() {
-                    ReprView::Nil => break,
-                    ReprView::Cons(head, tail) => {
-                        items.push(render_term(head));
-                        cur = tail.clone();
-                    }
-                    _ => {
-                        items.push(render_term(&cur));
-                        break;
-                    }
-                }
+    match t {
+        Term::Atom(a) => a.as_str().to_string(),
+        Term::SmallInteger(n) => n.to_string(),
+        Term::Integer(n) => n.to_string(),
+        Term::Pid(_) => "$pid".to_string(),
+        Term::Reference(_) => "$ref".to_string(),
+        Term::NewFun(_) | Term::Export(_) => "$fun".to_string(),
+        Term::Nil => "[]".to_string(),
+        Term::Tuple(elems) => format!(
+            "{{{}}}",
+            elems.iter().map(render_term).collect::<Vec<_>>().join(",")
+        ),
+        Term::List { elements, tail } => {
+            let mut items = elements.iter().map(render_term).collect::<Vec<_>>();
+            if !matches!(tail.as_ref(), Term::Nil) {
+                items.push(render_term(tail));
             }
             format!("[{}]", items.join(","))
         }
+        other => panic!("unexpected trace payload: {other:?}"),
     }
 }
 
@@ -406,5 +408,56 @@ fn set_on_first_link_propagates_to_first_target_only() {
         inheriting_tracee_count(&msgs),
         1,
         "set_on_first_link: exactly one target inherits"
+    );
+}
+
+fn take_trace_messages(scheduler: &mut Scheduler, tracer: &Pid) -> Vec<Term> {
+    assert!(
+        scheduler.test_with_resident_ops(|residents| residents.reset_receive_save(tracer)),
+        "reset tracer selective receive cursor"
+    );
+    let mut messages = Vec::new();
+    for _ in 0..200_000 {
+        match scheduler.test_take_mailbox_message(tracer) {
+            Ok(Some(message)) => {
+                messages.push(owned_to_etf(message).expect("portable trace event"))
+            }
+            Ok(None) => return messages,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(failure) => panic!("tracer mailbox take failed: {failure:?}"),
+        }
+    }
+    panic!("tracer mailbox detach exceeded existing trace scheduler budget");
+}
+
+fn publish_tracee(
+    registries: &mut dreamvm_trace::registry::SessionMap,
+    tracee: &Pid,
+    tracer: &Pid,
+    flags: u32,
+) {
+    use dreamvm_trace::registry::{
+        SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
+    };
+    let reservation = registries
+        .reserve_selected_tracee(0, 1)
+        .expect("reserve selected tracee membership");
+    let displaced = registries
+        .publish_selected_tracee(
+            &reservation,
+            tracee.clone(),
+            SelectedTraceePublication::Set {
+                flags,
+                association: SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
+                    tracer.clone(),
+                )),
+            },
+        )
+        .expect("publish selected tracee membership");
+    assert!(
+        displaced.is_none(),
+        "fresh tracee has no previous association"
     );
 }
