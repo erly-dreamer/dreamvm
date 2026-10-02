@@ -138,9 +138,10 @@ constructor publishes an attached mailbox value.
 Loader and IR values retain portable module provenance. Activation qualifies
 literals, select tables, metadata, and record defaults against the exact VM and
 module-generation owner before publication. Module returns and record creation
-install through the destination authority. Collection and transfer preserve
-qualified literal origin; generation retirement materializes or releases only
-its exact admitted dependents.
+install through the destination authority. Activated-source qualification is
+checked before installation. Direct heap copies do not retain an association
+with the original literal generation; the generation-lifetime contract remains
+a separate correctness obligation.
 
 Constructors, projectors, equality, ordering, hashing, formatting, matching,
 and copying use the selected scoped word, Fragment, or literal authority.

@@ -58,8 +58,8 @@ DREAM uses one 64-bit, copyable, non-owning execution word backed
 by a compacting generational process heap, immutable transferable fragments,
 and call-scoped Rust handles. Process-resident compound values use direct
 addresses on the hot path. Resident mailbox values are heap-only. Module
-literals retain exact activated VM and generation ownership, and installation
-preserves their qualified origin.
+literals retain exact activated VM and generation ownership. Preparation checks
+that source qualification before installation into the destination heap.
 Fragment ingress heap-copies into the receiver. Attached Fragment storage is
 not part of the ordinary product; its schema and receipts remain optional 5c
 work. Binaries, resources, and other independently owned payloads remain external to the word heap and are retained
