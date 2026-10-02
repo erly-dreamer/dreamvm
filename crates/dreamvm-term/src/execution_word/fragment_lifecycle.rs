@@ -3885,6 +3885,26 @@ pub struct PreparedOwnedTermImportBatch {
     shared: Box<[PreparedSharedOwnedTermImport]>,
 }
 
+/// Qualified origin of copied activated-literal objects, without callable code ownership.
+#[derive(Clone)]
+pub(in crate::execution_word) struct ModuleLiteralSourceOrigin {
+    qualification: Arc<()>,
+    vm: VmIdentityDomain,
+    fragment: UniqueFragmentIdentity,
+}
+
+impl ModuleLiteralSourceOrigin {
+    pub(in crate::execution_word) fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.qualification, &other.qualification)
+            && self.vm.same_vm(&other.vm)
+            && self.fragment == other.fragment
+    }
+
+    pub(in crate::execution_word) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.vm.same_vm(vm)
+    }
+}
+
 /// One exact activated-module backing and its selected public roots.
 ///
 /// Root resolution and Flat/HAMT lineage qualification complete before this
@@ -3895,6 +3915,7 @@ pub(super) struct PreparedSharedModuleLiteralImport {
     roots: Box<[ResolvedFragmentRoot]>,
     hamt_states: Box<[Option<usize>]>,
     hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+    origin: Option<ModuleLiteralSourceOrigin>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4641,6 +4662,7 @@ impl PreparedSharedModuleLiteralImport {
             roots: roots.into_boxed_slice(),
             hamt_states: hamt_states.into_boxed_slice(),
             hamts: None,
+            origin: None,
         })
     }
 
@@ -4653,12 +4675,15 @@ impl PreparedSharedModuleLiteralImport {
                 roots: self.roots,
                 hamt_states: self.hamt_states,
                 hamts: None,
+                origin: self.origin,
             },
         }
     }
 
     pub(super) fn prepare(
         selected: Box<[SelectedModuleLiteralRoot]>,
+        qualification: Arc<()>,
+        vm: VmIdentityDomain,
     ) -> Result<Self, ModuleLiteralImportPreparationRejection> {
         if selected.is_empty() {
             return Err(ModuleLiteralImportPreparationRejection::InvalidRoot);
@@ -4757,11 +4782,18 @@ impl PreparedSharedModuleLiteralImport {
             }
         }
 
+        let fragment = retained_fragment.expect("a nonempty selection retains one backing");
+        let origin = ModuleLiteralSourceOrigin {
+            qualification,
+            vm,
+            fragment: fragment.identity(),
+        };
         Ok(Self {
-            fragment: retained_fragment.expect("a nonempty selection retains one backing"),
+            fragment,
             roots: roots.into_boxed_slice(),
             hamt_states: hamt_states.into_boxed_slice(),
             hamts: retained_hamts,
+            origin: Some(origin),
         })
     }
 
@@ -4772,6 +4804,7 @@ impl PreparedSharedModuleLiteralImport {
                 roots: self.roots,
                 hamt_states: self.hamt_states,
                 hamts: self.hamts,
+                origin: self.origin,
             },
         }
     }
@@ -4784,6 +4817,7 @@ impl PreparedSharedModuleLiteralImport {
             roots,
             hamt_states,
             hamts,
+            origin,
         } = core::mem::replace(&mut source.roots, FragmentHeapCopyRootSelection::All)
         else {
             unreachable!("a reversible module batch retains its selected literal roots")
@@ -4793,6 +4827,7 @@ impl PreparedSharedModuleLiteralImport {
             roots,
             hamt_states,
             hamts,
+            origin,
         }
     }
 
@@ -4803,6 +4838,7 @@ impl PreparedSharedModuleLiteralImport {
                 roots: self.roots,
                 hamt_states: self.hamt_states,
                 hamts: self.hamts,
+                origin: self.origin,
             },
         }
         .retire_contained()
@@ -4823,6 +4859,7 @@ impl PreparedSharedModuleLiteralImport {
             roots: self.roots,
             hamt_states: self.hamt_states,
             hamts: self.hamts,
+            origin: self.origin,
         };
         terminal.reject_clock(rejection)
     }
@@ -4838,6 +4875,7 @@ impl PreparedSharedModuleLiteralImport {
                 roots: self.roots,
                 hamt_states: self.hamt_states,
                 hamts: self.hamts,
+                origin: self.origin,
             },
         }
     }
@@ -5494,6 +5532,7 @@ impl SharedFragmentRoot {
                 roots: Box::new([root]),
                 hamt_states: Box::new([hamt_state]),
                 hamts,
+                origin: None,
             },
         }
     }
@@ -5769,6 +5808,7 @@ enum FragmentHeapCopyRootSelection {
         roots: Box<[ResolvedFragmentRoot]>,
         hamt_states: Box<[Option<usize>]>,
         hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+        origin: Option<ModuleLiteralSourceOrigin>,
     },
 }
 
@@ -6008,6 +6048,15 @@ impl FragmentHeapCopySource {
             FragmentHeapCopyRootSelection::Batch { len, .. } => *len,
             FragmentHeapCopyRootSelection::OwnedCohort(roots) => roots.len(),
             FragmentHeapCopyRootSelection::ModuleLiteralCohort { roots, .. } => roots.len(),
+        }
+    }
+
+    pub(in crate::execution_word) fn module_literal_source_origin(
+        &self,
+    ) -> Option<&ModuleLiteralSourceOrigin> {
+        match &self.roots {
+            FragmentHeapCopyRootSelection::ModuleLiteralCohort { origin, .. } => origin.as_ref(),
+            _ => None,
         }
     }
 

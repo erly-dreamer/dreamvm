@@ -1224,19 +1224,23 @@ impl ActivatedModuleLiteralSelection<'_> {
                         (root, expected_hamt_state, hamts)
                     }),
             );
-            let prepared = PreparedSharedModuleLiteralImport::prepare(selected.into_boxed_slice())
-                .map_err(|rejection| match rejection {
-                    ModuleLiteralImportPreparationRejection::Storage => {
-                        ModuleLiteralValueBatchPreparationRejection::Storage
-                    }
-                    ModuleLiteralImportPreparationRejection::InvalidRoot
-                    | ModuleLiteralImportPreparationRejection::MixedBacking => {
-                        ModuleLiteralValueBatchPreparationRejection::InvalidRole
-                    }
-                    ModuleLiteralImportPreparationRejection::InvalidLineage => {
-                        ModuleLiteralValueBatchPreparationRejection::InvalidLineage
-                    }
-                })?;
+            let prepared = PreparedSharedModuleLiteralImport::prepare(
+                selected.into_boxed_slice(),
+                source.activation,
+                lease.vm_identity_domain(),
+            )
+            .map_err(|rejection| match rejection {
+                ModuleLiteralImportPreparationRejection::Storage => {
+                    ModuleLiteralValueBatchPreparationRejection::Storage
+                }
+                ModuleLiteralImportPreparationRejection::InvalidRoot
+                | ModuleLiteralImportPreparationRejection::MixedBacking => {
+                    ModuleLiteralValueBatchPreparationRejection::InvalidRole
+                }
+                ModuleLiteralImportPreparationRejection::InvalidLineage => {
+                    ModuleLiteralValueBatchPreparationRejection::InvalidLineage
+                }
+            })?;
             exact_shared.push(prepared);
         }
         Ok(PreparedModuleLiteralValueBatch {
