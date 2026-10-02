@@ -8813,43 +8813,6 @@ impl ArrivalWakeClaim {
             action: Some(action),
         })
     }
-
-    /// Convert a local publication directly into its resident owner claim.
-    pub(crate) fn claim_local(
-        self,
-        route: crate::ResolvedPidRoute,
-        action: PreparedArrivalOwnerAction,
-    ) -> Option<RoutedArrivalOwnerClaim> {
-        if action.route != route {
-            drop(self.retire_claimed());
-            return None;
-        }
-        if !route.same_arrival_ingress(&self.ingress) {
-            drop(self.retire_claimed());
-            return None;
-        }
-        let mut state = self
-            .ingress
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !matches!(
-            state.wake,
-            ArrivalWakeState::Claimed(generation) if generation == self.generation
-        ) {
-            drop(state);
-            drop(self.retire_claimed());
-            return None;
-        }
-        state.wake = ArrivalWakeState::OwnerClaimed(self.generation);
-        drop(state);
-        Some(RoutedArrivalOwnerClaim {
-            ingress: self.ingress,
-            generation: self.generation,
-            route,
-            action,
-        })
-    }
 }
 
 impl ArrivalWakeNotice {
@@ -14804,10 +14767,11 @@ mod migration_tests {
         };
         assert!(second_commit.commit().is_none());
         let owner = wake
-            .claim_local(
+            .into_notice(
                 route.clone(),
                 PreparedArrivalOwnerAction::new(route.clone()),
             )
+            .and_then(ArrivalWakeNotice::into_owner_claim)
             .expect("the local route claims the ingress");
         let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
         drop(
@@ -14911,7 +14875,8 @@ mod migration_tests {
         }
         let owner = wake
             .expect("the first admission mints one wake claim")
-            .claim_local(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .into_notice(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .and_then(ArrivalWakeNotice::into_owner_claim)
             .expect("the exact local route claims the batch");
         let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
         let mut inbox = Inbox::new();
@@ -14968,7 +14933,8 @@ mod migration_tests {
         assert!(trace.commit().is_none());
 
         let owner = wake
-            .claim_local(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .into_notice(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .and_then(ArrivalWakeNotice::into_owner_claim)
             .expect("the exact local route claims the carrier batch");
         let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
         let mut front = drain.claim_front().expect("the reply is first");
