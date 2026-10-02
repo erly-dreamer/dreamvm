@@ -377,6 +377,7 @@ fn sequential_dirty_callbacks_pop_each_continuation_before_reusing_the_stack() {
             RunResult::Exception(failed, exception) if failed == pid => {
                 panic!("sequential dirty callback raised unexpectedly: {exception:?}")
             }
+            RunResult::Yielded(yielded) | RunResult::Waiting(yielded) if yielded == pid => {}
             RunResult::Drained => std::thread::yield_now(),
             other => panic!("unexpected sequential callback scheduler outcome: {other:?}"),
         }

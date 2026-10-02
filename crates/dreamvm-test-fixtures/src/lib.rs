@@ -1051,6 +1051,9 @@ static STATEM_HIBERNATE_SLOTS_BEAM: &[u8] =
 /// (`erts_hibernate` skips the GC and stays runnable when anything is already
 /// queued, `beam_common.c:1568`). `probe/0` returns `ok` only when both
 /// contracts hold for both arities.
+// Real hibernate entry/continuation fixture, pinned OTP 29.0.5.
+static HIBERNATE_ENTRY_BEAM: &[u8] = include_bytes!("../fixtures/hibernate_entry.beam");
+
 static HIBERNATE_RECLAIM_BEAM: &[u8] = include_bytes!("../fixtures/hibernate_reclaim.beam");
 
 /// gen_statem composed stress probe: a state_timeout that fires while events
@@ -2313,6 +2316,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "phx_channel_stress" => PHX_CHANNEL_STRESS_BEAM,
         "statem_call_timeout_async" => STATEM_CALL_TIMEOUT_ASYNC_BEAM,
         "statem_hibernate_slots" => STATEM_HIBERNATE_SLOTS_BEAM,
+        "hibernate_entry" => HIBERNATE_ENTRY_BEAM,
         "hibernate_reclaim" => HIBERNATE_RECLAIM_BEAM,
         "statem_state_timeout_postpone" => STATEM_STATE_TIMEOUT_POSTPONE_BEAM,
         "apply_intercept_dispatch_test" => APPLY_INTERCEPT_DISPATCH_TEST_BEAM,
@@ -2983,6 +2987,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "groups_SUITE",
         "guards",
         "heap_need_probe",
+        "hibernate_entry",
         "hibernate_reclaim",
         "ho_bif_oracle",
         "ho_bif_oracle_ext",

@@ -498,7 +498,27 @@ fn run_seq_trace(entry_fn: &str) -> Vec<String> {
 /// Run one self-driving fixture and render its returned state as the scenario's
 /// single oracle row.
 fn run_fixture_result(fixture: &str, entry_fn: &str) -> Vec<String> {
-    let (mut sched, module) = build_sched(fixture);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("self-driving trace runtime");
+    let _entered = runtime.enter();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    let repr = dreamvm_loader::parse_beam(
+        dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
+    )
+    .expect("parse erlang wrapper");
+    sched
+        .activate_portable_module(Arc::new(lower(&repr, &bifs).expect("lower erlang wrapper")))
+        .expect("activate erlang wrapper");
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+        .expect("parse self-driving trace fixture");
+    let module = sched
+        .activate_portable_module(Arc::new(lower(&repr, &bifs).expect("lower trace fixture")))
+        .expect("activate self-driving trace fixture");
     let run_fn = sched
         .atom_table()
         .intern(entry_fn)
@@ -524,10 +544,21 @@ fn run_fixture_result(fixture: &str, entry_fn: &str) -> Vec<String> {
             RunResult::Exited(pid, reason, _) if pid == tracee => {
                 panic!("{fixture}:{entry_fn}/0 exited: {reason:?}");
             }
+            RunResult::Exception(
+                pid,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) => {
+                let (class, flags, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "{fixture}:{entry_fn}/0 process {pid:?} raised {class:?} ({flags:?}): {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
             RunResult::Exception(pid, err) if pid == tracee => {
                 panic!("{fixture}:{entry_fn}/0 raised: {err:?}");
             }
-            RunResult::Drained => panic!("{fixture}:{entry_fn}/0 drained before exit"),
+            RunResult::Drained => std::thread::yield_now(),
             _ => {}
         }
     }
