@@ -25926,10 +25926,6 @@ impl RegionSetOwner {
                     TermBuildNode::Tuple { .. } | TermBuildNode::Cons { .. }
                 )
             })
-            || plan
-                .values
-                .iter()
-                .any(|value| matches!(value, TermBuildValue::Atom(_)))
         {
             return Ok(false);
         }
@@ -25949,13 +25945,24 @@ impl RegionSetOwner {
             .saturating_add(plan.direct_words)
             .saturating_add(children)
             .saturating_add(1);
+        // Atom resolution hashes and validates the exact name before install.
+        // Charge those bytes conservatively without walking old owner payloads.
+        let atom_bytes = plan.values.iter().fold(0_usize, |bytes, value| {
+            bytes.saturating_add(match value {
+                TermBuildValue::Atom(atom) => atom.as_str().len(),
+                _ => 0,
+            })
+        });
         charge(
-            slots.saturating_mul(128).saturating_add(
-                plan.nodes
-                    .len()
-                    .saturating_mul(size_of::<TermBuildNode>())
-                    .saturating_mul(8),
-            ),
+            slots
+                .saturating_add(atom_bytes)
+                .saturating_mul(128)
+                .saturating_add(
+                    plan.nodes
+                        .len()
+                        .saturating_mul(size_of::<TermBuildNode>())
+                        .saturating_mul(8),
+                ),
         );
         Ok(true)
     }

@@ -525,8 +525,10 @@ pins its current overlay value into the original GetMapElements selection.
 Flat maps and nested semantic ordering retain their existing paths.
 
 Bounded tuple/cons tail attempts precharge only their sealed local extents and
-transient pin scratch. No existing owner payload moves on that path. A retained
-miss pays the ordinary physical source, destination and deep-payload charge
+transient pin scratch, including atom-name bytes before canonical resolution.
+Resolved atoms retain the ordinary identity checks and inline publication.
+No existing owner payload moves on that path. A retained miss pays the ordinary
+physical source, destination and deep-payload charge
 before complete moving-root admission, using the same borrowed plan charger.
 
 Stopped map points may use the existing no-op and fitting append writers with
