@@ -703,9 +703,9 @@ impl FragmentCopyPlan {
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
-    /// Charge the sealed backing before tuple/cons and frozen Flat-map
-    /// discovery. Unsupported families retain the caller's original source
-    /// for complete installation.
+    /// Charge the sealed backing before tuple/cons, frozen Flat-map, and
+    /// external-fun discovery. Unsupported families retain the caller's
+    /// original source for complete installation.
     #[allow(
         clippy::too_many_arguments,
         reason = "the direct attempt keeps the existing qualified copy inputs and borrowed charge"
@@ -877,31 +877,41 @@ impl FragmentCopyPlan {
                     FragmentObjectShape::Tuple | FragmentObjectShape::Cons
                 )
             {
-                let frozen_pair_count = match module_literal_lineage
-                    .and_then(|lineage| lineage.representation(frame.root))
-                {
-                    Some(ModuleLiteralMapRepresentation::Flat { pair_count, .. })
-                        if matches!(
-                            frame.root.shape(),
-                            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-                        ) =>
-                    {
-                        pair_count
+                if frame.root.shape() == FragmentObjectShape::Fun {
+                    let projection = source
+                        .storage()
+                        .fun_projection(frame.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    if projection.kind != FunKind::External {
+                        return Ok(None);
                     }
-                    _ => return Ok(None),
-                };
-                if source
-                    .has_joined_persistent_map(frame.root)
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-                {
-                    return Ok(None);
-                }
-                let projection = source
-                    .storage()
-                    .structural_map_projection(frame.root)
-                    .map_err(FragmentHeapCopyRejection::Projection)?;
-                if projection.pair_count() != frozen_pair_count {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                } else {
+                    let frozen_pair_count = match module_literal_lineage
+                        .and_then(|lineage| lineage.representation(frame.root))
+                    {
+                        Some(ModuleLiteralMapRepresentation::Flat { pair_count, .. })
+                            if matches!(
+                                frame.root.shape(),
+                                FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+                            ) =>
+                        {
+                            pair_count
+                        }
+                        _ => return Ok(None),
+                    };
+                    if source
+                        .has_joined_persistent_map(frame.root)
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                    {
+                        return Ok(None);
+                    }
+                    let projection = source
+                        .storage()
+                        .structural_map_projection(frame.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    if projection.pair_count() != frozen_pair_count {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
                 }
             }
             let locus = FragmentLocus::from(frame.root);

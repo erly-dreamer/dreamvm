@@ -112,10 +112,13 @@ Refusal retains the original batch. Compound batches retain their ordinary
 complete-root moving import path and contained source retirement. Both paths share
 the same output encoding and output-scratch fault check.
 
-Activated tuple/cons graphs containing frozen FlatMap literals can use the
+Activated tuple/cons graphs containing frozen FlatMap or external fun literals
+can use the
 existing checked tail writer before resident root admission when direct words,
 cold slots and typed record bytes fit. Ordinary literal batches and fused record
-updates share Flat map record preparation. Frozen canonical pair order is
+updates share typed record preparation. Each Flat map or external fun uses its
+existing record layout and exact destination marker validation. External funs
+have no environment or callable-generation owner. Frozen canonical pair order is
 retained; children resolve through the same qualified copy plans, including
 planned vacant-tail coordinates. Complete source plans and exact
 destination qualification precede every write; initialized lengths publish
