@@ -3097,47 +3097,6 @@ impl<'roots> RunningRootInventory<'roots> {
         Self { scope, plan }
     }
 
-    /// Fulfill one portable-hash Hybrid child under `YieldingBif`.
-    pub(crate) fn fulfill_yielding_portable_hash_root(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        admission: &mut dreamvm_interp::YieldingPortableHashRootAdmission,
-    ) -> Result<
-        (),
-        dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
-    > {
-        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
-            term_lease,
-            admission.generation(),
-            0,
-            admission.need(),
-            |owner_admission| {
-                let inventory = self.admit(owner_admission)?;
-                let category = RootCategory::YieldingBif;
-                let source = inventory
-                    .category_global_ordinal(category, admission.source_category_ordinal())
-                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                        segment: RootCountSegment::Category(category),
-                        declared: admission.source_category_ordinal(),
-                        observed: inventory.ranges.ranges[category.index()].len,
-                    }))?;
-                let target = inventory
-                    .category_global_ordinal(category, admission.target_category_ordinal())
-                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                        segment: RootCountSegment::Category(category),
-                        declared: admission.target_category_ordinal(),
-                        observed: inventory.ranges.ranges[category.index()].len,
-                    }))?;
-                let (roots, zero) = inventory.into_process_region_install_parts();
-                Ok((roots, zero, source, target))
-            },
-        )?;
-        drop(retained);
-        admission.mark_fulfilled();
-        Ok(())
-    }
-
     /// Install one retained map point miss under the complete inventory.
     ///
     /// All retained ordinals are local to `ResidentMapUpdate`. Translation to

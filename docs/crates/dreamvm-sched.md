@@ -3739,3 +3739,10 @@ nonmoving resolver. Wrapper generation, purpose, root slot generations and
 pending need are requalified before projection. Fulfillment assigns only that
 tail and retains the existing bind, duplicate retirement and charged retry
 protocol. Base-fragment materialization keeps its separate moving transaction.
+
+Portable-hash descendants use the session's existing nonmoving fill-and-bind
+operation under its exact yielding root and algorithm identity. The pending
+frame and need qualify the existing source and nil tail; no complete process
+inventory is built for this projection. Allocation refusal retains the pending
+need and original charged retry, while collection keeps visiting and refreshing
+the same session roots.

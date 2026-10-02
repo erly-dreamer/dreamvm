@@ -10410,17 +10410,6 @@ pub struct YieldingSemanticPairRootAdmission {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-/// Move-only admission for one portable-hash Hybrid descendant root.
-#[doc(hidden)]
-pub struct YieldingPortableHashRootAdmission {
-    wrapper_generation: u64,
-    source_category_ordinal: usize,
-    target_category_ordinal: usize,
-    lower: dreamvm_term::RegionSetPortableHashSemanticRootAdmission,
-    fulfilled: bool,
-    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
-}
-
 /// Exact capacity family requested by one unchanged snapshot continuation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -10448,32 +10437,6 @@ pub enum YieldingSemanticPairReservation {
 pub enum ResidentYieldingPortableHashAdvance {
     Progress(dreamvm_term::RegionSetPortableHashProgress),
     Badarg,
-}
-
-impl YieldingPortableHashRootAdmission {
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.lower.generation()
-    }
-
-    #[must_use]
-    pub const fn source_category_ordinal(&self) -> usize {
-        self.source_category_ordinal
-    }
-
-    #[must_use]
-    pub const fn target_category_ordinal(&self) -> usize {
-        self.target_category_ordinal
-    }
-
-    #[must_use]
-    pub fn need(&self) -> &PreparedMapUpdateResidentSemanticRootNeed {
-        self.lower.need()
-    }
-
-    pub fn mark_fulfilled(&mut self) {
-        self.fulfilled = true;
-    }
 }
 
 impl PreparedYieldingMapSnapshotStep {
@@ -41888,99 +41851,35 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             })
     }
 
-    /// Prepare complete-inventory coordinates for one Hybrid child root.
+    /// Fulfill and bind an exact pending hash descendant without moving storage.
     #[doc(hidden)]
-    pub fn prepare_resident_yielding_portable_hash_root(
+    pub fn with_resident_yielding_portable_hash_session<Error>(
         &mut self,
-        frame: usize,
-        need: &PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<YieldingPortableHashRootAdmission, dreamvm_error::YieldingResumeFailure> {
+        source: dreamvm_error::YieldingRootId,
+        algorithm: dreamvm_error::YieldingPortableHashAlgorithm,
+        project: impl FnOnce(&mut dreamvm_term::RegionSetPortableHashSession) -> Result<(), Error>,
+    ) -> Result<Result<(), Error>, dreamvm_error::YieldingResumeFailure> {
         let wrapper = self
             .yielding_bif
             .as_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        if wrapper.continuation.is_some() || wrapper.portable_hash.semantic_root_admission {
+        let (generation, _, _) = source.resident_parts();
+        if wrapper.continuation.is_some()
+            || generation != wrapper.roots.wrapper_generation
+            || wrapper.portable_hash.identity != Some((source, algorithm))
+            || wrapper.portable_hash.semantic_root_admission
+        {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
-        let lower = wrapper
+        let session = wrapper
             .portable_hash
             .session
-            .as_ref()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
-            .prepare_semantic_root_admission(frame, need)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?;
-        let hash_category_start = wrapper
-            .map_snapshots
-            .slots
-            .iter()
-            .filter(|slot| slot.map.is_some())
-            .try_fold(wrapper.roots.root_count(), |total, slot| {
-                total.checked_add(slot.semantic_roots.len())
-            })
-            .and_then(|total| total.checked_add(wrapper.semantic_pair.semantic_roots.len()))
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        let source_category_ordinal = hash_category_start
-            .checked_add(lower.source_ordinal())
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        let target_category_ordinal = hash_category_start
-            .checked_add(lower.target_ordinal())
+            .as_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         wrapper.portable_hash.semantic_root_admission = true;
-        Ok(YieldingPortableHashRootAdmission {
-            wrapper_generation: wrapper.roots.wrapper_generation.get(),
-            source_category_ordinal,
-            target_category_ordinal,
-            lower,
-            fulfilled: false,
-            _thread_bound: core::marker::PhantomData,
-        })
-    }
-
-    /// Bind one portable-hash semantic root after inventory fulfillment.
-    #[doc(hidden)]
-    pub fn finish_resident_yielding_portable_hash_root(
-        &mut self,
-        admission: YieldingPortableHashRootAdmission,
-    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        let wrapper = self
-            .yielding_bif
-            .as_mut()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        if !admission.fulfilled
-            || admission.wrapper_generation != wrapper.roots.wrapper_generation.get()
-            || !wrapper.portable_hash.semantic_root_admission
-        {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
-        wrapper
-            .portable_hash
-            .session
-            .as_mut()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
-            .finish_semantic_root_admission(admission.lower)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?;
+        let outcome = project(session);
         wrapper.portable_hash.semantic_root_admission = false;
-        Ok(())
-    }
-
-    /// Cancel one unfulfilled portable-hash semantic-root admission.
-    #[doc(hidden)]
-    pub fn cancel_resident_yielding_portable_hash_root(
-        &mut self,
-        admission: YieldingPortableHashRootAdmission,
-    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        let wrapper = self
-            .yielding_bif
-            .as_mut()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        if admission.fulfilled
-            || admission.wrapper_generation != wrapper.roots.wrapper_generation.get()
-            || !wrapper.portable_hash.semantic_root_admission
-        {
-            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
-        }
-        wrapper.portable_hash.semantic_root_admission = false;
-        Ok(())
+        Ok(outcome)
     }
 
     /// Retire one terminal portable-hash session and all of its roots.

@@ -2457,6 +2457,23 @@ impl ProcessTermScope<'_> {
             .refresh_portable_hash_session_after_collection(lease, session)
     }
 
+    /// Fill and bind the session's exact pending resident child without moving storage.
+    ///
+    /// # Errors
+    /// Returns the original lower rejection; refused projection leaves the pending need.
+    #[doc(hidden)]
+    pub fn fulfill_portable_hash_resident_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_term::RegionSetPortableHashSession,
+        frame: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_term::RegionSetPortableHashRejection> {
+        self.heap
+            .region_set
+            .fulfill_portable_hash_resident_semantic_root(lease, session, frame, need)
+    }
+
     /// Advance one bounded portable-hash cursor slice.
     #[doc(hidden)]
     pub fn advance_portable_hash_session(

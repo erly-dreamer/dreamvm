@@ -603,3 +603,10 @@ point installer. Its receipt uses the key role for both key and unused value
 qualification. A miss retains that same receipt under the stopped lease, then
 rebinds both roles to the complete key ordinal before moving installation. No
 local word cohort survives owner movement or becomes a separate root owner.
+
+Portable-hash descendants use the session's existing nonmoving fill-and-bind
+operation under its exact yielding root and algorithm identity. The pending
+frame and need qualify the existing source and nil tail; no complete process
+inventory is built for this projection. Allocation refusal retains the pending
+need and original charged retry, while collection keeps visiting and refreshing
+the same session roots.

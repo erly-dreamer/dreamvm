@@ -42431,45 +42431,20 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 need,
                 placeholder_prepared: true,
             }) => {
-                let mut admission = self
+                let lease = self.resident.context.state.term_domain_lease();
+                let fulfilled = self
                     .task
                     .interp
-                    .prepare_resident_yielding_portable_hash_root(frame, &need)?;
-                let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
-                let root_plan = RootCountPlan::running(
-                    self.resident.process(),
-                    &self.task.interp,
-                    x_extent,
-                    y_extent,
-                );
-                let fulfilled = self.resident.with_running_root_inventory(
-                    self.task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        inventory.fulfill_yielding_portable_hash_root(
-                            self.heap_scope,
-                            term_lease,
-                            &mut admission,
-                        )
-                    },
-                );
+                    .with_resident_yielding_portable_hash_session(source, algorithm, |session| {
+                        self.heap_scope
+                            .fulfill_portable_hash_resident_semantic_root(
+                                lease, session, frame, &need,
+                            )
+                    });
                 match fulfilled {
-                    Ok(Ok(())) => self
-                        .task
-                        .interp
-                        .finish_resident_yielding_portable_hash_root(admission)?,
-                    Ok(Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
-                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
-                    ))) => self
-                        .task
-                        .interp
-                        .cancel_resident_yielding_portable_hash_root(admission)?,
+                    Ok(Ok(()))
+                    | Ok(Err(dreamvm_term::RegionSetPortableHashRejection::Capacity)) => {}
                     Ok(Err(_)) | Err(_) => {
-                        self.task
-                            .interp
-                            .cancel_resident_yielding_portable_hash_root(admission)?;
                         return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
                     }
                 }
