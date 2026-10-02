@@ -52618,12 +52618,14 @@ fn extend_b5_reachability(
                         descriptor
                             .validate_vm(source.marker())
                             .map_err(DescriptorPayloadRejection::HamtMap)?;
-                        let observation = descriptor
-                            .store
-                            .external_lease_census()
-                            .map_err(B5RelocationRejection::PersistentMap)?
-                            .observation;
+                        // The caller retains settled prefix charges. Full
+                        // traces and newly imported Stores still census here.
                         if index >= reachability.binary_charge_descriptor_start {
+                            let observation = descriptor
+                                .store
+                                .external_lease_census()
+                                .map_err(B5RelocationRejection::PersistentMap)?
+                                .observation;
                             fold_binary_lease_charge(
                                 descriptor.generation,
                                 observation.retained_words,

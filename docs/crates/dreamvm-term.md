@@ -535,6 +535,10 @@ Reachability bounds qualify HAMT descriptor ownership without traversing Store
 payloads, which add no B5 worklist entries. The reachable trace validates and
 folds the Store lease census before publication. Origin children retain their
 separate B5 bounds; unrelated Store graphs contribute no binary charge.
+Fragment replacement traces keep the settled binary baseline for preserved
+descriptor prefixes. Those Stores retain VM qualification and origin marking
+without recomputing a discarded lease census. New descriptors and full traces,
+including collection, still validate and fold every reachable Store census.
 
 Stopped map points may use the existing no-op and fitting append writers with
 an exact local source cohort. This preparation stops before every moving
