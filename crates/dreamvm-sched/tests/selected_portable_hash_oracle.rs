@@ -12,58 +12,100 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 
-use dreamvm_process::{ExitReason, GcRequest, Signal, SystemTaskKind};
-use dreamvm_sched::{EntryPoint, Scheduler};
+#[cfg(feature = "test-observability")]
+use dreamvm_process::ExitReason;
+use dreamvm_sched::Scheduler;
 
 use dreamvm_sched::{RunResult, SchedulerExitReason};
-use dreamvm_term::Term;
+#[cfg(feature = "test-observability")]
+use dreamvm_term::OwnedTerm;
+use erly_etf::Term as EtfTerm;
 
 const FIXTURE: &str = "portable_hash_sites";
 
 const DRIVE_BUDGET: usize = 250_000;
 
-const LARGE_PAIR_COUNT: i64 = 4_096;
+#[cfg(feature = "test-observability")]
+const LARGE_PAIR_COUNT: i32 = 4_096;
 
-const LARGE_HASH: i64 = 126_364_713;
+#[cfg(feature = "test-observability")]
+const LARGE_HASH: i32 = 126_364_713;
 
-fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::known(name))
+fn etf_integer(value: i32) -> EtfTerm {
+    match value {
+        0..=255 => EtfTerm::SmallInteger(value as u8),
+        value => EtfTerm::Integer(value),
+    }
 }
 
-fn sample() -> Term {
-    Term::map_from_pairs(vec![
-        (atom("a"), Term::int(1)),
-        (atom("b"), Term::tuple2(Term::int(2), Term::int(3))),
+fn atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(erly_symbols::Atom::known(name))
+}
+
+fn sample() -> EtfTerm {
+    EtfTerm::Map(vec![
+        (atom("a"), etf_integer(1)),
+        (
+            atom("b"),
+            EtfTerm::Tuple(vec![etf_integer(2), etf_integer(3)]),
+        ),
     ])
 }
 
-fn cases() -> Vec<(&'static str, Vec<Term>, Term)> {
+fn cases() -> Vec<(&'static str, Vec<EtfTerm>, EtfTerm)> {
     vec![
-        ("hash2_default", vec![sample()], Term::int(125_287_988)),
-        ("hash2_range", vec![sample(), Term::int(97)], Term::int(0)),
+        ("hash2_default", vec![sample()], etf_integer(125_287_988)),
         (
             "hash2_range",
-            vec![sample(), Term::int(1i64 << 32)],
-            Term::int(1_333_247_540),
+            vec![sample(), etf_integer(97)],
+            etf_integer(0),
         ),
-        ("legacy_range", vec![sample(), Term::int(97)], Term::int(96)),
+        (
+            "hash2_range",
+            vec![
+                sample(),
+                EtfTerm::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Positive,
+                    digits: vec![0, 0, 0, 0, 1],
+                }),
+            ],
+            etf_integer(1_333_247_540),
+        ),
         (
             "legacy_range",
-            vec![sample(), Term::int(1i64 << 32)],
-            Term::int(1_601_688_152),
+            vec![sample(), etf_integer(97)],
+            etf_integer(96),
+        ),
+        (
+            "legacy_range",
+            vec![
+                sample(),
+                EtfTerm::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Positive,
+                    digits: vec![0, 0, 0, 0, 1],
+                }),
+            ],
+            etf_integer(1_601_688_152),
         ),
         (
             "nested_hybrid",
             Vec::new(),
-            Term::tuple(vec![Term::int(74_719_268), Term::int(15), Term::int(14)]),
+            EtfTerm::Tuple(vec![
+                etf_integer(74_719_268),
+                etf_integer(15),
+                etf_integer(14),
+            ]),
         ),
-        ("invalid_hash2_range", vec![Term::int(0)], atom("badarg")),
+        ("invalid_hash2_range", vec![etf_integer(0)], atom("badarg")),
         (
             "invalid_hash2_range",
-            vec![Term::int((1i64 << 32) + 1)],
+            vec![EtfTerm::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits: vec![1, 0, 0, 0, 1],
+            })],
             atom("badarg"),
         ),
-        ("invalid_legacy_range", vec![Term::int(0)], atom("badarg")),
+        ("invalid_legacy_range", vec![etf_integer(0)], atom("badarg")),
     ]
 }
 
@@ -71,6 +113,7 @@ fn scenario() -> (
     Scheduler,
     Arc<dreamvm_code_server::ActivatedExecutionModule>,
 ) {
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse portable_hash_sites.beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower portable hash fixture");
@@ -134,24 +177,23 @@ fn spawn_selected(
     scheduler: &mut Scheduler,
     owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: &str,
-    args: Vec<Term>,
+    args: Vec<EtfTerm>,
 ) -> dreamvm_term::Pid {
     let function = scheduler
         .atom_table()
         .intern(function)
         .expect("intern portable hash function");
-    scheduler.spawn_activated_module(
-        Arc::clone(owner),
-        EntryPoint { function, args },
-        SpawnOpts::default(),
-    )
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, &args)
+        .expect("prepare portable hash arguments in destination VM");
+    scheduler.spawn_activated_module(Arc::clone(owner), entry, SpawnOpts::default())
 }
 
 fn run_selected(
     scheduler: &mut Scheduler,
     owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: &str,
-    args: Vec<Term>,
+    args: Vec<EtfTerm>,
 ) -> dreamvm_term::OwnedTerm {
     let entry = spawn_selected(scheduler, owner, function, args);
     for _ in 0..DRIVE_BUDGET {
@@ -179,15 +221,18 @@ fn selected_portable_hash_fixture_matches_pinned_results() {
     let (mut scheduler, owner) = scenario();
     for (function, args, expected) in cases() {
         let actual = run_selected(&mut scheduler, &owner, function, args);
+        let actual = dreamvm_etf::owned_to_etf(actual)
+            .expect("project portable hash result through its retained owner");
         assert_eq!(actual, expected, "portable_hash_sites:{function}");
     }
 }
 
+#[cfg(feature = "test-observability")]
 fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
-    assert!(
-        scheduler.test_with_resident_ops(|residents| { residents.send(requester, atom("stop")) })
-    );
-    scheduler.wake_for_signal(requester.clone());
+    assert!(scheduler.test_deliver_owned_message(
+        requester,
+        OwnedTerm::portable_atom(erly_symbols::Atom::known("stop")),
+    ));
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, _) if &pid == requester => return,
@@ -200,6 +245,7 @@ fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     panic!("portable hash GC requester exceeded its cleanup budget")
 }
 
+#[cfg(feature = "test-observability")]
 #[test]
 fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
     let (mut scheduler, owner) = scenario();
@@ -212,7 +258,7 @@ fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
         &mut scheduler,
         &owner,
         "large_hybrid",
-        vec![Term::int(LARGE_PAIR_COUNT)],
+        vec![etf_integer(LARGE_PAIR_COUNT)],
     );
     let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
     let mut holder_observed = false;
@@ -221,29 +267,22 @@ fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Waiting(pid) | RunResult::Yielded(pid) if pid == entry => {
-                let live = scheduler
-                    .test_with_resident(&entry, |process| process.has_resident_yielding_bif())
-                    .unwrap_or(false);
+                let live = scheduler.test_has_resident_yielding_bif(&entry);
                 holder_observed |= live;
                 if live && !requested {
-                    let reply_to = requester.clone();
-                    scheduler
-                        .test_with_resident_mut_preserving_membership(&entry, |process| {
-                            process.push_signal(Signal::SystemTask {
-                                request_id: Term::int(94_201),
-                                requester: reply_to,
-                                kind: SystemTaskKind::GarbageCollect {
-                                    mode: GcRequest::Major,
-                                },
-                            });
-                        })
-                        .expect("portable hash owner remains resident");
+                    assert!(
+                        scheduler.test_request_major_gc(&entry, &requester, 94_201),
+                        "portable hash owner remains resident"
+                    );
                     requested = true;
                 }
             }
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 exits += 1;
-                assert_eq!(value, Term::int(LARGE_HASH));
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(value).expect("project large hash result"),
+                    etf_integer(LARGE_HASH)
+                );
                 break;
             }
             RunResult::Exited(pid, reason, _) if pid == entry => {
@@ -271,6 +310,7 @@ fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
     stop_gc_requester(&mut scheduler, &requester);
 }
 
+#[cfg(feature = "test-observability")]
 #[test]
 fn process_death_cancels_a_live_portable_hash_holder() {
     let (mut scheduler, owner) = scenario();
@@ -278,28 +318,26 @@ fn process_death_cancels_a_live_portable_hash_holder() {
         &mut scheduler,
         &owner,
         "large_hybrid",
-        vec![Term::int(LARGE_PAIR_COUNT)],
+        vec![etf_integer(LARGE_PAIR_COUNT)],
     );
     let mut killed = false;
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Waiting(pid) | RunResult::Yielded(pid) if pid == entry && !killed => {
-                let live = scheduler
-                    .test_with_resident(&entry, |process| process.has_resident_yielding_bif())
-                    .unwrap_or(false);
+                let live = scheduler.test_has_resident_yielding_bif(&entry);
                 if live {
-                    scheduler
-                        .test_with_resident_mut_preserving_membership(&entry, |process| {
-                            process.push_signal(Signal::Exit {
-                                from: entry.clone(),
-                                reason: ExitReason::Kill,
-                                link_exit: false,
-                                normal_kills: false,
-                                trace_token: None,
-                                priority: false,
-                            });
-                        })
-                        .expect("portable hash owner remains resident");
+                    assert!(
+                        scheduler.test_with_resident_ops(|residents| {
+                            residents.enqueue_exit_signal(
+                                &entry,
+                                entry.clone(),
+                                ExitReason::Kill,
+                                false,
+                                false,
+                            )
+                        }),
+                        "portable hash owner remains resident"
+                    );
                     scheduler.wake_for_signal(entry.clone());
                     killed = true;
                 }
@@ -310,9 +348,7 @@ fn process_death_cancels_a_live_portable_hash_holder() {
                     "the process exits only after the live holder is killed"
                 );
                 assert!(
-                    scheduler
-                        .test_with_resident(&entry, |process| process.has_resident_yielding_bif())
-                        .is_none(),
+                    !scheduler.test_contains_resident(&entry),
                     "process death retires the holder and every owned root",
                 );
                 return;
