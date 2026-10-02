@@ -74961,7 +74961,7 @@ mod tests {
             })
             .unwrap();
         assert!(local_charge > 0);
-        assert!(local_charge < full_charge);
+        assert!(full_charge >= source_bytes);
         assert_eq!(owner_projection_state(&owner), before);
         // Ordinary cons growth retains arbitrary source cohorts. Declaring
         // more source roles must not suppress its geometric destination charge.
