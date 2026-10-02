@@ -1836,3 +1836,11 @@ existing slice bound. Active lexical holders, pending workspace state, and
 instruction barriers retain their original resume precedence. Shape and budget
 misses keep the existing bounded hash continuation, and this projection neither
 admits roots nor consumes or resets the shared graph-read lease flag.
+
+A successful lexical equality, ordering, or hash terminal releases its completed
+read allowance only after charging exact work and ending the scoped term loan.
+The resident holder and workspace must be fully clear, with no instruction
+barrier and positive remaining reductions. Pending work, capacity or child-root
+requests, duplicate-root retirement, and errors retain the allowance. Map
+membership and map-element selection retain their instruction barriers and
+therefore keep their original resume precedence.

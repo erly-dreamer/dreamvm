@@ -46467,6 +46467,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     charge_lexical_semantic_work(fcalls, work_charged);
                     process.finish_resident_lexical_semantic();
                     context.workspace.finish_instruction_barrier();
+                    release_completed_lexical_semantic_read(
+                        &process.resident_lexical_semantic,
+                        context,
+                        *fcalls,
+                    );
                     Ok(hash)
                 }
                 Ok(
@@ -46549,6 +46554,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }) => {
                 charge_lexical_semantic_work(fcalls, work_charged);
                 context.workspace.finish_instruction_barrier();
+                release_completed_lexical_semantic_read(
+                    &process.resident_lexical_semantic,
+                    context,
+                    *fcalls,
+                );
                 Ok(hash)
             }
             Ok(PreparedLexicalSemanticWorkspaceProgress::Ready { .. }) => {
@@ -46897,6 +46907,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     charge_lexical_semantic_work(fcalls, work_charged);
                     process.finish_resident_lexical_semantic();
                     context.workspace.finish_instruction_barrier();
+                    release_completed_lexical_semantic_read(
+                        &process.resident_lexical_semantic,
+                        context,
+                        *fcalls,
+                    );
                     Ok(PreparedLexicalSemanticResult::Equality(equal))
                 }
                 Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
@@ -46906,6 +46921,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     charge_lexical_semantic_work(fcalls, work_charged);
                     process.finish_resident_lexical_semantic();
                     context.workspace.finish_instruction_barrier();
+                    release_completed_lexical_semantic_read(
+                        &process.resident_lexical_semantic,
+                        context,
+                        *fcalls,
+                    );
                     Ok(PreparedLexicalSemanticResult::Ordering(order))
                 }
                 Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
@@ -47006,6 +47026,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ) {
                     context.workspace.finish_instruction_barrier();
                 }
+                release_completed_lexical_semantic_read(
+                    &process.resident_lexical_semantic,
+                    context,
+                    *fcalls,
+                );
                 Ok(result)
             }
             Err(failure) => {
@@ -65942,6 +65967,23 @@ fn start_or_resume_rooted_lexical_semantic_hash(
         capability,
         work_budget,
     )
+}
+
+fn release_completed_lexical_semantic_read(
+    holder: &ResidentLexicalSemanticHolder,
+    context: &mut ProcessBifLexicalSemantics<'_>,
+    fcalls: i32,
+) {
+    if fcalls > 0
+        && holder.identity.is_none()
+        && holder.roots.is_empty()
+        && holder.semantic_root_admission.is_none()
+        && holder.semantics.is_clear()
+        && context.workspace.is_clear()
+        && !context.workspace.has_instruction_barrier()
+    {
+        *context.read_used_this_lease = false;
+    }
 }
 
 fn charge_lexical_semantic_work(fcalls: &mut i32, work_charged: usize) {
