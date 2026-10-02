@@ -45367,14 +45367,17 @@ impl RegionSetOwner {
                                     }
                                 }
                                 (SemanticValue::Object(left), SemanticValue::Object(right)) => {
-                                    // OTP utils.c::eq skips identical terms at every
-                                    // nested visit. A rooted role alone is not identity:
+                                    // OTP utils.c::eq and erts_cmp_compound skip
+                                    // identical terms at every nested visit.
+                                    // A rooted role alone is not identity:
                                     // both sources must name this same resident owner
                                     // and resolve their roles to the same live word.
                                     if matches!(
                                         relation,
                                         PreparedLexicalSemanticRelation::ExactEquality
                                             | PreparedLexicalSemanticRelation::EquivalentEquality
+                                            | PreparedLexicalSemanticRelation::TotalOrder
+                                            | PreparedLexicalSemanticRelation::ArithmeticOrder
                                     ) && let (
                                         PreparedLexicalSemanticSource::RootedResident(left_source),
                                         PreparedLexicalSemanticSource::RootedResident(right_source),
@@ -74849,7 +74852,10 @@ mod tests {
             let value = builder.small(17)?;
             let left = builder.tuple(&[value])?;
             let right = builder.tuple(&[value])?;
-            let result = builder.tuple(&[left, right])?;
+            let later = builder.small(18)?;
+            let ordered_left = builder.tuple(&[left, value])?;
+            let ordered_right = builder.tuple(&[left, later])?;
+            let result = builder.tuple(&[left, right, ordered_left, ordered_right])?;
             builder.select_result(result)
         })
         .unwrap()
@@ -74879,6 +74885,8 @@ mod tests {
         for purpose in [
             PreparedLexicalSemanticPurpose::ExactEquality,
             PreparedLexicalSemanticPurpose::EquivalentEquality,
+            PreparedLexicalSemanticPurpose::TotalOrder,
+            PreparedLexicalSemanticPurpose::ArithmeticOrder,
         ] {
             for (right, aliased) in [(left, true), (right, false)] {
                 let mut roots = vec![left, right];
@@ -74948,6 +74956,9 @@ mod tests {
                             PreparedMapUpdateCandidateSemanticProgress::Ready {
                                 work_charged: 0,
                                 equal: true,
+                            } | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
+                                work_charged: 0,
+                                order: core::cmp::Ordering::Equal,
                             }
                         ),
                         "completion follows the already charged identity visit: {complete:?}"
@@ -74976,9 +74987,44 @@ mod tests {
                         )
                         .unwrap(),
                         PreparedLexicalSemanticResult::Equality(true)
+                            | PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Equal)
                     ));
                 }
             }
+        }
+        // Equal nested aliases do not decide the enclosing tuple order:
+        // its later scalar sibling still supplies the non-equal result.
+        let mut ordered_left = ExecutionWord::nil();
+        let mut ordered_right = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(distinct.exported_root, 2, &mut ordered_left)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(distinct.exported_root, 3, &mut ordered_right)
+            .unwrap();
+        for purpose in [
+            PreparedLexicalSemanticPurpose::TotalOrder,
+            PreparedLexicalSemanticPurpose::ArithmeticOrder,
+        ] {
+            let mut roots = vec![ordered_left, ordered_right];
+            let mut pair = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            assert!(matches!(
+                try_finish_map_update_semantic_pair_for_test(
+                    &owner,
+                    &domain.lease,
+                    &capability,
+                    40,
+                    &mut pair,
+                    &mut roots,
+                    purpose,
+                    0,
+                    1,
+                    None,
+                    1,
+                )
+                .unwrap(),
+                PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Less)
+            ));
         }
         owner.close();
     }

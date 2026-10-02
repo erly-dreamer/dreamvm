@@ -59,6 +59,13 @@ advance. Descendant admission does not replace either canonical root; a
 required holder rebind returns first. The memo is lexical only, and the next
 invocation rechecks role receipts and publication before requalification.
 
+A semantic pair may skip a nested object visit after both rooted sources
+qualify the same resident owner and identical live word. Equality and ordering
+pop and charge only that pair task; other pending siblings still determine the
+result. This follows pinned OTP `utils.c::eq` and `erts_cmp_compound`, which
+skip identical terms before descendant comparison. Activated, Store, Hybrid
+and candidate namespaces retain their ordinary comparison path.
+
 An activated literal batch retains its source VM qualification. Immediate-only
 batches consume that receipt under the exact destination lease and mint their
 small, atom, and nil outputs without changing owner storage or scope epoch.
