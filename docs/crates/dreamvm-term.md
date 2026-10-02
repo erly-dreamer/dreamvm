@@ -41,9 +41,11 @@ payload, and no borrowed projection survives owner mutation.
 Callable metadata reuses the immutable source view for external-word validation,
 exact descriptor qualification, and its typed payload projection. It checks the
 selected slot and record without walking unrelated cold-directory entries.
-A callable environment projection likewise lends one complete immutable source
-for the fun and every captured child. It validates the exact output length and
-all children before copying any root, then drops the reader at the call boundary.
+A callable environment projection likewise lends one immutable source for the
+fun and every captured child, qualifying each selected direct coordinate or
+cold record without scanning unrelated entries. It validates the exact output
+length and all children before copying any root, then drops the reader at the
+call boundary.
 
 A bounded rooted semantic pair qualifies its two canonical root roles once per
 invocation. The immutable owner and role slices remain borrowed while tasks

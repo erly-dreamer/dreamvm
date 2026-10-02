@@ -36814,7 +36814,9 @@ impl RegionSetOwner {
         fun: ExecutionWord,
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        let source = LiveB5Source::open(self)
+        // Each selected word checks its exact coordinate or descriptor record;
+        // unrelated cold-directory entries do not participate in this loan.
+        let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let validate_word = |word: ExecutionWord| {
             let decoded = word
