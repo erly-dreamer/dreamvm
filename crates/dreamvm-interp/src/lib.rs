@@ -42133,7 +42133,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         wrapper.roots.validate(map)?;
         if slot.semantic_root_admission.is_some()
             || slot.ready_entry.is_some()
-            || need.source_role() != 0
+            || need.source_role() > slot.semantic_roots.len()
             || !slot.semantics.expects_resident_semantic_root(&need)
         {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
@@ -42157,7 +42157,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
-    /// Lend the exact snapshot map and pending nil tail for lexical projection.
+    /// Lend the exact snapshot source and pending nil tail for lexical projection.
     /// The callback may resolve a child without moving existing storage or roles.
     #[doc(hidden)]
     pub fn with_resident_yielding_map_snapshot_semantic_root_slots<Error>(
@@ -42176,7 +42176,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let snapshot_index = wrapper.map_snapshots.validate(admission.snapshot)?;
-        let source = wrapper.roots.word(admission.map)?;
+        let map_source = wrapper.roots.word(admission.map)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
         if wrapper.continuation.is_some()
             || admission.fulfilled
@@ -42185,7 +42185,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || slot.semantic_root_admission != Some(admission.semantic_ordinal)
             || admission.semantic_ordinal.checked_add(1) != Some(slot.semantic_roots.len())
             || slot.ready_entry.is_some()
-            || admission.need.source_role() != 0
+            || admission.need.source_role() > admission.semantic_ordinal
             || !slot
                 .semantics
                 .expects_resident_semantic_root(&admission.need)
@@ -42193,9 +42193,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
+        // Role zero is the map; later roles name the existing semantic prefix.
+        // The reserved tail cannot serve as its own source.
+        let source_role = admission.need.source_role();
+        let source = if source_role == 0 {
+            map_source
+        } else {
+            slot.semantic_roots[source_role - 1]
+        };
         let result = project(
             admission.generation,
-            0,
+            source_role,
             &admission.need,
             source,
             &mut slot.semantic_roots[admission.semantic_ordinal],
