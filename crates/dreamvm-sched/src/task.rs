@@ -2071,6 +2071,7 @@ impl PendingSelectedPortTrace {
                 },
                 0,
             ) => Some(target),
+            (ResidentTracePortParts::Spawn { arguments, .. }, 0) => Some(arguments),
             (ResidentTracePortParts::Exit { reason, .. }, 0) => Some(reason),
             (ResidentTracePortParts::Receive { message, .. }, 0) => Some(message),
             (ResidentTracePortParts::ReturnFrom { value, .. }, 0)
@@ -2122,7 +2123,9 @@ impl PendingSelectedPortTrace {
         debug_assert!(matches!(
             self.parts,
             dreamvm_process::inbox::ResidentTracePortParts::Relationship { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::Spawn { .. }
                 | dreamvm_process::inbox::ResidentTracePortParts::Schedule { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::GarbageCollection { .. }
         ));
         let mut charged = 0usize;
         if let Some(source) = self.role(0) {
@@ -2314,12 +2317,30 @@ impl PendingSelectedPortTrace {
 
         let mut segments = Vec::new();
         let (tracee, timestamp, arity, operation) = match &self.parts {
+            Parts::GarbageCollection {
+                tracee,
+                timestamp,
+                major,
+                start,
+                ..
+            } => (
+                tracee,
+                *timestamp,
+                4,
+                match (*major, *start) {
+                    (true, true) => "gc_major_start",
+                    (true, false) => "gc_major_end",
+                    (false, true) => "gc_minor_start",
+                    (false, false) => "gc_minor_end",
+                },
+            ),
             Parts::Schedule {
                 tracee,
                 timestamp,
                 operation,
                 ..
             } => (tracee, *timestamp, 4, operation.atom_name()),
+            Parts::Spawn { tracee, timestamp, .. } => (tracee, *timestamp, 5, "spawn"),
             Parts::Relationship {
                 tracee,
                 timestamp,
@@ -2411,6 +2432,21 @@ impl PendingSelectedPortTrace {
             Event::Atom(erly_symbols::Atom::known(operation)),
         )?;
         match &self.parts {
+            Parts::GarbageCollection { info, .. } => {
+                push_port_trace_scalar(&mut segments, Event::BeginList { length: 12 })?;
+                for (key, value) in dreamvm_process::inbox::ResidentGcTraceInfo::KEYS
+                    .into_iter()
+                    .zip(info.values)
+                {
+                    push_port_trace_tuple(&mut segments, 2)?;
+                    push_port_trace_scalar(
+                        &mut segments,
+                        Event::Atom(erly_symbols::Atom::known(key)),
+                    )?;
+                    push_port_trace_scalar(&mut segments, Event::Small(value as i64))?;
+                }
+                push_port_trace_scalar(&mut segments, Event::Nil)?;
+            }
             Parts::Schedule { mfa, .. } => match mfa {
                 Some((module, function, arity)) => {
                     push_port_trace_tuple(&mut segments, 3)?;
@@ -2459,14 +2495,22 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
             }
-            Parts::Relationship { .. }
+            Parts::Spawn { .. }
+            | Parts::Relationship { .. }
             | Parts::Name { .. }
             | Parts::Exit { .. }
             | Parts::Receive { .. }
             | Parts::Send { .. } => {}
         }
         match &self.parts {
-            Parts::Schedule { .. } => {}
+            Parts::Spawn { child, module, function, .. } => {
+                push_port_trace_scalar(&mut segments, Event::Pid(child.clone()))?;
+                push_port_trace_tuple(&mut segments, 3)?;
+                push_port_trace_scalar(&mut segments, Event::Atom(module.clone()))?;
+                push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
+                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+            }
+            Parts::Schedule { .. } | Parts::GarbageCollection { .. } => {}
             Parts::Relationship { target, .. } => match target {
                 dreamvm_process::inbox::ResidentRelationshipTraceTarget::Pid(pid) => {
                     push_port_trace_scalar(&mut segments, Event::Pid(pid.clone()))?;

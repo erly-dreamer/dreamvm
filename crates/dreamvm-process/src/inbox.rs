@@ -1203,6 +1203,30 @@ pub struct ResidentCallTraceRecipe {
     kind: ResidentCallTraceRecipeKind,
 }
 
+/// Frozen OTP GC information, captured on one side of the collection.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct ResidentGcTraceInfo {
+    pub values: [usize; 12],
+}
+
+impl ResidentGcTraceInfo {
+    pub const KEYS: [&'static str; 12] = [
+        "wordsize",
+        "old_heap_block_size",
+        "heap_block_size",
+        "mbuf_size",
+        "recent_size",
+        "stack_size",
+        "old_heap_size",
+        "heap_size",
+        "bin_vheap_size",
+        "bin_vheap_block_size",
+        "bin_old_vheap_size",
+        "bin_old_vheap_block_size",
+    ];
+}
+
 /// One OTP process relationship event observed at its ordered publication.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
@@ -1235,6 +1259,12 @@ pub enum ResidentRelationshipTraceTarget {
 
 #[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
+    Spawn { child: dreamvm_term::Pid, module: erly_symbols::Atom, function: erly_symbols::Atom, arguments: OwnedTerm, },
+    GarbageCollection {
+        major: bool,
+        start: bool,
+        info: ResidentGcTraceInfo,
+    },
     Schedule {
         operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
         mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
@@ -1272,6 +1302,12 @@ enum ResidentCallTraceRecipeKind {
 
 #[derive(Clone, Debug)]
 enum ResidentCallTraceShape {
+    Spawn { child: dreamvm_term::Pid, module: erly_symbols::Atom, function: erly_symbols::Atom,  },
+    GarbageCollection {
+        major: bool,
+        start: bool,
+        info: ResidentGcTraceInfo,
+    },
     Schedule {
         operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
         mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
@@ -1399,6 +1435,16 @@ impl ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// `{trace, Parent, spawn, Child, {Module, Function, Arguments}}`.
+    Spawn { tracee: dreamvm_term::Pid, child: dreamvm_term::Pid, module: erly_symbols::Atom, function: erly_symbols::Atom, arguments: OwnedTerm, timestamp: dreamvm_trace::message::TraceTimestampSnapshot },
+    /// Frozen GC event and its physical heap counters.
+    GarbageCollection {
+        tracee: dreamvm_term::Pid,
+        major: bool,
+        start: bool,
+        info: ResidentGcTraceInfo,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
     /// Exact scheduler event with its canonical current MFA, or zero.
     Schedule {
         tracee: dreamvm_term::Pid,
@@ -2324,6 +2370,15 @@ impl ResidentCallTraceRecipe {
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
         match self.kind {
+            ResidentCallTraceRecipeKind::GarbageCollection { major, start, info } => {
+                ResidentTracePortParts::GarbageCollection {
+                    tracee: self.tracee,
+                    major,
+                    start,
+                    info,
+                    timestamp: self.timestamp,
+                }
+            }
             ResidentCallTraceRecipeKind::Schedule {
                 operation,
                 mfa,
@@ -2395,6 +2450,7 @@ impl ResidentCallTraceRecipe {
                     timestamp: self.timestamp,
                 }
             }
+            ResidentCallTraceRecipeKind::Spawn { child, module, function, arguments } => ResidentTracePortParts::Spawn { tracee: self.tracee, child, module, function, arguments, timestamp: self.timestamp },
             ResidentCallTraceRecipeKind::Relationship { operation, target } => {
                 ResidentTracePortParts::Relationship {
                     tracee: self.tracee,
@@ -2403,6 +2459,28 @@ impl ResidentCallTraceRecipe {
                     timestamp: self.timestamp,
                 }
             }
+        }
+    }
+
+    /// Retain the exact detached argument list for one published local child.
+    #[doc(hidden)]
+    pub fn spawn_event(tracee: dreamvm_term::Pid, child: dreamvm_term::Pid, module: erly_symbols::Atom, function: erly_symbols::Atom, arguments: OwnedTerm, timestamp: dreamvm_trace::message::TraceTimestampSnapshot) -> Self {
+        Self { tracee, timestamp, kind: ResidentCallTraceRecipeKind::Spawn { child, module, function, arguments } }
+    }
+
+    /// Freeze one collection edge without retaining source process words.
+    #[doc(hidden)]
+    pub fn garbage_collection(
+        tracee: dreamvm_term::Pid,
+        major: bool,
+        start: bool,
+        info: ResidentGcTraceInfo,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee,
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::GarbageCollection { major, start, info },
         }
     }
 
@@ -2563,6 +2641,13 @@ impl ResidentCallTraceRecipe {
         let tracee = self.tracee.clone();
         let timestamp = self.timestamp;
         let shape = match &self.kind {
+            ResidentCallTraceRecipeKind::GarbageCollection { major, start, info } => {
+                ResidentCallTraceShape::GarbageCollection {
+                    major: *major,
+                    start: *start,
+                    info: *info,
+                }
+            }
             ResidentCallTraceRecipeKind::Schedule {
                 operation,
                 mfa,
@@ -2614,6 +2699,7 @@ impl ResidentCallTraceRecipe {
                     registered: *registered,
                 }
             }
+            ResidentCallTraceRecipeKind::Spawn { child, module, function, .. } => ResidentCallTraceShape::Spawn { child: child.clone(), module: module.clone(), function: function.clone() },
             ResidentCallTraceRecipeKind::Relationship { operation, target } => {
                 ResidentCallTraceShape::Relationship {
                     operation: *operation,
@@ -2630,7 +2716,8 @@ impl ResidentCallTraceRecipe {
             ResidentCallTraceShape::Call {
                 arguments, result, ..
             } => usize::from(*arguments) + usize::from(*result),
-            ResidentCallTraceShape::Return { value: true, .. }
+            ResidentCallTraceShape::Spawn { .. }
+            | ResidentCallTraceShape::Return { value: true, .. }
             | ResidentCallTraceShape::ExceptionFrom { .. }
             | ResidentCallTraceShape::Relationship { target: None, .. } => 1,
             _ => 0,
@@ -2645,7 +2732,16 @@ impl ResidentCallTraceRecipe {
             ))?;
             let tracee = builder.pid(plan_tracee)?;
             let operation = builder.atom(erly_symbols::Atom::known(match &plan_shape {
+                ResidentCallTraceShape::GarbageCollection { major, start, .. } => {
+                    match (*major, *start) {
+                        (true, true) => "gc_major_start",
+                        (true, false) => "gc_major_end",
+                        (false, true) => "gc_minor_start",
+                        (false, false) => "gc_minor_end",
+                    }
+                }
                 ResidentCallTraceShape::Schedule { operation, .. } => operation.atom_name(),
+                ResidentCallTraceShape::Spawn { .. } => "spawn",
                 ResidentCallTraceShape::Call { .. } => "call",
                 ResidentCallTraceShape::Return { value, .. } => {
                     if *value {
@@ -2667,6 +2763,18 @@ impl ResidentCallTraceRecipe {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let data = match &plan_shape {
+                ResidentCallTraceShape::Spawn { child, .. } => builder.pid(child.clone())?,
+                ResidentCallTraceShape::GarbageCollection { info, .. } => {
+                    let mut list = builder.nil()?;
+                    for (key, value) in ResidentGcTraceInfo::KEYS.into_iter().zip(info.values).rev()
+                    {
+                        let key = builder.atom(erly_symbols::Atom::known(key))?;
+                        let value = builder.unsigned_integer(value as u64)?;
+                        let pair = builder.tuple(&[key, value])?;
+                        list = builder.cons(pair, list)?;
+                    }
+                    list
+                }
                 ResidentCallTraceShape::Schedule { mfa, .. } => match mfa {
                     Some((module, function, arity)) => {
                         let module = builder.atom(module.clone())?;
@@ -2723,7 +2831,12 @@ impl ResidentCallTraceRecipe {
                     )?,
                 },
             };
-            let payload = if let ResidentCallTraceShape::ExceptionFrom { class, .. } = plan_shape {
+            let payload = if let ResidentCallTraceShape::Spawn { module, function, .. } = &plan_shape {
+                let module = builder.atom(module.clone())?;
+                let function = builder.atom(function.clone())?;
+                let arguments = builder.existing(roots.first().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+                Some(builder.tuple(&[module, function, arguments])?)
+            } else if let ResidentCallTraceShape::ExceptionFrom { class, .. } = plan_shape {
                 let class = builder.atom(erly_symbols::Atom::known(class.as_str()))?;
                 let value = builder.existing(
                     roots
@@ -2817,6 +2930,7 @@ impl ResidentCallTraceRecipe {
             return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
         }
         match self.kind {
+            ResidentCallTraceRecipeKind::Spawn { arguments, .. } => roots.push(arguments),
             ResidentCallTraceRecipeKind::Call {
                 arguments, result, ..
             } => {
@@ -2841,6 +2955,16 @@ impl ResidentCallTraceRecipe {
         shape: ResidentCallTraceShape,
     ) -> Self {
         let kind = match shape {
+            ResidentCallTraceShape::Spawn { child, module, function } => {
+                let mut roots = roots.into_iter();
+                let arguments = roots.next().expect("one spawn argument list is retained");
+                debug_assert!(roots.next().is_none());
+                ResidentCallTraceRecipeKind::Spawn { child, module, function, arguments }
+            }
+            ResidentCallTraceShape::GarbageCollection { major, start, info } => {
+                debug_assert!(roots.is_empty());
+                ResidentCallTraceRecipeKind::GarbageCollection { major, start, info }
+            }
             ResidentCallTraceShape::Schedule {
                 operation,
                 mfa,

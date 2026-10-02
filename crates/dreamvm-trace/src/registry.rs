@@ -1625,6 +1625,15 @@ impl SessionMap {
         self.selected_process_routes_with_flag(tracee, operation.flag())
     }
 
+    /// Freeze exact GC-event destinations before collection begins.
+    #[doc(hidden)]
+    pub fn selected_gc_routes(
+        &self,
+        tracee: &ErlPid,
+    ) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
+        self.selected_process_routes_with_flag(tracee, crate::flags::TRACE_GC)
+    }
+
     fn selected_process_routes_with_flag(
         &self,
         tracee: &ErlPid,
