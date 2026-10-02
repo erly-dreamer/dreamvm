@@ -25483,7 +25483,17 @@ impl RegionSetOwner {
             .map_err(map_term_build_build_rejection)?;
         // The fixed count bounds repeated word/slot work. The uninitialized
         // record reserve adds physical bytes without a copy or record walk.
-        charge(fixed.saturating_mul(8).saturating_add(reserve));
+        // Moving growth also prepares the weak origin ledger before swap.
+        // Its physical storage is separate from logical heap and binary words.
+        let origin_bytes = self
+            .literal_origin_metadata_bytes()
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        charge(
+            fixed
+                .saturating_mul(8)
+                .saturating_add(reserve)
+                .saturating_add(origin_bytes.saturating_mul(8)),
+        );
         Self::charge_term_build_source_payload(&source, &mut charge)
     }
 
