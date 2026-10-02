@@ -2,26 +2,9 @@
 //!
 //! # Coverage
 //!
-//! OTP exports 20 BIFs from `erts_debug` (plus 6 Erlang-implemented helpers).
-//! DREAM implements the ones with real production callers here; the rest are
-//! `error:undef` stubs so callers that catch errors degrade gracefully.
-//! The selected build currently implements `same/2` at the lexical resident
-//! boundary. The other raw owning-term BIF bodies remain inverse-only.
-//!
-//! # Sizing approximation
-//!
-//! DREAM's in-memory representation does not match BEAM's `Eterm` word layout,
-//! so the exact word counts diverge. The BEAM-compatible contract is "a finite
-//! non-negative integer" reported consistently across runs; many BEAM tools use
-//! these values comparatively (smaller vs larger). We return an approximation
-//! derived from the `Repr` tree:
-//!
-//! - Int / Atom / SmallPid / SmallRef / Float / Nil: 1 word.
-//! - Tuple of N: 2 + N + sum of element flat sizes (header + arity + body).
-//! - Cons: 2 + flat_size(head) + flat_size(tail).
-//! - Map (SortedMap / HamtMap): 4 + sum of {Key, Val} flat sizes per entry.
-//! - Binary: 4 + ceil(bytes / 8) words (header + data).
-//! - BigInt: 3 + ceil(bits / 64) (rough; actual BEAM bignum layout).
+//! `same/2` compares exact tagged-word identity under the process's lexical
+//! resident authority. Other debug operations remain unsupported and raise
+//! `error:undef`.
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
