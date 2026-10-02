@@ -25868,7 +25868,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.missing
             || holder.semantic_root_admission.is_some()
             || source_role >= role_count
-            || need.is_overlay_candidate()
             || need.flat_point_candidate().is_some()
             || !holder
                 .candidate_semantics
@@ -25943,7 +25942,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .get(admission.semantic_ordinal)
                 .copied()
                 != Some(self.nil_word)
-            || admission.need.is_overlay_candidate()
             || admission.need.flat_point_candidate().is_some()
             || !holder
                 .candidate_semantics
@@ -25996,7 +25994,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || admission.fulfillment != MapUpdateSemanticRootFulfillmentState::Fulfilled
             || holder.roots.len().checked_add(admission.semantic_ordinal)
                 != Some(admission.target_category_ordinal)
-            || admission.need.is_overlay_candidate()
             || admission.need.flat_point_candidate().is_some()
             || !holder
                 .candidate_semantics
