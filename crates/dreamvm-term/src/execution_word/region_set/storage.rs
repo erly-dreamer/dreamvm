@@ -88310,6 +88310,152 @@ mod tests {
             selected
         }
 
+        fn routed_lookup(
+            owner: &mut RegionSetOwner,
+            domain: &Domain,
+            map: &mut ExecutionWord,
+            key: u8,
+            collect_pending: bool,
+        ) -> Option<i64> {
+            let qualification = domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            let capability = qualification.lexical_semantic_capability();
+            let mut roots = vec![*map, ExecutionWord::small(i64::from(key)).unwrap()];
+            let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            let mut collected = false;
+            let mut found = None;
+            for _ in 0..4096 {
+                use PreparedMapUpdateCandidateSemanticProgress as Progress;
+                let progress = owner
+                    .start_or_resume_map_update_semantic_pair(
+                        &domain.lease,
+                        91,
+                        &mut workspace,
+                        PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                        &capability,
+                        PreparedLexicalSemanticPurpose::GetMapElements,
+                        PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                        Some(0),
+                        None,
+                        PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                        Some(1),
+                        None,
+                        1,
+                    )
+                    .unwrap();
+                match progress {
+                    Progress::Pending { work_charged } => {
+                        assert!(work_charged <= 1);
+                        if collect_pending && !collected {
+                            owner
+                                .compact_stopped_roots(
+                                    &domain.lease,
+                                    RegionSetCollectionKind::Full,
+                                    &mut roots,
+                                )
+                                .unwrap();
+                            owner
+                                .refresh_map_update_candidate_semantics_after_collection(
+                                    &domain.lease,
+                                    91,
+                                    &mut workspace,
+                                    &roots,
+                                    &[],
+                                )
+                                .unwrap();
+                            collected = true;
+                        }
+                    }
+                    Progress::NeedPairCapacity { .. } => {
+                        workspace.try_reserve_pending_pair_capacity().unwrap()
+                    }
+                    Progress::NeedHashCapacity { .. } => {
+                        workspace.try_reserve_pending_hash_capacity().unwrap()
+                    }
+                    Progress::NeedBindingCapacity { .. } => {
+                        workspace.try_reserve_pending_binding_capacity().unwrap()
+                    }
+                    Progress::NeedResidentIdentityCapacity { .. } => workspace
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap(),
+                    Progress::NeedHybridScheduleCapacity { .. } => workspace
+                        .try_reserve_pending_hybrid_schedule_capacity()
+                        .unwrap(),
+                    Progress::NeedResidentSemanticRoot { need, .. } => {
+                        let mut child = ExecutionWord::nil();
+                        owner
+                            .fulfill_lexical_map_update_resident_semantic_root(
+                                &domain.lease,
+                                &capability,
+                                roots[need.source_role()],
+                                91,
+                                need.source_role(),
+                                &need,
+                                &mut child,
+                            )
+                            .unwrap();
+                        let role = roots.len();
+                        roots.push(child);
+                        workspace.bind_resident_semantic_root(&need, role).unwrap();
+                    }
+                    Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
+                        assert_eq!(duplicate_role + 1, roots.len());
+                        roots.pop();
+                    }
+                    Progress::ReadyRoutedMembership {
+                        found: matched,
+                        work_charged,
+                    } => {
+                        assert!(work_charged <= 1);
+                        found = Some(matched);
+                        break;
+                    }
+                    other => panic!("outer HAMT query must use routed completion: {other:?}"),
+                }
+            }
+            let found = found.expect("one routed lookup remains bounded");
+            assert_eq!(
+                collected, collect_pending,
+                "collection occurs while the route is retained"
+            );
+            *map = roots[0];
+            if !found {
+                return None;
+            }
+            let selected = owner
+                .finish_map_update_get_map_elements_selection(
+                    &domain.lease,
+                    91,
+                    &mut workspace,
+                    PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                    Some(0),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(selected.len(), 1);
+            assert!(selected.matches_activated_qualification(&capability));
+            let before = owner_projection_state(owner);
+            let words = match owner
+                .try_install_resident_get_map_elements_selection(&domain.lease, selected)
+            {
+                Ok(Ok(words)) => words,
+                _ => panic!("an inline routed value publishes without movement"),
+            };
+            assert_eq!(owner_projection_state(owner), before);
+            let DecodedExecutionWord::Small(value) = words[0].decode().unwrap() else {
+                panic!("the exact query value is a scalar");
+            };
+            Some(value)
+        }
+
         let domain = Domain::new();
         let key = domain
             .lease
@@ -88442,6 +88588,108 @@ mod tests {
         ));
         assert_eq!(owner_projection_state(&owner), after);
         owner.close();
+
+        // Build the Hybrid through the same stopped point-update and removal
+        // transactions as production, preserving a base hit, an override and
+        // a removed base key rather than fabricating overlay route hashes.
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                (1..=3)
+                    .map(|key| (persistent_small(key), persistent_small(key * 10)))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let mut hybrid =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        let map = external_word(1);
+        let key_word = ExecutionWord::small(1).unwrap();
+        let value_word = ExecutionWord::small(99).unwrap();
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(1))
+            .unwrap();
+        let receipt = hybrid
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                71,
+                1,
+                map,
+                2,
+                key_word,
+                3,
+                value_word,
+                hash,
+                PreparedMapUpdatePointRoute::Base {
+                    candidate: 0,
+                    insertion: 0,
+                },
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            result_root_ordinal,
+            ..
+        } = hybrid
+            .install_prepared_map_update_point(
+                &domain.lease,
+                71,
+                Box::new([map, map, key_word, value_word]),
+                receipt,
+            )
+            .unwrap()
+        else {
+            panic!("a base override must publish a Hybrid");
+        };
+        let map = roots[result_root_ordinal];
+        assert!(
+            !hybrid
+                .map_update_hamt_descriptor(map)
+                .unwrap()
+                .origins
+                .is_empty()
+        );
+        let removed_key = ExecutionWord::small(3).unwrap();
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(3))
+            .unwrap();
+        let receipt = hybrid
+            .prepare_map_remove_point_receipt(
+                &domain.lease,
+                72,
+                1,
+                map,
+                2,
+                removed_key,
+                hash,
+                PreparedMapUpdatePointRoute::BaseRemove { candidate: 0 },
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            result_root_ordinal,
+            ..
+        } = hybrid
+            .install_prepared_map_update_point(
+                &domain.lease,
+                72,
+                Box::new([map, map, removed_key]),
+                receipt,
+            )
+            .unwrap()
+        else {
+            panic!("the present base key must be removed");
+        };
+        let mut roots = [roots[result_root_ordinal]];
+        for collect in [false, true] {
+            for (key, expected) in [(1, Some(99)), (2, Some(20)), (3, None), (4, None)] {
+                assert_eq!(
+                    routed_lookup(&mut hybrid, &domain, &mut roots[0], key, collect),
+                    expected
+                );
+            }
+        }
+        hybrid.close();
     }
 
     #[test]
