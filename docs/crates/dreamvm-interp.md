@@ -1931,3 +1931,12 @@ frame and need qualify the existing source and nil tail; no complete process
 inventory is built for this projection. Allocation refusal retains the pending
 need and original charged retry, while collection keeps visiting and refreshing
 the same session roots.
+
+Selected `maps:find/2` and `maps:take/2` missing-key results share the same
+qualified map-query holder and terminal `error` atom. Missing-result settlement
+retains the original dispatch owner, instruction position, operand roots, and
+unpublished result; ready replay consumes that result once. Atom installation
+failure cancels the exact request through the existing fatal path. Only a successful
+`maps:take/2` lookup enters the point-delete transaction. This matches pinned
+OTP `lib/stdlib/src/maps.erl`'s `take/2` contract and the missing timer-reference
+branch in `lib/kernel/src/logger_h_common.erl:cancel_repeated_filesync/1`.

@@ -26500,7 +26500,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             } else if matches!(
                 holder.kind,
                 ResidentMapQueryKind::Bif {
-                    operation: ResidentMapQueryBifOperation::MapsFind,
+                    operation: ResidentMapQueryBifOperation::MapsFind
+                        | ResidentMapQueryBifOperation::MapsTake,
                     ..
                 }
             ) {
@@ -26833,7 +26834,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || !matches!(
                 holder.kind,
                 ResidentMapQueryKind::Bif {
-                    operation: ResidentMapQueryBifOperation::MapsFind,
+                    operation: ResidentMapQueryBifOperation::MapsFind
+                        | ResidentMapQueryBifOperation::MapsTake,
                     ..
                 }
             )
@@ -48246,7 +48248,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && matches!(
                 holder.kind,
                 ResidentMapQueryKind::Bif {
-                    operation: ResidentMapQueryBifOperation::MapsFind,
+                    operation: ResidentMapQueryBifOperation::MapsFind
+                        | ResidentMapQueryBifOperation::MapsTake,
                     ..
                 }
             )
