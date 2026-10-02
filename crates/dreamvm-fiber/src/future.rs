@@ -74,7 +74,11 @@ struct FiberResumeRecipe {
 impl FiberResumeRecipe {
     fn rust_panic(message: String) -> Self {
         Self {
-            result: FiberResumeResult::RaiseRustPanic(message.into_bytes()),
+            result: FiberResumeResult::RaiseRustPanic(
+                dreamvm_resources::native_panic::truncate_panic_message(&message)
+                    .as_bytes()
+                    .to_vec(),
+            ),
         }
     }
 }
@@ -109,6 +113,14 @@ pub fn selected_normal_completion() -> TrapCompletion {
     TrapCompletion::Resume(Box::new(FiberResumeRecipe {
         result: FiberResumeResult::ReturnNormal,
     }))
+}
+
+/// Construct the scheduler terminal for a coroutine suspension without a desire.
+#[doc(hidden)]
+pub fn selected_protocol_fault_completion() -> TrapCompletion {
+    TrapCompletion::Resume(Box::new(FiberResumeRecipe::rust_panic(
+        "fiber suspended without a park desire".to_owned(),
+    )))
 }
 
 type FiberCoroutine = Coroutine<(), (), TrapCompletion>;

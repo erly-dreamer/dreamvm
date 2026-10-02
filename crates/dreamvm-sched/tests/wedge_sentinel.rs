@@ -15,14 +15,12 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, PortableModuleAtomImage,
-    Register,
-};
+use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_resources::DistEvent;
+use dreamvm_resources::{OwnedMessageEnvelope, SelectedMessageFrom, StagedToken};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::{AtomIndex, OwnedTerm};
 
 fn spawn_portable(
     scheduler: &mut Scheduler,
@@ -39,57 +37,17 @@ fn spawn_portable(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Build a module that parks on `receive`, accepts one message, then returns.
+/// Load the committed OTP observer that receives and returns one message.
 fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
-    let module_atom: erly_symbols::Atom = "wedge_test".parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let ok_atom: erly_symbols::Atom = "ok".parse().expect("ok atom");
-    let atom_image = PortableModuleAtomImage::deduplicated([
-        module_atom.clone(),
-        function_atom.clone(),
-        ok_atom.clone(),
-    ])
-    .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let ok_locus = atom_image.locus_of(&ok_atom).expect("ok locus");
-    let func_name = atom_table.intern("run").expect("intern");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Move {
-            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_locus))),
-            dst: Register::X(0),
-        },
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, func_name)
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "process_info_selected_transport",
+    ))
+    .expect("parse real receive fixture");
+    let module = lower(&repr, &BifTable::new()).expect("lower real receive fixture");
+    let function = atom_table
+        .intern("await_one")
+        .expect("intern receive entry");
+    (module, function)
 }
 
 fn make_scheduler() -> Scheduler {
@@ -103,7 +61,7 @@ fn make_scheduler() -> Scheduler {
 /// Regression: an inbound dist message that wakes a parked process must NOT
 /// wedge it (backlog §7, "wakeup-loss wedge").
 ///
-/// This reproduces the real lost-wakeup path -- not the synthetic status flip
+/// This reproduces the real lost-wakeup path, rather than the synthetic status flip
 /// above. The chain is:
 ///   1. Spawn a receive-loop process and run it once so it parks `Waiting`.
 ///   2. Push a `DistEvent::Send` onto the dist inbox -- exactly what an inbound
@@ -151,18 +109,21 @@ fn inbound_dist_send_wakes_parked_process_without_wedge() {
 
     // Baseline the sentinel detection count AFTER the park so any pre-existing
     // boot-time recoveries (none expected here, but be robust) do not leak into
-    // the assertion. Debug-only -- the sentinel and counter compile out in
+    // the assertion. Debug-only: the sentinel and counter compile out in
     // release, so the wedge-count assertion is gated on debug_assertions.
     #[cfg(debug_assertions)]
     let wedges_before = sched.wedge_detection_count();
 
     // Push the inbound dist message -- the production wake path that lost the
     // enqueue. `to` is the canonical pid the table is keyed under.
-    let ok_atom = sched.atom_table().intern("ok").expect("intern ok");
     sched.dist_inbox_sender().push(DistEvent::Send {
         to: pid.clone(),
-        msg: dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(ok_atom)),
-        trace_token: None,
+        message: OwnedMessageEnvelope::new(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("ok")),
+            StagedToken::Preserve,
+            false,
+            SelectedMessageFrom::Atom(erly_symbols::Atom::known("remote@peer")),
+        ),
     });
 
     // Slot 2: drain_dist_inbox delivers the message and wakes the process; the

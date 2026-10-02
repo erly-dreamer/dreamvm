@@ -29,12 +29,32 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_resources::async_bif::AsyncBifVmState;
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
+use dreamvm_resources::{
+    OwnedMessageEnvelope, OwnedMessagePayload, SelectedMessageFrom, StagedToken,
+};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{Term, VmIdentityDomain};
+use dreamvm_term::{OwnedTerm, ResourceRef, VmIdentityDomain};
+use erly_etf::Term as EtfTerm;
 
-fn dummy_socket_term(name: &str) -> Term {
-    let bytes = name.as_bytes();
-    Term::atom(erly_symbols::Atom::from_utf8(bytes).expect("atom"))
+fn dummy_socket_term() -> ResourceRef {
+    dreamvm_resources::Resource::new_unregistered(()).as_resource_ref()
+}
+
+fn message(name: &str) -> OwnedMessageEnvelope {
+    OwnedMessageEnvelope::new(
+        OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("atom")),
+        StagedToken::Preserve,
+        false,
+        SelectedMessageFrom::Atom(erly_symbols::Atom::known("socket_driver")),
+    )
+}
+
+fn projected_message(message: OwnedMessageEnvelope) -> EtfTerm {
+    let (payload, _, _, _) = message.into_parts();
+    let OwnedMessagePayload::Owned(payload) = payload else {
+        panic!("fixture must retain an owned payload");
+    };
+    dreamvm_etf::owned_to_etf(payload).expect("project completion payload")
 }
 
 #[test]
@@ -64,18 +84,10 @@ fn two_schedulers_have_disjoint_socket_registries() {
         .expect("valid VM B owner");
 
     let id_a = reg_a
-        .register(
-            owner_a.clone(),
-            dummy_socket_term("sock_a"),
-            SocketKind::Tcp,
-        )
+        .register(owner_a.clone(), dummy_socket_term(), SocketKind::Tcp)
         .expect("VM A accepts its local socket owner");
     let id_b = reg_b
-        .register(
-            owner_b.clone(),
-            dummy_socket_term("sock_b"),
-            SocketKind::Tcp,
-        )
+        .register(owner_b.clone(), dummy_socket_term(), SocketKind::Tcp)
         .expect("VM B accepts its local socket owner");
 
     reg_a.arm(id_a, ActiveMode::True, owner_a, Some(rx_a));
@@ -158,32 +170,26 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
                 .is_none(),
         "the colliding terms must retain distinct VM authority"
     );
-    inbox_a.push(
-        colliding_a.clone(),
-        dreamvm_term::OffHeapTerm::detach(&dummy_socket_term("alpha")),
-    );
-    inbox_b.push(
-        colliding_b.clone(),
-        dreamvm_term::OffHeapTerm::detach(&dummy_socket_term("beta")),
-    );
+    inbox_a.push(colliding_a.clone(), message("alpha"));
+    inbox_b.push(colliding_b.clone(), message("beta"));
 
     // Each VM, draining its own inbox with a "take everything local" filter,
     // sees ONLY its own completion. (`drain_where(|_| true)` is the N=1 call
     // shape; the per-VM `Arc` is what isolates, not the filter.)
-    let drained_a = inbox_a.drain_where(|_| true);
-    let drained_b = inbox_b.drain_where(|_| true);
+    let mut drained_a = inbox_a.drain_where(|_| true);
+    let mut drained_b = inbox_b.drain_where(|_| true);
 
     assert_eq!(drained_a.len(), 1, "VM A drains exactly its own completion");
     assert_eq!(drained_a[0].to, colliding_a);
     assert!(
-        matches!(drained_a[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "alpha"),
+        matches!(projected_message(drained_a.remove(0).message), EtfTerm::Atom(ref a) if a.as_str() == "alpha"),
         "VM A sees `alpha`, never `beta`"
     );
 
     assert_eq!(drained_b.len(), 1, "VM B drains exactly its own completion");
     assert_eq!(drained_b[0].to, colliding_b);
     assert!(
-        matches!(drained_b[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "beta"),
+        matches!(projected_message(drained_b.remove(0).message), EtfTerm::Atom(ref a) if a.as_str() == "beta"),
         "VM B sees `beta`, never `alpha`"
     );
 

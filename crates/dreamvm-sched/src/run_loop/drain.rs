@@ -10629,7 +10629,10 @@ impl Scheduler {
                     // instead of unwinding the scheduler thread.
 
                     if self.take_pending_trap_for_terminal(pid) {
-                        self.finish_consumed_trap_terminal(pid, ResumeContextTerminal::Failed);
+                        let _ = self.resolve_ready_trap_completion(
+                            pid,
+                            dreamvm_fiber::selected_protocol_fault_completion(),
+                        );
                     }
                 }
             }

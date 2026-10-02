@@ -1,241 +1,237 @@
-//! GC-rootset coverage for the unified inbox (signal/message arrival-ordering
-//! chunk 1).
+//! Real-BEAM inbox roots survive self-GC alongside an owned monitor signal.
 //!
-//! # Why this test exists
-//!
-//! Chunk 1 folds the prior `mailbox` (a `VecDeque<Term>`) and `signal_queue`
-//! into one `Inbox` deque of `InboxEntry` (message OR signal). The GC rootset
-//! is the highest-severity risk in that reshape: under the `unsafe-arena`
-//! copying collector a missed message root is a use-after-free. The rootset
-//! walk that the scheduler folds into the slot-boundary GC changed from
-//! `Mailbox::roots_mut` to `Inbox::visit_roots_mut`, which must yield exactly the
-//! MESSAGE term slots of the unified deque while SKIPPING signal entries.
-//!
-//! Two properties matter, both exercised here against the real interp +
-//! scheduler + arena GC (no mocks):
-//!
-//!   1. A heap-bearing MESSAGE sitting in the inbox ACROSS a self-GC survives
-//!      This proves `Inbox::visit_roots_mut` rooted it. This is the UAF guard.
-//!   2. A heap-bearing SIGNAL (`Signal::Down` carrying a heap reason term)
-//!      coexisting in the same inbox across that GC is NOT corrupted -- it is
-//!      detached off-heap at enqueue (`Process::push_signal`), so it is
-//!      heap-independent and is correctly absent from the rootset. After the
-//!      GC it still converts to an intact `{'DOWN', ...}` message at the
-//!      receive boundary.
-//!
-//! Without a correct `roots_mut`, step (1)'s message head cell is reclaimed by
-//! the GC and the receive reads garbage (heap-use-after-free under ASan); a
-//! signal accidentally included as a root, or its detached term mishandled,
-//! corrupts step (2).
+//! The message and monitor reason retain compound list payloads. Both arrive
+//! before the receiver runs its explicit GC, then the real receive instructions
+//! return the intact message and DOWN envelope through the owned exit boundary.
+
+use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{
-    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
-};
-use dreamvm_process::{Signal, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_ir::lower;
+use dreamvm_process::SpawnOpts;
+use dreamvm_resources::cross_sched::{CrossSchedMonitorObject, CrossSchedSignal};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
-/// Build `inbox_gc:run/0`:
-///   * build a throwaway list `X(2) = [1, 2, 3]` so the young region has real
-///     content to relocate (making a missed-root reclaim observable),
-///   * `erlang:garbage_collect()` -- forces the slot-boundary GC on THIS
-///     process with an injected heap message AND a heap-bearing signal both
-///     sitting in its inbox,
-///   * `receive Msg -> Msg end` -- returns the first received message so the
-///     test can inspect its heap payload after the GC.
-fn inbox_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let canonical = ["inbox_gc", "run", "erlang", "garbage_collect"]
-        .map(|name| name.parse::<Atom>().expect("canonical atom"));
-    let atom_image =
-        dreamvm_ir::PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [module_atom, function_atom, erlang_atom, gc_atom] = &canonical;
-    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let erlang_idx = atom_image.locus_of(erlang_atom).expect("erlang locus");
-    let gc_idx = atom_image.locus_of(gc_atom).expect("GC locus");
+const FIXTURE: &str = "selected_inbox_timer_authority";
 
-    // Offsets:
-    //   0: Label(1)
-    //   1: PutList 3 -> X(2)   (start of throwaway [1,2,3])
-    //   2: PutList 2 -> X(2)
-    //   3: PutList 1 -> X(2)
-    //   4: CallExt erlang:garbage_collect/0
-    //   5: Label(2)
-    //   6: LoopRec { fail: Label(3), dst: X(0) }
-    //   7: RemoveMessage
-    //   8: Return                 (returns X(0) = the received message)
-    //   9: Label(3)
-    //  10: Wait { start: Label(2) }
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::PutList {
-            head: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(3))),
-            tail: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Nil)),
-            dst: Register::X(2),
-        },
-        Instruction::PutList {
-            head: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(2))),
-            tail: Operand::Register(Register::X(2)),
-            dst: Register::X(2),
-        },
-        Instruction::PutList {
-            head: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(1))),
-            tail: Operand::Register(Register::X(2)),
-            dst: Register::X(2),
-        },
-        Instruction::CallExt {
-            arity: 0,
-            dest: ExtFunc {
-                module: erlang_idx,
-                function: gc_idx,
-                arity: 0,
-                bif_slot: None,
-            },
-        },
-        Instruction::Label { n: 2 },
-        Instruction::LoopRec {
-            fail: Label(3),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Return,
-        Instruction::Label { n: 3 },
-        Instruction::Wait { start: Label(2) },
-    ];
+fn activate_fixture(scheduler: &mut Scheduler) -> Arc<ActivatedExecutionModule> {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
+        .expect("parse real inbox fixture");
+    let environment = scheduler.arc_environment();
+    let module =
+        lower(&repr, environment.bifs.bif_table.as_ref()).expect("lower real inbox fixture");
+    scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate real inbox fixture once")
+}
 
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
+fn spawn_entry(
+    scheduler: &mut Scheduler,
+    module: &Arc<ActivatedExecutionModule>,
+    function: &str,
+) -> dreamvm_term::Pid {
+    let function = scheduler.atom_table().intern(function).expect("entry atom");
+    scheduler.spawn_activated_module(
+        Arc::clone(module),
+        EntryPoint {
+            function,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    )
+}
+
+fn run_payload(
+    scheduler: &mut Scheduler,
+    module: &Arc<ActivatedExecutionModule>,
+    function: &str,
+) -> OwnedTerm {
+    let pid = spawn_entry(scheduler, module, function);
+    for _ in 0..200 {
+        if let RunResult::Exited(exited, reason, result) = scheduler.run_one()
+            && exited == pid
+        {
+            assert!(
+                matches!(reason, SchedulerExitReason::Normal),
+                "unexpected exit: {reason:?}"
+            );
+            return result;
         }
     }
+    panic!("real payload producer {function} did not complete");
+}
 
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
+struct DownIdentity {
+    reference: dreamvm_term::Ref,
+    object: dreamvm_term::Pid,
+    references: usize,
+    pids: usize,
+}
+impl OwnedTermVisitor for DownIdentity {
+    type Error = &'static str;
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        match event {
+            OwnedTermVisitEvent::Reference(reference) => {
+                if reference != self.reference {
+                    return Err("DOWN reference changed");
+                }
+                self.references += 1;
+            }
+            OwnedTermVisitEvent::Pid(object) => {
+                if object != self.object {
+                    return Err("DOWN object changed");
+                }
+                self.pids += 1;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn assert_pinned_fixture_semantics() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP installation");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
+         Self=self(), Self!{FIXTURE}:message(), \
+         {{Pid,Ref}}=spawn_monitor(fun()->exit({FIXTURE}:reason()) end), \
+         {{{{msg_tag,[10,20,30]}},{{'DOWN',Ref,process,Pid,{{down_reason,[10,20,30]}}}}}}={FIXTURE}:inbox_gc(), \
+         T={FIXTURE}:arm(60000), true=is_reference(T), \
+         R={FIXTURE}:read_timer(T), true=is_integer(R), true=R>0, \
+         C={FIXTURE}:cancel_timer(T), true=is_integer(C), true=C>0, \
+         false={FIXTURE}:read_timer(T), \
+         A={FIXTURE}:arm(60000), {{cancel_timer,A,N}}={FIXTURE}:async_cancel(A), \
+         true=is_integer(N), true=N>0, io:format(\"ok~n\"), halt().",
+        fixture.display(),
     );
-    (module, atom_table.intern("run").expect("entry atom"))
-}
-
-fn sender_pid(n: u32) -> Pid {
-    let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-    Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
-}
-
-/// `{tag, [a, b, c]}` -- a heap-bearing term (a tuple over a 3-cons list) used
-/// as both the injected message payload and the signal reason, so a reclaimed
-/// head cell shows up as a structurally-broken result.
-fn heap_payload(atom_table: &AtomTable, tag: &str) -> Term {
-    let tag_idx = atom_table.intern(tag).expect("intern tag");
-    Term::tuple(vec![
-        Term::atom_indexed(tag_idx),
-        Term::cons(
-            Term::int(10),
-            Term::cons(Term::int(20), Term::cons(Term::int(30), Term::nil())),
-        ),
-    ])
+    let output = std::process::Command::new("timeout")
+        .arg("10s")
+        .arg(otp.root().join("bin/erl"))
+        .args(["+S", "1:1", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run bounded pinned OTP fixture oracle");
+    assert!(
+        output.status.success(),
+        "OTP fixture oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"ok\n");
 }
 
 #[test]
 fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let (module, func_idx) = inbox_gc_module(sched.atom_table());
-
-    let module = sched
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate inbox GC module");
-    let pid = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: func_idx,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
-
-    // Inject BEFORE the process runs, so both sit in the inbox when the GC
-    // fires at `erlang:garbage_collect/0`:
-    //   (a) a heap-bearing MESSAGE -- copied into the receiver's young region
-    //       by `push_with_token`, so it is arena-resident and MUST be rooted by
-    //       `Inbox::visit_roots_mut` or the GC reclaims it.
-    //   (b) a heap-bearing `Signal::Down` -- detached off-heap at enqueue, so
-    //       it is heap-independent and correctly NOT a root.
-    let msg_payload = heap_payload(sched.atom_table(), "msg_tag");
-    let down_reason = heap_payload(sched.atom_table(), "down_reason");
-    let down_ref = sched
+    assert_pinned_fixture_semantics();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    // OTP erlang.erl:garbage_collect/0 calls the selected
+    // erts_internal:garbage_collect(major) process BIF.
+    let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+        .expect("parse pinned OTP erlang wrapper");
+    let erlang = lower(&erlang, &bifs).expect("lower pinned OTP erlang wrapper");
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    scheduler
+        .activate_portable_module(Arc::new(erlang))
+        .expect("activate ordinary erlang self-GC wrapper");
+    let module = activate_fixture(&mut scheduler);
+    let message = run_payload(&mut scheduler, &module, "message");
+    let reason = run_payload(&mut scheduler, &module, "reason");
+    let expected_message = dreamvm_etf::owned_to_etf(message.clone()).expect("export message");
+    let expected_reason = dreamvm_etf::owned_to_etf(reason.clone()).expect("export reason");
+    let target = spawn_entry(&mut scheduler, &module, "target");
+    let receiver = spawn_entry(&mut scheduler, &module, "inbox_gc");
+    let monitor_ref = scheduler
         .vm_identity_domain()
         .mint_ref([77, 0, 0])
-        .expect("valid local monitor ref");
-    sched
-        .test_with_resident_mut_preserving_membership(&pid, |proc| {
-            proc.push_with_token(msg_payload, None);
-            proc.push_signal(Signal::Down {
-                ref_id: down_ref,
-                object: dreamvm_process::MonitorObject::Pid(sender_pid(42)),
-                reason: down_reason,
-            });
-        })
-        .expect("spawned process present");
+        .expect("local monitor reference");
+    scheduler.test_with_resident_ops(|residents| {
+        residents
+            .monitor(&receiver, &target, monitor_ref.clone())
+            .expect("admit the exact monitor origin");
+    });
+    assert!(scheduler.test_deliver_owned_message(&receiver, message));
+    scheduler
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MonitorDown {
+            target: receiver.clone(),
+            mref: monitor_ref.clone(),
+            object: CrossSchedMonitorObject::Pid(target.clone()),
+            reason,
+        });
 
-    // Drive to completion: the process builds the throwaway list, GCs with both
-    // entries live in the inbox, then receives the first message and returns it.
-    let mut exit_value = None;
+    let mut result = None;
+    let mut last_result = String::new();
     for _ in 0..200 {
-        match sched.run_one() {
-            RunResult::Exited(p, _, ret) if p == pid => {
-                exit_value = Some(ret);
+        let iteration = scheduler.run_one();
+        last_result = format!("{iteration:?}");
+        match iteration {
+            RunResult::Exited(exited, reason, value) if exited == receiver => {
+                assert!(
+                    matches!(reason, SchedulerExitReason::Normal),
+                    "unexpected exit: {reason:?}"
+                );
+                result = Some(value);
                 break;
             }
-            RunResult::Drained => break,
+            RunResult::Exception(
+                exited,
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            ) if exited == receiver => {
+                let (class, flags, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "inbox receiver raised {class:?} {flags:?}: reason={:?}, stacktrace={:?}",
+                    dreamvm_etf::owned_to_etf(reason),
+                    dreamvm_etf::owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(exited, error) if exited == receiver => {
+                panic!("inbox receiver failed: {error:?}")
+            }
             _ => {}
         }
     }
-    let ret = exit_value.expect("inbox_gc:run/0 must run to completion and return the message");
-
-    // The returned message must still be the intact `{msg_tag, [10, 20, 30]}` --
-    // proving `Inbox::visit_roots_mut` rooted the message term across the self-GC.
-    let ReprView::Tuple(elems) = ret.view() else {
-        panic!("returned message must be a tuple, got {:?}", ret.view());
+    let result = result.unwrap_or_else(|| {
+        let retained = scheduler.test_with_resident(&receiver, |process| {
+            (
+                process.status.clone(),
+                process.inbox.message_len(),
+                process.inbox.signal_len(),
+                process.has_staged_arrival(),
+            )
+        });
+        panic!(
+            "real inbox receiver did not complete: last={last_result}, exact resident={retained:?}"
+        );
+    });
+    let mut identity = DownIdentity {
+        reference: monitor_ref,
+        object: target,
+        references: 0,
+        pids: 0,
     };
-    assert_eq!(elems.len(), 2, "message tuple shape preserved across GC");
-    assert!(
-        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "msg_tag"),
-        "message tag survived the GC; got {:?}",
-        elems[0].view()
-    );
-    let list_ints: Vec<i64> = collect_int_list(elems[1].clone());
-    assert_eq!(
-        list_ints,
-        vec![10, 20, 30],
-        "the message's heap list survived the GC intact (no reclaimed head cell)"
-    );
-}
-
-/// Collect a proper list of small integers into a `Vec<i64>`.
-fn collect_int_list(mut t: Term) -> Vec<i64> {
-    let mut out = Vec::new();
-    loop {
-        let next = match t.view() {
-            ReprView::Cons(h, tail) => {
-                if let ReprView::Int(n) = h.view() {
-                    out.push(n);
-                }
-                tail.clone()
-            }
-            ReprView::Nil => break,
-            other => panic!("not a proper list: {other:?}"),
-        };
-        t = next;
-    }
-    out
+    result
+        .clone()
+        .visit_consuming(&mut identity)
+        .unwrap_or_else(|_| panic!("preserve exact monitor identities"));
+    assert_eq!(identity.references, 1);
+    assert_eq!(identity.pids, 1);
+    let result = dreamvm_etf::owned_to_etf(result).expect("export both surviving payloads");
+    let EtfTerm::Tuple(fields) = &result else {
+        panic!("receiver returns message and DOWN")
+    };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0], expected_message);
+    let EtfTerm::Tuple(down) = &fields[1] else {
+        panic!("monitor signal folds into DOWN")
+    };
+    assert_eq!(down.len(), 5);
+    assert_eq!(down[0], EtfTerm::Atom(Atom::known("DOWN")));
+    assert_eq!(down[2], EtfTerm::Atom(Atom::known("process")));
+    assert_eq!(down[4], expected_reason);
 }

@@ -70,7 +70,10 @@ bounded Rust-panic completions use small rootless recipes. A selected
 semantic exit source until the scheduler owns the parked destination. No
 selected recipe retains a `Term`, `OffHeapTerm`, execution word, or resident
 borrow. Cancellation drops the still-owned future or recipe, and a successful
-recipe uses exactly one destination terminal.
+recipe uses exactly one destination terminal. A malformed raw coroutine yield without a
+park desire retires its pending future and uses that same rootless native-fault
+recipe. It reports the bounded `{rust_panic, Message}` reason through ordinary
+process teardown rather than an installation-failure reason.
 
 Mailbox waits use two paths:
 
