@@ -169,23 +169,24 @@ fn build_bif_table_with_stub() -> BifTable {
 /// The `d1c_stub` module atom as a spawn argument. Passing the module as a
 /// runtime value is what keeps erlc from constant-folding the dynamic
 /// dispatch shapes back into direct `call_ext` (see the module doc).
-fn stub_module_atom() -> EtfTerm {
-    EtfTerm::Atom(Atom::known("d1c_stub"))
+fn stub_module_atom() -> dreamvm_nif::SelectedEncodeSource {
+    dreamvm_nif::SelectedEncodeSource::from_owned(Atom::known("d1c_stub"))
 }
 
 /// `[N]` as a spawn argument, the runtime args list for `erlang:apply/3`.
-fn int_list(n: i64) -> EtfTerm {
-    EtfTerm::List {
-        elements: vec![EtfTerm::Integer(i32::try_from(n).unwrap())],
-        tail: Box::new(EtfTerm::Nil),
-    }
+fn int_list(n: i64) -> dreamvm_nif::SelectedEncodeSource {
+    dreamvm_nif::SelectedEncodeSource::from_owned(vec![n])
 }
 
 /// Build a scheduler with the BIF stub registered, register the caller
 /// module, place `d1c_stub.beam` on the code path (NOT preloaded so the
 /// auto-load hook fires), spawn `caller:run(Args...)`, return the
 /// scheduler + entry pid.
-fn setup(dir: &Path, caller_name: &str, args: Vec<EtfTerm>) -> (Scheduler, Pid) {
+fn setup(
+    dir: &Path,
+    caller_name: &str,
+    args: Vec<dreamvm_nif::SelectedEncodeSource>,
+) -> (Scheduler, Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), build_bif_table_with_stub());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
@@ -212,7 +213,7 @@ fn setup(dir: &Path, caller_name: &str, args: Vec<EtfTerm>) -> (Scheduler, Pid) 
     let args = args
         .into_iter()
         .map(|argument| {
-            let recipe = dreamvm_nif::SelectedEncodeSource::from_owned(argument)
+            let recipe = argument
                 .seal_in(sched.vm_identity_domain())
                 .expect("seal argument for scheduler VM");
             let (owned, plan) = recipe.into_parts();
@@ -288,7 +289,7 @@ fn expect_native_wins(outcome: Outcome, site: &str) {
 /// Load the committed real-bytecode stub body, invoke the same MFA through the
 /// off-VM eval substrate, and return the detached reply after driving the
 /// scheduler.
-fn host_eval(sched: &mut Scheduler, function: &str, args: Vec<EtfTerm>) -> SelectedEvalCompletion {
+fn host_eval(sched: &mut Scheduler, function: &str, args: Vec<i64>) -> SelectedEvalCompletion {
     let handle = sched.eval_handle();
     let alias = handle.mint_alias().expect("mint eval alias");
     let (tx, mut rx) = oneshot::channel();
@@ -347,7 +348,7 @@ fn expect_host_eval_badarg(reply: SelectedEvalCompletion) {
     );
     assert!(
         matches!(dreamvm_etf::owned_to_etf(stacktrace).unwrap(),
-        EtfTerm::List { elements, .. } if !elements.is_empty()),
+        EtfTerm::List { ref elements, .. } if !elements.is_empty()),
         "native raise must retain a non-empty stacktrace"
     );
 }
@@ -358,7 +359,7 @@ fn host_eval_preserves_native_precedence_traps_and_raises() {
     let mut sched = Scheduler::new(AtomTable::default(), bifs);
 
     expect_host_eval_return(
-        host_eval(&mut sched, "stub_fn", vec![EtfTerm::SmallInteger(7)]),
+        host_eval(&mut sched, "stub_fn", vec![7]),
         "native_wins",
         "host eval without a loaded module",
     );
@@ -371,7 +372,7 @@ fn host_eval_preserves_native_precedence_traps_and_raises() {
         .expect("activate exact stub owner");
 
     expect_host_eval_return(
-        host_eval(&mut sched, "stub_fn", vec![EtfTerm::SmallInteger(7)]),
+        host_eval(&mut sched, "stub_fn", vec![7]),
         "native_wins",
         "host eval over a loaded nif_error stub",
     );
@@ -407,7 +408,11 @@ fn call_ext_prefers_native_bif_over_stub_body() {
          \x20   _ = erlang:phash2(V),\n\
          \x20   V.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_callext", vec![EtfTerm::SmallInteger(1)]);
+    let (mut sched, entry) = setup(
+        &dir,
+        "d1c_callext",
+        vec![dreamvm_nif::SelectedEncodeSource::from_owned(1_i64)],
+    );
     expect_native_wins(drive(&mut sched, &entry), "CallExt");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -431,7 +436,11 @@ fn call_ext_only_prefers_native_bif_over_stub_body() {
          -export([run/1]).\n\
          run(X) -> d1c_stub:stub_fn(X).\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_calltail", vec![EtfTerm::SmallInteger(1)]);
+    let (mut sched, entry) = setup(
+        &dir,
+        "d1c_calltail",
+        vec![dreamvm_nif::SelectedEncodeSource::from_owned(1_i64)],
+    );
     expect_native_wins(drive(&mut sched, &entry), "CallExtOnly");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -463,7 +472,10 @@ fn apply_prefers_native_bif_over_stub_body() {
     let (mut sched, entry) = setup(
         &dir,
         "d1c_apply",
-        vec![stub_module_atom(), EtfTerm::SmallInteger(1)],
+        vec![
+            stub_module_atom(),
+            dreamvm_nif::SelectedEncodeSource::from_owned(1_i64),
+        ],
     );
     expect_native_wins(drive(&mut sched, &entry), "Apply");
     let _ = std::fs::remove_dir_all(&dir);
@@ -494,7 +506,10 @@ fn apply_last_prefers_native_bif_over_stub_body() {
     let (mut sched, entry) = setup(
         &dir,
         "d1c_applylast",
-        vec![stub_module_atom(), EtfTerm::SmallInteger(1)],
+        vec![
+            stub_module_atom(),
+            dreamvm_nif::SelectedEncodeSource::from_owned(1_i64),
+        ],
     );
     expect_native_wins(drive(&mut sched, &entry), "ApplyLast");
     let _ = std::fs::remove_dir_all(&dir);
@@ -528,7 +543,10 @@ fn call_fun_external_prefers_native_bif_over_stub_body() {
     let (mut sched, entry) = setup(
         &dir,
         "d1c_callfun",
-        vec![stub_module_atom(), EtfTerm::SmallInteger(1)],
+        vec![
+            stub_module_atom(),
+            dreamvm_nif::SelectedEncodeSource::from_owned(1_i64),
+        ],
     );
     expect_native_wins(drive(&mut sched, &entry), "CallFun (external)");
     let _ = std::fs::remove_dir_all(&dir);
@@ -561,7 +579,11 @@ fn apply_fun_external_prefers_native_bif_over_stub_body() {
          \x20   [R] = lists:map(F, [X]),\n\
          \x20   R.\n",
     );
-    let (mut sched, entry) = setup(&dir, "d1c_applyfun", vec![EtfTerm::SmallInteger(1)]);
+    let (mut sched, entry) = setup(
+        &dir,
+        "d1c_applyfun",
+        vec![dreamvm_nif::SelectedEncodeSource::from_owned(1_i64)],
+    );
     expect_native_wins(drive(&mut sched, &entry), "lists:map (external fun)");
     let _ = std::fs::remove_dir_all(&dir);
 }
