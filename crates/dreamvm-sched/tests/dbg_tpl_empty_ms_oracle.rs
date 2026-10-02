@@ -51,10 +51,11 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_etf::owned_to_etf;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use erly_etf::Term;
 
 /// Load `dbg_tpl_empty_ms.beam`, run `run/0`, and return the message list the
 /// fixture's tracer collected (the `run/0` return value).
@@ -82,8 +83,8 @@ fn run_smoke() -> Vec<Term> {
     let mut result: Option<Term> = None;
     for _ in 0..1_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == entry => {
-                result = Some(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                result = Some(owned_to_etf(value).expect("portable trace result"));
                 break;
             }
             RunResult::Exited(pid, reason, _) if pid == entry => {
@@ -102,39 +103,28 @@ fn run_smoke() -> Vec<Term> {
 }
 
 fn term_list_to_vec(t: &Term) -> Vec<Term> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                out.push(h.clone());
-                cur = tl.clone();
-            }
-            other => panic!("expected a proper list, got {other:?}"),
-        }
+    match t {
+        Term::Nil => Vec::new(),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
+        other => panic!("expected a proper list, got {other:?}"),
     }
-    out
 }
 
 fn assert_atom(t: &Term, expected: &str) {
-    match t.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
+    match t {
+        Term::Atom(a) => assert_eq!(a.as_str(), expected, "atom mismatch"),
         other => panic!("expected atom {expected}, got {other:?}"),
     }
 }
 
 fn assert_is_pid(t: &Term) {
-    assert!(
-        matches!(t.view(), ReprView::Pid(_)),
-        "expected a pid, got {t:?}"
-    );
+    assert!(matches!(t, Term::Pid(_)), "expected a pid, got {t:?}");
 }
 
 /// Assert `{trace, W, call, {dbg_tpl_empty_ms, step, [Arg]}}` -- a 4-tuple,
 /// since the empty match-spec carries no `{message,_}` action (no 5th element).
 fn assert_call(t: &Term, expected_arg: i64) {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = t else {
         panic!("expected call trace tuple, got {t:?}");
     };
     assert_eq!(
@@ -145,22 +135,25 @@ fn assert_call(t: &Term, expected_arg: i64) {
     assert_atom(&elems[0], "trace");
     assert_is_pid(&elems[1]);
     assert_atom(&elems[2], "call");
-    let ReprView::Tuple(mfa) = elems[3].view() else {
+    let Term::Tuple(mfa) = &elems[3] else {
         panic!("expected MFA tuple, got {:?}", elems[3]);
     };
     assert_eq!(mfa.len(), 3);
     assert_atom(&mfa[0], "dbg_tpl_empty_ms");
     assert_atom(&mfa[1], "step");
-    let ReprView::Cons(h, tl) = mfa[2].view() else {
+    let Term::List { elements, tail } = &mfa[2] else {
         panic!("expected args list, got {:?}", mfa[2]);
     };
+    assert_eq!(elements.len(), 1, "step/1 takes a single arg");
+    let arg = match &elements[0] {
+        Term::SmallInteger(value) => i64::from(*value),
+        Term::Integer(value) => i64::from(*value),
+        other => panic!("expected integer call arg, got {other:?}"),
+    };
+    assert_eq!(arg, expected_arg, "call arg mismatch");
     assert!(
-        matches!(h.view(), ReprView::Int(n) if n == expected_arg),
-        "call arg: {h:?}"
-    );
-    assert!(
-        matches!(tl.view(), ReprView::Nil),
-        "step/1 takes a single arg"
+        matches!(tail.as_ref(), Term::Nil),
+        "step/1 takes a proper args list"
     );
 }
 

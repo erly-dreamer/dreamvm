@@ -44,7 +44,7 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected swap result has one portable tuple shape");
+        .unwrap_or_else(|_| panic!("selected swap result has one portable tuple shape"));
     visitor.0
 }
 

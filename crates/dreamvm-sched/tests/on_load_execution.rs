@@ -19,6 +19,9 @@ fn local_pid_key(pid: &dreamvm_term::Pid, domain: &dreamvm_term::VmIdentityDomai
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{
+    BifArgs, BifCostModel, BifRegistration, BifVisibility, NativeCall, NativeOutcome,
+};
 use dreamvm_boot_image::{
     ArchiveSha256, BootImage, BootImageHeader, DecodeLimits, EntryPath, ModuleInput,
     SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
@@ -26,12 +29,13 @@ use dreamvm_boot_image::{
 use dreamvm_code_server::{
     BootImageAdmission, CodePath, EMBEDDED_OTP_ROOT, EmbeddedArchive, prepare_resolved_module,
 };
-use dreamvm_error::NativeOutcome;
+use dreamvm_etf::owned_to_etf;
 use dreamvm_ir::{AtomAdmissionPlan, DreamModule, encode_relocatable_module, lower};
 use dreamvm_loader::RawBeamSha256;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::OwnedTerm;
+use erly_etf::Term as EtfTerm;
 
 dreamvm_nif::inventory::submit! {
     dreamvm_nif::imports::BeamImportRegistration {
@@ -44,25 +48,16 @@ dreamvm_nif::inventory::submit! {
 
 fn bif_table_with_persistent_term() -> BifTable {
     let mut table = BifTable::new();
-    table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_error::BifRegistration::manual(
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func,
-            e.cost_metadata,
-            "dreamvm-persistent-term",
-            "dreamvm_persistent_term::dispatch::BIF_REGISTRY",
-        )
-    }));
+    table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().copied());
     table
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry_pid: &dreamvm_term::Pid) -> Term {
+fn drive_to_exit(sched: &mut Scheduler, entry_pid: &dreamvm_term::Pid) -> EtfTerm {
     for _ in 0..10_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry_pid => return value,
+            RunResult::Exited(pid, _, value) if &pid == entry_pid => {
+                return owned_to_etf(value).expect("portable on_load result");
+            }
             RunResult::Exception(pid, err) if &pid == entry_pid => {
                 panic!("entry pid raised: {err:?}")
             }
@@ -180,19 +175,26 @@ fn accepted_image_executes_on_load_before_the_module_becomes_visible() {
         driver,
         EntryPoint {
             function: sched.atom_table().intern("run").unwrap(),
-            args: vec![Term::atom(name.clone())],
+            args: vec![OwnedTerm::portable_atom(name.clone())],
         },
         SpawnOpts::default(),
     );
-    assert_eq!(drive_to_exit(&mut sched, &entry_pid), Term::int(42));
+    assert_eq!(
+        drive_to_exit(&mut sched, &entry_pid),
+        EtfTerm::SmallInteger(42)
+    );
     let module_idx = sched.atom_table().intern("on_load_ok").unwrap();
     assert!(sched.acquire_current_dispatch_module(&module_idx).is_some());
 
-    let key = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").unwrap());
-    let expected = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ran").unwrap());
+    let key = OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").unwrap());
+    let expected = OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(b"on_load_ran").unwrap());
     assert_eq!(
-        dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table()),
-        Some(expected)
+        sched
+            .persistent_term_table()
+            .lookup(key)
+            .unwrap_or_else(|_| panic!("persistent term lookup must succeed"))
+            .map(|value| owned_to_etf(value).expect("portable stored value")),
+        Some(owned_to_etf(expected).expect("portable expected value"))
     );
 }
 
@@ -211,12 +213,7 @@ fn auto_load_runs_on_load_before_resuming_caller() {
         .expect("activate exact driver owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let on_load_ok_atom = Term::atom_indexed(
-        sched
-            .atom_table()
-            .intern("on_load_ok")
-            .expect("intern on_load_ok"),
-    );
+    let on_load_ok_atom = OwnedTerm::portable_atom(erly_symbols::Atom::known("on_load_ok"));
     let entry_pid = sched.spawn_activated_module(
         driver_module,
         EntryPoint {
@@ -237,12 +234,16 @@ fn auto_load_runs_on_load_before_resuming_caller() {
 
     assert_eq!(
         result,
-        Term::int(42),
+        EtfTerm::SmallInteger(42),
         "auto-loaded on_load module must return 42"
     );
 
-    let key = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").expect("atom"));
-    let stored = dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table());
+    let key =
+        OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").expect("atom"));
+    let stored = sched
+        .persistent_term_table()
+        .lookup(key)
+        .unwrap_or_else(|_| panic!("persistent term lookup must succeed"));
     assert!(
         stored.is_some(),
         "on_load side effect must be visible after auto-load"
@@ -289,7 +290,7 @@ fn concurrent_auto_load_callers_wait_for_the_same_hook_flight() {
     for _ in 0..100 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == first || pid == second => {
-                results.push(value);
+                results.push(owned_to_etf(value).expect("portable waiter result"));
                 if results.len() == 2 {
                     break;
                 }
@@ -298,7 +299,10 @@ fn concurrent_auto_load_callers_wait_for_the_same_hook_flight() {
             _ => {}
         }
     }
-    assert_eq!(results, vec![Term::int(42), Term::int(42)]);
+    assert_eq!(
+        results,
+        vec![EtfTerm::SmallInteger(42), EtfTerm::SmallInteger(42)]
+    );
     assert!(sched.code_server().pending_module(&name).is_none());
     assert!(sched.code_server().is_loaded(&name));
 }
@@ -368,7 +372,8 @@ fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
             for _ in 0..10_000 {
                 match scheduler.run_one() {
                     RunResult::Exited(pid, _, value) if pid == target => {
-                        return value == Term::int(42);
+                        return owned_to_etf(value).expect("portable sibling result")
+                            == EtfTerm::SmallInteger(42);
                     }
                     RunResult::Exception(pid, error) if pid == target => {
                         panic!("autoload caller raised: {error:?}")
@@ -479,9 +484,14 @@ fn strict_import_rejection_happens_before_on_load_side_effects() {
         "strict import violation must resume and reject caller"
     );
 
-    let key = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").expect("atom"));
+    let key =
+        OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").expect("atom"));
     assert!(
-        dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table()).is_none(),
+        sched
+            .persistent_term_table()
+            .lookup(key)
+            .unwrap_or_else(|_| panic!("persistent term lookup must succeed"))
+            .is_none(),
         "a strictly rejected candidate must not run its on_load hook"
     );
     let name = erly_symbols::Atom::from_utf8(b"on_load_ok").unwrap();
@@ -491,15 +501,21 @@ fn strict_import_rejection_happens_before_on_load_side_effects() {
     assert!(sched.acquire_current_dispatch_module(&idx).is_none());
 }
 
-fn native_answer(_args: &[Term]) -> NativeOutcome {
-    NativeOutcome::Return(Term::int(84))
+fn native_answer<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 84).expect("install native answer")
 }
 
 static MISSING_WRAPPER_NATIVE_CALLED: AtomicBool = AtomicBool::new(false);
 
-fn missing_wrapper_native_answer(_args: &[Term]) -> NativeOutcome {
+fn missing_wrapper_native_answer<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     MISSING_WRAPPER_NATIVE_CALLED.store(true, Ordering::SeqCst);
-    NativeOutcome::Return(Term::int(84))
+    call.return_small(args, 84).expect("install native answer")
 }
 
 /// Runtime intercepts are emulator services, not native-backed wrapper calls.
@@ -559,18 +575,12 @@ fn runtime_intercept_precedes_unrelated_wrapper_autoload() {
     );
     let result = drive_to_exit(&mut sched, &entry_pid);
 
-    let ReprView::Tuple(parts) = result.view() else {
+    let EtfTerm::Tuple(parts) = result else {
         panic!("code:ensure_loaded/1 must return {{module, Module}}, got {result:?}");
     };
     assert_eq!(parts.len(), 2);
-    assert_eq!(
-        parts[0].as_atom().map(|a| a.atom().as_str()),
-        Some("module")
-    );
-    assert_eq!(
-        parts[1].as_atom().map(|a| a.atom().as_str()),
-        Some("intercept_target")
-    );
+    assert_eq!(atom_name(&parts[0]), Some("module"));
+    assert_eq!(atom_name(&parts[1]), Some("intercept_target"));
     assert!(
         sched
             .code_server()
@@ -598,16 +608,18 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
     .expect("write wrapper beam");
 
     let mut bif_table = bif_table_with_persistent_term();
-    bif_table.extend_entries([dreamvm_error::BifRegistration::manual(
-        "on_load_ok",
-        "answer",
-        0,
-        1,
-        native_answer as dreamvm_error::BifFn,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )]);
+    bif_table.extend_entries([BifRegistration {
+        module: "on_load_ok",
+        function: "answer",
+        arity: 0,
+        func: native_answer,
+        cost_model: BifCostModel::Constant(1),
+        cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }]);
     bif_table.require_wrapper_module("on_load_ok");
     let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
     sched.code_path_mut().add_pathz(dir.clone());
@@ -643,22 +655,23 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
     );
 
     let result = drive_to_exit(&mut sched, &entry_pid);
-    let ReprView::Tuple(parts) = result.view() else {
+    let EtfTerm::Tuple(parts) = result else {
         panic!("native wrapper probe must return a tuple, got {result:?}");
     };
     assert_eq!(parts.len(), 4);
+    assert_eq!(atom_name(&parts[0]), Some("false"));
     assert_eq!(
-        parts[0].as_atom().map(|atom| atom.atom().as_str()),
-        Some("false")
+        parts[1],
+        EtfTerm::SmallInteger(84),
+        "the native body must dispatch"
     );
-    assert_eq!(parts[1].as_int(), Some(84), "the native body must dispatch");
     assert!(
-        matches!(parts[2].view(), ReprView::Tuple(loaded) if loaded.len() == 2),
-        "code:is_loaded/1 must observe the wrapper after the call: {}",
+        matches!(&parts[2], EtfTerm::Tuple(loaded) if loaded.len() == 2),
+        "code:is_loaded/1 must observe the wrapper after the call: {:?}",
         parts[2]
     );
     assert_eq!(
-        parts[3].as_atom().map(|atom| atom.atom().as_str()),
+        atom_name(&parts[3]),
         Some("on_load_ran"),
         "the wrapper's on_load side effect must happen before native dispatch"
     );
@@ -673,16 +686,18 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
     MISSING_WRAPPER_NATIVE_CALLED.store(false, Ordering::SeqCst);
 
     let mut bif_table = bif_table_with_persistent_term();
-    bif_table.extend_entries([dreamvm_error::BifRegistration::manual(
-        "on_load_ok",
-        "answer",
-        0,
-        1,
-        missing_wrapper_native_answer as dreamvm_error::BifFn,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )]);
+    bif_table.extend_entries([BifRegistration {
+        module: "on_load_ok",
+        function: "answer",
+        arity: 0,
+        func: missing_wrapper_native_answer,
+        cost_model: BifCostModel::Constant(1),
+        cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }]);
     bif_table.require_wrapper_module("on_load_ok");
     let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
 
@@ -705,16 +720,15 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
 
     let exception = (0..10_000)
         .find_map(|_| match sched.run_one() {
-            RunResult::Exception(pid, dreamvm_sched::InterpError::Exception(exception))
-                if pid == entry_pid =>
-            {
-                Some(exception)
-            }
+            RunResult::Exception(
+                pid,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if pid == entry_pid => Some(exception),
             RunResult::Exception(pid, error) if pid == entry_pid => {
                 panic!("entry pid raised an unexpected interpreter error: {error:?}")
             }
             RunResult::Exited(pid, _, value) if pid == entry_pid => {
-                panic!("missing wrapper unexpectedly returned {value}")
+                panic!("missing wrapper unexpectedly returned {value:?}")
             }
             RunResult::Drained => {
                 sched.park_for_io_public(10);
@@ -726,7 +740,7 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
         .expect("missing wrapper call must raise within 10,000 slots");
 
     assert_eq!(
-        exception.value.as_atom().map(|atom| atom.atom().as_str()),
+        atom_name(&owned_to_etf(exception.into_parts().2).expect("portable exception reason")),
         Some("undef")
     );
     assert!(
@@ -741,16 +755,18 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
 #[test]
 fn native_only_call_does_not_probe_the_code_path() {
     let mut bif_table = bif_table_with_persistent_term();
-    bif_table.extend_entries([dreamvm_error::BifRegistration::manual(
-        "on_load_ok",
-        "answer",
-        0,
-        1,
-        native_answer as dreamvm_error::BifFn,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )]);
+    bif_table.extend_entries([BifRegistration {
+        module: "on_load_ok",
+        function: "answer",
+        arity: 0,
+        func: native_answer,
+        cost_model: BifCostModel::Constant(1),
+        cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }]);
     let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
     for tag in [
         "native-only-first",
@@ -787,21 +803,19 @@ fn native_only_call_does_not_probe_the_code_path() {
         SpawnOpts::default(),
     );
     let result = drive_to_exit(&mut sched, &entry_pid);
-    let ReprView::Tuple(parts) = result.view() else {
+    let EtfTerm::Tuple(parts) = result else {
         panic!("native-only probe must return a tuple, got {result:?}");
     };
     assert_eq!(parts.len(), 4);
-    assert_eq!(
-        parts[0].as_atom().map(|atom| atom.atom().as_str()),
-        Some("false")
-    );
-    assert_eq!(parts[1].as_int(), Some(84));
-    assert_eq!(
-        parts[2].as_atom().map(|atom| atom.atom().as_str()),
-        Some("false")
-    );
-    assert_eq!(
-        parts[3].as_atom().map(|atom| atom.atom().as_str()),
-        Some("missing")
-    );
+    assert_eq!(atom_name(&parts[0]), Some("false"));
+    assert_eq!(parts[1], EtfTerm::SmallInteger(84));
+    assert_eq!(atom_name(&parts[2]), Some("false"));
+    assert_eq!(atom_name(&parts[3]), Some("missing"));
+}
+
+fn atom_name(value: &EtfTerm) -> Option<&str> {
+    match value {
+        EtfTerm::Atom(atom) => Some(atom.as_str()),
+        _ => None,
+    }
 }

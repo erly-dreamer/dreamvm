@@ -70,7 +70,7 @@ fn selected_receive_marker_timeout_preserves_otp_result() {
                 let mut visitor = AtomVisitor::default();
                 value
                     .visit_consuming(&mut visitor)
-                    .expect("selected receive-marker result is one atom");
+                    .unwrap_or_else(|_| panic!("selected receive-marker result is one atom"));
                 assert_eq!(visitor.0.as_deref(), Some("timeout"));
                 return;
             }
