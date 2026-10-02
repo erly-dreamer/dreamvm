@@ -3206,6 +3206,11 @@ fn map_get_success_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm)> {
             })
             .collect(),
     );
+    let mut compound_hamt_pairs = (0..39)
+        .map(|value| (etf_integer(value), etf_integer(value)))
+        .collect::<Vec<_>>();
+    compound_hamt_pairs.push((compound.clone(), compound_value.clone()));
+    let compound_hamt = EtfTerm::Map(compound_hamt_pairs);
     vec![
         (
             etf_integer(1),
@@ -3224,6 +3229,11 @@ fn map_get_success_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm)> {
             etf_atom("negative_zero_value"),
         ),
         (compound, compound_map, compound_value),
+        (
+            compound_non_integer(),
+            compound_hamt,
+            map_get_compound_value(),
+        ),
         (big, big_map, etf_atom("big_value")),
         (
             etf_integer(0),
@@ -5960,11 +5970,14 @@ fn run_map_get_pinned_otp() -> Option<EtfTerm> {
          CompoundMap = #{{Compound => CompoundValue}}, \
          BigMap = #{{P100 => big_value}}, \
          Hamt = maps:from_list([{{I,{{hamt_value,I}}}} || I <- lists:seq(0,39)]), \
+         CompoundHamt = maps:from_list([{{Compound,CompoundValue}} | \
+                                      [{{I,I}} || I <- lists:seq(0,38)]]), \
          Result = [map_ops_test:map_get_result(1,ExactNumeric), \
                    map_ops_test:map_get_result(1.0,ExactNumeric), \
                    map_ops_test:map_get_result(0.0,SignedZero), \
                    map_ops_test:map_get_result(-0.0,SignedZero), \
                    map_ops_test:map_get_result(Compound,CompoundMap), \
+                   map_ops_test:map_get_result(Compound,CompoundHamt), \
                    map_ops_test:map_get_result(P100,BigMap), \
                    map_ops_test:map_get_result(0,Hamt), \
                    map_ops_test:map_get_result(39,Hamt), \
