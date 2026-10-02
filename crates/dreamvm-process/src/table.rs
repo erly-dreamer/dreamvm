@@ -7084,12 +7084,7 @@ fn commit_selected_resident_message(
             else {
                 return Ok(false);
             };
-            if let Some(claim) = message_commit
-                .commit()
-                .and_then(|claim| claim.claim_local(route, action))
-            {
-                owner.commit_arrival_owner_claim(claim);
-            }
+            qualify_selected_local_arrival(owner, route, action, message_commit.commit())?;
             Ok(true)
         }
         SelectedOwnerExitWake::Routed {
@@ -7109,6 +7104,45 @@ fn commit_selected_resident_message(
     }
 }
 
+// An accepted local batch can outlive its observed PendingSpawn route.
+// Use the same posted-notice qualification as transported arrival before
+// granting the exact resident Action; an accepted batch is never replayed.
+fn qualify_selected_local_arrival(
+    owner: &mut impl ResidentOwner,
+    route: ResolvedPidRoute,
+    action: crate::PreparedArrivalOwnerAction,
+    wake: Option<crate::ArrivalWakeClaim>,
+) -> std::thread::Result<()> {
+    let Some(notice) = wake.and_then(|claim| claim.into_notice(route, action)) else {
+        return Ok(());
+    };
+    let notice = match owner.state().re_resolve_pid_route(notice.route()) {
+        crate::PidRouteRelation::Current => Ok(notice),
+        crate::PidRouteRelation::Superseded { current } => notice.restamp(current),
+        crate::PidRouteRelation::NotLive
+        | crate::PidRouteRelation::StaleGeneration
+        | crate::PidRouteRelation::StaleProducer
+        | crate::PidRouteRelation::FutureEpoch
+        | crate::PidRouteRelation::CorruptTransition
+        | crate::PidRouteRelation::UnexpectedMoving => Err(notice),
+    };
+    match notice {
+        Ok(notice) => {
+            if let Some(claim) = notice.into_owner_claim() {
+                owner.commit_arrival_owner_claim(claim);
+            }
+            Ok(())
+        }
+        Err(notice) => {
+            let mut first = None;
+            for entry in notice.retire_for_shutdown() {
+                retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+            }
+            first.map_or(Ok(()), Err)
+        }
+    }
+}
+
 fn commit_selected_local_publication<O, C>(
     owner: &mut O,
     route: ResolvedPidRoute,
@@ -7122,10 +7156,7 @@ where
     let Some(commit) = begin() else {
         return Ok(false);
     };
-    let wake = publish(commit);
-    if let Some(claim) = wake.and_then(|claim| claim.claim_local(route, action)) {
-        owner.commit_arrival_owner_claim(claim);
-    }
+    qualify_selected_local_arrival(owner, route, action, publish(commit))?;
     Ok(true)
 }
 
@@ -7238,12 +7269,7 @@ fn commit_selected_owner_exit_publication(
                     return first.map_or(Ok(false), Err);
                 }
             };
-            if let Some(claim) = signal_commit
-                .commit()
-                .and_then(|claim| claim.claim_local(route, action))
-            {
-                owner.commit_arrival_owner_claim(claim);
-            }
+            qualify_selected_local_arrival(owner, route, action, signal_commit.commit())?;
             Ok(true)
         }
         SelectedOwnerExitWake::Routed {

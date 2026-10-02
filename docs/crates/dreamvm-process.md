@@ -2166,3 +2166,9 @@ detached labels to ordinary SEND and RECEIVE recipes. Child token import uses
 the reply snapshot, while the parent keeps its request token and applies the
 reply receive counters only after successful child publication. Reset stamps
 remain authoritative throughout preparation and pending activation.
+
+Local accepted arrivals use the same posted-notice route qualification as
+transported arrivals before installing their exact owner claim. A valid
+PendingSpawn activation restamps the existing ingress and Action proof. Dead
+or invalid routes retire every accepted entry through typed request completion
+and contained resource cleanup, without replaying the published batch.
