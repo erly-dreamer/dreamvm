@@ -8,13 +8,13 @@
 //!
 //! Event classes tested:
 //!
-//! - **`return_to`** -- `TRACE_RETURN_TO`; emitted by `op_return` when a
+//! - **`return_to`**, `TRACE_RETURN_TO`; emitted by `op_return` when a
 //!   traced process returns from a function.
-//! - **`send`** -- `TRACE_SEND`; emitted by `op_send` after message delivery.
-//! - **`recv`** -- `TRACE_RECEIVE`; emitted when a message enters the mailbox.
-//! - **`spawn`** -- `TRACE_PROCS`; emitted by spawn BIFs after child PID.
-//! - **`exit`** -- `TRACE_PROCS`; emitted by scheduler before `exit_process`.
-//! - **`gc`** -- `TRACE_GC`; emitted by scheduler around `gc_minor`.
+//! - **`send`**, `TRACE_SEND`; emitted by `op_send` after message delivery.
+//! - **`recv`**, `TRACE_RECEIVE`; emitted when a message enters the mailbox.
+//! - **`spawn`**, `TRACE_PROCS`; emitted by spawn BIFs after child PID.
+//! - **`exit`**, `TRACE_PROCS`; emitted by scheduler before `exit_process`.
+//! - **`gc`**, `TRACE_GC`; emitted by scheduler around `gc_minor`.
 //!
 //! OTP citations:
 //! - `erts_trace_return_to`         erl_trace.c:1038
@@ -29,11 +29,13 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_etf::owned_to_etf;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RootRustHostConfig, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::OwnedTerm;
 use dreamvm_trace::flags as trace_flags;
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -46,83 +48,73 @@ fn build_sched_with_trace_events() -> (Scheduler, Arc<ActivatedExecutionModule>)
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_events");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+        .expect("parse real OTP erlang wrappers");
+    let wrappers = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower real OTP erlang wrappers");
+    sched
+        .activate_portable_module(Arc::new(wrappers))
+        .expect("activate OTP wrappers");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");
     (sched, module)
 }
 
-/// Spawn a tracer helper process: parks waiting for a single message and
-/// returns it.  Returns the tracer pid.
-///
-/// We use a synthetic DreamModule with:
-///   LoopRec -> RemoveMessage -> Return
-/// so it accepts any message once and exits.
+/// Spawn the committed waiting fixture and retain its trace mailbox.
 fn spawn_tracer_process(sched: &mut Scheduler) -> dreamvm_term::Pid {
-    use dreamvm_ir::{FunctionIr, Instruction, Label, PortableModuleAtomImage, Register};
-
-    let module_atom: erly_symbols::Atom = "tracer_process".parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let func_name = atom_image.locus_of(&function_atom).expect("function locus");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-
-    let tracer_module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_name,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-
-    let tracer_module = sched
-        .activate_portable_module(Arc::new(tracer_module))
-        .expect("activate exact tracer owner");
-    let function = sched.atom_table().intern("run").expect("intern run");
-    sched.spawn_activated_module(
-        tracer_module,
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
+        .expect("parse real waiting fixture");
+    let module = lower(&repr, &BifTable::new()).expect("lower real waiting fixture");
+    let owner = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate real tracer owner");
+    let function = sched
+        .atom_table()
+        .intern("watched")
+        .expect("intern waiting entry");
+    let pid = sched.spawn_activated_module(
+        owner,
         EntryPoint {
             function,
             args: vec![],
         },
         SpawnOpts::default(),
-    )
+    );
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Waiting(waiting) if waiting == pid => return pid,
+            RunResult::Exited(exited, reason, value) if exited == pid => panic!(
+                "tracer startup exited {reason:?}: {:?}",
+                owned_to_etf(value)
+            ),
+            RunResult::Exception(
+                exited,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if exited == pid => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "tracer startup raised {class:?}: {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("tracer startup failed: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("real tracer did not reach its receive park");
 }
 
-/// Run the scheduler for up to `max_slots` slots, returning when both
-/// `target_pid` and `tracer_pid` have exited, or panicking if either
-/// is still running.
-///
-/// Returns the trace message delivered to the tracer (the first message
-/// in the tracer's mailbox, which was the tracer's X[0] at exit).
-fn drive_until_both_exit(
+/// Run the target within its existing slot bound, then detach the parked
+/// tracer's first message through the selected mailbox owner.
+fn drive_until_target_exit(
     sched: &mut Scheduler,
     target_pid: &dreamvm_term::Pid,
     tracer_pid: &dreamvm_term::Pid,
@@ -138,7 +130,7 @@ fn drive_until_both_exit(
                 let _ = value;
             }
             RunResult::Exited(pid, _, value) if &pid == tracer_pid => {
-                tracer_result = Some(value);
+                tracer_result = Some(owned_to_etf(value).expect("portable tracer return"));
             }
             RunResult::Exception(pid, err) if &pid == target_pid => {
                 panic!("target process raised exception: {err:?}");
@@ -149,14 +141,12 @@ fn drive_until_both_exit(
             _ => {}
         }
 
-        if target_done && tracer_result.is_some() {
-            return tracer_result;
+        if target_done {
+            return take_messages(sched, tracer_pid).into_iter().next();
         }
     }
 
-    // If the tracer never received a message, it may still be Waiting.
-    // That's an error for our trace tests.
-    tracer_result
+    panic!("trace target exceeded its scheduler slot budget: {tracer_result:?}")
 }
 
 // ---------------------------------------------------------------------------
@@ -171,20 +161,20 @@ fn drive_until_both_exit(
 /// also check the send trace event was emitted.
 ///
 /// Here we verify the "send" trace by checking the tracer process actually
-/// received the message (which requires the send to have fired -- the
+/// received the message (which requires the send to have fired, the
 /// trace event itself lands in the tracer's mailbox but the tracer's receive
 /// loop matches any term, so it will get the FIRST message that arrives).
 ///
 /// Since the tracer IS the trace recipient, the trace message
 /// `{trace, From, send, Msg, To}` arrives in the tracer's mailbox BEFORE
 /// the payload `Msg` (send trace fires synchronously before message is
-/// consumed). The tracer receives the trace tuple first and exits with it.
+/// consumed). The parked tracer retains the trace tuple first for owner-mediated extraction.
 #[test]
 fn send_trace_event_emitted() {
     let (mut sched, module) = build_sched_with_trace_events();
 
     let tracer_pid = spawn_tracer_process(&mut sched);
-    let tracer_term = Term::pid(tracer_pid.clone());
+    let tracer_term = owned_pid(&mut sched, tracer_pid.clone());
 
     // Spawn the tracee and set TRACE_SEND before its first slot.
     let send_fn = sched.atom_table().intern("send_msg").expect("intern");
@@ -192,7 +182,10 @@ fn send_trace_event_emitted() {
         module,
         EntryPoint {
             function: send_fn,
-            args: vec![tracer_term.clone(), Term::int(42)],
+            args: vec![
+                tracer_term.clone(),
+                OwnedTerm::portable_small(42).expect("small fixture argument"),
+            ],
         },
         SpawnOpts::default(),
     );
@@ -204,24 +197,30 @@ fn send_trace_event_emitted() {
             proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("process exists");
+    register_tracee(
+        &mut sched,
+        &target_pid,
+        &tracer_pid,
+        trace_flags::TRACE_SEND,
+    );
 
     // Sync interp's trace_flags cache from the PCB.
     // Note: trace_flags are synced from the PCB to task.interp.trace_flags
-    // at the START of each scheduler slot -- no explicit sync needed here.
+    // at the START of each scheduler slot, no explicit sync needed here.
 
-    let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
+    let result = drive_until_target_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
 
     let msg = result.expect("tracer must receive a message");
     // The tracer receives the trace event (first thing in its mailbox).
     // Shape: {trace, From, send, Msg, To}
-    if let ReprView::Tuple(elems) = msg.view() {
+    if let Term::Tuple(elems) = &msg {
         assert_eq!(elems.len(), 5, "trace tuple must have 5 elements");
         assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"),
+            matches!(&elems[0], Term::Atom(a) if a.as_str() == "trace"),
             "first element must be 'trace'"
         );
         assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "send"),
+            matches!(&elems[2], Term::Atom(a) if a.as_str() == "send"),
             "third element must be 'send', got {:?}",
             elems[2]
         );
@@ -236,7 +235,7 @@ fn send_trace_event_emitted() {
 /// is target-agnostic: whether the destination is a bytecode process or a native
 /// host pid, `{trace, From, send, Msg, To}` is emitted identically. This is the
 /// observability claim `08-observability.md` makes ("message tracing observes the
-/// mailbox seams, which native processes share with BEAM processes") -- proven,
+/// mailbox seams, which native processes share with BEAM processes"), proven,
 /// not assumed.
 ///
 /// Setup: a native `Echo` host is the send TARGET; a bytecode sender with
@@ -250,7 +249,7 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
     /// A trivial native process; it only needs to exist as a send target.
     struct Echo;
     impl RustProcess for Echo {
-        fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+        fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
             vec![msg]
         }
     }
@@ -262,9 +261,11 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
     let native_pid = sched
         .admit_root_rust_host(Echo, RootRustHostConfig::new(SpawnOpts::default(), "test"))
         .expect("test process capacity");
-    let native_term = Term::pid(native_pid.clone());
+    let native_term = owned_pid(&mut sched, native_pid.clone());
+    let expected_native = owned_to_etf(native_term.clone()).expect("native PID exports");
 
     // A raw tracer: never scheduled, so its mailbox accumulates the send event.
+    let _ = sched.run_one(); // Claim the selected resident home before ingress.
     let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
 
     // The bytecode sender targets the NATIVE pid.
@@ -273,7 +274,10 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
         module,
         EntryPoint {
             function: send_fn,
-            args: vec![native_term, Term::int(42)],
+            args: vec![
+                native_term,
+                OwnedTerm::portable_small(42).expect("small fixture argument"),
+            ],
         },
         SpawnOpts::default(),
     );
@@ -283,6 +287,12 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
             proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("sender exists");
+    register_tracee(
+        &mut sched,
+        &sender_pid,
+        &tracer_pid,
+        trace_flags::TRACE_SEND,
+    );
 
     // Drive until the sender exits; the send trace fires synchronously in its
     // send opcode, so the event is in the raw tracer's mailbox by then.
@@ -296,30 +306,28 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
         }
     }
 
-    let messages = sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists");
+    let messages = take_messages(&mut sched, &tracer_pid);
 
     let send_event = messages
         .iter()
         .find(|m| {
-            matches!(m.view(), ReprView::Tuple(e) if e.len() == 5
-                && matches!(e[2].view(), ReprView::Atom(a) if a.atom().as_str() == "send"))
+            matches!(&m, Term::Tuple(e) if e.len() == 5
+                && matches!(&e[2], Term::Atom(a) if a.as_str() == "send"))
         })
         .unwrap_or_else(|| {
             panic!("a send trace event to the native pid must reach the tracer; got {messages:?}")
         });
 
-    let ReprView::Tuple(elems) = send_event.view() else {
+    let Term::Tuple(elems) = &send_event else {
         unreachable!("matched a 5-tuple")
     };
     assert!(
-        matches!(elems[3].view(), ReprView::Int(42)),
+        matches!(&elems[3], Term::SmallInteger(42)),
         "the traced message payload must be 42; got {:?}",
         elems[3]
     );
     assert!(
-        matches!(elems[4].view(), ReprView::Pid(p) if p == &native_pid),
+        matches!(&elems[4], Term::Pid(p) if matches!(&expected_native, Term::Pid(expected) if p == expected)),
         "the send-trace `To` element must be the native pid; got {:?}",
         elems[4]
     );
@@ -338,11 +346,11 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
 ///
 /// However, since the tracer IS the event recipient, and the tracer is also
 /// the process doing the receive, the tracer would receive its OWN trace
-/// event -- causing a loop. Instead we use a two-process setup:
-/// (a) sender -- sends `hello` to receiver
-/// (b) receiver (tracee) -- has TRACE_RECEIVE; receives the message;
+/// event, causing a loop. Instead we use a two-process setup:
+/// (a) sender, sends `hello` to receiver
+/// (b) receiver (tracee), has TRACE_RECEIVE; receives the message;
 ///     trace event goes to a separate tracer process
-/// (c) tracer -- separate process waiting for the trace event
+/// (c) tracer, separate process waiting for the trace event
 ///
 /// For the simpler unit test, we directly plant a message in the tracee's
 /// mailbox, then drive `recv_one/0`, and check the tracer got the event.
@@ -370,23 +378,32 @@ fn recv_trace_event_emitted() {
             proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("exists");
+    register_tracee(
+        &mut sched,
+        &receiver_pid,
+        &tracer_pid,
+        trace_flags::TRACE_RECEIVE,
+    );
     // Trace before enqueue: OTP emits from handle_message_enqueued_tracing,
     // whether or not a later receive expression matches the message.
-    sched.test_with_resident_ops(|residents| residents.send(&receiver_pid, Term::int(99)));
+    sched.test_deliver_owned_message(
+        &receiver_pid,
+        OwnedTerm::portable_small(99).expect("small fixture argument"),
+    );
 
-    let result = drive_until_both_exit(&mut sched, &receiver_pid, &tracer_pid, 5_000);
+    let result = drive_until_target_exit(&mut sched, &receiver_pid, &tracer_pid, 5_000);
     let msg = result.expect("tracer must receive the recv trace event");
 
     // Shape: {trace, Pid, 'receive', Msg}
-    if let ReprView::Tuple(elems) = msg.view() {
+    if let Term::Tuple(elems) = &msg {
         assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
         assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "receive"),
+            matches!(&elems[2], Term::Atom(a) if a.as_str() == "receive"),
             "third element must be 'receive'"
         );
         // The message payload must be 99.
         assert!(
-            matches!(elems[3].view(), ReprView::Int(99)),
+            matches!(&elems[3], Term::SmallInteger(99)),
             "fourth element must be 99"
         );
     } else {
@@ -403,13 +420,13 @@ fn recv_trace_event_emitted_for_native_process() {
 
     use dreamvm_rust_process::RustProcess;
 
-    struct Recorder(Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>>);
+    struct Recorder(Arc<Mutex<Vec<erly_etf::Term>>>);
     impl RustProcess for Recorder {
-        fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+        fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
             self.0
                 .lock()
                 .expect("recorder lock")
-                .push(dreamvm_term::OffHeapTerm::detach(&msg));
+                .push(owned_to_etf(msg).expect("native received portable payload"));
             Vec::new()
         }
     }
@@ -422,6 +439,7 @@ fn recv_trace_event_emitted_for_native_process() {
             RootRustHostConfig::new(SpawnOpts::default(), "trace-recorder"),
         )
         .expect("test process capacity");
+    let _ = sched.run_one(); // Claim the selected resident home before ingress.
     let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
     sched
         .test_with_resident_mut_preserving_membership(&native_pid, |proc| {
@@ -429,28 +447,40 @@ fn recv_trace_event_emitted_for_native_process() {
             proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("native process exists");
+    register_tracee(
+        &mut sched,
+        &native_pid,
+        &tracer_pid,
+        trace_flags::TRACE_RECEIVE,
+    );
 
     assert!(
-        sched.test_with_resident_ops(|residents| residents.send(&native_pid, Term::int(123))),
+        sched.test_deliver_owned_message(
+            &native_pid,
+            OwnedTerm::portable_small(123).expect("small fixture argument")
+        ),
         "message delivery to native process"
     );
-    let _ = sched.run_one();
+    for _ in 0..5_000 {
+        let _ = sched.run_one();
+        if !seen.lock().expect("recorder lock").is_empty() {
+            break;
+        }
+    }
 
     assert_eq!(
         *seen.lock().expect("recorder lock"),
-        vec![dreamvm_term::OffHeapTerm::detach(&Term::int(123))],
+        vec![erly_etf::Term::SmallInteger(123)],
         "native body receives the original term"
     );
-    let events = sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists");
+    let events = take_messages(&mut sched, &tracer_pid);
     assert!(
         events.iter().any(|event| {
-            matches!(event.view(), ReprView::Tuple(e)
+            matches!(&event, Term::Tuple(e)
             if e.len() == 4
-                && matches!(e[2].view(), ReprView::Atom(a)
-                    if a.atom().as_str() == "receive")
-                && matches!(e[3].view(), ReprView::Int(123)))
+                && matches!(&e[2], Term::Atom(a)
+                    if a.as_str() == "receive")
+                && matches!(&e[3], Term::SmallInteger(123)))
         }),
         "native receive trace event missing: {events:?}"
     );
@@ -460,12 +490,11 @@ fn recv_trace_event_emitted_for_native_process() {
 /// message, rather than dropping it through the token-blind mailbox helper.
 #[test]
 fn native_receive_installs_and_resets_seq_trace_token() {
-    use dreamvm_process::{MsgToken, SeqTraceToken};
     use dreamvm_rust_process::RustProcess;
 
     struct Sink;
     impl RustProcess for Sink {
-        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
             Vec::new()
         }
     }
@@ -477,6 +506,8 @@ fn native_receive_installs_and_resets_seq_trace_token() {
             RootRustHostConfig::new(SpawnOpts::default(), "seq-trace-sink"),
         )
         .expect("test process capacity");
+    let token_observer = load_token_observer(&mut sched);
+    let _ = sched.run_one(); // Claim the selected resident home before ingress.
     let tracer_pid = sched.test_admit_resident(SpawnOpts::default());
     let vm = sched.vm_registries();
     assert!(
@@ -487,88 +518,70 @@ fn native_receive_installs_and_resets_seq_trace_token() {
             .is_none()
     );
 
-    let arrived = SeqTraceToken {
-        label: Term::int(77),
-        serial_prev: 4,
-        serial_curr: 5,
-        recv: true,
-        ..SeqTraceToken::default()
-    };
-    assert!(sched.test_with_resident_ops(|residents| {
-        residents.settle_signal_message(
-            &native_pid,
-            None,
-            Term::int(1),
-            MsgToken::Token(Box::new(arrived)),
-            false,
-        )
-    }));
-    sched.wake_for_signal(native_pid.clone());
-    let _ = sched.run_one();
-
-    let installed = sched
-        .test_with_resident(&native_pid, |process| process.flags.seq_trace_token.clone())
-        .expect("native process exists")
-        .expect("receive installs token");
-    assert_eq!(installed.label, Term::int(77));
-    assert_eq!(
-        installed.serial_prev, 4,
-        "receive retains the arrived LastCnt snapshot"
+    let arrived = dreamvm_resources::OwnedSeqTraceToken::new(
+        OwnedTerm::portable_small(77).expect("label"),
+        4,
+        5,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        None,
     );
+    deliver_token_message(
+        &mut sched,
+        &native_pid,
+        1,
+        dreamvm_resources::StagedToken::Install(arrived),
+    );
+    let installed = observe_seq_token(&mut sched, &native_pid, token_observer.clone());
+    assert_token_snapshot(&installed);
 
-    let events = sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("seq tracer exists");
+    let events = take_messages(&mut sched, &tracer_pid);
     let event = events
         .iter()
         .find(|event| {
-            matches!(event.view(), ReprView::Tuple(top)
+            matches!(&event, Term::Tuple(top)
                 if top.len() >= 3
-                    && matches!(top[0].view(), ReprView::Atom(a)
-                        if a.atom().as_str() == "seq_trace")
-                    && matches!(top[1].view(), ReprView::Int(77)))
+                    && matches!(&top[0], Term::Atom(a)
+                        if a.as_str() == "seq_trace")
+                    && matches!(&top[1], Term::SmallInteger(77)))
         })
         .unwrap_or_else(|| panic!("native seq receive event missing: {events:?}"));
-    let ReprView::Tuple(top) = event.view() else {
+    let Term::Tuple(top) = &event else {
         unreachable!()
     };
-    let ReprView::Tuple(info) = top[2].view() else {
+    let Term::Tuple(info) = &top[2] else {
         panic!("seq receive info is not a tuple: {event:?}")
     };
-    let ReprView::Tuple(serial) = info[1].view() else {
+    let Term::Tuple(serial) = &info[1] else {
         panic!("seq receive serial is not a tuple: {event:?}")
     };
     assert!(
-        matches!(serial[0].view(), ReprView::Int(4))
-            && matches!(serial[1].view(), ReprView::Int(5)),
+        matches!(&serial[0], Term::SmallInteger(4)) && matches!(&serial[1], Term::SmallInteger(5)),
         "event and installed token must use the exact arrived snapshot: {event:?}"
     );
 
-    assert!(sched.test_with_resident_ops(|residents| {
-        residents.settle_signal_message(&native_pid, None, Term::int(9), MsgToken::Undefined, false)
-    }));
-    sched.wake_for_signal(native_pid.clone());
-    let _ = sched.run_one();
-    let preserved = sched
-        .test_with_resident(&native_pid, |process| process.flags.seq_trace_token.clone())
-        .expect("native process exists")
-        .expect("undefined token preserves receiver state");
-    assert_eq!(preserved.label, Term::int(77));
-    assert_eq!(preserved.serial_prev, 4);
-
-    assert!(sched.test_with_resident_ops(|residents| {
-        residents.settle_signal_message(&native_pid, None, Term::int(2), MsgToken::Nil, false)
-    }));
-    sched.wake_for_signal(native_pid.clone());
-    let _ = sched.run_one();
+    deliver_token_message(
+        &mut sched,
+        &native_pid,
+        9,
+        dreamvm_resources::StagedToken::Preserve,
+    );
+    let preserved = observe_seq_token(&mut sched, &native_pid, token_observer.clone());
+    assert_token_snapshot(&preserved);
+    deliver_token_message(
+        &mut sched,
+        &native_pid,
+        2,
+        dreamvm_resources::StagedToken::Reset,
+    );
+    let cleared = observe_seq_token(&mut sched, &native_pid, token_observer.clone());
     assert!(
-        sched
-            .test_with_resident(&native_pid, |process| process
-                .flags
-                .seq_trace_token
-                .is_none())
-            .expect("native process exists"),
-        "an explicit MsgToken::Nil resets the native receiver token"
+        matches!(&cleared, Term::Tuple(fields) if matches!(&fields[1], Term::Nil)),
+        "explicit reset clears native receiver token: {cleared:?}"
     );
     *vm.system_seq_tracer.write().expect("seq tracer registry") = None;
 }
@@ -604,32 +617,38 @@ fn spawn_trace_event_emitted() {
             proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("exists");
+    register_tracee(
+        &mut sched,
+        &spawner_pid,
+        &tracer_pid,
+        trace_flags::TRACE_PROCS,
+    );
     // trace_flags synced at slot entry.
 
     // Drive the spawner to exit; it will also drain the child's single slot.
     // The tracer collects the spawn event.
-    let result = drive_until_both_exit(&mut sched, &spawner_pid, &tracer_pid, 5_000);
+    let result = drive_until_target_exit(&mut sched, &spawner_pid, &tracer_pid, 5_000);
     let msg = result.expect("tracer must receive spawn event");
 
     // Shape: {trace, Parent, spawn, Child, {M, F, Args}}
-    if let ReprView::Tuple(elems) = msg.view() {
+    if let Term::Tuple(elems) = &msg {
         assert_eq!(elems.len(), 5, "trace tuple must have 5 elements");
         assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"),
+            matches!(&elems[0], Term::Atom(a) if a.as_str() == "trace"),
             "first element must be 'trace'"
         );
         assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "spawn"),
+            matches!(&elems[2], Term::Atom(a) if a.as_str() == "spawn"),
             "third element must be 'spawn'"
         );
         // elems[3] is the child pid.
         assert!(
-            matches!(elems[3].view(), ReprView::Pid(_)),
+            matches!(&elems[3], Term::Pid(_)),
             "fourth element must be a pid (child)"
         );
         // elems[4] is {M, F, Args}
         assert!(
-            matches!(elems[4].view(), ReprView::Tuple(t) if t.len() == 3),
+            matches!(&elems[4], Term::Tuple(t) if t.len() == 3),
             "fifth element must be a 3-tuple {{M, F, Args}}"
         );
     } else {
@@ -669,21 +688,27 @@ fn exit_trace_event_emitted() {
             proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("exists");
+    register_tracee(
+        &mut sched,
+        &target_pid,
+        &tracer_pid,
+        trace_flags::TRACE_PROCS,
+    );
     // Note: trace_flags are synced from the PCB to task.interp.trace_flags
-    // at the START of each scheduler slot -- no explicit sync needed here.
+    // at the START of each scheduler slot, no explicit sync needed here.
 
-    let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
+    let result = drive_until_target_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
     let msg = result.expect("tracer must receive exit event");
 
     // Shape: {trace, Pid, exit, Reason}
-    if let ReprView::Tuple(elems) = msg.view() {
+    if let Term::Tuple(elems) = &msg {
         assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
         assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "exit"),
+            matches!(&elems[2], Term::Atom(a) if a.as_str() == "exit"),
             "third element must be 'exit'"
         );
         assert!(
-            matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "normal"),
+            matches!(&elems[3], Term::Atom(a) if a.as_str() == "normal"),
             "fourth element must be 'normal'"
         );
     } else {
@@ -707,7 +732,7 @@ fn exit_trace_event_emitted() {
 ///
 /// Since the tracer only waits for ONE message (the `spawn_tracer_process`
 /// helper), we have to modify the test to use a tracer that collects two
-/// messages. We verify that at least one of the two gc events lands -- the
+/// messages. We verify that at least one of the two gc events lands, the
 /// tracer takes the first one (gc_major_start).
 #[test]
 fn gc_trace_event_emitted() {
@@ -732,21 +757,22 @@ fn gc_trace_event_emitted() {
             proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("exists");
+    register_tracee(&mut sched, &target_pid, &tracer_pid, trace_flags::TRACE_GC);
     // Note: trace_flags are synced from the PCB to task.interp.trace_flags
-    // at the START of each scheduler slot -- no explicit sync needed here.
+    // at the START of each scheduler slot, no explicit sync needed here.
 
-    let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
+    let result = drive_until_target_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
     let msg = result.expect("tracer must receive gc trace event");
 
     // Shape: {trace, Pid, gc_major_start | gc_major_end, Info}
-    if let ReprView::Tuple(elems) = msg.view() {
+    if let Term::Tuple(elems) = &msg {
         assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
         assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"),
+            matches!(&elems[0], Term::Atom(a) if a.as_str() == "trace"),
             "first element must be 'trace'"
         );
-        let tag = match elems[2].view() {
-            ReprView::Atom(a) => a.atom().as_str().to_string(),
+        let tag = match &elems[2] {
+            Term::Atom(a) => a.as_str().to_string(),
             _ => panic!("third element must be an atom tag"),
         };
         assert!(
@@ -754,9 +780,9 @@ fn gc_trace_event_emitted() {
             "tag must be gc_major_start or gc_major_end, got {tag}"
         );
         // Info is a 12-key proplist matching OTP 29.0.5 (wordsize, heap_size,
-        // old_heap_block_size, etc. -- see emit_gc_event for the full key list).
+        // old_heap_block_size, etc., see emit_gc_event for the full key list).
         assert!(
-            matches!(elems[3].view(), ReprView::Cons(_, _) | ReprView::Nil),
+            matches!(&elems[3], Term::List { .. } | Term::Nil),
             "fourth element must be a list (proplist)"
         );
     } else {
@@ -765,9 +791,9 @@ fn gc_trace_event_emitted() {
 }
 
 /// F5 fix: the gc start event must arrive in the tracer mailbox BEFORE the end
-/// event -- i.e. start is emitted before the sweep runs, end after.
+/// event, i.e. start is emitted before the sweep runs, end after.
 ///
-/// OTP authority: `erl_trace.c:1439` -- `trace_gc(p, am_gc_major_start, ...)`
+/// OTP authority: `erl_trace.c:1439`, `trace_gc(p, am_gc_major_start, ...)`
 /// precedes the GC call; `am_gc_major_end` follows it.
 ///
 /// Strategy: spawn a raw (never-scheduled) tracer process whose mailbox
@@ -799,8 +825,9 @@ fn gc_trace_start_emitted_before_end() {
             proc.flags.tracer = Some(tracer_pid.clone());
         })
         .expect("target exists");
+    register_tracee(&mut sched, &target_pid, &tracer_pid, trace_flags::TRACE_GC);
 
-    // Drive until the target exits. The tracer is never scheduled -- its
+    // Drive until the target exits. The tracer is never scheduled, its
     // mailbox accumulates all gc start + end messages.
     for _ in 0..5_000 {
         match sched.run_one() {
@@ -813,9 +840,7 @@ fn gc_trace_start_emitted_before_end() {
     }
 
     // Inspect the raw tracer mailbox.
-    let messages = sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists");
+    let messages = take_messages(&mut sched, &tracer_pid);
 
     // Must have received at least gc_minor_start + gc_minor_end.
     assert!(
@@ -826,10 +851,10 @@ fn gc_trace_start_emitted_before_end() {
 
     // Extract the tag atom from a `{trace, Pid, Tag, Info}` tuple.
     fn tag(msg: &Term) -> String {
-        if let ReprView::Tuple(elems) = msg.view()
-            && let ReprView::Atom(a) = elems[2].view()
+        if let Term::Tuple(elems) = &msg
+            && let Term::Atom(a) = &elems[2]
         {
-            return a.atom().as_str().to_string();
+            return a.as_str().to_string();
         }
         panic!("expected trace tuple, got {msg:?}");
     }
@@ -856,7 +881,7 @@ fn gc_trace_start_emitted_before_end() {
 
 /// The `return_to` trace emits `{trace, Pid, return_to, {M, F, Arity}}` ONLY
 /// when returning from a function that carried a `[local]` call-trace
-/// breakpoint -- NOT for every return while the process merely has the
+/// breakpoint, NOT for every return while the process merely has the
 /// `return_to` flag set. OTP arms the `beam_return_to_trace` marker at the call
 /// site of a locally-breakpointed callee (`beam_bp.c:1221`), so a return from
 /// an untraced frame never fires `return_to`; the reported MFA is the CALLER
@@ -900,7 +925,10 @@ fn return_to_trace_event_emitted() {
         module,
         EntryPoint {
             function: call_add_fn,
-            args: vec![Term::int(3), Term::int(4)],
+            args: vec![
+                OwnedTerm::portable_small(3).expect("small fixture argument"),
+                OwnedTerm::portable_small(4).expect("small fixture argument"),
+            ],
         },
         SpawnOpts::default(),
     );
@@ -948,17 +976,15 @@ fn return_to_trace_event_emitted() {
         }
     }
 
-    let messages = sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists");
+    let messages = take_messages(&mut sched, &tracer_pid);
 
     // Partition into `call` (for add/2) and `return_to` (to call_add/2) events.
     let event_kind = |m: &Term| -> Option<String> {
-        if let ReprView::Tuple(elems) = m.view()
+        if let Term::Tuple(elems) = &m
             && elems.len() >= 3
-            && let ReprView::Atom(a) = elems[2].view()
+            && let Term::Atom(a) = &elems[2]
         {
-            return Some(a.atom().as_str().to_string());
+            return Some(a.as_str().to_string());
         }
         None
     };
@@ -968,7 +994,7 @@ fn return_to_trace_event_emitted() {
         .collect();
 
     // `add/2` is called twice (both non-tail), so it returns to `call_add/2`
-    // twice -- two `return_to` events. The exact count is bytecode-determined;
+    // twice, two `return_to` events. The exact count is bytecode-determined;
     // the load-bearing invariant is that EVERY `return_to` targets the locally
     // -breakpointed callee's caller, `call_add/2`, and none targets an untraced
     // frame's caller (the over-emission bug this guards against).
@@ -977,7 +1003,7 @@ fn return_to_trace_event_emitted() {
         "tracer must receive at least one return_to event; got {messages:?}"
     );
     for rt in &return_tos {
-        let ReprView::Tuple(elems) = rt.view() else {
+        let Term::Tuple(elems) = &rt else {
             panic!("return_to event must be a tuple; got {rt:?}");
         };
         assert_eq!(
@@ -985,23 +1011,23 @@ fn return_to_trace_event_emitted() {
             4,
             "return_to tuple must have 4 elements: {rt:?}"
         );
-        let ReprView::Tuple(mfa) = elems[3].view() else {
+        let Term::Tuple(mfa) = &elems[3] else {
             panic!("return_to element 4 must be {{M,F,A}}; got {:?}", elems[3]);
         };
         assert_eq!(mfa.len(), 3, "return_to MFA must be a 3-tuple: {rt:?}");
         assert!(
-            matches!(mfa[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace_events"),
+            matches!(&mfa[0], Term::Atom(a) if a.as_str() == "trace_events"),
             "return_to MFA module must be trace_events; got {:?}",
             mfa[0]
         );
         assert!(
-            matches!(mfa[1].view(), ReprView::Atom(a) if a.atom().as_str() == "call_add"),
+            matches!(&mfa[1], Term::Atom(a) if a.as_str() == "call_add"),
             "return_to must report the CALLER call_add/2, not the returned-from \
              frame or an untraced frame; got {:?}",
             mfa[1]
         );
         assert!(
-            matches!(mfa[2].view(), ReprView::Int(2)),
+            matches!(&mfa[2], Term::SmallInteger(2)),
             "return_to caller arity must be 2; got {:?}",
             mfa[2]
         );
@@ -1009,7 +1035,7 @@ fn return_to_trace_event_emitted() {
 }
 
 /// A stacked chain of locally-traced TAIL calls collapses to a SINGLE
-/// `return_to`, matching OTP 29 -- not one `return_to` per stacked frame.
+/// `return_to`, matching OTP 29, not one `return_to` per stacked frame.
 ///
 /// `run_chain/1` calls `chain_f/1` NON-tail; `chain_f` tail-calls `chain_g`,
 /// which tail-calls `chain_h`. With a `[local]` breakpoint on all three of
@@ -1032,7 +1058,7 @@ fn return_to_trace_event_emitted() {
 ///
 /// Before the collapse fix DREAM emitted THREE `return_to` events (one per
 /// stacked sentinel frame + the real caller frame), all targeting
-/// `run_chain/1` -- the over-emission this test guards against. See the
+/// `run_chain/1`, the over-emission this test guards against. See the
 /// `tail_chain_has_return_to` collapse gate in `dreamvm-interp`.
 #[test]
 fn stacked_tail_return_to_collapses_to_one() {
@@ -1067,7 +1093,7 @@ fn stacked_tail_return_to_collapses_to_one() {
         module,
         EntryPoint {
             function: run_chain_fn,
-            args: vec![Term::int(10)],
+            args: vec![OwnedTerm::portable_small(10).expect("small fixture argument")],
         },
         SpawnOpts::default(),
     );
@@ -1113,16 +1139,14 @@ fn stacked_tail_return_to_collapses_to_one() {
         }
     }
 
-    let messages = sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists");
+    let messages = take_messages(&mut sched, &tracer_pid);
 
     let event_kind = |m: &Term| -> Option<String> {
-        if let ReprView::Tuple(elems) = m.view()
+        if let Term::Tuple(elems) = &m
             && elems.len() >= 3
-            && let ReprView::Atom(a) = elems[2].view()
+            && let Term::Atom(a) = &elems[2]
         {
-            return Some(a.atom().as_str().to_string());
+            return Some(a.as_str().to_string());
         }
         None
     };
@@ -1149,13 +1173,13 @@ fn stacked_tail_return_to_collapses_to_one() {
         return_tos.len(),
         1,
         "stacked-tail chain must collapse to ONE return_to (OTP parity); \
-         got {} -- {messages:?}",
+         got {}, {messages:?}",
         return_tos.len()
     );
 
     // The single return_to reports the shared caller `{trace_events, run_chain, 1}`.
     let rt = return_tos[0];
-    let ReprView::Tuple(elems) = rt.view() else {
+    let Term::Tuple(elems) = &rt else {
         panic!("return_to event must be a tuple; got {rt:?}");
     };
     assert_eq!(
@@ -1163,23 +1187,188 @@ fn stacked_tail_return_to_collapses_to_one() {
         4,
         "return_to tuple must have 4 elements: {rt:?}"
     );
-    let ReprView::Tuple(mfa) = elems[3].view() else {
+    let Term::Tuple(mfa) = &elems[3] else {
         panic!("return_to element 4 must be {{M,F,A}}; got {:?}", elems[3]);
     };
     assert_eq!(mfa.len(), 3, "return_to MFA must be a 3-tuple: {rt:?}");
     assert!(
-        matches!(mfa[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace_events"),
+        matches!(&mfa[0], Term::Atom(a) if a.as_str() == "trace_events"),
         "return_to MFA module must be trace_events; got {:?}",
         mfa[0]
     );
     assert!(
-        matches!(mfa[1].view(), ReprView::Atom(a) if a.atom().as_str() == "run_chain"),
+        matches!(&mfa[1], Term::Atom(a) if a.as_str() == "run_chain"),
         "collapsed return_to must report the shared caller run_chain/1; got {:?}",
         mfa[1]
     );
     assert!(
-        matches!(mfa[2].view(), ReprView::Int(1)),
+        matches!(&mfa[2], Term::SmallInteger(1)),
         "return_to caller arity must be 1; got {:?}",
         mfa[2]
+    );
+}
+
+fn take_messages(scheduler: &mut Scheduler, tracer: &dreamvm_term::Pid) -> Vec<erly_etf::Term> {
+    assert!(
+        scheduler.test_with_resident_ops(|residents| residents.reset_receive_save(tracer)),
+        "reset tracer selective receive cursor"
+    );
+    let mut messages = Vec::new();
+    for _ in 0..50_000 {
+        match scheduler.test_take_mailbox_message(tracer) {
+            Ok(Some(message)) => {
+                messages.push(owned_to_etf(message).expect("portable trace event"))
+            }
+            Ok(None) => return messages,
+            Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            )) => {}
+            Err(failure) => panic!("tracer mailbox take failed: {failure:?}"),
+        }
+    }
+    panic!("tracer mailbox detach exceeded existing trace scheduler budget");
+}
+fn owned_pid(scheduler: &mut Scheduler, identity: dreamvm_term::Pid) -> OwnedTerm {
+    let coroutine = dreamvm_fiber::TestCoroutine::new(move |_yielder, ()| {
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+            let value = builder.pid(identity)?;
+            builder.select_result(value)
+        }))
+    });
+    let pid = dreamvm_sched::fiber::spawn_fiber(
+        scheduler,
+        dreamvm_fiber::FiberFuture::new(coroutine, "trace-pid-input".to_owned()),
+    );
+    for _ in 0..2_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if exited == pid =>
+            {
+                return value;
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("PID input producer raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("PID input producer did not complete");
+}
+
+fn deliver_token_message(
+    scheduler: &mut Scheduler,
+    target: &dreamvm_term::Pid,
+    value: i64,
+    token: dreamvm_resources::StagedToken,
+) {
+    scheduler
+        .dist_inbox_sender()
+        .push(dreamvm_resources::DistEvent::Send {
+            to: target.clone(),
+            message: dreamvm_resources::OwnedMessageEnvelope::new(
+                OwnedTerm::portable_small(value).expect("native fixture message"),
+                token,
+                false,
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                    "peer@host",
+                )),
+            ),
+        });
+    scheduler.wake_for_signal(target.clone());
+    for _ in 0..100 {
+        let _ = scheduler.run_one();
+    }
+}
+
+fn load_token_observer(scheduler: &mut Scheduler) -> Arc<ActivatedExecutionModule> {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "process_info_selected_transport",
+    ))
+    .expect("real process-info fixture");
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    let module = lower(&repr, &table).expect("lower process-info fixture");
+    scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate process-info fixture")
+}
+
+fn observe_seq_token(
+    scheduler: &mut Scheduler,
+    target: &dreamvm_term::Pid,
+    module: Arc<ActivatedExecutionModule>,
+) -> Term {
+    let target = owned_pid(scheduler, target.clone());
+    let function = scheduler
+        .atom_table()
+        .intern("probe_tail")
+        .expect("probe entry");
+    let pid = scheduler.spawn_activated_module(
+        module,
+        EntryPoint {
+            function,
+            args: vec![
+                target,
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("sequential_trace_token")),
+            ],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..5_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(exited, _, value) if exited == pid => {
+                return owned_to_etf(value).expect("token snapshot exports");
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("token observation failed: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("token observation exceeded scheduler budget");
+}
+
+fn assert_token_snapshot(snapshot: &Term) {
+    let Term::Tuple(reply) = snapshot else {
+        panic!("process-info reply: {snapshot:?}")
+    };
+    assert!(matches!(&reply[0], Term::Atom(atom) if atom.as_str() == "sequential_trace_token"));
+    let Term::Tuple(token) = &reply[1] else {
+        panic!("token snapshot: {snapshot:?}")
+    };
+    assert!(
+        matches!(&token[1], Term::SmallInteger(77)),
+        "label: {snapshot:?}"
+    );
+    assert!(
+        matches!(&token[4], Term::SmallInteger(4)),
+        "arrived LastCnt: {snapshot:?}"
+    );
+}
+
+fn register_tracee(
+    scheduler: &mut Scheduler,
+    target: &dreamvm_term::Pid,
+    tracer: &dreamvm_term::Pid,
+    flags: u32,
+) {
+    let vm = scheduler.vm_registries();
+    let mut sessions = vm.trace.write().expect("trace sessions");
+    let reservation = sessions
+        .reserve_selected_tracee(0, 1)
+        .expect("reserve selected tracee");
+    drop(
+        sessions
+            .publish_selected_tracee(
+                &reservation,
+                target.clone(),
+                dreamvm_trace::registry::SelectedTraceePublication::Set {
+                    flags,
+                    association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                        dreamvm_trace::registry::SelectedTraceDestination::Process(tracer.clone()),
+                    ),
+                },
+            )
+            .expect("publish selected tracee"),
     );
 }
