@@ -31167,8 +31167,17 @@ impl RegionSetOwner {
         }
         record_kinds.extend(source.record_kinds());
         record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
-        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
+        let reserve = source
+            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let reserve = B5LayoutPlan::resident_record_reserve(descriptor_layout, reserve)
             .map_err(map_map_update_point_build_rejection)?;
+        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
+            Some(descriptor_layout),
+            &record_kinds,
+            reserve,
+        )
+        .map_err(map_map_update_point_build_rejection)?;
         let (mut draft, destination) = begin_stopped_replacement(
             Some(lease),
             &source,
@@ -31563,8 +31572,17 @@ impl RegionSetOwner {
             DescriptorRecordKind::ResidentMapOrigin,
             replacement_pair_count,
         ));
-        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
+        let reserve = source
+            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let reserve = B5LayoutPlan::resident_record_reserve(descriptor_layout, reserve)
             .map_err(map_map_update_point_build_rejection)?;
+        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
+            Some(descriptor_layout),
+            &record_kinds,
+            reserve,
+        )
+        .map_err(map_map_update_point_build_rejection)?;
         let (mut draft, destination) = begin_stopped_replacement(
             Some(lease),
             &source,
@@ -71213,7 +71231,22 @@ mod tests {
             },
         )
         .unwrap();
-        let source = external_word(1);
+        // A stopped resident growth backs the selected spare directory slots.
+        // Flat replacements must not discard that existing typed-record tail.
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([external_word(1)]),
+                B5Growth {
+                    young_capacity: 0,
+                    old_capacity: 0,
+                    cold_capacity: 8,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("flat reserve: {:?}", failure.rejection));
+        owner = grown.owner;
+        let source = grown.roots[0];
         let key = ExecutionWord::small(1).unwrap();
         let stored_value = ExecutionWord::small(10).unwrap();
 
@@ -71358,6 +71391,44 @@ mod tests {
                 ExecutionWord::small(30).unwrap(),
             ]
         );
+        let live = LiveB5Source::open(&owner).unwrap();
+        assert_eq!(live.descriptor.cold_capacity, 8);
+        assert!(
+            live.unused_record_reserve().unwrap()
+                >= B5LayoutPlan::resident_record_reserve(live.descriptor, 0).unwrap()
+        );
+        drop(live);
+        let identity = owner.owner_identity().unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let pid = builder.pid(domain.vm.mint_pid(0, 0).unwrap())?;
+            builder.select_result(pid)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let commit = match owner
+            .try_install_prepared_rootless_pid_build(
+                &domain.lease,
+                plan,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap_or_else(|(_, rejection)| panic!("PID append: {rejection:?}"))
+        {
+            Ok(commit) => commit,
+            Err(_) => panic!("preserved resident record backing must fit a PID"),
+        };
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(owner.owner_identity().unwrap(), identity);
+        assert_eq!(commit.replacement_young_binary_words, 0);
+        assert_eq!(commit.replacement_old_binary_words, 0);
+        let (_, retained_map) = owner.map_update_flat_descriptor(inserted_roots[1]).unwrap();
+        assert_eq!(retained_map.pair_count, 3);
+        assert_eq!(retained_map.children.slots[1], changed_value);
+        assert_eq!(retained_map.children.slots[3], inserted_value);
         owner.close();
     }
 

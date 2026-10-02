@@ -391,3 +391,9 @@ RegionSet projection requalifies the scheduler owner, logical need and source
 before assigning that slot last. It performs no heap mutation or movement and
 therefore enumerates no complete root inventory. Other semantic consumers keep
 their existing complete-root transactions; refusal restores the same admission.
+
+Flat-map point replacement and promotion preserve the remaining native typed-record
+tail after charging their added records against it, and back the destination's
+already selected vacant descriptor slots through the same resident reserve helper.
+Cold capacity and growth choices remain unchanged. The unpublished B5 layout and
+its existing allocation accounting include the reserve before publication.
