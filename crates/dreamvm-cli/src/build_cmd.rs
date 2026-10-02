@@ -3093,24 +3093,6 @@ mod tests {
         run_cargo_build_in_target(dir, target, locked, &target_dir)
     }
 
-    fn prepare_generated_probe_lock(generated: &Path, workspace_root: &Path) {
-        std::fs::copy(
-            workspace_root.join("Cargo.lock"),
-            generated.join("Cargo.lock"),
-        )
-        .expect("seed generated probe lockfile from the producing workspace");
-        let fetch = std::process::Command::new("cargo")
-            .args(["fetch", "--offline", "--target", STATIC_ARTIFACT_TARGET])
-            .current_dir(generated)
-            .output()
-            .expect("generated probe dependency fetch starts");
-        assert!(
-            fetch.status.success(),
-            "generated probe dependency fetch failed:\n{}",
-            String::from_utf8_lossy(&fetch.stderr)
-        );
-    }
-
     const SAMPLE: &str = r#"
         [runtime]
         profile = "elixir"
