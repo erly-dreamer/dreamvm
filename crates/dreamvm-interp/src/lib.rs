@@ -44937,8 +44937,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
 
                 Err(DispatchStop::Error(
-                    e @ InterpError::LexicalSemanticService { resume_ip, .. },
+                    e @ (InterpError::LexicalSemanticService { resume_ip, .. }
+                    | InterpError::LexicalSemanticRootRequested { resume_ip, .. }),
                 )) => {
+                    // Hot guards advance loop-local IP without updating the
+                    // canonical field. Child-root admission resumes that same
+                    // instruction just like semantic Service does.
                     self.process.ip = resume_ip;
                     self.process.fcalls = fcalls;
                     self.save_dispatch_module();

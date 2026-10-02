@@ -1849,3 +1849,8 @@ A committed exception unwind retires the abandoned instruction's resident
 semantic holder and task-owned workspace barrier before the caught execution
 frontier runs. Failed unwind preparation retains that authority; deliberate
 resident transaction failure retires it with the other private requests.
+
+Hot comparisons publish their loop-local instruction position and charged
+reductions before either semantic Service or child-root admission leaves the
+dispatcher. Successful child-root admission therefore resumes the exact
+instruction that owns the retained comparison, not an earlier canonical IP.
