@@ -41,12 +41,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BifFn, BifTable};
-use dreamvm_error::{Exception, MailboxAwait, NativeOutcome};
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{
+    BifArgs, BifCostModel, BifRegistration, BifVisibility, NativeCall, NativeOutcome,
+};
+use dreamvm_error::{
+    Class, MailboxAwaitStart, MailboxMessagePath, MailboxMessageResumeContext,
+    MailboxResumeContext, MailboxResumeDisposition, MailboxResumeRecipe, ResumeFailure,
+    TrapCompletion,
+};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{RegionSetTermBuildRejection, TermBuildRootCohort, TermBuilder};
+use erly_etf::Term as EtfTerm;
 
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -92,12 +100,23 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 
 /// Build a scheduler, register `<caller>.beam`, spawn `caller:run()`, drive to
 /// completion, return the entry pid's exit value.
-fn drive_caller(dir: &Path, caller: &str) -> Term {
+fn drive_caller(dir: &Path, caller: &str) -> EtfTerm {
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     drive_caller_with_bifs(dir, caller, BifTable::new())
 }
 
-fn drive_caller_with_bifs(dir: &Path, caller: &str, bifs: BifTable) -> Term {
+fn drive_caller_with_bifs(dir: &Path, caller: &str, mut bifs: BifTable) -> EtfTerm {
+    bifs.extend_process_bif_resolver();
     let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    for name in ["erlang", "lists"] {
+        let bytes =
+            dreamvm_test_fixtures::otp_fixture_bytes(name).expect("committed pinned OTP module");
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse pinned module");
+        let module = lower(&repr, &BifTable::new()).expect("lower pinned module");
+        sched
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate pinned module");
+    }
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
@@ -118,7 +137,9 @@ fn drive_caller_with_bifs(dir: &Path, caller: &str, bifs: BifTable) -> Term {
     );
     for _ in 0..20_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("project owned exit result");
+            }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
@@ -132,64 +153,104 @@ fn drive_caller_with_bifs(dir: &Path, caller: &str, bifs: BifTable) -> Term {
     panic!("entry did not reach a terminal state in 20000 slots")
 }
 
-fn exit_exception(reason: &str) -> Exception {
-    Exception::exit(Term::atom(
-        erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("test atom"),
-    ))
-}
-
-fn trapping_spawn_target(_args: &[Term]) -> NativeOutcome {
+fn trapping_spawn_target<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     let mut first_poll = true;
-    NativeOutcome::Trap(Box::pin(std::future::poll_fn(move |_cx| {
+    NativeOutcome::TrapFuture(Box::pin(std::future::poll_fn(move |_cx| {
         if std::mem::take(&mut first_poll) {
             std::task::Poll::Pending
         } else {
-            std::task::Poll::Ready(Err(exit_exception("trap_completed")))
+            std::task::Poll::Ready(TrapCompletion::Resume(dreamvm_error::resume::raise_build(
+                Class::Exit,
+                |builder| {
+                    let reason = builder.atom(erly_symbols::Atom::known("trap_completed"))?;
+                    builder.select_result(reason)
+                },
+            )))
         }
     })))
 }
 
-fn awaiting_spawn_target(args: &[Term]) -> NativeOutcome {
-    let ReprView::Ref(watched) = args.first().expect("watched ref argument").view() else {
-        panic!("spawn-target await test requires a reference argument")
-    };
-    NativeOutcome::AwaitMailbox(MailboxAwait::resume(
-        std::iter::once(watched.clone()),
+struct AwaitRecipe;
+fn await_failed<'build>(
+    builder: &mut TermBuilder<'build>,
+    roots: TermBuildRootCohort<'build>,
+) -> Result<(), RegionSetTermBuildRejection> {
+    assert!(roots.is_empty());
+    let result = builder.atom(erly_symbols::Atom::known("await_failed"))?;
+    builder.select_result(result)
+}
+impl MailboxResumeRecipe for AwaitRecipe {
+    fn resume_message(
+        self: Box<Self>,
+        context: &mut MailboxMessageResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        context.return_message_role(self, MailboxMessagePath::tuple(1))
+    }
+    fn resume_timed_out(
+        self: Box<Self>,
+        context: &mut MailboxResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        context.return_rootless(self, await_failed)
+    }
+    fn resume_interrupted(
+        self: Box<Self>,
+        context: &mut MailboxResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        context.return_rootless(self, await_failed)
+    }
+}
+fn awaiting_spawn_target<'call>(
+    _call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let target = args
+        .with_term_ref(0, |target| target.with_pid(Clone::clone))
+        .expect("target argument")
+        .expect("target PID projection")
+        .expect("target PID");
+    NativeOutcome::MailboxAwaitStart(MailboxAwaitStart::new(
+        target,
         Some(2_000),
-        |_event| Err(exit_exception("await_completed")),
+        Box::new(AwaitRecipe),
     ))
 }
-
 fn continuation_bifs() -> BifTable {
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
-    table.extend_entries([
-        dreamvm_error::BifRegistration::manual(
-            "test_spawn_target",
-            "trap",
-            0,
-            1,
-            trapping_spawn_target as BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-        dreamvm_error::BifRegistration::manual(
-            "test_spawn_target",
-            "await",
-            1,
-            1,
-            awaiting_spawn_target as BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        ),
-    ]);
+    table.extend_entries(
+        [
+            (
+                "trap",
+                0,
+                trapping_spawn_target as dreamvm_bif_traits::BifFn,
+            ),
+            (
+                "await",
+                1,
+                awaiting_spawn_target as dreamvm_bif_traits::BifFn,
+            ),
+        ]
+        .map(|(function, arity, func)| BifRegistration {
+            module: "test_spawn_target",
+            function,
+            arity,
+            func,
+            cost_model: BifCostModel::Constant(1),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        }),
+    );
     table
 }
-
-fn atom_str(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+fn atom_str(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
         other => panic!("expected atom, got {other:?}"),
     }
 }
@@ -265,7 +326,7 @@ fn spawn_into_process_bif_send_delivers_message_and_exits_normal() {
     );
 
     let value = drive_caller(&dir, "spawn_bif_send");
-    let ReprView::Tuple(elems) = value.view() else {
+    let EtfTerm::Tuple(elems) = &value else {
         panic!("expected {{Msg, Down}} 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2, "expected 2-tuple, got {value:?}");
@@ -278,7 +339,7 @@ fn spawn_into_process_bif_send_delivers_message_and_exits_normal() {
         elems[0]
     );
 
-    let ReprView::Tuple(down) = elems[1].view() else {
+    let EtfTerm::Tuple(down) = &elems[1] else {
         panic!(
             "Down not a tuple: got {:?} -- the monitor DOWN was not delivered",
             elems[1]
@@ -325,7 +386,7 @@ fn spawn_into_context_free_bif_exits_normal() {
     );
 
     let value = drive_caller(&dir, "spawn_bif_is_atom");
-    let ReprView::Tuple(down) = value.view() else {
+    let EtfTerm::Tuple(down) = &value else {
         panic!("expected {{down, Reason}}, got {value:?}");
     };
     assert_eq!(atom_str(&down[0]), "down", "expected {{down, Reason}}");
@@ -363,17 +424,18 @@ fn spawn_into_trapping_bif_resumes_before_child_exit() {
     );
 
     let value = drive_caller_with_bifs(&dir, "spawn_bif_trap", continuation_bifs());
-    let ReprView::Tuple(down) = value.view() else {
+    let EtfTerm::Tuple(down) = &value else {
         panic!("expected {{down, trap_completed}}, got {value:?}");
     };
     assert_eq!(atom_str(&down[0]), "down");
     assert_eq!(atom_str(&down[1]), "trap_completed");
 }
 
-/// A mailbox-awaiting BIF used as an MFA spawn target must install its native
-/// selective receive on the child. The parent sends the watched reference; the
-/// continuation then raises `exit:await_completed`, proving the await resumed
-/// before the child exited.
+/// A spawned child must retain its native selective receive until the selected
+/// target PID replies through the scheduler-owned reply alias. Direct native
+/// entry must report normal only after that reply. A second BEAM wrapper
+/// exits with `await_completed` only after the await returns `reply`, proving
+/// the continuation completes before the exact child monitor reports its exit.
 #[test]
 fn spawn_into_mailbox_awaiting_bif_resumes_before_child_exit() {
     let Some(erlc) = erlc_path() else {
@@ -386,11 +448,19 @@ fn spawn_into_mailbox_awaiting_bif_resumes_before_child_exit() {
         &dir,
         "spawn_bif_await",
         "-module(spawn_bif_await).\n\
-         -export([run/0]).\n\
+         -export([run/0, child/1]).\n\
+         child(Target) -> reply = test_spawn_target:await(Target), exit(await_completed).\n\
          run() ->\n\
-             Watched = make_ref(),\n\
-             {Child, Ref} = erlang:spawn_monitor(test_spawn_target, await, [Watched]),\n\
-             Child ! {Watched, reply},\n\
+             Target = self(),\n\
+             {Direct, DirectRef} = erlang:spawn_monitor(test_spawn_target, await, [Target]),\n\
+             receive\n\
+                 {system, {Direct, [alias | DirectAlias]}, get_state} ->\n\
+                     receive {'DOWN', DirectRef, process, Direct, Premature} -> exit({premature_exit, Premature}) after 0 -> ok end,\n\
+                     DirectAlias ! {DirectAlias, reply}\n\
+             after 2000 -> exit(no_direct_request) end,\n\
+             receive {'DOWN', DirectRef, process, Direct, normal} -> ok after 2000 -> exit(no_direct_normal_down) end,\n\
+             {Child, Ref} = erlang:spawn_monitor(?MODULE, child, [Target]),\n\
+             receive {system, {_Caller, [alias | Alias]}, get_state} -> Alias ! {Alias, reply} after 2000 -> no_request end,\n\
              receive\n\
                  {'DOWN', Ref, process, Child, Why} -> {down, Why}\n\
              after 2000 -> no_down\n\
@@ -398,7 +468,7 @@ fn spawn_into_mailbox_awaiting_bif_resumes_before_child_exit() {
     );
 
     let value = drive_caller_with_bifs(&dir, "spawn_bif_await", continuation_bifs());
-    let ReprView::Tuple(down) = value.view() else {
+    let EtfTerm::Tuple(down) = &value else {
         panic!("expected {{down, await_completed}}, got {value:?}");
     };
     assert_eq!(atom_str(&down[0]), "down");
@@ -440,10 +510,14 @@ fn spawn_into_higher_order_bif_matches_otp() {
 
     let otp = otp_oracle_etf(&escript, &dir, "spawn_bif_higher_order");
     let dream = drive_caller(&dir, "spawn_bif_higher_order");
-    let ReprView::Binary(dream) = dream.view() else {
+    let EtfTerm::Binary(bytes) = &dream else {
         panic!("DREAM oracle must return an ETF binary, got {dream:?}")
     };
-    assert_eq!(dream, otp.as_slice(), "spawned HO BIF diverged from OTP");
+    assert_eq!(
+        bytes.as_slice(),
+        otp.as_slice(),
+        "spawned HO BIF diverged from OTP"
+    );
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -476,14 +550,14 @@ fn spawn_into_genuine_undef_still_exits_undef() {
     );
 
     let value = drive_caller(&dir, "spawn_genuine_undef");
-    let ReprView::Tuple(down) = value.view() else {
+    let EtfTerm::Tuple(down) = &value else {
         panic!("expected {{down, Reason}}, got {value:?}");
     };
     assert_eq!(atom_str(&down[0]), "down");
 
     // The reason must be the OTP undef shape, NOT `normal`.
     let reason = &down[1];
-    let ReprView::Tuple(t) = reason.view() else {
+    let EtfTerm::Tuple(t) = reason else {
         panic!("reason not a tuple, got {reason:?} -- expected {{undef, [...]}}");
     };
     assert_eq!(t.len(), 2, "undef reason is a 2-tuple");
@@ -522,7 +596,7 @@ fn spawn_into_user_bytecode_function_still_works() {
     );
 
     let value = drive_caller(&dir, "spawn_user_fn");
-    let ReprView::Tuple(down) = value.view() else {
+    let EtfTerm::Tuple(down) = &value else {
         panic!("expected {{down, normal}}, got {value:?}");
     };
     assert_eq!(atom_str(&down[0]), "down");
