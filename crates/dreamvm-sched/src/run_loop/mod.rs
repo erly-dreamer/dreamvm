@@ -1925,7 +1925,29 @@ impl Scheduler {
             if self.pending_profile_events.completed_slot_is_front() {
                 return true;
             }
+            if let Some(request) = self.pending_profile_events.capture_front() {
+                if !self
+                    .kernel
+                    .schedule_retry_is_live(&request.tracee, request.resume_generation)
+                {
+                    self.pending_profile_events.pop();
+                    continue;
+                }
+                match request.capture(&self.env.vm_registries) {
+                    Err(()) => return false,
+                    Ok(None) => self.pending_profile_events.pop(),
+                    Ok(Some(event)) => self.pending_profile_events.replace_capture_front(event),
+                }
+                continue;
+            }
             if let Some(event) = self.pending_profile_events.schedule_front() {
+                if !self
+                    .kernel
+                    .schedule_retry_is_live(&event.tracee, event.resume_generation)
+                {
+                    self.pending_profile_events.pop();
+                    continue;
+                }
                 let published = self
                     .kernel
                     .publish_schedule_trace(&mut self.io.port_table, event);

@@ -805,7 +805,8 @@ pub(crate) struct PendingSelectedSystemProfiles {
 }
 
 /// The existing completed slot and prepared close retained behind its out edge.
-/// Its values are immutable owned outputs, never process execution words.
+/// Its outputs are immutable owned values; the original prepared close keeps
+/// its existing selected lifecycle authority until publication.
 pub(crate) struct PendingSelectedCompletedSlot {
     pub(crate) driven:
         crate::process_kernel::DrivenBeam<(RunResult, crate::run_loop::PostBeamSlotEffect)>,
@@ -814,6 +815,7 @@ pub(crate) struct PendingSelectedCompletedSlot {
 
 enum PendingSelectedSystemEvent {
     Profile(dreamvm_bif_erlang::system_profile::SelectedProfileEvent),
+    Capture(crate::process_kernel::PendingSelectedScheduleCapture),
     Schedule(crate::process_kernel::PendingSelectedScheduleTrace),
     CompletedSlot(PendingSelectedCompletedSlot),
 }
@@ -843,6 +845,41 @@ impl PendingSelectedSystemProfiles {
             Some(PendingSelectedSystemEvent::Profile(event)) => Some(event),
             _ => None,
         }
+    }
+
+    pub(crate) fn capture_front(
+        &self,
+    ) -> Option<&crate::process_kernel::PendingSelectedScheduleCapture> {
+        match self.entries[0].as_ref() {
+            Some(PendingSelectedSystemEvent::Capture(request)) => Some(request),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn replace_capture_front(
+        &mut self,
+        event: crate::process_kernel::PendingSelectedScheduleTrace,
+    ) {
+        assert!(
+            matches!(
+                self.entries[0],
+                Some(PendingSelectedSystemEvent::Capture(_))
+            ),
+            "one admitted edge replaces its capture purpose"
+        );
+        self.entries[0] = Some(PendingSelectedSystemEvent::Schedule(event));
+    }
+
+    pub(crate) fn push_capture(
+        &mut self,
+        request: crate::process_kernel::PendingSelectedScheduleCapture,
+    ) {
+        assert!(
+            self.len < self.entries.len(),
+            "an admitted edge owns its capture seat"
+        );
+        self.entries[self.len] = Some(PendingSelectedSystemEvent::Capture(request));
+        self.len += 1;
     }
 
     pub(crate) fn schedule_front(

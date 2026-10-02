@@ -2175,6 +2175,37 @@ enum PreparedSelectedCallerLinkRoute {
     Immediate(dreamvm_process::PreparedResidentSignalDelivery),
 }
 
+/// A schedule edge whose route snapshot has not yet been admitted.
+/// Only source-free edge data survives refusal; completion remains gated.
+#[cfg(feature = "beam")]
+pub(crate) struct PendingSelectedScheduleCapture {
+    pub(crate) tracee: DreamPid,
+    pub(crate) resume_generation: Option<dreamvm_process::DirectoryGeneration>,
+    pub(crate) operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
+    pub(crate) mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    pub(crate) scheduler_id: u32,
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedScheduleCapture {
+    pub(crate) fn capture(
+        &self,
+        vm: &dreamvm_bif_erlang::VmRegistries,
+    ) -> Result<Option<PendingSelectedScheduleTrace>, ()> {
+        let mut event = PendingSelectedScheduleTrace::capture(
+            vm,
+            self.tracee.clone(),
+            self.operation,
+            self.mfa.clone(),
+            self.scheduler_id,
+        )?;
+        if let Some(event) = &mut event {
+            event.resume_generation = self.resume_generation;
+        }
+        Ok(event)
+    }
+}
+
 /// Frozen source-free scheduler edge. Destination admission may retry without
 /// resampling the trace sessions, timestamp, or suspended function.
 #[cfg(feature = "beam")]
@@ -47627,6 +47658,28 @@ impl ProcessKernel {
                 retirement_incident,
             },
         }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn schedule_retry_is_live(
+        &self,
+        pid: &DreamPid,
+        generation: Option<dreamvm_process::DirectoryGeneration>,
+    ) -> bool {
+        let Some(generation) = generation else {
+            return true;
+        };
+        self.state.pid_directory_handle().directory_generation(pid) == Some(generation)
+            && self.with_beam_task(pid, |_| ()).is_some()
+            && self
+                .with_resident(pid, |process| {
+                    matches!(
+                        process.status,
+                        dreamvm_process::ProcessStatus::Runnable
+                            | dreamvm_process::ProcessStatus::Running
+                    )
+                })
+                .unwrap_or(false)
     }
 
     /// Record the published in edge only on its exact still-admitted task.
