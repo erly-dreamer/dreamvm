@@ -434,6 +434,14 @@ and lease ownership. It does not repeat descendant reachability validation or
 claim collection completion. Capacity misses retain the ordinary complete-root
 installation, and faults leave the original owner and roots unchanged.
 
+Fitting flat-map replacement, insertion, and removal append one checked
+record and cold slot through the existing nonmoving tail writer. The exact
+source children and incoming roles are owner-admitted, and the original root
+cohort changes only its current-map role after commit. A supplied physical
+binary baseline remains valid because the append adds no off-heap lease or
+changes age. Capacity misses, standalone accounting without a baseline, and
+selected relocation fault probes retain the full moving transaction.
+
 HAMT point append carries the existing baseline only when its new Store
 contains no retained binary words. Unchanged Store binaries require the
 ordinary replacement accounting even when incoming origin roles are immediate.
