@@ -2011,7 +2011,7 @@ enum PreparedRegionSetMapUpdatePoint {
         candidate: RegionSetOwner,
         rewritten_roots: Box<[ExecutionWord]>,
         result_root_ordinal: usize,
-        binary_vheap: B5BinaryVHeapScan,
+        binary_vheap_words: (usize, usize),
         retirement: B5RetirementPlan,
     },
 }
@@ -30242,8 +30242,8 @@ impl RegionSetOwner {
     }
 
     /// Install one point using the process holder's exact current binary-vheap
-    /// totals. The immediate-only append route proves that it cannot add or
-    /// remove a binary lease; every other route performs the full B5 census.
+    /// totals. Immediate-only append and fully preserving Flat replacement
+    /// cannot change physical binary leases. Other routes scan the result.
     #[doc(hidden)]
     #[allow(
         clippy::result_large_err,
@@ -30403,7 +30403,7 @@ impl RegionSetOwner {
                 mut candidate,
                 rewritten_roots,
                 result_root_ordinal,
-                binary_vheap,
+                binary_vheap_words,
                 retirement,
             } => {
                 let retirement_incident = self.commit_stopped_replacement(
@@ -30414,8 +30414,8 @@ impl RegionSetOwner {
                 Ok(RegionSetMapUpdatePointCommit::Changed {
                     rewritten_existing_roots: rewritten_roots,
                     result_root_ordinal,
-                    replacement_young_binary_words: binary_vheap.young_words,
-                    replacement_old_binary_words: binary_vheap.old_words,
+                    replacement_young_binary_words: binary_vheap_words.0,
+                    replacement_old_binary_words: binary_vheap_words.1,
                     retirement_incident: retirement_incident.is_some(),
                 })
             }
@@ -30546,6 +30546,7 @@ impl RegionSetOwner {
                 lease,
                 existing_roots,
                 receipt,
+                baseline,
                 faults,
             );
         }
@@ -31107,7 +31108,7 @@ impl RegionSetOwner {
             candidate,
             rewritten_roots,
             result_root_ordinal: receipt.current_map_role,
-            binary_vheap,
+            binary_vheap_words: (binary_vheap.young_words, binary_vheap.old_words),
             retirement,
         })
     }
@@ -31117,6 +31118,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_roots: &[ExecutionWord],
         receipt: &PreparedMapUpdatePointReceipt,
+        baseline: Option<RegionSetFragmentInstallVHeapBase>,
         faults: &RelocationFaultSelector,
     ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
         const FLAT_MAP_LIMIT: usize = 32;
@@ -31376,9 +31378,19 @@ impl RegionSetOwner {
             .map_err(map_map_update_point_relocation_rejection)?;
         let retirement = source.retirement_plan();
         let candidate = draft.publish();
-        let binary_vheap = candidate
-            .scan_binary_vheap(&rewritten_roots)
-            .map_err(map_map_update_point_relocation_rejection)?;
+        // Every source direct space and descriptor survives this replacement;
+        // the sole new record is Flat metadata referencing existing roots.
+        // OTP retains off-heap overhead until the GC sweep (erl_gc.c), even
+        // when an overwritten map branch no longer reaches a binary lease.
+        let binary_vheap_words = match baseline {
+            Some(baseline) => (baseline.young_binary_words, baseline.old_binary_words),
+            None => {
+                let scan = candidate
+                    .scan_binary_vheap(&rewritten_roots)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                (scan.young_words, scan.old_words)
+            }
+        };
         faults
             .check(RelocationFaultPoint::AfterCandidateValidation)
             .map_err(map_map_update_point_relocation_rejection)?;
@@ -31389,7 +31401,7 @@ impl RegionSetOwner {
             candidate,
             rewritten_roots,
             result_root_ordinal: receipt.current_map_role,
-            binary_vheap,
+            binary_vheap_words,
             retirement,
         })
     }
@@ -31815,7 +31827,7 @@ impl RegionSetOwner {
             candidate,
             rewritten_roots,
             result_root_ordinal: receipt.current_map_role,
-            binary_vheap,
+            binary_vheap_words: (binary_vheap.young_words, binary_vheap.old_words),
             retirement,
         })
     }
@@ -71990,6 +72002,210 @@ mod tests {
             BinaryLeaseGeneration::Young
         );
         owner.close();
+
+        // Flat points preserve every physical lease, including an unrelated
+        // old lease and a young lease shared by both map values. Logical
+        // removal does not perform OTP's off-heap GC sweep.
+        let young_payload: Arc<[u8]> = Arc::from(vec![0x31; 65]);
+        let old_payload: Arc<[u8]> = Arc::from(vec![0x72; 129]);
+        let mut young = FreshDirectInput::empty();
+        let young_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                520,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let mut old = FreshDirectInput::empty();
+        let old_index = append_direct_object(
+            &mut old,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                1032,
+                2,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old,
+                resident_descriptors: vec![
+                    Some(binary_lease(
+                        BinaryLeaseGeneration::Young,
+                        Arc::clone(&young_payload),
+                    )),
+                    Some(binary_lease(
+                        BinaryLeaseGeneration::Old,
+                        Arc::clone(&old_payload),
+                    )),
+                    Some(flat_map(0)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 3,
+            },
+        )
+        .unwrap();
+        let mut binary = owner
+            .direct_execution_word_for_test(DirectSpace::Young, young_index, DirectKind::Boxed)
+            .unwrap();
+        let mut old_binary = owner
+            .direct_execution_word_for_test(DirectSpace::Old, old_index, DirectKind::Boxed)
+            .unwrap();
+        let scan = owner.scan_binary_vheap(&[binary, old_binary]).unwrap();
+        let baseline = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: scan.young_words,
+            old_binary_words: scan.old_words,
+        };
+        let mut map = external_word(3);
+        for pair_count in 0..2 {
+            let key = ExecutionWord::small((pair_count + 1) as i64).unwrap();
+            let receipt = owner
+                .prepare_map_update_point_receipt(
+                    &domain.lease,
+                    201 + pair_count as u64,
+                    0,
+                    map,
+                    1,
+                    key,
+                    2,
+                    binary,
+                    0,
+                    PreparedMapUpdatePointRoute::FlatInsert {
+                        insertion: pair_count,
+                        pair_count,
+                    },
+                )
+                .unwrap();
+            let commit = owner
+                .install_prepared_map_update_point_with_binary_baseline(
+                    &domain.lease,
+                    201 + pair_count as u64,
+                    vec![map, key, binary, old_binary].into_boxed_slice(),
+                    receipt,
+                    None,
+                    baseline,
+                )
+                .unwrap();
+            let RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement_incident,
+                ..
+            } = commit
+            else {
+                panic!("the Flat insertion must publish");
+            };
+            assert_eq!(replacement_young_binary_words, baseline.young_binary_words);
+            assert_eq!(replacement_old_binary_words, baseline.old_binary_words);
+            assert!(!retirement_incident);
+            map = rewritten_existing_roots[0];
+            binary = rewritten_existing_roots[2];
+            old_binary = rewritten_existing_roots[3];
+        }
+        let (_, descriptor) = owner.map_update_flat_descriptor(map).unwrap();
+        assert_eq!(descriptor.children.slots[1], descriptor.children.slots[3]);
+
+        for pair_count in (1..=2).rev() {
+            let key = ExecutionWord::small((3 - pair_count) as i64).unwrap();
+            let generation = 205 - pair_count as u64;
+            let roots = vec![map, key, ExecutionWord::nil()].into_boxed_slice();
+            let receipt = owner
+                .prepare_map_update_point_receipt(
+                    &domain.lease,
+                    generation,
+                    0,
+                    map,
+                    1,
+                    key,
+                    2,
+                    ExecutionWord::nil(),
+                    0,
+                    PreparedMapUpdatePointRoute::FlatRemove {
+                        pair: 0,
+                        pair_count,
+                    },
+                )
+                .unwrap();
+            let (roots, receipt) = if pair_count == 2 {
+                let identity = owner.owner_identity().unwrap();
+                let before_counts = (
+                    Arc::strong_count(&young_payload),
+                    Arc::strong_count(&old_payload),
+                );
+                let failure = owner.install_prepared_map_update_point_with_faults(
+                    &domain.lease,
+                    generation,
+                    roots.clone(),
+                    receipt,
+                    None,
+                    Some(baseline),
+                    &RelocationFaultSelector::selected(
+                        RelocationFaultPoint::AfterCandidateValidation,
+                    ),
+                );
+                let failure = match failure {
+                    Ok(_) => panic!("the Flat post-validation fault must preserve the owner"),
+                    Err(failure) => failure,
+                };
+                assert_eq!(failure.existing_roots.as_ref(), roots.as_ref());
+                assert_eq!(owner.owner_identity().unwrap(), identity);
+                assert_eq!(
+                    (
+                        Arc::strong_count(&young_payload),
+                        Arc::strong_count(&old_payload)
+                    ),
+                    before_counts,
+                );
+                (failure.existing_roots, failure.receipt)
+            } else {
+                (roots, receipt)
+            };
+            let commit = owner
+                .install_prepared_map_update_point_with_binary_baseline(
+                    &domain.lease,
+                    generation,
+                    roots,
+                    receipt,
+                    None,
+                    baseline,
+                )
+                .unwrap();
+            let RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement_incident,
+                ..
+            } = commit
+            else {
+                panic!("the Flat removal must publish");
+            };
+            assert_eq!(replacement_young_binary_words, baseline.young_binary_words);
+            assert_eq!(replacement_old_binary_words, baseline.old_binary_words);
+            assert!(!retirement_incident);
+            map = rewritten_existing_roots[0];
+        }
+        assert_eq!(
+            owner.map_update_flat_descriptor(map).unwrap().1.pair_count,
+            0
+        );
+        assert_eq!(
+            owner.scan_binary_vheap(&[map]).unwrap(),
+            B5BinaryVHeapScan::default()
+        );
+        assert_eq!(Arc::strong_count(&young_payload), 2);
+        assert_eq!(Arc::strong_count(&old_payload), 2);
+        owner.close();
+        assert_eq!(Arc::strong_count(&young_payload), 1);
+        assert_eq!(Arc::strong_count(&old_payload), 1);
     }
 
     #[test]

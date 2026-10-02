@@ -164,6 +164,15 @@ Fused imported builds traverse the complete result for validity and aliases,
 but add binary charges only for reachable descriptors after the preserved
 source prefix. This includes imported and newly built binary leases and HAMT
 external leases. Shallow tuple copies retain their existing lease charges.
+Flat point replacements preserve both complete direct spaces and every cold
+descriptor, adding only map metadata that references existing resident values.
+When the stopped process supplies its binary-vheap baseline, these replacements
+carry its exact young and old physical charges without scanning unrelated
+roots. Removing a logical map branch cannot release an existing lease before
+collection. This follows pinned OTP's `sweep_off_heap` in `erl_gc.c`, which
+recomputes off-heap overhead when GC retires unmoved owners. Standalone callers
+without a baseline retain the existing reachable scan; promotion and other
+routes retain their existing accounting preparation.
 An imported tuple update with no shared source and only inline roles can
 append its shallow copy into vacant young words. Its source tuple, unchanged
 fields, overwritten fields and complete resident root cohort are validated
