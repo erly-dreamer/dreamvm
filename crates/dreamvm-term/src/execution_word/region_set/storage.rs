@@ -8610,7 +8610,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         roots: PreparedMapUpdateResidentRootSet<'_>,
         parent_role: usize,
         pair: usize,
-        checkpoint: PersistentMapSnapshotCheckpoint,
         side: PreparedMapUpdateHybridEntrySide,
         object: PreparedSemanticObject,
         field: usize,
@@ -8629,10 +8628,16 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 schedule.parent_role == parent_role
                     && schedule.version.matches(descriptor)
                     && schedule.state.entries_are_projectable()
-                    && schedule.entries.get(pair).map(|entry| entry.checkpoint)
-                        == Some(PreparedMapUpdateHybridEntryCheckpoint::Base(checkpoint))
             })
             .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+        let PreparedMapUpdateHybridEntryCheckpoint::Base(checkpoint) = schedule
+            .entries
+            .get(pair)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+            .checkpoint
+        else {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        };
         if schedule.entries.len() != schedule.version.logical_len {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
@@ -8693,7 +8698,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 PreparedMapUpdateResidentSemanticTaskSide::PairRight,
                 PreparedMapUpdateResidentSemanticTaskSide::HashValue,
             ] {
-                let Some((parent_role, pair, checkpoint, side, object, field)) = self
+                let Some((parent_role, pair, side, object, field)) = self
                     .semantic_for_target(target)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
                     .pending_hybrid_base_child(task_side)
@@ -8705,7 +8710,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     roots,
                     parent_role,
                     pair,
-                    checkpoint,
                     side,
                     object,
                     field,
@@ -8758,7 +8762,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             PreparedMapUpdateResidentSemanticTaskSide::PairRight,
             PreparedMapUpdateResidentSemanticTaskSide::HashValue,
         ] {
-            let Some((parent_role, pair, checkpoint, side, object, field)) = self
+            let Some((parent_role, pair, side, object, field)) = self
                 .semantic_for_target(target)
                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
                 .pending_hybrid_base_child(task_side)
@@ -8770,7 +8774,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 roots,
                 parent_role,
                 pair,
-                checkpoint,
                 side,
                 object,
                 field,
@@ -9041,7 +9044,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                         PreparedLexicalSemanticValueLocus::HybridBaseRoot {
                                             parent_role,
                                             pair,
-                                            checkpoint,
                                             side,
                                         },
                                     )
@@ -10077,7 +10079,6 @@ enum PreparedLexicalSemanticObjectLocus {
     HybridBase {
         role: usize,
         pair: usize,
-        checkpoint: PersistentMapSnapshotCheckpoint,
         side: PreparedMapUpdateHybridEntrySide,
         object: PreparedSemanticObject,
     },
@@ -10092,7 +10093,6 @@ enum PreparedLexicalSemanticValueLocus {
     HybridBaseRoot {
         parent_role: usize,
         pair: usize,
-        checkpoint: PersistentMapSnapshotCheckpoint,
         side: PreparedMapUpdateHybridEntrySide,
     },
     Child {
@@ -10249,7 +10249,6 @@ enum PreparedLexicalSemanticScalarCursor {
 type PreparedHybridBaseChild = (
     usize,
     usize,
-    PersistentMapSnapshotCheckpoint,
     PreparedMapUpdateHybridEntrySide,
     PreparedSemanticObject,
     usize,
@@ -10376,7 +10375,6 @@ impl PreparedLexicalSemanticWorkspace {
                 PreparedLexicalSemanticObjectLocus::HybridBase {
                     role,
                     pair,
-                    checkpoint,
                     side,
                     object,
                 },
@@ -10385,7 +10383,7 @@ impl PreparedLexicalSemanticWorkspace {
         else {
             return None;
         };
-        Some((*role, *pair, *checkpoint, *side, *object, *index))
+        Some((*role, *pair, *side, *object, *index))
     }
 
     fn bind_rooted_resident_child(
@@ -42442,7 +42440,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         &self,
         role: usize,
         pair: usize,
-        checkpoint: PersistentMapSnapshotCheckpoint,
         side: PreparedMapUpdateHybridEntrySide,
     ) -> Result<
         super::super::persistent_map_store::PreparedSemanticSource<'_>,
@@ -42467,11 +42464,14 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     && schedule.state.entries_are_projectable()
             })
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        if schedule.entries.get(pair).map(|entry| entry.checkpoint)
-            != Some(PreparedMapUpdateHybridEntryCheckpoint::Base(checkpoint))
-        {
+        let PreparedMapUpdateHybridEntryCheckpoint::Base(checkpoint) = schedule
+            .entries
+            .get(pair)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .checkpoint
+        else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
+        };
         let selection = descriptor.store.representation_snapshot_borrowed_entry(
             checkpoint,
             PersistentMapSnapshotDirection::Forward,
@@ -42500,7 +42500,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
     fn wrap_hybrid_base_value<'value>(
         role: usize,
         pair: usize,
-        checkpoint: PersistentMapSnapshotCheckpoint,
         side: PreparedMapUpdateHybridEntrySide,
         value: SemanticValue<'value, PreparedSemanticObject>,
     ) -> SemanticValue<'value, PreparedLexicalSemanticObjectLocus> {
@@ -42510,7 +42509,6 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 SemanticValue::Object(PreparedLexicalSemanticObjectLocus::HybridBase {
                     role,
                     pair,
-                    checkpoint,
                     side,
                     object,
                 })
@@ -42565,14 +42563,11 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             PreparedLexicalSemanticValueLocus::HybridBaseRoot {
                 parent_role,
                 pair,
-                checkpoint,
                 side,
             } => self
-                .hybrid_base_source(parent_role, pair, checkpoint, side)?
+                .hybrid_base_source(parent_role, pair, side)?
                 .root_value_borrowed()
-                .map(|value| {
-                    Self::wrap_hybrid_base_value(parent_role, pair, checkpoint, side, value)
-                }),
+                .map(|value| Self::wrap_hybrid_base_value(parent_role, pair, side, value)),
             PreparedLexicalSemanticValueLocus::Child {
                 object: PreparedLexicalSemanticObjectLocus::RootedResident(role),
                 index,
@@ -42593,15 +42588,14 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     PreparedLexicalSemanticObjectLocus::HybridBase {
                         role,
                         pair,
-                        checkpoint,
                         side,
                         object,
                     },
                 index,
             } => self
-                .hybrid_base_source(role, pair, checkpoint, side)?
+                .hybrid_base_source(role, pair, side)?
                 .object_field_value_borrowed(object, index)
-                .map(|value| Self::wrap_hybrid_base_value(role, pair, checkpoint, side, value)),
+                .map(|value| Self::wrap_hybrid_base_value(role, pair, side, value)),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -42634,15 +42628,14 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     PreparedLexicalSemanticObjectLocus::HybridBase {
                         role,
                         pair,
-                        checkpoint,
                         side,
                         object,
                     },
                 index,
             } => self
-                .hybrid_base_source(role, pair, checkpoint, side)?
+                .hybrid_base_source(role, pair, side)?
                 .object_loader_field_value_borrowed(object, index)
-                .map(|value| Self::wrap_hybrid_base_value(role, pair, checkpoint, side, value)),
+                .map(|value| Self::wrap_hybrid_base_value(role, pair, side, value)),
             _ => self.value(locus),
         }
     }
@@ -42661,11 +42654,10 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             PreparedLexicalSemanticObjectLocus::HybridBase {
                 role,
                 pair,
-                checkpoint,
                 side,
                 object,
             } => self
-                .hybrid_base_source(role, pair, checkpoint, side)?
+                .hybrid_base_source(role, pair, side)?
                 .object_header_borrowed(object),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
@@ -42686,11 +42678,10 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             PreparedLexicalSemanticObjectLocus::HybridBase {
                 role,
                 pair,
-                checkpoint,
                 side,
                 object,
             } => self
-                .hybrid_base_source(role, pair, checkpoint, side)?
+                .hybrid_base_source(role, pair, side)?
                 .native_record_field_name_borrowed(object, index),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }

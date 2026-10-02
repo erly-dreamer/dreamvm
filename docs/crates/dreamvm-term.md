@@ -79,6 +79,14 @@ coordinates. Only an actual Hybrid child copies its retained checkpoint for
 exact source and pending-need validation; unrelated task variants do not
 materialize a child cohort. Binding admission leaves the task loci unchanged.
 
+Hybrid semantic task loci retain the qualified parent role, pair, side and
+object. Their projectable schedule owns the snapshot checkpoint; each reader
+resolves it from that exact Base entry after source-version qualification.
+Ordinary scalar reads do not copy a dormant Hybrid checkpoint. Entry ordering
+clears its semantic tasks before permutation, and collection refresh preserves
+entry order. Actual pending binding receipts still retain their exact
+checkpoint for refusal and stale-source validation.
+
 An activated literal batch retains its source VM qualification. Immediate-only
 batches consume that receipt under the exact destination lease and mint their
 small, atom, and nil outputs without changing owner storage or scope epoch.
