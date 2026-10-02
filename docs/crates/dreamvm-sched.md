@@ -7,6 +7,13 @@ process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning
 ProcessState and resident Store, and coordinates sibling scheduler threads.
 
+A native callback's first resident effect can arrive before its queued drive
+release request. The scheduler advances only that attachment's stored released
+gate after checking the current directory generation and exact resident lease,
+attachment key, and gate identity. The existing activation transition then
+runs before effect validation. Pending or unreleased attachments remain closed;
+other child requests keep their order.
+
 Substrate wrapped timers seal `{timeout, Ref, Msg}` on the VM-owned build
 boundary before timer-wheel publication. Bare timers retain their exact
 payload. Deadline capture precedes envelope construction, and a failed

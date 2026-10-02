@@ -57034,6 +57034,44 @@ impl ProcessKernel {
         true
     }
 
+    /// Advance only the exact runtime-released attachment before its first effect.
+    #[cfg(not(feature = "beam"))]
+    fn release_native_host_gate_for_effect(
+        &mut self,
+        pid: &DreamPid,
+        generation: DirectoryGeneration,
+    ) {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(pid)
+            != Some(generation)
+        {
+            return;
+        }
+        let Some((key, gate)) = self
+            .host_attachments
+            .released_gated_identity(pid, generation)
+        else {
+            return;
+        };
+        let Ok(Some(lease)) = self.residents.lease_pid(pid) else {
+            return;
+        };
+        let matches = lease.pending_child_gate_matches(
+            pid,
+            generation,
+            crate::spawn_child::ChildExecutionKind::RustHost(key),
+            &gate,
+        );
+        if lease.restore_origin().is_err() {
+            return;
+        }
+        if matches {
+            self.release_rust_host_gate(pid, generation, key, &gate);
+        }
+    }
+
     pub(crate) fn release_rust_host_gate(
         &mut self,
         pid: &DreamPid,
@@ -58729,6 +58767,7 @@ impl ProcessKernel {
                 generation,
                 op,
             } => {
+                self.release_native_host_gate_for_effect(&subject, generation);
                 let op = match op {
                     dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned => {
                         if self.hosted_terminal_effect_matches(&subject, generation, false) {

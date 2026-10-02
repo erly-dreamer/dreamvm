@@ -1129,6 +1129,24 @@ impl HostAttachmentStore {
         };
     }
 
+    /// Borrow only an exact activated attachment whose installed runtime released its gate.
+    #[cfg(any(not(feature = "beam"), test))]
+    pub(crate) fn released_gated_identity(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+    ) -> Option<(HostAttachmentKey, ChildDriveGate)> {
+        let key = self.key_for(pid, directory)?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| Self::entry_matches(entry, pid, key))?;
+        let HostAttachmentPhase::ActiveGated { gate, .. } = &entry.phase else {
+            return None;
+        };
+        gate.is_released().then(|| (key, gate.clone()))
+    }
+
     pub(crate) fn release(
         &mut self,
         pid: &Pid,
@@ -2094,6 +2112,7 @@ mod selected_tests {
             .exact_retained_send_root_authority(&pid, directory, key)
             .unwrap()
             .retain();
+        assert!(store.released_gated_identity(&pid, directory).is_none());
         store.mark_active_gated(&pid, key, &gate);
         assert!(store.exact_active_root_authority(&pid, directory).is_none());
         store
@@ -2117,9 +2136,18 @@ mod selected_tests {
             store.selected_send_identity(),
             Some((pid.clone(), directory, key))
         );
+        assert!(store.released_gated_identity(&pid, directory).is_none());
         assert!(!store.release(&pid, directory, key, &gate));
         gate.release();
-        assert!(store.release(&pid, directory, key, &gate));
+        {
+            let (released_key, released_gate) = store
+                .released_gated_identity(&pid, directory)
+                .expect("only the exact released activation qualifies an effect");
+            assert_eq!(released_key, key);
+            assert!(released_gate.same_gate(&gate));
+            assert!(store.release(&pid, directory, released_key, &released_gate));
+            assert!(store.released_gated_identity(&pid, directory).is_none());
+        }
         assert!(store.exact_active_root_authority(&pid, directory).is_some());
 
         let (progressed, exits) = store.drive_selected_with(
