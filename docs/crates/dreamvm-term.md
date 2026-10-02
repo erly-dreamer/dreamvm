@@ -44,6 +44,10 @@ extent, owner identity, generation, kind and payload; unrelated cold prefixes
 need no second traversal. Ordinary descriptor projection retains its complete
 canonical-prefix validation. A source from another owner cannot qualify a
 payload, and no borrowed projection survives owner mutation.
+Dynamic BIF costing uses that same immutable source for its bounded list
+spine, tuple header, binary range and selected map descriptor. Structural
+length reads preserve their original limits and fallback values without
+validating unrelated cold records again.
 Callable metadata reuses the immutable source view for external-word validation,
 exact descriptor qualification, and its typed payload projection. It checks the
 selected slot and record without walking unrelated cold-directory entries.

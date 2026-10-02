@@ -11315,6 +11315,8 @@ impl RegionSetTermRef<'_> {
         &self,
         cons_cell_limit: u32,
     ) -> Result<u32, RegionSetTermProjectionRejection> {
+        // The lexical loan already joins the root to this published owner.
+        // Qualify only the selected shape and traversed cons coordinates.
         fn saturating_u32(value: usize) -> u32 {
             u32::try_from(value).unwrap_or(u32::MAX)
         }
@@ -11332,7 +11334,7 @@ impl RegionSetTermRef<'_> {
             }
             DecodedExecutionWord::Direct(reference) => match reference.kind() {
                 DirectKind::Cons => {
-                    let source = LiveB5Source::open(self.owner)
+                    let source = LiveB5Source::open_region_set_detach(self.owner)
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                     let mut count = 0_u32;
                     let mut word = self.word;
@@ -11362,7 +11364,7 @@ impl RegionSetTermRef<'_> {
                     Ok(count)
                 }
                 DirectKind::Boxed => {
-                    let source = LiveB5Source::open(self.owner)
+                    let source = LiveB5Source::open_region_set_detach(self.owner)
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                     let (space, start, kind) = source
                         .direct_coordinate(reference, RelocationWordLocation::Root(0))
@@ -11404,7 +11406,7 @@ impl RegionSetTermRef<'_> {
                 }
             },
             DecodedExecutionWord::External(reference) => {
-                let source = LiveB5Source::open(self.owner)
+                let source = LiveB5Source::open_region_set_detach(self.owner)
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 source
                     .validate_external(reference, RelocationWordLocation::Root(0))
@@ -11413,13 +11415,13 @@ impl RegionSetTermRef<'_> {
                     .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 let qualified = self
                     .owner
-                    .descriptor_reference(one_based_slot)
+                    .descriptor_reference_in_source(one_based_slot, Some(&source))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 match qualified.kind {
                     DescriptorRecordKind::ResidentFlatMap => {
                         let ResidentDescriptorView::FlatMap(map) = self
                             .owner
-                            .project_descriptor(qualified)
+                            .project_descriptor_in_source(qualified, Some(&source))
                             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
                         else {
                             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
@@ -11429,7 +11431,7 @@ impl RegionSetTermRef<'_> {
                     DescriptorRecordKind::HamtMap => {
                         let descriptor = self
                             .owner
-                            .project_hamt_descriptor(qualified)
+                            .project_hamt_descriptor_in_source(qualified, Some(&source))
                             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                         descriptor
                             .logical_len()
