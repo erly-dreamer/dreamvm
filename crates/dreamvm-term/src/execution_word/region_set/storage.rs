@@ -18309,23 +18309,49 @@ impl PreparedTermBuildPlan {
         complete_root_count: usize,
         transient_pin_count: usize,
     ) -> Result<PreparedTermBuild, TermBuildPlanPreparationRejection<ResolveError>> {
-        let combined_root_count = complete_root_count
-            .checked_add(transient_pin_count)
-            .ok_or(TermBuildPlanPreparationRejection::Allocation)?;
-        let mut pin_ordinals = Vec::new();
-        pin_ordinals
-            .try_reserve_exact(transient_pin_count)
-            .map_err(|_| TermBuildPlanPreparationRejection::Allocation)?;
-        if !has_exact_capacity(&pin_ordinals, transient_pin_count) {
-            return Err(TermBuildPlanPreparationRejection::Allocation);
-        }
-        pin_ordinals.extend(complete_root_count..combined_root_count);
-        let pin_ordinals = finish_exact_box(pin_ordinals, transient_pin_count)
-            .map_err(|_| TermBuildPlanPreparationRejection::Allocation)?;
-        self.prepare_with_root_binding(
+        self.prepare_same_vm_process_term_build_with_transient_pins_recovering(
             resolve_atom,
-            PreparedTermBuildRootBinding::ExistingScratch(pin_ordinals),
+            complete_root_count,
+            transient_pin_count,
         )
+        .map_err(|(_plan, rejection)| rejection)
+    }
+
+    /// Resolve transient inputs while retaining the original plan on refusal.
+    ///
+    /// # Errors
+    /// Scratch or atom refusal returns every original move-only payload.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original move-only plan"
+    )]
+    pub fn prepare_same_vm_process_term_build_with_transient_pins_recovering<ResolveError>(
+        self,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        complete_root_count: usize,
+        transient_pin_count: usize,
+    ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
+        let binding = (|| {
+            let combined_root_count = complete_root_count
+                .checked_add(transient_pin_count)
+                .ok_or(TermBuildPlanPreparationRejection::Allocation)?;
+            let mut pin_ordinals = Vec::new();
+            pin_ordinals
+                .try_reserve_exact(transient_pin_count)
+                .map_err(|_| TermBuildPlanPreparationRejection::Allocation)?;
+            if !has_exact_capacity(&pin_ordinals, transient_pin_count) {
+                return Err(TermBuildPlanPreparationRejection::Allocation);
+            }
+            pin_ordinals.extend(complete_root_count..combined_root_count);
+            let pin_ordinals = finish_exact_box(pin_ordinals, transient_pin_count)
+                .map_err(|_| TermBuildPlanPreparationRejection::Allocation)?;
+            Ok(PreparedTermBuildRootBinding::ExistingScratch(pin_ordinals))
+        })();
+        match binding {
+            Ok(binding) => self.prepare_with_root_binding_recovering(resolve_atom, binding),
+            Err(rejection) => Err((self, rejection)),
+        }
     }
 
     /// Join zero, one, or two activated literal roles to one enclosing build.
@@ -52770,7 +52796,9 @@ mod tests {
         assert!(checked.native_resource_lease().is_none());
         let original = PreparedTermBuildPlan::build(0, |builder, _| {
             let binary = builder.retained_binary_range(&range)?;
-            builder.select_result(binary)
+            let marker = builder.atom(Atom::known("ok"))?;
+            let result = builder.tuple(&[binary, marker])?;
+            builder.select_result(result)
         })
         .unwrap();
         let copied = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -52781,7 +52809,53 @@ mod tests {
         drop(range);
         drop(checked);
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
-        drop(original);
+        let source_pointer = match &original.nodes[0] {
+            TermBuildNode::Binary {
+                payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+                ..
+            } => descriptor.owner.accessible_bytes().as_ptr(),
+            _ => panic!("the original plan keeps its native source"),
+        };
+        let (original, rejection) = match original
+            .prepare_same_vm_process_term_build_with_transient_pins_recovering(
+                |_| -> Result<AtomIndex, &'static str> {
+                    panic!("scratch refusal precedes atom resolution")
+                },
+                usize::MAX,
+                1,
+            ) {
+            Ok(_) => panic!("overflowing transient scratch must refuse"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            rejection,
+            TermBuildPlanPreparationRejection::Allocation
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let (original, rejection) = match original
+            .prepare_same_vm_process_term_build_with_transient_pins_recovering(
+                |_| -> Result<AtomIndex, &'static str> { Err("atom refusal") },
+                0,
+                0,
+            ) {
+            Ok(_) => panic!("the atom resolver must refuse"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            rejection,
+            TermBuildPlanPreparationRejection::AtomResolution("atom refusal")
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let TermBuildNode::Binary {
+            payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+            ..
+        } = &original.nodes[0]
+        else {
+            panic!("refusal returns the original native source");
+        };
+        assert_eq!(descriptor.owner.accessible_bytes().as_ptr(), source_pointer);
+        assert_eq!(descriptor.owner.accessible_bytes(), &[41; 8]);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(original))).is_ok());
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(matches!(
             &copied.nodes[0],

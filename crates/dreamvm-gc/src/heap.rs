@@ -4503,26 +4503,43 @@ impl ProcessTermScope<'_> {
     ) -> Result<ProcessRegionTermTailBuildAttempt, ProcessRegionTermTailBuildFailure<ResolveError>>
     {
         use ProcessRegionTermBuildPreparationFailure as Failure;
-        let identity = self
-            .heap
-            .region_set
-            .root_scan_identity(lease)
-            .map_err(|error| {
-                ProcessRegionTermTailBuildFailure::Preparation(Failure::TermDomain(error))
-            })?;
+        let identity = match self.heap.region_set.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return Err(ProcessRegionTermTailBuildFailure::Unprepared {
+                    plan,
+                    failure: Failure::TermDomain(error),
+                });
+            }
+        };
         let pin_count = pins.len();
-        let plan = plan
-            .prepare_same_vm_process_term_build_with_transient_pins(resolve_atom, 0, pin_count)
-            .map_err(|error| {
-                ProcessRegionTermTailBuildFailure::Preparation(Failure::Plan(error))
-            })?;
-        let local_roots = self
-            .heap
-            .region_set
-            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
-            .map_err(|error| {
-                ProcessRegionTermTailBuildFailure::Preparation(Failure::Pins(error))
-            })?;
+        let local_roots = match self.heap.region_set.combine_complete_roots_and_pins(
+            &identity,
+            0,
+            core::iter::empty(),
+            pins,
+        ) {
+            Ok(roots) => roots,
+            Err(error) => {
+                return Err(ProcessRegionTermTailBuildFailure::Unprepared {
+                    plan,
+                    failure: Failure::Pins(error),
+                });
+            }
+        };
+        let plan = match plan.prepare_same_vm_process_term_build_with_transient_pins_recovering(
+            resolve_atom,
+            0,
+            pin_count,
+        ) {
+            Ok(plan) => plan,
+            Err((plan, error)) => {
+                return Err(ProcessRegionTermTailBuildFailure::Unprepared {
+                    plan,
+                    failure: Failure::Plan(error),
+                });
+            }
+        };
         let base = self.heap.region_set_binary_vheap_base();
         match self.heap.region_set.try_install_prepared_term_tail_build(
             lease,
@@ -6950,8 +6967,13 @@ pub struct PreparedProcessRegionTermTailBuild {
 /// A term-tail attempt refused before resident mutation.
 #[doc(hidden)]
 pub enum ProcessRegionTermTailBuildFailure<ResolveError> {
-    /// Plan or pin qualification did not produce a prepared receipt.
-    Preparation(ProcessRegionTermBuildPreparationFailure<core::convert::Infallible, ResolveError>),
+    /// Qualification or preparation retains every original move-only payload.
+    Unprepared {
+        /// Original portable semantic plan.
+        plan: PreparedTermBuildPlan,
+        /// First source or semantic preparation rejection.
+        failure: ProcessRegionTermBuildPreparationFailure<core::convert::Infallible, ResolveError>,
+    },
     /// The original prepared receipt remains available for retirement.
     Refused {
         /// Exact prepared source cohort.
