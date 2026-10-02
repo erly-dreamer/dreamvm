@@ -1944,10 +1944,32 @@ impl BeamSlotDriver<'_> {
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
         pid: &DreamPid,
+        task: &Task<LatencyPolicy>,
+        resume_ip: usize,
     ) -> bool {
+        // A receive without clauses resumes at its wait opcode. Its queued
+        // messages cannot match, so only signals can interrupt that park.
+        // Match the interpreter's receive-start classification against the
+        // exact retained dispatch module, including cross-module receives.
+        let module = task
+            .interp
+            .current_dispatch_module()
+            .unwrap_or_else(|| task.module.module());
+        let scans_mailbox = module.instructions[resume_ip..]
+            .iter()
+            .find(|instruction| {
+                !matches!(
+                    instruction,
+                    dreamvm_ir::Instruction::Label { .. } | dreamvm_ir::Instruction::Line { .. }
+                )
+            })
+            .is_some_and(|instruction| {
+                matches!(instruction, dreamvm_ir::Instruction::LoopRec { .. })
+            });
         let has_work = active
             .with_process(pid, |process| {
-                process.inbox.has_unscanned_message() || process.has_pending_signals()
+                (scans_mailbox && process.inbox.has_unscanned_message())
+                    || process.has_pending_signals()
             })
             .unwrap_or(false);
         if has_work {
@@ -4079,7 +4101,8 @@ impl Scheduler {
                         }
                     }
                 }
-                if service_retry_pending
+                if !gc_purpose_live
+                    && service_retry_pending
                     && !terminal_signal_pending
                     && active_kernel.process().has_pending_selected_system_tasks()
                 {
@@ -4430,7 +4453,7 @@ impl Scheduler {
                 result,
                 wakeups,
                 signal_wakeups,
-                mut deleted_modules,
+                deleted_modules,
                 slot_elapsed,
             ) = loop {
 
@@ -8172,11 +8195,6 @@ impl Scheduler {
 
             slot.pending_profile_events.restore_gc_retry_seat(gc_retry_seat.take().expect("an admitted empty GC seat"));
 
-            // End the arena scope before any result arm may exit the process.
-            // Region replacement during GC keeps the young field's
-            // address stable, so the original guard remains authoritative; no
-            // collection path re-installs thread-local state behind its back.
-            ;
 
             // max_heap_size kill intercept.
             //
@@ -8280,7 +8298,7 @@ impl Scheduler {
                     // after this process's last receive scan but before the slot
                     // commits its park. Re-check after parking so the process
                     // cannot sleep over inbox work that is already present.
-                    if slot.unpark_if_pending_inbox(&mut active_kernel, &erl_pid) {
+                    if slot.unpark_if_pending_inbox(&mut active_kernel, &erl_pid, task, resume_ip) {
                         finish_slot!(RunResult::Yielded(erl_pid));
                     }
                     RunResult::Waiting(erl_pid)
@@ -8327,7 +8345,7 @@ impl Scheduler {
                     // `WaitingForMessage` arm. The armed receive timer stays live:
                     // `RemoveMessage` cancels it on a match, or it fires normally
                     // when the pending inbox entry does not satisfy the receive.
-                    if slot.unpark_if_pending_inbox(&mut active_kernel, &erl_pid) {
+                    if slot.unpark_if_pending_inbox(&mut active_kernel, &erl_pid, task, resume_ip) {
                         finish_slot!(RunResult::Yielded(erl_pid));
                     }
                     RunResult::Waiting(erl_pid)
