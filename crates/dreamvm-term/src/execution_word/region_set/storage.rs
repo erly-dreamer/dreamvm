@@ -8004,6 +8004,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if let Some(operation) = self.semantic.operation.as_mut() {
             operation.identity = observed.clone();
         } else if self.resident_roles.is_empty()
+            && self.routed_lookup.is_none()
             && self.flat_snapshot_entry.is_none()
             && self.hybrid_schedules.is_empty()
             && self.pending_hybrid_schedule.is_none()
@@ -71144,6 +71145,7 @@ mod tests {
                 | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                     panic!("an unrooted immutable comparison has no rooted hash state")
                 }
@@ -71211,6 +71213,7 @@ mod tests {
                 | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                     panic!("an unrooted immutable comparison has no rooted hash state")
                 }
@@ -71549,6 +71552,7 @@ mod tests {
                     | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                     | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                         panic!("an unrooted overlay comparison has no rooted hash state")
                     }
@@ -73814,6 +73818,7 @@ mod tests {
                 | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                     panic!("the resident candidate must block before semantic work")
                 }
@@ -73931,6 +73936,7 @@ mod tests {
                 | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
                     panic!("the unrooted compaction fixture has no rooted hash state")
                 }
