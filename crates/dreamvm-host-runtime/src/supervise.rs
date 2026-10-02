@@ -14,8 +14,10 @@
 //! native process boundaries. Tasks without a BEAM-visible pid remain
 //! log-only; DREAM does not invent an owner for them.
 
+#[cfg(feature = "beam")]
+use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{
-    HostOpSender, ResidentHostEffects, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
+    ResidentHostEffects, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
 };
 use std::any::Any;
 use std::future::Future;
@@ -32,6 +34,7 @@ pub(crate) struct HostExitRoute {
 }
 
 impl HostExitRoute {
+    #[cfg(feature = "beam")]
     pub(crate) fn terminal_producer(pid: dreamvm_term::Pid, host_op_tx: HostOpSender) -> Self {
         Self {
             effects: ResidentHostEffects::try_bind_current(host_op_tx, pid)
