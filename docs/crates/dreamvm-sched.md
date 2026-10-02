@@ -51,6 +51,12 @@ Shape and capacity misses use the original complete running inventory; typed
 refusal retires the retained batch before aborting the request. The shortcut
 moves no resident root and does not admit a partial inventory.
 
+Stateless argument literals prepare their exact activated batch after holder
+qualification. Fitting immediate, tuple and cons cohorts install through the
+same nonmoving literal writer as ordinary operands and publish through the
+existing stateless partition. A miss retains that batch for the complete
+running inventory; typed refusal retires it without replaying the source.
+
 The crate has two build shapes:
 
 - The default `beam` feature provides the full BEAM scheduler, interpreter
