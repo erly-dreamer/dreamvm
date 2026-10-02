@@ -2389,7 +2389,14 @@ impl PendingSelectedPortTrace {
         };
         let has_timestamp = !matches!(timestamp, TraceTimestampSnapshot::None);
         push_port_trace_header(&mut segments, &[131])?;
-        push_port_trace_tuple(&mut segments, arity + usize::from(has_timestamp))?;
+        let scheduler_id = match &self.parts {
+            Parts::Schedule { scheduler_id, .. } => *scheduler_id,
+            _ => None,
+        };
+        push_port_trace_tuple(
+            &mut segments,
+            arity + usize::from(has_timestamp) + usize::from(scheduler_id.is_some()),
+        )?;
         push_port_trace_scalar(
             &mut segments,
             Event::Atom(erly_symbols::Atom::known(if has_timestamp {
@@ -2534,6 +2541,9 @@ impl PendingSelectedPortTrace {
                     },
                 }
             }
+        }
+        if let Some(id) = scheduler_id {
+            push_port_trace_scalar(&mut segments, Event::Small(i64::from(id)))?;
         }
         match timestamp {
             TraceTimestampSnapshot::None => {}
@@ -2871,6 +2881,10 @@ pub struct Task<P: SchedulingPolicy> {
     /// ordinary scheduling does not read or update this field.
     pub(crate) profile_runnable: bool,
 
+    /// An `in` edge already published for this exact capacity-retried slot.
+    /// This scalar purpose marker owns no execution word or heap inventory.
+    pub(crate) pending_schedule_in: Option<dreamvm_process::DirectoryGeneration>,
+
     /// Original typed operation destination, absent from ordinary processes.
     pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
 
@@ -2949,6 +2963,7 @@ impl<P: SchedulingPolicy> Task<P> {
             interp,
             module,
             profile_runnable: false,
+            pending_schedule_in: None,
             on_load_destination: None,
 
             pending_resident_materialization: None,
@@ -2975,6 +2990,7 @@ impl<P: SchedulingPolicy> Task<P> {
             interp,
             module,
             profile_runnable,
+            pending_schedule_in,
             on_load_destination,
 
             pending_resident_materialization,
@@ -2992,6 +3008,7 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
+        let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
 
         let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;

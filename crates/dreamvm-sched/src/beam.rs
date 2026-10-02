@@ -799,14 +799,23 @@ pub enum RunResult {
 /// This has no allocator path at an activity edge. A refused front stays in
 /// place and stops the next BEAM dispatch until publication or target loss.
 pub(crate) struct PendingSelectedSystemProfiles {
-    entries: [Option<PendingSelectedSystemEvent>; 10],
+    entries: [Option<PendingSelectedSystemEvent>; 11],
     len: usize,
     vm: std::sync::Weak<dreamvm_bif_erlang::vm_registries::VmRegistries>,
+}
+
+/// The existing completed slot and prepared close retained behind its out edge.
+/// Its values are immutable owned outputs, never process execution words.
+pub(crate) struct PendingSelectedCompletedSlot {
+    pub(crate) driven:
+        crate::process_kernel::DrivenBeam<(RunResult, crate::run_loop::PostBeamSlotEffect)>,
+    pub(crate) on_load_effect: Option<crate::task::OnLoadCoordinatorTerminalEffect>,
 }
 
 enum PendingSelectedSystemEvent {
     Profile(dreamvm_bif_erlang::system_profile::SelectedProfileEvent),
     Schedule(crate::process_kernel::PendingSelectedScheduleTrace),
+    CompletedSlot(PendingSelectedCompletedSlot),
 }
 
 impl PendingSelectedSystemProfiles {
@@ -846,7 +855,7 @@ impl PendingSelectedSystemProfiles {
     }
 
     pub(crate) fn schedule_pair_fits(&self) -> bool {
-        self.entries.len().saturating_sub(self.len) >= 2
+        self.entries.len().saturating_sub(self.len) >= 3
     }
 
     pub(crate) fn push_schedule(
@@ -859,6 +868,33 @@ impl PendingSelectedSystemProfiles {
         );
         self.entries[self.len] = Some(PendingSelectedSystemEvent::Schedule(event));
         self.len += 1;
+    }
+
+    pub(crate) fn completed_slot_is_front(&self) -> bool {
+        matches!(
+            self.entries[0],
+            Some(PendingSelectedSystemEvent::CompletedSlot(_))
+        )
+    }
+
+    pub(crate) fn push_completed_slot(&mut self, slot: PendingSelectedCompletedSlot) {
+        assert!(
+            self.len < self.entries.len(),
+            "an admitted out edge owns its completion seat"
+        );
+        self.entries[self.len] = Some(PendingSelectedSystemEvent::CompletedSlot(slot));
+        self.len += 1;
+    }
+
+    pub(crate) fn take_completed_slot(&mut self) -> Option<PendingSelectedCompletedSlot> {
+        if !self.completed_slot_is_front() {
+            return None;
+        }
+        let Some(PendingSelectedSystemEvent::CompletedSlot(slot)) = self.entries[0].take() else {
+            unreachable!("the completed FIFO front was checked");
+        };
+        self.pop();
+        Some(slot)
     }
 
     pub(crate) fn pop(&mut self) {

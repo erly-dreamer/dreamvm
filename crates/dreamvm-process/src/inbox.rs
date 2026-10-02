@@ -1238,6 +1238,7 @@ enum ResidentCallTraceRecipeKind {
     Schedule {
         operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
         mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+        scheduler_id: Option<u32>,
     },
     Call {
         module: erly_symbols::Atom,
@@ -1274,6 +1275,7 @@ enum ResidentCallTraceShape {
     Schedule {
         operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
         mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+        scheduler_id: Option<u32>,
     },
     Call {
         module: erly_symbols::Atom,
@@ -1402,6 +1404,7 @@ pub enum ResidentTracePortParts {
         tracee: dreamvm_term::Pid,
         operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
         mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+        scheduler_id: Option<u32>,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     },
     /// `{trace, Tracee, link | unlink | getting_linked | getting_unlinked, Target}`.
@@ -2321,14 +2324,17 @@ impl ResidentCallTraceRecipe {
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
         match self.kind {
-            ResidentCallTraceRecipeKind::Schedule { operation, mfa } => {
-                ResidentTracePortParts::Schedule {
-                    tracee: self.tracee,
-                    operation,
-                    mfa,
-                    timestamp: self.timestamp,
-                }
-            }
+            ResidentCallTraceRecipeKind::Schedule {
+                operation,
+                mfa,
+                scheduler_id,
+            } => ResidentTracePortParts::Schedule {
+                tracee: self.tracee,
+                operation,
+                mfa,
+                scheduler_id,
+                timestamp: self.timestamp,
+            },
             ResidentCallTraceRecipeKind::Call {
                 module,
                 function,
@@ -2406,12 +2412,17 @@ impl ResidentCallTraceRecipe {
         tracee: dreamvm_term::Pid,
         operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
         mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+        scheduler_id: Option<u32>,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
             tracee,
             timestamp,
-            kind: ResidentCallTraceRecipeKind::Schedule { operation, mfa },
+            kind: ResidentCallTraceRecipeKind::Schedule {
+                operation,
+                mfa,
+                scheduler_id,
+            },
         }
     }
 
@@ -2552,12 +2563,15 @@ impl ResidentCallTraceRecipe {
         let tracee = self.tracee.clone();
         let timestamp = self.timestamp;
         let shape = match &self.kind {
-            ResidentCallTraceRecipeKind::Schedule { operation, mfa } => {
-                ResidentCallTraceShape::Schedule {
-                    operation: *operation,
-                    mfa: mfa.clone(),
-                }
-            }
+            ResidentCallTraceRecipeKind::Schedule {
+                operation,
+                mfa,
+                scheduler_id,
+            } => ResidentCallTraceShape::Schedule {
+                operation: *operation,
+                mfa: mfa.clone(),
+                scheduler_id: *scheduler_id,
+            },
             ResidentCallTraceRecipeKind::Call {
                 module,
                 function,
@@ -2741,6 +2755,12 @@ impl ResidentCallTraceRecipe {
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?,
                 )
+            } else if let ResidentCallTraceShape::Schedule {
+                scheduler_id: Some(id),
+                ..
+            } = &plan_shape
+            {
+                Some(builder.unsigned_integer(u64::from(*id))?)
             } else {
                 None
             };
@@ -2821,9 +2841,17 @@ impl ResidentCallTraceRecipe {
         shape: ResidentCallTraceShape,
     ) -> Self {
         let kind = match shape {
-            ResidentCallTraceShape::Schedule { operation, mfa } => {
+            ResidentCallTraceShape::Schedule {
+                operation,
+                mfa,
+                scheduler_id,
+            } => {
                 debug_assert!(roots.is_empty());
-                ResidentCallTraceRecipeKind::Schedule { operation, mfa }
+                ResidentCallTraceRecipeKind::Schedule {
+                    operation,
+                    mfa,
+                    scheduler_id,
+                }
             }
             ResidentCallTraceShape::Call {
                 module,

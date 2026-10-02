@@ -1922,6 +1922,9 @@ impl Scheduler {
         use dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget;
 
         loop {
+            if self.pending_profile_events.completed_slot_is_front() {
+                return true;
+            }
             if let Some(event) = self.pending_profile_events.schedule_front() {
                 let published = self
                     .kernel
@@ -1933,6 +1936,7 @@ impl Scheduler {
                     .vm_registries
                     .runtime_metrics
                     .add_reductions(work as u64);
+                self.kernel.finish_schedule_in_retry(event);
                 self.pending_profile_events.pop();
                 if let Err(incident) = incident {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -3317,6 +3321,9 @@ impl Scheduler {
         loop {
             if !self.drain_selected_profile_events() {
                 return RunResult::ProfileDeliveryWait;
+            }
+            if let Some(slot) = self.pending_profile_events.take_completed_slot() {
+                return self.finish_selected_system_slot(slot);
             }
 
             self.io.begin_trace_delivered_ingress_pass();
@@ -8369,104 +8376,112 @@ impl Scheduler {
                 }
             }
 
-            let active_completion = driven
-                .prepared_terminal
-                .and_then(|prepared| self.finish_prepared_selected_process_immediately(prepared));
-            let (mut slot_result, post_effect) = driven.value;
+            return self.finish_selected_system_slot(crate::PendingSelectedCompletedSlot {
+                driven,
+                on_load_effect: on_load_terminal_effect.borrow_mut().take(),
+            });
+        }
+    }
 
-            if let Some(completion) = active_completion {
-                debug_assert!(matches!(&post_effect, PostBeamSlotEffect::None));
-                slot_result = self.settle_active_beam_completion(completion);
+    /// Finish the original slot transaction once its source-free system edges
+    /// have crossed the FIFO. This consumes the original close/result exactly
+    /// once; it never evaluates or reconstructs the completed instruction.
+    fn finish_selected_system_slot(
+        &mut self,
+        slot: crate::PendingSelectedCompletedSlot,
+    ) -> RunResult {
+        let crate::PendingSelectedCompletedSlot {
+            driven,
+            on_load_effect,
+        } = slot;
+        let active_completion = driven
+            .prepared_terminal
+            .and_then(|prepared| self.finish_prepared_selected_process_immediately(prepared));
+        let (mut slot_result, post_effect) = driven.value;
+
+        if let Some(completion) = active_completion {
+            debug_assert!(matches!(&post_effect, PostBeamSlotEffect::None));
+            slot_result = self.settle_active_beam_completion(completion);
+        }
+        if let Some(effect) = on_load_effect {
+            self.on_load_terminal_effects.push_back(effect);
+            self.drive_runnable_on_load_terminal_effect();
+        }
+        match post_effect {
+            PostBeamSlotEffect::None => {}
+            PostBeamSlotEffect::ApplyResult { pid, result } => {
+                self.route_transient_apply_result(&pid, result);
             }
-            if let Some(effect) = on_load_terminal_effect.borrow_mut().take() {
-                self.on_load_terminal_effects.push_back(effect);
-                self.drive_runnable_on_load_terminal_effect();
-            }
-            match post_effect {
-                PostBeamSlotEffect::None => {}
-                PostBeamSlotEffect::ApplyResult { pid, result } => {
-                    self.route_transient_apply_result(&pid, result);
-                }
-                PostBeamSlotEffect::ApplyException {
-                    pid,
+            PostBeamSlotEffect::ApplyException {
+                pid,
+                class,
+                reason,
+                stacktrace,
+                caught_reason,
+                log_if_undelivered,
+                emulator_report,
+            } => {
+                let delivered = self.route_transient_apply_exception(
+                    &pid,
                     class,
                     reason,
                     stacktrace,
-                    caught_reason,
-                    log_if_undelivered,
-                    emulator_report,
-                } => {
-                    let delivered = self.route_transient_apply_exception(
-                        &pid,
-                        class,
-                        reason,
-                        stacktrace,
-                        caught_reason.clone(),
-                    );
+                    caught_reason.clone(),
+                );
 
-                    if !delivered
-                        && log_if_undelivered
-                        && let Some(report) = emulator_report
-                    {
-                        self.emit_selected_uncaught_error_report(report);
-                    }
-                }
-                PostBeamSlotEffect::Autoload { pid, module } => {
-                    let request = if self.env.boot_mode.get() == BootMode::Embedded {
-                        AutoloadRequest::Failed(AutoloadFailure::Failed("embedded".to_string()))
-                    } else {
-                        self.request_module_autoload(&module, &pid)
-                    };
-                    match request {
-                        AutoloadRequest::Parked => {}
-                        AutoloadRequest::Ready => {
-                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
-                            self.kernel
-                                .resume_beam_after_autoload(&pid, None)
-                                .expect("autoload completion retains Store identity");
-                            slot_result = RunResult::Yielded(pid);
-                        }
-
-                        AutoloadRequest::Failed(AutoloadFailure::Failed(detail)) => {
-                            if detail == "embedded" {
-                                dreamvm_interp::trace_autoload_exit(
-                                    module.atom().as_str(),
-                                    "embedded",
-                                );
-                            } else {
-                                dreamvm_interp::trace_autoload_exit(
-                                    module.atom().as_str(),
-                                    "error",
-                                );
-                                dreamvm_interp::trace_autoload_error(
-                                    module.atom().as_str(),
-                                    &detail,
-                                );
-                            }
-                            self.kernel
-                                .resume_beam_after_autoload(&pid, Some(module))
-                                .expect("autoload failure retains Store identity");
-                            slot_result = RunResult::Yielded(pid);
-                        }
-                    }
-                }
-
-                PostBeamSlotEffect::FiberEvalStart { fiber, request } => {
-                    self.start_selected_fiber_eval(fiber, request);
-                }
-
-                PostBeamSlotEffect::FiberResolverStart { fiber, request } => {
-                    self.start_selected_fiber_resolver(fiber, request);
+                if !delivered
+                    && log_if_undelivered
+                    && let Some(report) = emulator_report
+                {
+                    self.emit_selected_uncaught_error_report(report);
                 }
             }
-            self.drain_spawn_intents();
-            // Slot-local signal producers can nominate a lifecycle-only peer
-            // while the running BEAM resident is withdrawn. Service those
-            // nominations only after `drive_next_beam` has consumed that lease,
-            // so taskless and Rust-host work remains off every BEAM run lane.
-            self.drain_resident_signal_wakeups();
-            return slot_result;
+            PostBeamSlotEffect::Autoload { pid, module } => {
+                let request = if self.env.boot_mode.get() == BootMode::Embedded {
+                    AutoloadRequest::Failed(AutoloadFailure::Failed("embedded".to_string()))
+                } else {
+                    self.request_module_autoload(&module, &pid)
+                };
+                match request {
+                    AutoloadRequest::Parked => {}
+                    AutoloadRequest::Ready => {
+                        dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
+                        self.kernel
+                            .resume_beam_after_autoload(&pid, None)
+                            .expect("autoload completion retains Store identity");
+                        slot_result = RunResult::Yielded(pid);
+                    }
+
+                    AutoloadRequest::Failed(AutoloadFailure::Failed(detail)) => {
+                        if detail == "embedded" {
+                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "embedded");
+                        } else {
+                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "error");
+                            dreamvm_interp::trace_autoload_error(module.atom().as_str(), &detail);
+                        }
+                        self.kernel
+                            .resume_beam_after_autoload(&pid, Some(module))
+                            .expect("autoload failure retains Store identity");
+                        slot_result = RunResult::Yielded(pid);
+                    }
+                }
+            }
+
+            PostBeamSlotEffect::FiberEvalStart { fiber, request } => {
+                self.start_selected_fiber_eval(fiber, request);
+            }
+
+            PostBeamSlotEffect::FiberResolverStart { fiber, request } => {
+                self.start_selected_fiber_resolver(fiber, request);
+            }
         }
+        self.drain_spawn_intents();
+        // Slot-local signal producers can nominate a lifecycle-only peer
+        // while the running BEAM resident is withdrawn. Service those
+        // nominations only after `drive_next_beam` has consumed that lease,
+        // so taskless and Rust-host work remains off every BEAM run lane.
+        self.drain_resident_signal_wakeups();
+        slot_result
     }
 
     /// Whether selected native callback continuation work still owns the host

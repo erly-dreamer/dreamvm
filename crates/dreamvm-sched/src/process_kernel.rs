@@ -2180,8 +2180,10 @@ enum PreparedSelectedCallerLinkRoute {
 #[cfg(feature = "beam")]
 pub(crate) struct PendingSelectedScheduleTrace {
     pub(crate) tracee: DreamPid,
+    pub(crate) resume_generation: Option<dreamvm_process::DirectoryGeneration>,
     operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
     mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    scheduler_id: u32,
     routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
     timestamps: Vec<dreamvm_trace::message::TraceTimestampSnapshot>,
 }
@@ -2193,6 +2195,7 @@ impl PendingSelectedScheduleTrace {
         tracee: DreamPid,
         operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
         mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+        scheduler_id: u32,
     ) -> Result<Option<Self>, ()> {
         let routes = vm
             .trace
@@ -2210,8 +2213,10 @@ impl PendingSelectedScheduleTrace {
         }));
         Ok(Some(Self {
             tracee,
+            resume_generation: None,
             operation,
             mfa,
+            scheduler_id,
             routes,
             timestamps,
         }))
@@ -2227,12 +2232,14 @@ impl PendingSelectedScheduleTrace {
             Some(port_table),
             &self.tracee,
             &self.routes,
-            |index, _| {
+            |index, route| {
                 let timestamp = self.timestamps[index];
                 dreamvm_process::ResidentCallTraceRecipe::schedule_event(
                     self.tracee.clone(),
                     self.operation,
                     self.mfa.clone(),
+                    (route.flags & dreamvm_trace::flags::TRACE_SCHED_NO != 0)
+                        .then_some(self.scheduler_id),
                     timestamp,
                 )
             },
@@ -11995,6 +12002,13 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    pub(crate) fn schedule_directory_generation(&self) -> dreamvm_process::DirectoryGeneration {
+        match &self.context.residents {
+            ResidentAccess::Current(resident) => resident.directory_generation(),
+            ResidentAccess::Unleased(_) => unreachable!("a schedule edge owns its running lease"),
+        }
+    }
+
     /// Admit and publish one frozen rootless schedule edge under this lease.
     pub(crate) fn publish_running_schedule_trace(
         &mut self,
@@ -47613,6 +47627,25 @@ impl ProcessKernel {
                 retirement_incident,
             },
         }
+    }
+
+    /// Record the published in edge only on its exact still-admitted task.
+    #[cfg(feature = "beam")]
+    pub(crate) fn finish_schedule_in_retry(&mut self, event: &PendingSelectedScheduleTrace) {
+        let Some(generation) = event.resume_generation else {
+            return;
+        };
+        if self
+            .state
+            .pid_directory_handle()
+            .directory_generation(&event.tracee)
+            != Some(generation)
+        {
+            return;
+        }
+        self.with_beam_task_mut(&event.tracee, |task| {
+            task.pending_schedule_in = Some(generation);
+        });
     }
 
     /// Retry the frozen source-free system FIFO without re-leasing its source.
