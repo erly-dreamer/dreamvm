@@ -73072,7 +73072,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let source = external_word(1);
+            let mut source = external_word(1);
             let incoming_value = ExecutionWord::small(999).unwrap();
             let incoming_value_after = ExecutionWord::small(1_000).unwrap();
             let incoming_number = if insertion == 0 { -1 } else { 32 };
@@ -73108,8 +73108,8 @@ mod tests {
                 )
                 .unwrap();
             let roots = vec![source, source, incoming_key, incoming_value].into_boxed_slice();
-            let original_identity = owner.root_scan_identity(&domain.lease).unwrap();
-            let original_allocation = owner.live_base_and_layout().unwrap();
+            let mut original_identity = owner.root_scan_identity(&domain.lease).unwrap();
+            let mut original_allocation = owner.live_base_and_layout().unwrap();
             let commit = if insertion == 0 {
                 let mut failure = match owner
                     .install_prepared_map_update_point_with_flat_promotion_fault(
@@ -73147,6 +73147,80 @@ mod tests {
                     )
                     .unwrap()
             } else {
+                let (roots, mut receipt) = match owner
+                    .try_install_prepared_nonmoving_map_update_point(
+                        &domain.lease,
+                        120,
+                        roots,
+                        receipt,
+                        Some(promotion),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap()
+                {
+                    Err(pending) => pending,
+                    Ok(_) => panic!("fresh cold slots have no typed-record reserve"),
+                };
+                assert!(
+                    original_identity
+                        .same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),)
+                );
+                assert_eq!(owner.live_base_and_layout().unwrap(), original_allocation);
+                assert_eq!(
+                    roots.as_ref(),
+                    &[source, source, incoming_key, incoming_value]
+                );
+                assert_eq!(receipt.update_generation, 120);
+                let promotion = receipt.take_flat_promotion().unwrap();
+                // The ordinary moving builder reserves typed records without
+                // changing the fixture's existing cold-slot capacity.
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let value = builder.small(17)?;
+                    let tuple = builder.tuple(&[value])?;
+                    builder.select_result(tuple)
+                })
+                .unwrap()
+                .prepare_same_vm_process_term_build(
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([]))
+                        .unwrap(),
+                )
+                .unwrap();
+                let warm = owner
+                    .install_prepared_term_build(
+                        &domain.lease,
+                        roots,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        plan,
+                    )
+                    .unwrap();
+                let roots = warm
+                    .rewritten_existing_roots
+                    .expect("the empty young space moves for the tuple");
+                source = roots[0];
+                assert_eq!(
+                    LiveB5Source::open(&owner).unwrap().descriptor.cold_capacity,
+                    40
+                );
+                original_identity = owner.root_scan_identity(&domain.lease).unwrap();
+                original_allocation = owner.live_base_and_layout().unwrap();
+                let receipt = owner
+                    .prepare_map_update_point_receipt(
+                        &domain.lease,
+                        120,
+                        1,
+                        roots[1],
+                        2,
+                        roots[2],
+                        3,
+                        roots[3],
+                        incoming_hash,
+                        PreparedMapUpdatePointRoute::FlatPromote {
+                            insertion,
+                            pair_count: 32,
+                        },
+                    )
+                    .unwrap();
                 owner
                     .try_install_prepared_nonmoving_map_update_point(
                         &domain.lease,
@@ -73157,9 +73231,7 @@ mod tests {
                         RegionSetFragmentInstallVHeapBase::default(),
                     )
                     .unwrap()
-                    .unwrap_or_else(|_| {
-                        panic!("the original spare descriptor capacity fits promotion")
-                    })
+                    .unwrap_or_else(|_| panic!("the published typed-record reserve fits promotion"))
             };
             let RegionSetMapUpdatePointCommit::Changed {
                 rewritten_existing_roots,
@@ -73259,6 +73331,32 @@ mod tests {
         )
         .unwrap();
         let source = external_word(1);
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(17)?;
+            let tuple = builder.tuple(&[value])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let warm = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([source]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let source = warm
+            .rewritten_existing_roots
+            .expect("the empty young space moves for the tuple")[0];
+        assert_eq!(
+            LiveB5Source::open(&owner).unwrap().descriptor.cold_capacity,
+            40
+        );
         let incoming_key = ExecutionWord::atom(atoms[32].index()).unwrap();
         let value = ExecutionWord::small(7).unwrap();
         let mut exact_order = (0_usize..33).collect::<Vec<_>>();
