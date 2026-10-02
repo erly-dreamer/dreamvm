@@ -5112,7 +5112,7 @@ impl SealedUniqueFragment {
                 .backing
                 .fragment_storage
                 .resolve_location(entry.detached_root)
-                .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+                .ok_or(FragmentBuildRejection::ManifestLocus)?;
             self.backing
                 .fragment_storage
                 .object_fields(resolved)

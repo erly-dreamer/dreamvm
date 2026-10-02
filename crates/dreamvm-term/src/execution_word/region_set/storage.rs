@@ -83,19 +83,19 @@ use super::{
 
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
-    FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, PreparedFragmentDescriptor,
-    PreparedFragmentFlatMap,
+    FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, LiteralResidentCoordinate,
+    PreparedFragmentDescriptor, PreparedFragmentFlatMap,
 };
 #[cfg(test)]
 use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
 use super::super::fragment_lifecycle::{
-    DetachedInlineTerm, DetachedTerm, DetachedTermStorage, FragmentHeapCopyAdmissionFailure,
-    FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource, FragmentHeapCopyTransferFailure,
-    FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit, ModuleLiteralSourceOrigin,
-    OwnedTerm, OwnedTermCohortAtomResolver, OwnedTermImportBatchPreparationRejection,
-    PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermCohortRole,
-    PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
-    PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermCohort,
+    DetachedInlineTerm, DetachedModuleLiteralOrigin, DetachedTerm, DetachedTermStorage,
+    FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
+    FragmentHeapCopyTransferFailure, FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit,
+    ModuleLiteralSourceOrigin, OwnedTerm, OwnedTermCohortAtomResolver,
+    OwnedTermImportBatchPreparationRejection, PreparedOwnedTerm, PreparedOwnedTermCohort,
+    PreparedOwnedTermCohortRole, PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole,
+    PreparedOwnedTermStorage, PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermCohort,
     PreparedSharedOwnedTermImport, RegionSetDetachBinaryManifestEntry, SealedUniqueFragment,
     SelectedUniqueFragmentRoot, SelectedUniqueFragmentRootBatch, SharedFragmentRoot,
     SharedRootPublicationRejection, UniqueFragmentTransferRejection,
@@ -19184,6 +19184,10 @@ pub struct RegionSetFragmentDetachReport {
     /// Maximum requested bytes represented by simultaneous typed Vec element
     /// capacities owned by the inverse-copy planner.
     pub planner_vec_payload_requested_bytes_peak: usize,
+    /// Physical bytes retained by exact detached literal-origin metadata.
+    pub literal_origin_metadata_requested_bytes: usize,
+    /// Allocations retained by exact detached literal-origin metadata.
+    pub literal_origin_metadata_requested_allocations: usize,
     /// Exact structural validation, transient, and retained-backing report.
     pub structural: StructuralFragmentSealReport,
     /// Exact requested bytes retained by the sealed structural backing.
@@ -20448,8 +20452,113 @@ impl<'owner> LiveB5Source<'owner> {
         fragment
             .detached_module_literal_origins()
             .iter()
-            .find(|entry| entry.detached_root == root)
+            .find(|entry| entry.detached_root == root.root_location())
             .map(|entry| (&entry.origin, entry.source_root))
+    }
+
+    fn lookup_literal_origin(
+        &self,
+        vm: &crate::vm_identity::VmIdentityDomain,
+        fragment: &FragmentHeapCopySource,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<LiteralResidentCoordinate>, FragmentHeapCopyRejection> {
+        let Some((origin, source_root)) = Self::literal_origin_for_fragment(fragment, root) else {
+            return Ok(None);
+        };
+        if !origin.belongs_to_vm(vm) {
+            return Err(FragmentHeapCopyRejection::Admission(
+                FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+            ));
+        }
+        let Some(entry) = self
+            .literal_origins
+            .iter()
+            .find(|entry| entry.source_root == source_root && entry.origin.same_source(origin))
+        else {
+            return Ok(None);
+        };
+        let location = RelocationWordLocation::Root(0);
+        match entry
+            .word
+            .decode()
+            .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+        {
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, index, kind) = self
+                    .direct_coordinate(reference, location)
+                    .map_err(map_fragment_relocation_rejection)?;
+                Ok(Some(LiteralResidentCoordinate::Direct {
+                    space,
+                    index,
+                    kind,
+                }))
+            }
+            DecodedExecutionWord::External(reference) => {
+                self.validate_external(reference, location)
+                    .map_err(map_fragment_relocation_rejection)?;
+                Ok(Some(LiteralResidentCoordinate::Cold {
+                    kind: reference.kind(),
+                    slot: reference.owner_slot(),
+                    offset: reference.word_offset(),
+                }))
+            }
+            _ => Err(FragmentHeapCopyRejection::InvalidReference),
+        }
+    }
+
+    fn lookup_planned_literal_origin(
+        vm: &crate::vm_identity::VmIdentityDomain,
+        fragment: &FragmentHeapCopySource,
+        root: ResolvedFragmentRoot,
+        previous: (&[FragmentHeapCopySource], &[FragmentCopyPlan]),
+    ) -> Result<Option<LiteralResidentCoordinate>, FragmentHeapCopyRejection> {
+        let Some((origin, source_root)) = Self::literal_origin_for_fragment(fragment, root) else {
+            return Ok(None);
+        };
+        if !origin.belongs_to_vm(vm) {
+            return Err(FragmentHeapCopyRejection::Admission(
+                FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+            ));
+        }
+        if previous.0.len() != previous.1.len() {
+            return Err(FragmentHeapCopyRejection::InvalidRoot);
+        }
+        for (prior_fragment, plan) in previous.0.iter().zip(previous.1) {
+            for object in plan.objects() {
+                let Some((prior_origin, prior_root)) =
+                    Self::literal_origin_for_fragment(prior_fragment, object.root)
+                else {
+                    continue;
+                };
+                if source_root != prior_root || !origin.same_source(prior_origin) {
+                    continue;
+                }
+                return Ok(Some(
+                    object.reused.unwrap_or(match object.placement {
+                        FragmentCopyPlacement::Direct { index, kind } => {
+                            LiteralResidentCoordinate::Direct {
+                                space: DirectSpace::Young,
+                                index,
+                                kind,
+                            }
+                        }
+                        FragmentCopyPlacement::Cold { zero_based_slot } => {
+                            LiteralResidentCoordinate::Cold {
+                                kind: ExternalKind::Boxed,
+                                slot: u32::try_from(
+                                    zero_based_slot
+                                        .checked_add(1)
+                                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                )
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                                offset: 0,
+                            }
+                        }
+                    }),
+                ));
+            }
+        }
+        Ok(None)
     }
 
     fn append_prepared_literal_origins(
@@ -20467,6 +20576,9 @@ impl<'owner> LiveB5Source<'owner> {
         let mut additional = 0usize;
         for (fragment, plan) in fragments.iter().zip(plans) {
             for object in plan.objects() {
+                if object.reused.is_some() {
+                    continue;
+                }
                 let Some((origin, _)) = Self::literal_origin_for_fragment(fragment, object.root)
                 else {
                     continue;
@@ -20493,6 +20605,9 @@ impl<'owner> LiveB5Source<'owner> {
             .ok_or(FragmentHeapCopyRejection::Capacity)?;
         for (fragment, plan) in fragments.iter().zip(plans) {
             for object in plan.objects() {
+                if object.reused.is_some() {
+                    continue;
+                }
                 let Some((origin, source_root)) =
                     Self::literal_origin_for_fragment(fragment, object.root)
                 else {
@@ -22612,7 +22727,7 @@ impl RegionSetOwner {
     ///
     /// Returns a closed-owner or physical-capacity overflow rejection.
     #[doc(hidden)]
-    pub fn literal_origin_metadata_bytes(&self) -> Result<usize, B5ProjectionRejection> {
+    fn literal_origin_metadata_bytes(&self) -> Result<usize, B5ProjectionRejection> {
         self.live_header()?
             .literal_origins
             .capacity()
@@ -26519,33 +26634,38 @@ impl RegionSetOwner {
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
-                let plan = FragmentCopyPlan::prepare_module_literal(
+                let plan = FragmentCopyPlan::prepare_qualified(
                     fragment,
                     next_direct,
                     source.descriptor.cold_len,
                     &copy_faults,
+                    &source,
+                    &lease.vm_identity_domain(),
+                    true,
+                    Some((&sources[..index], &plans)),
                 )?;
                 if !plan.descriptor_inputs.is_empty()
                     || plan.binary_inputs.iter().any(Option::is_some)
                     || plan.direct_starts.len() != plan.direct_words
                     || plan.objects().iter().any(|object| {
-                        object.binary_lease_slot.is_some()
-                            || !matches!(
-                                (object.root.shape(), object.placement),
-                                (
-                                    FragmentObjectShape::Tuple,
-                                    FragmentCopyPlacement::Direct {
-                                        kind: DirectKind::Boxed,
-                                        ..
-                                    }
-                                ) | (
-                                    FragmentObjectShape::Cons,
-                                    FragmentCopyPlacement::Direct {
-                                        kind: DirectKind::Cons,
-                                        ..
-                                    }
-                                )
-                            )
+                        object.reused.is_none()
+                            && (object.binary_lease_slot.is_some()
+                                || !matches!(
+                                    (object.root.shape(), object.placement),
+                                    (
+                                        FragmentObjectShape::Tuple,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::Cons,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Cons,
+                                            ..
+                                        }
+                                    )
+                                ))
                     })
                 {
                     return Ok(None);
@@ -37107,20 +37227,16 @@ impl RegionSetOwner {
             }
         }
 
-        let plan = match module_literal_hamt_state {
-            Some(_) => FragmentCopyPlan::prepare_module_literal(
-                fragment,
-                source.descriptor.young_len,
-                source.descriptor.cold_len,
-                copy_faults,
-            )?,
-            None => FragmentCopyPlan::prepare(
-                fragment,
-                source.descriptor.young_len,
-                source.descriptor.cold_len,
-                copy_faults,
-            )?,
-        };
+        let plan = FragmentCopyPlan::prepare_qualified(
+            fragment,
+            source.descriptor.young_len,
+            source.descriptor.cold_len,
+            copy_faults,
+            &source,
+            &lease.vm_identity_domain(),
+            module_literal_hamt_state.is_some(),
+            None,
+        )?;
         if let Some(expected) = expected_exported_roots
             && plan.exported().len() != expected
         {
@@ -37267,9 +37383,16 @@ impl RegionSetOwner {
                     rejection,
                 ))
             })?;
-        let reachability = trace_b5_reachability(&candidate_source, &exported_roots)
-            .map_err(map_fragment_import_scan_rejection)?;
+        let reachability = trace_b5_reachability_charging_descriptor_suffix(
+            &candidate_source,
+            &exported_roots,
+            source.descriptor.cold_len,
+        )
+        .map_err(map_fragment_import_scan_rejection)?;
         for object in plan.objects() {
+            if object.reused.is_some() {
+                continue;
+            }
             match object.placement {
                 FragmentCopyPlacement::Direct { index, .. }
                     if reachability.object_marks(DirectSpace::Young)[index] == 0 =>
@@ -37346,6 +37469,9 @@ impl RegionSetOwner {
         for (fragment, plan) in fragments.iter().zip(plans) {
             let plan_start = words.len();
             for object in plan.objects() {
+                if object.reused.is_some() {
+                    continue;
+                }
                 let FragmentCopyPlacement::Direct { index, kind } = object.placement else {
                     return Err(FragmentHeapCopyRejection::InvalidReference);
                 };
@@ -37559,16 +37685,16 @@ impl RegionSetOwner {
         let mut next_descriptor = source.descriptor.cold_len;
         let mut exported_root_count = 0usize;
         for (source_index, fragment) in fragments.iter().enumerate() {
-            let plan = if fragment.module_literal_hamt_states().is_some() {
-                FragmentCopyPlan::prepare_module_literal(
-                    fragment,
-                    next_direct,
-                    next_descriptor,
-                    copy_faults,
-                )?
-            } else {
-                FragmentCopyPlan::prepare(fragment, next_direct, next_descriptor, copy_faults)?
-            };
+            let plan = FragmentCopyPlan::prepare_qualified(
+                fragment,
+                next_direct,
+                next_descriptor,
+                copy_faults,
+                &source,
+                &lease.vm_identity_domain(),
+                fragment.module_literal_hamt_states().is_some(),
+                Some((&fragments[..source_index], &plans)),
+            )?;
             let root_count = plan.exported().len();
             exported_root_count = exported_root_count
                 .checked_add(root_count)
@@ -37915,23 +38041,24 @@ impl RegionSetOwner {
                     && plan.binary_inputs.iter().all(Option::is_none)
                     && plan.direct_starts.len() == plan.direct_words
                     && plan.objects().iter().all(|object| {
-                        object.binary_lease_slot.is_none()
-                            && matches!(
-                                (object.root.shape(), object.placement),
-                                (
-                                    FragmentObjectShape::Tuple,
-                                    FragmentCopyPlacement::Direct {
-                                        kind: DirectKind::Boxed,
-                                        ..
-                                    }
-                                ) | (
-                                    FragmentObjectShape::Cons,
-                                    FragmentCopyPlacement::Direct {
-                                        kind: DirectKind::Cons,
-                                        ..
-                                    }
-                                )
-                            )
+                        object.reused.is_some()
+                            || (object.binary_lease_slot.is_none()
+                                && matches!(
+                                    (object.root.shape(), object.placement),
+                                    (
+                                        FragmentObjectShape::Tuple,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::Cons,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Cons,
+                                            ..
+                                        }
+                                    )
+                                ))
                     })
             })
         {
@@ -38390,17 +38517,9 @@ impl RegionSetOwner {
                     rejection,
                 ))
             })?;
-        // The source descriptor prefix retains its existing binary charges.
-        // Traverse it for validity and aliases, but charge only new edges,
-        // including both imported and enclosing-builder binary descriptors.
-        let first_charged_descriptor = if matches!(
-            output_plan,
-            MultiFragmentOutputPlan::ImportedTermBuild { .. }
-        ) {
-            source.descriptor.cold_len
-        } else {
-            0
-        };
+        // Existing descriptor edges keep their already-settled binary charge,
+        // including literal objects whose coordinates were physically reused.
+        let first_charged_descriptor = source.descriptor.cold_len;
         let reachability = trace_b5_reachability_charging_descriptor_suffix(
             &candidate_source,
             &exported_roots,
@@ -38409,6 +38528,9 @@ impl RegionSetOwner {
         .map_err(map_fragment_import_scan_rejection)?;
         for plan in &plans {
             for object in plan.objects() {
+                if object.reused.is_some() {
+                    continue;
+                }
                 match object.placement {
                     FragmentCopyPlacement::Direct { index, .. }
                         if reachability.object_marks(DirectSpace::Young)[index] == 0 =>
@@ -46925,6 +47047,9 @@ fn initialize_fragment_copy_objects(
 ) -> Result<(), FragmentHeapCopyRejection> {
     for object_index in 0..plan.objects().len() {
         let object = plan.objects()[object_index];
+        if object.reused.is_some() {
+            continue;
+        }
         match object.placement {
             FragmentCopyPlacement::Direct { index, kind } => {
                 if let Some(binary) = plan.take_binary_input(object_index)? {
@@ -47342,6 +47467,21 @@ fn fragment_root_word(
     destination_base: NonNull<u8>,
     destination: &DirectLayout,
 ) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
+    if let Some(coordinate) = plan.reused_coordinate(root)? {
+        return match coordinate {
+            LiteralResidentCoordinate::Direct { space, index, kind } => {
+                let pointer =
+                    destination_direct_pointer(destination_base, destination, space, index)
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                ExecutionWord::direct(pointer, kind)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+            }
+            LiteralResidentCoordinate::Cold { kind, slot, offset } => {
+                ExecutionWord::external(kind, slot, offset)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+            }
+        };
+    }
     match plan.placement(root)? {
         FragmentCopyPlacement::Direct { index, kind } => {
             let pointer = destination_direct_pointer(
@@ -49251,6 +49391,53 @@ fn seal_region_set_detach_traversal(
     })?;
     let object_count = nodes.len();
     let segment = SegmentId::new(1).expect("one is a valid Fragment segment");
+    let origin_count = nodes
+        .iter()
+        .filter(|node| {
+            source
+                .literal_origins
+                .iter()
+                .any(|entry| entry.word == node.word)
+        })
+        .count();
+    let mut literal_origins = Vec::new();
+    literal_origins
+        .try_reserve_exact(origin_count)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    let literal_origin_metadata_requested_bytes = literal_origins
+        .capacity()
+        .checked_mul(size_of::<DetachedModuleLiteralOrigin>())
+        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+    let literal_origin_metadata_requested_allocations = usize::from(origin_count != 0);
+    let vm = lease.vm_identity_domain();
+    for node in &nodes {
+        let Some(entry) = source
+            .literal_origins
+            .iter()
+            .find(|entry| entry.word == node.word)
+        else {
+            continue;
+        };
+        if !entry.origin.belongs_to_vm(&vm) {
+            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        let shape = if node.shape == FragmentObjectShape::Cons {
+            FragmentRootShape::Cons
+        } else {
+            FragmentRootShape::Boxed
+        };
+        literal_origins.push(DetachedModuleLiteralOrigin {
+            detached_root: FragmentRootLocation::from_region_set_detach(
+                shape,
+                segment,
+                node.offset,
+            ),
+            origin: entry.origin.clone(),
+            source_root: entry.source_root,
+        });
+    }
+    let literal_origins = finish_exact_box(literal_origins, origin_count)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     let mut words = Vec::new();
     faults.check(RegionSetFragmentDetachFaultPoint::WordBackingAllocation)?;
     words
@@ -50240,6 +50427,9 @@ fn seal_region_set_detach_traversal(
     .into_iter()
     .max()
     .unwrap_or(0);
+    let planner_vec_payload_requested_bytes_peak = planner_vec_payload_requested_bytes_peak
+        .checked_add(literal_origin_metadata_requested_bytes)
+        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     let reachable_node_capacity = nodes.capacity();
     let reachable_index_capacity = index.capacity();
     let binary_carrier_index_capacity = binary_carriers.capacity();
@@ -50298,7 +50488,10 @@ fn seal_region_set_detach_traversal(
     };
     #[cfg(not(test))]
     let fragment = lease.seal_region_set_detach(proof, manifest_entries);
-    let fragment = fragment.map_err(RegionSetFragmentDetachRejection::Fragment)?;
+    let mut fragment = fragment.map_err(RegionSetFragmentDetachRejection::Fragment)?;
+    fragment
+        .install_detached_module_literal_origins(literal_origins)
+        .map_err(RegionSetFragmentDetachRejection::Fragment)?;
     let (
         retained_manifest_requested_bytes,
         retained_manifest_requested_allocations,
@@ -50308,6 +50501,8 @@ fn seal_region_set_detach_traversal(
         fragment,
         active_writable_slots,
         report: RegionSetFragmentDetachReport {
+            literal_origin_metadata_requested_bytes,
+            literal_origin_metadata_requested_allocations,
             source_projection_plan_capacity: 0,
             source_projection_requested_bytes: 0,
             exported_roots: roots.len(),

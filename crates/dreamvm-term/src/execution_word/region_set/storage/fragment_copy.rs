@@ -487,10 +487,25 @@ pub(super) enum FragmentCopyPlacement {
     Cold { zero_based_slot: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiteralResidentCoordinate {
+    Direct {
+        space: DirectSpace,
+        index: usize,
+        kind: DirectKind,
+    },
+    Cold {
+        kind: ExternalKind,
+        slot: u32,
+        offset: u64,
+    },
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PlannedFragmentObject {
     pub(super) root: ResolvedFragmentRoot,
     pub(super) placement: FragmentCopyPlacement,
+    pub(super) reused: Option<LiteralResidentCoordinate>,
     pub(super) binary_lease_slot: Option<usize>,
     pub(super) initializes_binary_lease: bool,
 }
@@ -636,6 +651,7 @@ impl FragmentCopyPlan {
             first_descriptor_slot,
             copy_faults,
             FragmentCopyMapMode::Canonical,
+            None,
         )
     }
 
@@ -651,15 +667,53 @@ impl FragmentCopyPlan {
             first_descriptor_slot,
             copy_faults,
             FragmentCopyMapMode::ModuleLiteral,
+            None,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one copy transaction retains exact mode, destination qualification, and earlier source plans"
+    )]
+    pub(super) fn prepare_qualified(
+        source: &FragmentHeapCopySource,
+        first_direct_index: usize,
+        first_descriptor_slot: usize,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+        resident: &LiveB5Source<'_>,
+        vm: &crate::vm_identity::VmIdentityDomain,
+        module_literal: bool,
+        previous: Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+    ) -> Result<Self, FragmentHeapCopyRejection> {
+        Self::prepare_with_map_mode(
+            source,
+            first_direct_index,
+            first_descriptor_slot,
+            copy_faults,
+            if module_literal {
+                FragmentCopyMapMode::ModuleLiteral
+            } else {
+                FragmentCopyMapMode::Canonical
+            },
+            Some((resident, vm, previous)),
+        )
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "borrowed current destination and earlier validated plans remain invocation-local"
+    )]
     fn prepare_with_map_mode(
         source: &FragmentHeapCopySource,
         first_direct_index: usize,
         first_descriptor_slot: usize,
         copy_faults: &FragmentHeapCopyFaultSelector,
         map_mode: FragmentCopyMapMode,
+        reuse: Option<(
+            &LiveB5Source<'_>,
+            &crate::vm_identity::VmIdentityDomain,
+            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+        )>,
     ) -> Result<Self, FragmentHeapCopyRejection> {
         let root_count = source.root_count();
         let mut roots = Vec::new();
@@ -997,6 +1051,34 @@ impl FragmentCopyPlan {
             }
         }
 
+        let mut reused_by_locus = HashMap::new();
+        if let Some((resident, vm, previous)) = reuse {
+            for root in &discovered {
+                let coordinate = match resident.lookup_literal_origin(vm, source, *root)? {
+                    Some(coordinate) => Some(coordinate),
+                    None => match previous {
+                        Some(previous) => LiveB5Source::lookup_planned_literal_origin(
+                            vm, source, *root, previous,
+                        )?,
+                        None => None,
+                    },
+                };
+                if let Some(coordinate) = coordinate {
+                    reused_by_locus
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    reused_by_locus.insert(FragmentLocus::from(*root), coordinate);
+                }
+            }
+        }
+        // Discovery above validates complete source ownership. Prepared owners
+        // for reused objects are not transferred into a duplicate descriptor.
+        resource_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
+        magic_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
+        binary_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
+        binary_lease_by_carrier.retain(|carrier, _| binary_by_locus.values().any(|binary|
+            matches!(binary, UnplacedFragmentBinary::Leased { carrier: used, .. } if used == carrier)));
+
         let object_count = discovered.len();
         #[cfg(test)]
         let discovered_capacity = discovered.capacity();
@@ -1014,20 +1096,21 @@ impl FragmentCopyPlan {
         let descriptor_count = discovered
             .iter()
             .filter(|root| {
-                matches!(
-                    root.shape(),
-                    FragmentObjectShape::Float
-                        | FragmentObjectShape::BigInt
-                        | FragmentObjectShape::Ref
-                        | FragmentObjectShape::Port
-                        | FragmentObjectShape::Pid
-                        | FragmentObjectShape::Fun
-                        | FragmentObjectShape::NativeRecord
-                        | FragmentObjectShape::FlatMap
-                        | FragmentObjectShape::HamtMap
-                        | FragmentObjectShape::Resource
-                        | FragmentObjectShape::MagicRef
-                )
+                !reused_by_locus.contains_key(&FragmentLocus::from(**root))
+                    && matches!(
+                        root.shape(),
+                        FragmentObjectShape::Float
+                            | FragmentObjectShape::BigInt
+                            | FragmentObjectShape::Ref
+                            | FragmentObjectShape::Port
+                            | FragmentObjectShape::Pid
+                            | FragmentObjectShape::Fun
+                            | FragmentObjectShape::NativeRecord
+                            | FragmentObjectShape::FlatMap
+                            | FragmentObjectShape::HamtMap
+                            | FragmentObjectShape::Resource
+                            | FragmentObjectShape::MagicRef
+                    )
             })
             .count()
             .checked_add(binary_lease_by_carrier.len())
@@ -1055,6 +1138,30 @@ impl FragmentCopyPlan {
             let mut binary_input = None;
             let mut binary_lease_slot = None;
             let mut initializes_binary_lease = false;
+            let reused = reused_by_locus.get(&FragmentLocus::from(root)).copied();
+            if let Some(coordinate) = reused {
+                let placement = match coordinate {
+                    LiteralResidentCoordinate::Direct { index, kind, .. } => {
+                        FragmentCopyPlacement::Direct { index, kind }
+                    }
+                    LiteralResidentCoordinate::Cold { slot, .. } => FragmentCopyPlacement::Cold {
+                        zero_based_slot: (slot - 1) as usize,
+                    },
+                };
+                let index = objects.len();
+                if by_locus.insert(FragmentLocus::from(root), index).is_some() {
+                    return Err(FragmentHeapCopyRejection::DuplicateObject);
+                }
+                objects.push(PlannedFragmentObject {
+                    root,
+                    placement,
+                    reused,
+                    binary_lease_slot: None,
+                    initializes_binary_lease: false,
+                });
+                binary_inputs.push(None);
+                continue;
+            }
             let placement = match root.shape() {
                 FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
                     let fields = source
@@ -1099,47 +1206,55 @@ impl FragmentCopyPlan {
                         .checked_add(descriptor_inputs.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     let input = match root.shape() {
-                        FragmentObjectShape::Float | FragmentObjectShape::BigInt => match source
-                            .storage()
-                            .numeric_projection(root)
-                            .map_err(FragmentHeapCopyRejection::Projection)?
-                        {
-                            FragmentNumericProjection::FloatBits(bits) => {
-                                let value = f64::from_bits(bits);
-                                PreparedFragmentDescriptor::Resident(
-                                    ResidentDescriptorInput::Float(
-                                        ResidentFloatDescriptor::new(value).map_err(|_| {
-                                            FragmentHeapCopyRejection::InvalidNumeric
-                                        })?,
-                                    ),
-                                )
-                            }
-                            FragmentNumericProjection::BigInt { sign, limbs } => {
-                                let mut copied = Vec::new();
-                                copied
-                                    .try_reserve_exact(limbs.len())
-                                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                                if !has_exact_capacity(&copied, limbs.len()) {
-                                    return Err(FragmentHeapCopyRejection::Allocation);
+                        FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                            match source
+                                .storage()
+                                .numeric_projection(root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?
+                            {
+                                FragmentNumericProjection::FloatBits(bits) => {
+                                    let value = f64::from_bits(bits);
+                                    PreparedFragmentDescriptor::Resident(
+                                        ResidentDescriptorInput::Float(
+                                            ResidentFloatDescriptor::new(value).map_err(|_| {
+                                                FragmentHeapCopyRejection::InvalidNumeric
+                                            })?,
+                                        ),
+                                    )
                                 }
-                                copied.extend(limbs.iter());
-                                let sign = match sign {
-                                    FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
-                                    FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
-                                };
-                                PreparedFragmentDescriptor::Resident(
-                                    ResidentDescriptorInput::BigInt(
-                                        ResidentBigIntDescriptor::new(
-                                            sign,
-                                            finish_exact_box(copied, limbs.len()).map_err(
-                                                |_| FragmentHeapCopyRejection::Allocation,
+                                FragmentNumericProjection::BigInt { sign, limbs } => {
+                                    let mut copied = Vec::new();
+                                    copied
+                                        .try_reserve_exact(limbs.len())
+                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                                    if !has_exact_capacity(&copied, limbs.len()) {
+                                        return Err(FragmentHeapCopyRejection::Allocation);
+                                    }
+                                    copied.extend(limbs.iter());
+                                    let sign = match sign {
+                                        FragmentBigIntSign::Positive => {
+                                            ResidentBigIntSign::Positive
+                                        }
+                                        FragmentBigIntSign::Negative => {
+                                            ResidentBigIntSign::Negative
+                                        }
+                                    };
+                                    PreparedFragmentDescriptor::Resident(
+                                        ResidentDescriptorInput::BigInt(
+                                            ResidentBigIntDescriptor::new(
+                                                sign,
+                                                finish_exact_box(copied, limbs.len()).map_err(
+                                                    |_| FragmentHeapCopyRejection::Allocation,
+                                                )?,
+                                            )
+                                            .map_err(
+                                                |_| FragmentHeapCopyRejection::InvalidNumeric,
                                             )?,
-                                        )
-                                        .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
-                                    ),
-                                )
+                                        ),
+                                    )
+                                }
                             }
-                        },
+                        }
                         FragmentObjectShape::Ref
                         | FragmentObjectShape::Port
                         | FragmentObjectShape::Pid => {
@@ -1549,6 +1664,7 @@ impl FragmentCopyPlan {
             objects.push(PlannedFragmentObject {
                 root,
                 placement,
+                reused,
                 binary_lease_slot,
                 initializes_binary_lease,
             });
@@ -1576,6 +1692,9 @@ impl FragmentCopyPlan {
         }
         direct_starts.resize(direct_words, DirectStartShape::Interior);
         for object in &objects {
+            if object.reused.is_some() {
+                continue;
+            }
             if let FragmentCopyPlacement::Direct { index, kind } = object.placement {
                 let local = index
                     .checked_sub(first_direct_index)
@@ -2001,6 +2120,17 @@ impl FragmentCopyPlan {
 
     pub(super) fn exported(&self) -> &[usize] {
         &self.exported
+    }
+
+    pub(super) fn reused_coordinate(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<LiteralResidentCoordinate>, FragmentHeapCopyRejection> {
+        self.by_locus
+            .get(&FragmentLocus::from(root))
+            .and_then(|index| self.objects.get(*index))
+            .map(|object| object.reused)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
     pub(super) fn placement(
