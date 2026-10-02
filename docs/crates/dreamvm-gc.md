@@ -597,3 +597,9 @@ publish on success. A miss retains one transient publication-qualified point
 receipt; its complete-root handoff rechecks that publication and the original
 source words before moving. The interpreter holder remains the durable source
 across cancellation or retry, and no partial root inventory permits movement.
+
+Map point removal lends its exact holder map and key to the existing nonmoving
+point installer. Its receipt uses the key role for both key and unused value
+qualification. A miss retains that same receipt under the stopped lease, then
+rebinds both roles to the complete key ordinal before moving installation. No
+local word cohort survives owner movement or becomes a separate root owner.

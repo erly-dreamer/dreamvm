@@ -1908,3 +1908,9 @@ roles to a nonmoving installer under the retained request and dispatch owner.
 Selection, route, hash, category namespace and quiescent semantic state must
 match before the callback runs. Only the current result slot may change; a
 miss retains the original holder for complete inventory admission.
+
+Map point removal lends its exact holder map and key to the existing nonmoving
+point installer. Its receipt uses the key role for both key and unused value
+qualification. A miss retains that same receipt under the stopped lease, then
+rebinds both roles to the complete key ordinal before moving installation. No
+local word cohort survives owner movement or becomes a separate root owner.

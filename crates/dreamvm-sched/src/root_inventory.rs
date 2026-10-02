@@ -3226,57 +3226,6 @@ impl<'roots> RunningRootInventory<'roots> {
         Ok(commit)
     }
 
-    /// Install one selected point deletion under the complete running roots.
-    ///
-    /// The source and key roles may alias when a map is used as its own key.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "exact map coordinates and stopped-owner authorities join in one transaction"
-    )]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal retains the exact move-only retry owner without allocating on failure"
-    )]
-    pub(crate) fn install_map_remove_point(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        update_generation: u64,
-        current_map_category_ordinal: usize,
-        key_category_ordinal: usize,
-        hash: u64,
-        route: dreamvm_term::PreparedMapUpdatePointRoute,
-    ) -> Result<
-        dreamvm_gc::ProcessRegionMapUpdatePointCommit,
-        dreamvm_gc::ProcessRegionMapUpdatePointFailure<RootInventoryAdmissionError>,
-    > {
-        let (_, commit) = heap_scope.install_map_remove_point(
-            term_lease,
-            update_generation,
-            hash,
-            route,
-            |owner_admission| {
-                let inventory = self.admit(owner_admission)?;
-                let translate = |category_ordinal| {
-                    inventory
-                        .category_global_ordinal(RootCategory::ResidentMapUpdate, category_ordinal)
-                        .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                            segment: RootCountSegment::Category(RootCategory::ResidentMapUpdate),
-                            declared: category_ordinal,
-                            observed: inventory.ranges.ranges
-                                [RootCategory::ResidentMapUpdate.index()]
-                            .len,
-                        }))
-                };
-                let current = translate(current_map_category_ordinal)?;
-                let key = translate(key_category_ordinal)?;
-                let (roots, zero) = inventory.into_process_region_install_parts();
-                Ok((roots, zero, current, key))
-            },
-        )?;
-        Ok(commit)
-    }
-
     /// Drive one retained running or taskless deferred-message placeholder.
     pub(crate) fn drive_deferred_message_slice(
         self,

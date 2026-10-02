@@ -3726,3 +3726,9 @@ Noncollecting slot boundaries count or admit no complete GC inventory. A
 requested collection counts the stopped roots once, after trace-start
 publication, then enters the existing lexical collector. Reduction accounting
 and max-heap enforcement remain active on noncollecting slots.
+
+Map point removal lends its exact holder map and key to the existing nonmoving
+point installer. Its receipt uses the key role for both key and unused value
+qualification. A miss retains that same receipt under the stopped lease, then
+rebinds both roles to the complete key ordinal before moving installation. No
+local word cohort survives owner movement or becomes a separate root owner.

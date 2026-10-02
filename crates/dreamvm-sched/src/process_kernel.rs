@@ -24258,26 +24258,108 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
                 use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
 
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-                let installed = self.with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        inventory.install_map_remove_point(
-                            heap_scope,
-                            term_lease,
+                fn complete_failure(
+                    failure: PointFailure<core::convert::Infallible>,
+                ) -> PointFailure<crate::root_inventory::RootInventoryAdmissionError>
+                {
+                    match failure {
+                        PointFailure::Inventory { rejection, .. } => match rejection {},
+                        PointFailure::TermDomain {
+                            rejection,
+                            promotion,
+                        } => PointFailure::TermDomain {
+                            rejection,
+                            promotion,
+                        },
+                        PointFailure::Prepare {
+                            rejection,
+                            promotion,
+                        } => PointFailure::Prepare {
+                            rejection,
+                            promotion,
+                        },
+                        PointFailure::RootScratchAllocationFailure { promotion } => {
+                            PointFailure::RootScratchAllocationFailure { promotion }
+                        }
+                        PointFailure::CommitInvariant { promotion } => {
+                            PointFailure::CommitInvariant { promotion }
+                        }
+                        PointFailure::Install(failure) => PointFailure::Install(failure),
+                    }
+                }
+                let lease = self.context.state.term_domain_lease();
+                let local = task.interp.with_map_remove_point_install_slots(
+                    &request,
+                    selection,
+                    current_map_role,
+                    key_role,
+                    hash,
+                    route,
+                    |current_map, key| {
+                        heap_scope.try_install_nonmoving_map_remove_point(
+                            lease,
                             request.update_generation(),
-                            current_map_role,
-                            key_role,
+                            current_map,
+                            key,
                             hash,
                             route,
                         )
                     },
                 );
+                let installed = match local {
+                    Err(failure) => {
+                        let failure = task
+                            .interp
+                            .abort_map_update_settlement(request)
+                            .err()
+                            .unwrap_or(failure);
+                        return RunningMapUpdateSettlement::Fatal(failure);
+                    }
+                    Ok(Err(failure)) => Ok(Err(complete_failure(failure))),
+                    Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit))) => {
+                        Ok(Ok(commit))
+                    }
+                    Ok(Ok(dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(
+                        pending,
+                    ))) => {
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let root_plan = RootCountPlan::running(
+                            self.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                        );
+                        let mut pending_slot = Some(pending);
+                        let result = self.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                inventory.install_prepared_map_update_point(
+                                    heap_scope,
+                                    term_lease,
+                                    pending_slot
+                                        .take()
+                                        .expect("one removal miss consumes its receipt"),
+                                    current_map_role,
+                                    key_role,
+                                    key_role,
+                                )
+                            },
+                        );
+                        if let Some(pending) = pending_slot {
+                            if let Some(incident) = retire_selected_send_values(pending) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                                report_running_resident_stateless_build_retirement(
+                                    true,
+                                    "map removal outer inventory refusal",
+                                );
+                            }
+                        }
+                        result
+                    }
+                };
                 let commit = match installed {
                     Ok(Ok(commit)) => commit,
                     Ok(Err(PointFailure::RootScratchAllocationFailure { .. }))
