@@ -112,6 +112,12 @@ Refusal retains the original batch. Compound batches retain their ordinary
 complete-root moving import path and contained source retirement. Both paths share
 the same output encoding and output-scratch fault check.
 
+Resident semantic role canonicalization classifies small integers, atoms and
+nil without constructing an owned semantic source whose scalar result would
+be discarded. It retains targeted owner and current VM marker qualification
+before scalar validation, including canonical atom admission. Object roles
+continue through the existing semantic projection and identity binding.
+
 Activated tuple/cons graphs containing frozen FlatMap or external fun literals
 can use the
 existing checked tail writer before resident root admission when direct words,

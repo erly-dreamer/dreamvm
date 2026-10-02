@@ -7893,6 +7893,42 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 LiveResidentSemanticObject::Descriptor(reference),
             )));
         }
+        // Canonicalization needs no owned semantic view for an immediate, but
+        // keeps the same owner and VM checks before validating its scalar value.
+        if matches!(
+            word.decode(),
+            Ok(DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil
+                | DecodedExecutionWord::NonValue)
+        ) {
+            let source = LiveB5Source::open_region_set_detach(owner).map_err(|_| {
+                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            source.marker().current_vm_wire_identity().map_err(|_| {
+                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            match word.decode().map_err(|_| {
+                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentWord)
+            })? {
+                DecodedExecutionWord::Small(value) => {
+                    CanonicalSmall::new(value).map_err(map_map_update_plan_rejection)?;
+                }
+                DecodedExecutionWord::Atom(index) => {
+                    crate::atom_registry::resolve(index)
+                        .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })
+                        .map_err(map_map_update_plan_rejection)?;
+                }
+                DecodedExecutionWord::Nil => {}
+                DecodedExecutionWord::NonValue => {
+                    return Err(map_map_update_plan_rejection(
+                        PersistentMapRejection::InvalidFragmentWord,
+                    ));
+                }
+                _ => unreachable!("the selected immediate retains its decoded kind"),
+            }
+            return Ok(None);
+        }
         let source =
             LiveRegionSemanticSource::new(owner, word).map_err(map_map_update_plan_rejection)?;
         source
