@@ -338,8 +338,8 @@ fn process_death_cancels_a_live_portable_hash_holder() {
                         }),
                         "portable hash owner remains resident"
                     );
-                    scheduler.wake_for_signal(entry.clone());
                     killed = true;
+                    scheduler.wake_for_signal(entry.clone());
                 }
             }
             RunResult::Exited(pid, _, _) if pid == entry => {
@@ -361,6 +361,15 @@ fn process_death_cancels_a_live_portable_hash_holder() {
                 panic!("node terminated while cancelling the portable hash owner")
             }
             _ => {}
+        }
+        // Selected fatal signal service can retire the process during the
+        // wake or a later slot without returning a separate exit event.
+        if killed && !scheduler.test_contains_resident(&entry) {
+            assert!(
+                !scheduler.test_has_resident_yielding_bif(&entry),
+                "process death retires the holder and every owned root",
+            );
+            return;
         }
     }
     panic!("portable hash cancellation exceeded its scheduler budget")
