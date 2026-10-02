@@ -835,18 +835,18 @@ fn off_vm_alias_messages_retain_reply_mode_and_channel_completion() {
             &[EtfTerm::Reference(observer.to_erly()), options],
         );
         scenario.drive_until_status(&owner, ProcessStatus::Waiting);
-        let EtfTerm::Reference(reference) = observed
+        let observed_alias = observed
             .lock()
             .expect("observer result lock")
             .take()
-            .expect("production alias reached observer")
-        else {
+            .expect("production alias reached observer");
+        let EtfTerm::Reference(reference) = &observed_alias else {
             panic!("alias/1 must publish a reference");
         };
         let alias = scenario
             .scheduler
             .vm_identity_domain()
-            .classify_ref(reference, None)
+            .classify_ref(reference.clone(), None)
             .expect("import the observed local alias");
         let sender = scenario.resident();
         let enqueue = |scheduler: &Scheduler, destination, value| {
