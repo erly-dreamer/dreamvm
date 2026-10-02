@@ -127,9 +127,9 @@ use dreamvm_native_code::{
     record_native_boundary_event,
 };
 use dreamvm_persistent_term::PersistentTermTable;
-use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps};
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
+use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps};
 
 use dreamvm_term::{
     ActivatedModuleLiteralSelection, ActivatedModuleLiteralSemanticCapability,
@@ -10388,8 +10388,7 @@ pub struct YieldingMapSnapshotSemanticRootAdmission {
     snapshot: dreamvm_error::YieldingMapSnapshotId,
     generation: u64,
     semantic_ordinal: usize,
-    source_category_ordinal: usize,
-    target_category_ordinal: usize,
+    map: dreamvm_error::YieldingRootId,
     need: PreparedMapUpdateResidentSemanticRootNeed,
     fulfilled: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
@@ -10498,37 +10497,6 @@ impl YieldingPortableHashRootAdmission {
     #[must_use]
     pub fn need(&self) -> &PreparedMapUpdateResidentSemanticRootNeed {
         self.lower.need()
-    }
-
-    pub fn mark_fulfilled(&mut self) {
-        self.fulfilled = true;
-    }
-}
-
-impl YieldingMapSnapshotSemanticRootAdmission {
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    #[must_use]
-    pub const fn source_role(&self) -> usize {
-        0
-    }
-
-    #[must_use]
-    pub const fn source_category_ordinal(&self) -> usize {
-        self.source_category_ordinal
-    }
-
-    #[must_use]
-    pub const fn target_category_ordinal(&self) -> usize {
-        self.target_category_ordinal
-    }
-
-    #[must_use]
-    pub fn need(&self) -> &PreparedMapUpdateResidentSemanticRootNeed {
-        &self.need
     }
 
     pub fn mark_fulfilled(&mut self) {
@@ -42003,19 +41971,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let snapshot_index = wrapper.map_snapshots.validate(snapshot)?;
-        let base_root_count = wrapper.roots.root_count();
-        let preceding = wrapper.map_snapshots.slots[..snapshot_index]
-            .iter()
-            .filter(|slot| slot.map.is_some())
-            .try_fold(0_usize, |total, slot| {
-                total.checked_add(slot.semantic_roots.len())
-            })
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
         let map = slot
             .map
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        let source_category_ordinal = wrapper.roots.category_ordinal(map)?;
+        wrapper.roots.validate(map)?;
         if slot.semantic_root_admission.is_some()
             || slot.ready_entry.is_some()
             || need.source_role() != 0
@@ -42029,22 +41989,66 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         }
         let semantic_ordinal = slot.semantic_roots.len();
-        let target_category_ordinal = base_root_count
-            .checked_add(preceding)
-            .and_then(|value| value.checked_add(semantic_ordinal))
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
         slot.semantic_roots.push(self.nil_word);
         slot.semantic_root_admission = Some(semantic_ordinal);
         Ok(YieldingMapSnapshotSemanticRootAdmission {
             snapshot,
             generation: slot.generation.get(),
             semantic_ordinal,
-            source_category_ordinal,
-            target_category_ordinal,
+            map,
             need,
             fulfilled: false,
             _thread_bound: core::marker::PhantomData,
         })
+    }
+
+    /// Lend the exact snapshot map and pending nil tail for lexical projection.
+    /// The callback may resolve a child without moving existing storage or roles.
+    #[doc(hidden)]
+    pub fn with_resident_yielding_map_snapshot_semantic_root_slots<Error>(
+        &mut self,
+        admission: &mut YieldingMapSnapshotSemanticRootAdmission,
+        project: impl FnOnce(
+            u64,
+            usize,
+            &PreparedMapUpdateResidentSemanticRootNeed,
+            ProcessWord,
+            &mut ProcessWord,
+        ) -> Result<(), Error>,
+    ) -> Result<Result<(), Error>, dreamvm_error::YieldingResumeFailure> {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let snapshot_index = wrapper.map_snapshots.validate(admission.snapshot)?;
+        let source = wrapper.roots.word(admission.map)?;
+        let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
+        if wrapper.continuation.is_some()
+            || admission.fulfilled
+            || slot.generation.get() != admission.generation
+            || slot.map != Some(admission.map)
+            || slot.semantic_root_admission != Some(admission.semantic_ordinal)
+            || admission.semantic_ordinal.checked_add(1) != Some(slot.semantic_roots.len())
+            || slot.ready_entry.is_some()
+            || admission.need.source_role() != 0
+            || !slot
+                .semantics
+                .expects_resident_semantic_root(&admission.need)
+            || slot.semantic_roots[admission.semantic_ordinal] != self.nil_word
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let result = project(
+            admission.generation,
+            0,
+            &admission.need,
+            source,
+            &mut slot.semantic_roots[admission.semantic_ordinal],
+        );
+        if result.is_ok() {
+            admission.fulfilled = true;
+        }
+        Ok(result)
     }
 
     /// Bind one fulfilled snapshot semantic root to its unchanged schedule.
@@ -42060,6 +42064,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let snapshot_index = wrapper.map_snapshots.validate(admission.snapshot)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
         if !admission.fulfilled
+            || slot.generation.get() != admission.generation
+            || slot.map != Some(admission.map)
             || slot.semantic_root_admission != Some(admission.semantic_ordinal)
             || admission.semantic_ordinal.checked_add(1) != Some(slot.semantic_roots.len())
             || !slot
@@ -42094,6 +42100,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let snapshot_index = wrapper.map_snapshots.validate(admission.snapshot)?;
         let slot = &mut wrapper.map_snapshots.slots[snapshot_index];
         if admission.fulfilled
+            || slot.generation.get() != admission.generation
+            || slot.map != Some(admission.map)
             || slot.semantic_root_admission != Some(admission.semantic_ordinal)
             || admission.semantic_ordinal.checked_add(1) != Some(slot.semantic_roots.len())
             || !slot

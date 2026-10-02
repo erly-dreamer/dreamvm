@@ -2699,6 +2699,37 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionMapUpdateSemanticRootFailure::Resolve)
     }
 
+    /// Project one lexical child into an exact holder-owned nil tail.
+    /// The stopped lease and current module capability qualify the source;
+    /// existing storage, publication and semantic roles remain unchanged.
+    ///
+    /// # Errors
+    /// Domain, capability, role or source refusal leaves the tail unchanged.
+    #[doc(hidden)]
+    pub fn fulfill_nonmoving_lexical_map_update_resident_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        target: &mut ExecutionWord,
+    ) -> Result<(), ProcessRegionMapUpdateSemanticRootFailure<core::convert::Infallible>> {
+        self.heap
+            .region_set
+            .fulfill_lexical_map_update_resident_semantic_root(
+                lease,
+                capability,
+                source,
+                update_generation,
+                source_role,
+                need,
+                target,
+            )
+            .map_err(ProcessRegionMapUpdateSemanticRootFailure::Resolve)
+    }
+
     /// Resolve one lexical resident-map child through the complete stopped
     /// root inventory and exact current activated-module authority.
     #[doc(hidden)]

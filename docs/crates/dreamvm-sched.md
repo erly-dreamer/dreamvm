@@ -3685,3 +3685,10 @@ RegionSet resolver with the holder's exact source and destination slots.
 This boundary neither mutates nor moves heap storage, so it enumerates no
 complete root inventory. Allocation refusal retains the original cancellation
 and retry protocol; actual map-result construction retains its moving path.
+
+Yielding map snapshot semantic descendants project under the exact current
+dispatch literal capability, stopped owner lease and interpreter admission.
+This pure projection enumerates no complete root inventory; its original
+charged progress, allocation retry and cancellation outcomes remain intact.
+Actual snapshot result construction and moving refresh retain their complete
+root transactions.

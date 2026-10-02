@@ -578,3 +578,9 @@ tail after charging their added records against it, and back the destination's
 already selected vacant descriptor slots through the same resident reserve helper.
 Cold capacity and growth choices remain unchanged. The unpublished B5 layout and
 its existing allocation accounting include the reserve before publication.
+
+Yielding map snapshot descendant projection uses the same nonmoving lexical
+RegionSet resolver with the stopped owner lease and exact current activated
+module capability. The caller lends its qualified map source and pending nil
+tail; refusal leaves that tail unchanged. No complete root inventory is
+needed because this projection neither allocates nor moves owner storage.

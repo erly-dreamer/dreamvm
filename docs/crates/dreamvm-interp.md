@@ -1894,3 +1894,9 @@ GetMapElements semantic descendant admission lends its original retained role
 and exact nil tail slot only after rechecking the current request owner,
 generation, IP, pending need and holder admission. Projection failure restores
 the same pending receipt; success marks it fulfilled before the existing bind.
+
+Yielding map snapshot descendant admission retains the exact map root ID,
+snapshot generation, pending semantic need and nil tail. Its synchronous
+loan validates these roles and the extracted continuation before lexical
+projection, marks fulfillment only on success, and keeps the existing
+cancel or bind protocol. Inventory-only cross-snapshot ordinals are absent.

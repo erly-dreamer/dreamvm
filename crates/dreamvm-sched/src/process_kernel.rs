@@ -42944,28 +42944,25 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         .interp
                         .current_dispatch_literal_semantic_authority()
                         .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
-                    let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
-                    let root_plan = RootCountPlan::running(
-                        self.resident.process(),
-                        &self.task.interp,
-                        x_extent,
-                        y_extent,
-                    );
+                    let term_lease = self.resident.context.state.term_domain_lease();
                     let fulfilled = lexical_authority.consume(|capability| {
-                        self.resident.with_running_root_inventory(
-                            self.task,
-                            x_extent,
-                            y_extent,
-                            root_plan,
-                            |term_lease, inventory| {
-                                inventory.fulfill_yielding_map_snapshot_semantic_root(
-                                    self.heap_scope,
-                                    term_lease,
-                                    &capability,
-                                    &mut admission,
-                                )
-                            },
-                        )
+                        self.task
+                            .interp
+                            .with_resident_yielding_map_snapshot_semantic_root_slots(
+                                &mut admission,
+                                |generation, source_role, need, source, target| {
+                                    self.heap_scope
+                                        .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
+                                            term_lease,
+                                            &capability,
+                                            source,
+                                            generation,
+                                            source_role,
+                                            need,
+                                            target,
+                                        )
+                                },
+                            )
                     });
                     match fulfilled {
                         Ok(Ok(())) => self
