@@ -495,3 +495,8 @@ empty Store and resident origin children append through the same checked tail
 writer under the physical binary baseline. Every child is qualified before
 publication. Local misses retain the original witness and stop before full
 source validation or a moving candidate; complete fallback remains unchanged.
+
+Rooted semantic child preflight reuses its qualified immutable published source
+for HAMT descriptor projection. The parent and descriptor are checked under the
+same lexical borrow; ordinary unqualified projection retains complete prefix
+validation. No source authority survives the call.

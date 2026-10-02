@@ -8877,7 +8877,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             }
                         };
                         let descriptor = owner
-                            .project_hamt_descriptor(reference)
+                            .project_hamt_descriptor_in_source(reference, Some(&source.source))
                             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
                         let pair_count = descriptor
                             .logical_len()
