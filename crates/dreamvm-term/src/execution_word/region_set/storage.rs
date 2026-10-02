@@ -22613,6 +22613,11 @@ fn test_lifecycle() -> TestLifecycleSnapshot {
 }
 
 /// Initialized unpublished facts for one fitting resident term tail.
+enum PreparedTermBuildTailRecord {
+    Resident(ResidentDescriptorInput),
+    Hamt(HamtDescriptor),
+}
+
 struct PreparedTermBuildTail<'plan> {
     base: NonNull<u8>,
     allocation: Layout,
@@ -22624,7 +22629,7 @@ struct PreparedTermBuildTail<'plan> {
     starts: &'plan [DirectStartShape],
     records: Vec<(
         DescriptorRecordPlan,
-        Option<ResidentDescriptorInput>,
+        Option<PreparedTermBuildTailRecord>,
         ColdDescriptorSlot,
     )>,
 }
@@ -25327,7 +25332,11 @@ impl RegionSetOwner {
                     locator: PackedDescriptorRecordLocator::new(typed_plan.kind, typed_plan.offset)
                         .map_err(map_term_build_build_rejection)?,
                 };
-                records.push((typed_plan, record, slot));
+                records.push((
+                    typed_plan,
+                    record.map(PreparedTermBuildTailRecord::Resident),
+                    slot,
+                ));
             }
         }
         if words.len() != plan.direct_words || records.len() != plan.cold_descriptors {
@@ -25364,9 +25373,12 @@ impl RegionSetOwner {
             let TermBuildNode::MagicRef { descriptor } = &mut plan.nodes[node_index] else {
                 unreachable!("a prepared magic node retains its sealed kind");
             };
-            record.1 = Some(ResidentDescriptorInput::MagicRef(descriptor.take().expect(
-                "a checked magic node retains its payload until the final handoff",
-            )));
+            record.1 =
+                Some(PreparedTermBuildTailRecord::Resident(
+                    ResidentDescriptorInput::MagicRef(descriptor.take().expect(
+                        "a checked magic node retains its payload until the final handoff",
+                    )),
+                ));
         }
         let tail = PreparedTermBuildTail {
             base: source.base,
@@ -25545,8 +25557,16 @@ impl RegionSetOwner {
         }
         for (ordinal, (plan, record, slot)) in records.into_iter().enumerate() {
             let record = record.expect("every prepared tail record is filled before publication");
-            write_resident_descriptor_record_at(base, allocation, plan, record)
-                .expect("the prepared record kind and extent were checked before mutation");
+            match record {
+                PreparedTermBuildTailRecord::Resident(record) => {
+                    write_resident_descriptor_record_at(base, allocation, plan, record)
+                        .expect("the prepared record kind and extent were checked before mutation");
+                }
+                PreparedTermBuildTailRecord::Hamt(record) => {
+                    write_hamt_descriptor_record(base, allocation, plan, record)
+                        .expect("the prepared HAMT kind and extent were checked before mutation");
+                }
+            }
             write_initialized_descriptor_slot_at(
                 base,
                 direct.cold_slots_offset,
@@ -29914,7 +29934,9 @@ impl RegionSetOwner {
                     prepared.map.destination_children.into_boxed_slice(),
                 )
                 .expect("the checked empty map has no destination children");
-                prepared.tail.records[0].1 = Some(ResidentDescriptorInput::FlatMap(record));
+                prepared.tail.records[0].1 = Some(PreparedTermBuildTailRecord::Resident(
+                    ResidentDescriptorInput::FlatMap(record),
+                ));
                 self.commit_prepared_term_tail_with_literal_origins(
                     prepared.tail,
                     prepared.literal_origins,
@@ -30827,7 +30849,8 @@ impl RegionSetOwner {
         // The owner is stopped and uniquely borrowed. Tail records and slots
         // become part of its initialized prefix only when `cold_len` changes.
         unsafe {
-            write_hamt_descriptor_record(base, result_plan, result);
+            write_hamt_descriptor_record(base, allocation, result_plan, result)
+                .expect("the prepared append reserves the HAMT record extent");
             if let (Some(origin), Some(plan)) = (origin, origin_plan) {
                 base.as_ptr()
                     .add(plan.offset)
@@ -31429,7 +31452,8 @@ impl RegionSetOwner {
         }
         // SAFETY: the private draft reserves this exact next Hamt record and
         // the initialized prefix excludes it.
-        unsafe { write_hamt_descriptor_record(draft.base(), result_plan, replacement) };
+        write_hamt_descriptor_record(draft.base(), draft.layout, result_plan, replacement)
+            .expect("the private draft reserves the checked HAMT extent");
         draft.descriptor_records_initialized += 1;
         initialize_relocated_descriptor_slot(
             &mut draft,
@@ -31690,7 +31714,9 @@ impl RegionSetOwner {
                     .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
                 records.push((
                     result_plan,
-                    Some(ResidentDescriptorInput::FlatMap(result)),
+                    Some(PreparedTermBuildTailRecord::Resident(
+                        ResidentDescriptorInput::FlatMap(result),
+                    )),
                     ColdDescriptorSlot {
                         generation: DescriptorSlotGeneration::INITIAL,
                         locator,
@@ -32238,7 +32264,8 @@ impl RegionSetOwner {
         }
         // SAFETY: the prepared result record is the exact next uninitialized
         // descriptor slot in the private draft.
-        unsafe { write_hamt_descriptor_record(draft.base(), result_plan, replacement) };
+        write_hamt_descriptor_record(draft.base(), draft.layout, result_plan, replacement)
+            .expect("the private draft reserves the checked HAMT extent");
         draft.descriptor_records_initialized += 1;
         initialize_relocated_descriptor_slot(
             &mut draft,
@@ -36947,7 +36974,8 @@ impl RegionSetOwner {
                         })?;
                     // SAFETY: the checked record plan fixes the HamtMap kind,
                     // alignment, extent, and one-time initialization.
-                    unsafe { write_hamt_descriptor_record(draft.base(), record_plan, record) };
+                    write_hamt_descriptor_record(draft.base(), draft.layout, record_plan, record)
+                        .expect("the private draft reserves the checked HAMT extent");
                     draft.descriptor_records_initialized += 1;
                 }
             }
@@ -45881,7 +45909,8 @@ fn initialize_relocated_descriptors(
             let destination_plan = draft.plan.records[destination_index];
             // SAFETY: the replacement plan reserves this exact detached record
             // and the initialized prefix excludes it so far.
-            unsafe { write_hamt_descriptor_record(draft.base(), destination_plan, record) };
+            write_hamt_descriptor_record(draft.base(), draft.layout, destination_plan, record)
+                .expect("the private draft reserves the checked HAMT extent");
             draft.descriptor_records_initialized += 1;
             faults.check(RelocationFaultPoint::AfterDescriptorRecord(
                 destination_index + 1,
@@ -46377,7 +46406,8 @@ fn initialize_fragment_hamt_descriptor(
     // SAFETY: the complete descriptor layout fixes this slot as HamtMap, the
     // initialized prefix proves one-time construction, and `record` owns the
     // exact validated Store edge.
-    unsafe { write_hamt_descriptor_record(draft.base(), record_plan, record) };
+    write_hamt_descriptor_record(draft.base(), draft.layout, record_plan, record)
+        .expect("the private draft reserves the checked HAMT extent");
     draft.descriptor_records_initialized += 1;
     copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(
         imported_ordinal,
@@ -53342,16 +53372,20 @@ fn write_resident_descriptor_record_at(
     Ok(())
 }
 
-unsafe fn write_hamt_descriptor_record(
+fn write_hamt_descriptor_record(
     base: NonNull<u8>,
+    allocation: Layout,
     plan: DescriptorRecordPlan,
     record: HamtDescriptor,
-) {
-    assert_eq!(
-        plan.kind,
-        DescriptorRecordKind::HamtMap,
-        "the safe preparation plan fixes the detached HAMT record kind"
-    );
+) -> Result<(), B5BuildRejection> {
+    if plan.kind != DescriptorRecordKind::HamtMap {
+        return Err(B5BuildRejection::MissingDescriptorInput);
+    }
+    validate_record_extent(
+        plan.offset,
+        DescriptorRecordKind::HamtMap.layout(),
+        allocation.size(),
+    )?;
     // SAFETY: caller validated the HamtMap kind, exact offset, alignment,
     // extent, and one-time initialization.
     unsafe {
@@ -53360,6 +53394,7 @@ unsafe fn write_hamt_descriptor_record(
             .cast::<HamtDescriptor>()
             .write(record);
     }
+    Ok(())
 }
 
 unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) {
