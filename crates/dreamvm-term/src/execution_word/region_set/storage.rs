@@ -61925,7 +61925,7 @@ mod tests {
                     .expect("the combined graph refuses before its sole write");
                 assert_eq!(
                     rejection,
-                    RegionSetFragmentInstallRejection::OwnerStorageInvariant
+                    RegionSetFragmentInstallRejection::PreparationPanicked
                 );
                 assert_eq!(owner_projection_state(&owner), before);
                 assert_eq!(
