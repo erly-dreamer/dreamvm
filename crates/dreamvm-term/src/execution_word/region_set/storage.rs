@@ -73108,6 +73108,8 @@ mod tests {
                 )
                 .unwrap();
             let roots = vec![source, source, incoming_key, incoming_value].into_boxed_slice();
+            let original_identity = owner.root_scan_identity(&domain.lease).unwrap();
+            let original_allocation = owner.live_base_and_layout().unwrap();
             let commit = if insertion == 0 {
                 let mut failure = match owner
                     .install_prepared_map_update_point_with_flat_promotion_fault(
@@ -73146,14 +73148,18 @@ mod tests {
                     .unwrap()
             } else {
                 owner
-                    .install_prepared_map_update_point_with_flat_promotion(
+                    .try_install_prepared_nonmoving_map_update_point(
                         &domain.lease,
                         120,
                         roots,
                         receipt,
                         Some(promotion),
+                        RegionSetFragmentInstallVHeapBase::default(),
                     )
                     .unwrap()
+                    .unwrap_or_else(|_| {
+                        panic!("the original spare descriptor capacity fits promotion")
+                    })
             };
             let RegionSetMapUpdatePointCommit::Changed {
                 rewritten_existing_roots,
@@ -73166,6 +73172,16 @@ mod tests {
             };
             assert_eq!(result_root_ordinal, 1);
             assert!(!retirement_incident);
+            if insertion == 32 {
+                assert!(
+                    original_identity
+                        .same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),)
+                );
+                assert_eq!(owner.live_base_and_layout().unwrap(), original_allocation);
+                assert_eq!(rewritten_existing_roots[0], source);
+                assert_eq!(rewritten_existing_roots[2], incoming_key);
+                assert_eq!(rewritten_existing_roots[3], incoming_value);
+            }
             let promoted = owner
                 .map_update_hamt_descriptor(rewritten_existing_roots[1])
                 .expect("the threshold result is HAMT-backed");
@@ -73266,15 +73282,23 @@ mod tests {
                 },
             )
             .unwrap();
+        let original_identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let original_allocation = owner.live_base_and_layout().unwrap();
         let commit = owner
-            .install_prepared_map_update_point_with_flat_promotion(
+            .try_install_prepared_nonmoving_map_update_point(
                 &domain.lease,
                 122,
                 vec![source, source, incoming_key, value].into_boxed_slice(),
                 receipt,
                 Some(promotion),
+                RegionSetFragmentInstallVHeapBase::default(),
             )
-            .unwrap();
+            .unwrap()
+            .unwrap_or_else(|_| panic!("the original collision owner fits promotion"));
+        assert!(
+            original_identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap(),)
+        );
+        assert_eq!(owner.live_base_and_layout().unwrap(), original_allocation);
         let RegionSetMapUpdatePointCommit::Changed {
             rewritten_existing_roots,
             ..
@@ -73282,6 +73306,9 @@ mod tests {
         else {
             panic!("the forced collision promotion must publish")
         };
+        assert_eq!(rewritten_existing_roots[0], source);
+        assert_eq!(rewritten_existing_roots[2], incoming_key);
+        assert_eq!(rewritten_existing_roots[3], value);
         let promoted = owner
             .map_update_hamt_descriptor(rewritten_existing_roots[1])
             .unwrap();
@@ -73309,7 +73336,6 @@ mod tests {
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
         owner.close();
     }
-
     #[test]
     fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
         let domain = Domain::new();
