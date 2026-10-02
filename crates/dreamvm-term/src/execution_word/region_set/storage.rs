@@ -7923,6 +7923,33 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 LiveResidentSemanticObject::Descriptor(reference),
             )));
         }
+        if let Ok(DecodedExecutionWord::Direct(reference)) = word.decode() {
+            let source = LiveB5Source::open_region_set_detach(owner).map_err(|_| {
+                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            source.marker().validate_domain_liveness().map_err(|_| {
+                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            let (space, start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| {
+                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+                })?;
+            let is_object = match kind {
+                DirectKind::Cons => true,
+                DirectKind::Boxed => {
+                    LiveRegionSemanticSource::direct_header(&source, space, start)
+                        .map_err(map_map_update_plan_rejection)?
+                        .kind()
+                        == ObjectKind::Tuple
+                }
+            };
+            if is_object {
+                return Ok(Some(LiveSemanticObject::Resident(
+                    LiveResidentSemanticObject::Direct { space, start },
+                )));
+            }
+        }
         let source =
             LiveRegionSemanticSource::new(owner, word).map_err(map_map_update_plan_rejection)?;
         source

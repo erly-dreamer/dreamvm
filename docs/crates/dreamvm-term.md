@@ -124,6 +124,10 @@ Qualified resident Flat map roles reuse the targeted descriptor projection,
 including exact slot, payload, owner generation and epoch checks. The same
 owner marker's term-domain liveness is checked before canonical-order admission;
 invalid or other descriptor kinds retain generic semantic projection.
+Tuple and cons role classification likewise retains targeted owner and domain
+liveness checks, exact direct start and kind validation, and the Tuple header
+check before returning its existing resident identity. Other boxed families
+retain generic semantic projection; public family classification is unchanged.
 
 Activated tuple/cons graphs containing frozen FlatMap or external fun literals
 can use the
