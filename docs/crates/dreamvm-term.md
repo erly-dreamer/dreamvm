@@ -117,6 +117,10 @@ A candidate replacement preserves any unused record bytes already allocated
 by the owner,
 after charging its new records against that reserve. Record or word capacity
 misses reuse the same complete-root replacement transaction.
+An exhausted ordinary term-build descriptor directory selects checked power-of-two
+capacity on that replacement. The existing typed-record reserve backs the new
+vacant slots, so subsequent fitting fun builds append without moving retained
+roots. The scheduler precharge includes those new slots and record bytes.
 Resident stopped growth, collection and build replacement back their existing
 vacant descriptor slots with a checked tail sized for the largest admitted
 record. This leaves the chosen word and slot capacities unchanged. Native

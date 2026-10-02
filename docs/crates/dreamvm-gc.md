@@ -264,6 +264,9 @@ reserves root scratch before consuming a source or publishing a result. Typed
 preparation failures return the intact source. The move-only installer then
 performs the RegionSet transaction, settles binary virtual-heap accounting and
 prepared output slots, and has no fallible publication step after commit.
+Ordinary term-build precharge includes checked cold-directory growth and its
+typed-record reserve before inventory admission. A later fitting fun result uses
+the existing nonmoving tail writer under the same complete-root contract.
 
 The selected scalar overlay snapshot terminal admits the map and accumulator
 with every other live process root once for a bounded key prefix. It delegates

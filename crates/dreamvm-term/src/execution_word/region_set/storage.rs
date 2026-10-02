@@ -25547,12 +25547,25 @@ impl RegionSetOwner {
         } else {
             0
         };
-        // Candidate cold capacity is max(source capacity, source length +
-        // this plan's records). Its vacant slot count cannot exceed the source
-        // vacancies. Existing excess record bytes are already included in
-        // source.allocation below, so this bounds the new destination reserve.
-        let reserve_bytes = B5LayoutPlan::resident_record_reserve(source.descriptor, 0)
-            .map_err(map_term_build_build_rejection)?;
+        let cold_len = source
+            .descriptor
+            .cold_len
+            .checked_add(plan.cold_descriptors)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let cold_capacity = Self::term_build_cold_capacity(source.descriptor, cold_len)?;
+        let destination_descriptor = CanonicalDescriptor {
+            cold_len,
+            cold_capacity,
+            ..source.descriptor
+        };
+        // Source allocation already covers its directory. Precharge newly
+        // selected slots and the complete destination typed-record reserve.
+        let added_slot_bytes = cold_capacity
+            .saturating_sub(source.descriptor.cold_capacity)
+            .saturating_mul(size_of::<ColdDescriptorSlot>());
+        let reserve_bytes = B5LayoutPlan::resident_record_reserve(destination_descriptor, 0)
+            .map_err(map_term_build_build_rejection)?
+            .saturating_add(added_slot_bytes);
         // Magic descriptors stay borrowed until the final handoff. Their
         // preallocated (record ordinal, node index) scratch is charged here.
         let magic_scratch = plan
@@ -36096,6 +36109,18 @@ impl RegionSetOwner {
         })
     }
 
+    fn term_build_cold_capacity(
+        descriptor: CanonicalDescriptor,
+        cold_len: usize,
+    ) -> Result<usize, RegionSetTermBuildRejection> {
+        if cold_len <= descriptor.cold_capacity {
+            return Ok(descriptor.cold_capacity);
+        }
+        cold_len
+            .checked_next_power_of_two()
+            .ok_or(RegionSetTermBuildRejection::Capacity)
+    }
+
     fn prepare_term_build_candidate(
         &self,
         lease: &SchedulerTermLease,
@@ -36138,7 +36163,7 @@ impl RegionSetOwner {
             old_len: source.descriptor.old_len,
             old_capacity: source.descriptor.old_capacity,
             cold_len,
-            cold_capacity: source.descriptor.cold_capacity.max(cold_len),
+            cold_capacity: Self::term_build_cold_capacity(source.descriptor, cold_len)?,
         };
         validate_canonical_descriptor_for_build(descriptor)
             .map_err(map_term_build_build_rejection)?;
@@ -73556,6 +73581,72 @@ mod tests {
                     .unwrap();
             })
             .unwrap();
+        // Exhausted fun slots grow once, then the existing checked tail
+        // writer preserves both retained roots and captured physical aliases.
+        let mut retained = vec![commit.exported_root];
+        for index in 0..2 {
+            let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                let captured = builder.existing(roots.get(0).unwrap())?;
+                let fun = builder.loaded_local_fun(
+                    Atom::from_utf8(b"loaded_fun").unwrap(),
+                    Atom::from_utf8(b"-run/1-fun-0-").unwrap(),
+                    creator.clone(),
+                    1,
+                    23,
+                    11,
+                    -9,
+                    37,
+                    Some([0xa5; 16]),
+                    &[captured, captured],
+                )?;
+                builder.select_result(fun)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |atom| -> Result<AtomIndex, core::convert::Infallible> {
+                    Ok(atom_registry::intern_atom(&atom))
+                },
+                TermBuildRootMap::from_complete_inventory_ordinals(retained.len(), Box::new([0]))
+                    .unwrap(),
+            )
+            .unwrap();
+            let identity = owner.owner_identity().unwrap();
+            let prior_roots = retained.clone();
+            let appended = owner
+                .install_prepared_term_build(
+                    &domain.lease,
+                    retained.into_boxed_slice(),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    plan,
+                )
+                .unwrap();
+            if index == 0 {
+                retained = appended.rewritten_existing_roots.unwrap().into_vec();
+                assert!(LiveB5Source::open(&owner).unwrap().descriptor.cold_capacity > 5);
+            } else {
+                assert!(appended.rewritten_existing_roots.is_none());
+                assert_eq!(owner.owner_identity().unwrap(), identity);
+                retained = prior_roots;
+            }
+            let mut environment = [ExecutionWord::small(0).unwrap(); 2];
+            assert!(
+                owner
+                    .project_owner_fun_environment_into(appended.exported_root, &mut environment)
+                    .unwrap()
+            );
+            assert_eq!(environment, [retained[0], retained[0]]);
+            owner
+                .with_owner_term_ref(retained[0], |tuple| {
+                    tuple
+                        .with_tuple_element(2, |fun| {
+                            assert_eq!(fun.fun_metadata().unwrap().unwrap().fun_label(), 23);
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap();
+            retained.push(appended.exported_root);
+        }
         owner.close();
     }
 
