@@ -3715,3 +3715,9 @@ roles. The holder walk is charged before pinning. Fitting publication preserves
 all existing coordinates; a miss retains the same prepared receipt for complete
 root admission and the original moving installer. Cohort size does not select
 an inventory-first construction authority.
+
+Collection prediction and execution use the same strict occupancy boundary
+predicate, together with allocation pressure, explicit requests, capacity
+requests and binary pressure. Minor escalation selects full collection only
+after that predicate requests a collection; it does not collect an otherwise
+allocation-free slot.

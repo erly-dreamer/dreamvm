@@ -7622,12 +7622,15 @@ impl Scheduler {
                 let predicted_heap_full =
                     gc_snapshot.heap_before_gc > gc_snapshot.young_limit;
 
-                let will_gc = allocation_pressure
-                    || heap_capacity_request.is_some()
-                    || gc_snapshot.gc_request.is_some()
-                    || predicted_heap_full
-                    || gc_snapshot.binary_vheap_full
-                    || gc_snapshot.minor_escalates;
+                // OTP fullsweep_after selects the kind of a requested GC;
+                // it does not request collection on an allocation-free slot.
+                let will_gc = should_collect_at_boundary(
+                    predicted_heap_full,
+                    allocation_pressure,
+                    gc_snapshot.gc_request.is_some(),
+                    heap_capacity_request.is_some(),
+                    gc_snapshot.binary_vheap_full,
+                );
                 // A fresh OTP process has no old generation or mature young
                 // data, including copied spawn arguments before its first GC.
                 // A heap reservation that does not fit takes the full-
@@ -7793,8 +7796,7 @@ impl Scheduler {
                             |term_lease, inventory| {
                                 let observation = heap_scope.observation();
                                 let should_gc = should_collect_at_boundary(
-                                    observation.young_len >= observation.young_limit
-                                        || gc_snapshot.minor_escalates,
+                                    observation.young_len > observation.young_limit,
                                     allocation_pressure,
                                     explicit_gc.is_some(),
                                     heap_capacity_request.is_some(),
