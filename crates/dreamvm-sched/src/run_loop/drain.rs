@@ -1052,6 +1052,51 @@ impl Scheduler {
             return true;
         }
 
+        let hibernating = self
+            .kernel
+            .with_beam_task(pid, |task| task.interp.hibernating)
+            .unwrap_or(false);
+        if hibernating {
+            // Arrival publication can pre-flip Waiting to Runnable for a
+            // control request. The existing hibernate continuation is still
+            // parked until a user message is present; restore that lifecycle
+            // before folding and observing request-position process status.
+            let mailbox_empty = self
+                .kernel
+                .with_resident(pid, |process| process.inbox.message_is_empty())
+                .unwrap_or(true);
+            if mailbox_empty && matches!(status, ProcessStatus::Waiting | ProcessStatus::Runnable) {
+                self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                    process.status = ProcessStatus::Waiting
+                });
+            }
+            match self.fold_parked_signals(pid) {
+                ParkedFoldOutcome::Drained => {}
+                ParkedFoldOutcome::Yielded => return false,
+                ParkedFoldOutcome::Terminated => return true,
+            }
+            if !self.service_selected_parked_system_tasks(pid) {
+                return false;
+            }
+            let wake = self
+                .kernel
+                .with_resident(pid, |process| {
+                    !process.inbox.message_is_empty()
+                        && matches!(
+                            process.status,
+                            ProcessStatus::Waiting | ProcessStatus::Runnable
+                        )
+                })
+                .unwrap_or(false);
+            if wake {
+                self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                    process.status = ProcessStatus::Runnable
+                });
+                self.kernel.ensure_beam_queued(pid, false);
+            }
+            return true;
+        }
+
         if status == ProcessStatus::TrapWaiting
             && self
                 .kernel
@@ -1538,13 +1583,18 @@ impl Scheduler {
                     process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some()
                 })
                 .unwrap_or(false);
-            let resume_target = self
+            let hibernating = self
                 .kernel
-                .with_resident(
-                    pid,
-                    dreamvm_process::Process::pending_selected_introspect_requires_resume,
-                )
+                .with_beam_task(pid, |task| task.interp.hibernating)
                 .unwrap_or(false);
+            let resume_target = !hibernating
+                && self
+                    .kernel
+                    .with_resident(
+                        pid,
+                        dreamvm_process::Process::pending_selected_introspect_requires_resume,
+                    )
+                    .unwrap_or(false);
             match self.kernel.complete_parked_selected_introspect(pid) {
                 Ok(true) => {
                     if resume_target && !trap_parked_requester {

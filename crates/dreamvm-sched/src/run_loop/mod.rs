@@ -1707,7 +1707,10 @@ impl BeamSlotDriver<'_> {
         let pid = active.process().pid.clone();
 
         task.interp.prepare_hibernate_collection(continuation);
-        if !active.process().inbox.message_is_empty() || active.process().has_pending_signals() {
+        // OTP erts_hibernate tests the message count returned by
+        // erts_proc_sig_fetch, not the presence of control signals. Service
+        // those signals while retaining the hibernate continuation.
+        if !active.process().inbox.message_is_empty() {
             active.process_mut().status = ProcessStatus::Runnable;
             return RunResult::Yielded(pid);
         }
@@ -8507,13 +8510,17 @@ impl Scheduler {
                     // hibernate/0 retains the caller and implies one live `ok` X
                     // register; hibernate/3 has already discarded the complete
                     // caller and carries the target MFA arity.
-                    slot.hibernate_park(
+                    let parked = slot.hibernate_park(
                         &mut active_kernel,
                         task,
 
                         &mut heap_scope,
                         continuation,
-                    )
+                    );
+                    if active_kernel.process().has_pending_signals() {
+                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                    }
+                    parked
                 }
 
                 Err(InterpError::ResidentExceptionUncaughtReady { terminal }) => {

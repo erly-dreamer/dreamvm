@@ -3665,3 +3665,9 @@ Receive parking checks the exact retained dispatch module. A receive with no
 matching clauses keeps old mailbox messages pending without waking on them
 repeatedly; control signals and the original receive timer retain their usual
 wake behavior.
+
+A hibernating MFA resumes when a mailbox message arrives. Introspection and
+other control signals are folded and serviced by the parked owner without
+executing that MFA. Fatal signals still cancel the process through the same
+signal service. Request-position status remains waiting during control-only
+service, including after arrival publication nominates the owner.
