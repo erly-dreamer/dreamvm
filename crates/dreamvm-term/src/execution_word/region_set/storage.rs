@@ -71896,9 +71896,19 @@ mod tests {
                 },
             )
             .unwrap();
+        let before_no_op = owner_projection_state(&owner);
         let no_op = owner
-            .install_prepared_map_update_point(&domain.lease, 71, no_op_roots, no_op)
-            .unwrap();
+            .try_install_prepared_nonmoving_map_update_point(
+                &domain.lease,
+                71,
+                no_op_roots,
+                no_op,
+                None,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .unwrap_or_else(|_| panic!("an identical base value fits without moving roots"));
+        assert_eq!(owner_projection_state(&owner), before_no_op);
         let RegionSetMapUpdatePointCommit::NoOp {
             rewritten_existing_roots: no_op_roots,
             result_root_ordinal: no_op_result_ordinal,
@@ -71933,11 +71943,17 @@ mod tests {
                 },
             )
             .unwrap();
-        let stale =
-            match owner.install_prepared_map_update_point(&domain.lease, 73, stale_roots, stale) {
-                Ok(_) => panic!("a stale update generation must not install"),
-                Err(failure) => failure,
-            };
+        let stale = match owner.try_install_prepared_nonmoving_map_update_point(
+            &domain.lease,
+            73,
+            stale_roots,
+            stale,
+            None,
+            RegionSetFragmentInstallVHeapBase::default(),
+        ) {
+            Ok(_) => panic!("a stale update generation must not install"),
+            Err(failure) => failure,
+        };
         assert_eq!(
             stale.rejection,
             RegionSetMapUpdatePointRejection::SourceChanged
@@ -71969,13 +71985,29 @@ mod tests {
                 },
             )
             .unwrap();
-        let changed = owner
-            .install_prepared_map_update_point(
+        let before_miss = owner_projection_state(&owner);
+        let (changed_roots, changed) = match owner
+            .try_install_prepared_nonmoving_map_update_point(
                 &domain.lease,
                 74,
                 vec![source, source, key, changed_value].into_boxed_slice(),
                 changed,
+                None,
+                RegionSetFragmentInstallVHeapBase::default(),
             )
+            .unwrap()
+        {
+            Err(pending) => pending,
+            Ok(_) => panic!("the original exhausted descriptor owner needs complete roots"),
+        };
+        assert_eq!(owner_projection_state(&owner), before_miss);
+        assert_eq!(changed.update_generation, 74);
+        assert_eq!(
+            changed_roots.as_ref(),
+            &[source, source, key, changed_value]
+        );
+        let changed = owner
+            .install_prepared_map_update_point(&domain.lease, 74, changed_roots, changed)
             .unwrap();
         let RegionSetMapUpdatePointCommit::Changed {
             rewritten_existing_roots: roots,
