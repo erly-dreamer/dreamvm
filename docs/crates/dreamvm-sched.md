@@ -3626,3 +3626,9 @@ RegionSet projection requalifies the scheduler owner, logical need and source
 before assigning that slot last. It performs no heap mutation or movement and
 therefore enumerates no complete root inventory. Other semantic consumers keep
 their existing complete-root transactions; refusal restores the same admission.
+
+Local BEAM spawn prepares the selected process-trace destination cohort before
+publishing its exact private child. The Spawn recipe retains the authored
+argument list, and publication uses the existing process signal or Port frame
+transaction after child admission succeeds. Postpublication failures enter the
+existing contained caller terminal path, without replaying child admission.

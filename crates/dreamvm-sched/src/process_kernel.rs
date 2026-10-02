@@ -30223,6 +30223,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::SelectedLocalSpawnRequest,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
@@ -30280,6 +30281,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        let observer = self.process().pid.clone();
+        let routes = if let Some(vm) = self.vm_registries {
+            dreamvm_bif_erlang::trace::snapshot_selected_proc_routes(vm, &observer)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+        } else {
+            Vec::new()
+        };
+        let trace_module = module.clone();
+        let trace_function = function.clone();
         let source = {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
@@ -30300,6 +30310,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             )
             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??
         };
+        // A route owns the exact authored list, not reconstructed registers.
+        // It shares the detached immutable backing retained by child arguments.
+        let trace_arguments = (!routes.is_empty()).then(|| source.clone());
         let arguments = selected_local_spawn_arguments(source, arity)?;
         let monitor_tag = if let Some(path) = monitor.and_then(|monitor| monitor.tag_path) {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -30370,6 +30383,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let trace = prepare_selected_rootless_trace(
+            self.context.state,
+            Some(port_table),
+            &observer,
+            &routes,
+            |_, route| {
+                dreamvm_process::ResidentCallTraceRecipe::spawn_event(
+                    observer.clone(),
+                    child.clone(),
+                    trace_module.clone(),
+                    trace_function.clone(),
+                    trace_arguments
+                        .as_ref()
+                        .expect("a spawn route retains its authored arguments")
+                        .clone(),
+                    dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
+                        route.flags,
+                    )),
+                )
+            },
+        )
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        task.interp
+            .charge_reductions(u32::try_from(trace.work_charged).unwrap_or(u32::MAX));
         let ResidentAccess::Current(parent) = &mut self.context.residents else {
             return Err(ResidentStatelessBifFailure::Dispatch);
         };
@@ -30396,8 +30434,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .finish_direct_process_bif_return_build(call, built)
             .expect("a leased local-spawn call retains its prepared return destination");
+        let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)
+        }))
+        .and_then(|publication| publication);
+        retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop((trace_arguments, routes));
+            })),
+            &mut containment.terminal.holder_drop_panic,
+        );
         report_running_resident_stateless_build_retirement(retirement_incident, "local-spawn");
-        Ok(RunningSelectedProcessBifSettlement::Continue)
+        if containment.terminal.holder_drop_panic.is_some() {
+            Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
+        } else {
+            Ok(RunningSelectedProcessBifSettlement::Continue)
+        }
     }
 
     /// Admit one direct BEAM exit without advancing a sequential token.
@@ -34147,7 +34200,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
                 Some(dreamvm_process::SelectedProcessBifEffect::LocalSpawn(request)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_local_spawn(task, heap_scope, call, request);
+                return self.settle_running_selected_local_spawn(
+                    task, heap_scope, port_table, call, request,
+                );
             }
             (
                 ResidentStatelessBifInvocation::Yielding(start),

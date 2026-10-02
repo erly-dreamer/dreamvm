@@ -1728,6 +1728,12 @@ owner. The tracer's resident inbox reserves its route, builds the canonical
 heap, and restores every scalar unchanged when destination publication must
 retry.
 
+Selected local spawn tracing retains the exact detached argument list with
+canonical parent and child identities. Its destination recipe builds
+`{trace, Parent, spawn, Child, {Module, Function, Arguments}}`, appending the
+frozen timestamp when selected. Retry reconstructs the same owned argument
+role; neither process nor Port delivery borrows the parent heap.
+
 The local Port tracer branch consumes the same selected call, send, and
 `exception_from` recipes through `ResidentTracePortParts`. This move-only
 projection exposes canonical scalar and identity fields while retaining the

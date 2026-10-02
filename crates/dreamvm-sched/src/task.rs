@@ -2340,7 +2340,9 @@ impl PendingSelectedPortTrace {
                 operation,
                 ..
             } => (tracee, *timestamp, 4, operation.atom_name()),
-            Parts::Spawn { tracee, timestamp, .. } => (tracee, *timestamp, 5, "spawn"),
+            Parts::Spawn {
+                tracee, timestamp, ..
+            } => (tracee, *timestamp, 5, "spawn"),
             Parts::Relationship {
                 tracee,
                 timestamp,
@@ -2433,7 +2435,7 @@ impl PendingSelectedPortTrace {
         )?;
         match &self.parts {
             Parts::GarbageCollection { info, .. } => {
-                push_port_trace_scalar(&mut segments, Event::BeginList { length: 12 })?;
+                push_port_trace_header(&mut segments, &[108, 0, 0, 0, 12])?;
                 for (key, value) in dreamvm_process::inbox::ResidentGcTraceInfo::KEYS
                     .into_iter()
                     .zip(info.values)
@@ -2443,7 +2445,7 @@ impl PendingSelectedPortTrace {
                         &mut segments,
                         Event::Atom(erly_symbols::Atom::known(key)),
                     )?;
-                    push_port_trace_scalar(&mut segments, Event::Small(value as i64))?;
+                    push_port_trace_unsigned(&mut segments, value as u64)?;
                 }
                 push_port_trace_scalar(&mut segments, Event::Nil)?;
             }
@@ -2503,7 +2505,12 @@ impl PendingSelectedPortTrace {
             | Parts::Send { .. } => {}
         }
         match &self.parts {
-            Parts::Spawn { child, module, function, .. } => {
+            Parts::Spawn {
+                child,
+                module,
+                function,
+                ..
+            } => {
                 push_port_trace_scalar(&mut segments, Event::Pid(child.clone()))?;
                 push_port_trace_tuple(&mut segments, 3)?;
                 push_port_trace_scalar(&mut segments, Event::Atom(module.clone()))?;
@@ -2692,6 +2699,50 @@ fn push_port_trace_tuple(
 ) -> Result<(), dreamvm_etf::SelectedEtfEncodeFailure> {
     let arity = u8::try_from(arity).expect("selected trace tuple arity is at most six");
     push_port_trace_header(segments, &[104, arity])
+}
+
+fn push_port_trace_unsigned(
+    segments: &mut Vec<SelectedPortTraceWireSegment>,
+    value: u64,
+) -> Result<(), dreamvm_etf::SelectedEtfEncodeFailure> {
+    use dreamvm_etf::{
+        SelectedEtfEncodeEvent as Event, SelectedEtfEncodeFinishProgress as Progress,
+    };
+    if let Ok(value) = i64::try_from(value) {
+        return push_port_trace_scalar(segments, Event::Small(value));
+    }
+    let mut stream = dreamvm_etf::SelectedEtfEncodeStream::new(
+        dreamvm_etf::SelectedEtfEncodeOptions::otp_default(),
+        32,
+    );
+    stream.push(Event::BeginBigInt {
+        sign: dreamvm_term::FragmentBigIntSign::Positive,
+        limb_count: 1,
+    })?;
+    stream.push(Event::BigIntLimb(value))?;
+    stream.push(Event::EndBigInt)?;
+    let mut finish = stream.finish()?;
+    let encoded = loop {
+        match finish.resume(32) {
+            Progress::Pending { session, .. } => finish = session,
+            Progress::Ready { encoded, .. } => break encoded,
+            Progress::Failed { error, .. } => return Err(error),
+        }
+    };
+    let mut version = true;
+    for chunk in encoded.chunks() {
+        let body = if version {
+            version = false;
+            debug_assert_eq!(chunk.first(), Some(&131));
+            &chunk[1..]
+        } else {
+            chunk.as_ref()
+        };
+        if !body.is_empty() {
+            push_port_trace_header(segments, body)?;
+        }
+    }
+    Ok(())
 }
 
 fn push_port_trace_scalar(
