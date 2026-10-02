@@ -12266,6 +12266,28 @@ impl RegionSetTermRef<'_> {
     /// Returns a projection rejection if the owner-joined source is malformed
     /// or semantic projection scratch cannot be allocated.
     pub fn callable_arity(&self) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
+        if let Ok(DecodedExecutionWord::External(reference)) = self.word.decode() {
+            let source = LiveB5Source::open_region_set_detach(self.owner).map_err(|_| {
+                map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            source.marker().validate_domain_liveness().map_err(|_| {
+                map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            let qualified =
+                LiveRegionSemanticSource::qualified_descriptor(self.owner, &source, reference)
+                    .map_err(map_live_semantic_rejection)?;
+            if qualified.kind == DescriptorRecordKind::ResidentFun {
+                let fun = self
+                    .owner
+                    .project_fun_descriptor_in_source(qualified, Some(&source))
+                    .map_err(|_| {
+                        map_live_semantic_rejection(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        )
+                    })?;
+                return Ok(Some(fun.arity));
+            }
+        }
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
         lexical_callable_arity(&source).map_err(map_live_semantic_rejection)

@@ -134,6 +134,11 @@ reader within the call. Each pin still checks its domain, owner generation and
 scope epoch before admission, and each admission revalidates the root identity.
 Immediate-only batches do not open a storage reader; no reader survives the call.
 
+Callable arity for resident funs uses one targeted source and the existing
+qualified typed fun projection. Domain liveness, exact descriptor generation,
+kind, extent and creator VM checks precede the scalar arity result. It clones
+no callable identity or environment; other families retain generic projection.
+
 Activated tuple/cons graphs containing frozen FlatMap or external fun literals
 can use the
 existing checked tail writer before resident root admission when direct words,
