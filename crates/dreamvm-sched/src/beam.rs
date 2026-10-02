@@ -801,6 +801,7 @@ pub enum RunResult {
 pub(crate) struct PendingSelectedSystemProfiles {
     entries: [Option<PendingSelectedSystemEvent>; 12],
     len: usize,
+    gc_retry_seat: Option<crate::run_loop::GcRetrySeat>,
     vm: std::sync::Weak<dreamvm_bif_erlang::vm_registries::VmRegistries>,
 }
 
@@ -826,7 +827,30 @@ impl PendingSelectedSystemProfiles {
         Self {
             entries: std::array::from_fn(|_| None),
             len: 0,
+            gc_retry_seat: None,
             vm: Arc::downgrade(vm),
+        }
+    }
+
+    /// Admit an empty retry seat before any opcode can enable GC tracing.
+    #[inline(never)]
+    pub(crate) fn take_gc_retry_seat(&mut self) -> Result<crate::run_loop::GcRetrySeat, ()> {
+        if let Some(seat) = self.gc_retry_seat.take() {
+            return Ok(seat);
+        }
+        let mut seat = Vec::new();
+        seat.try_reserve_exact(1).map_err(|_| ())?;
+        seat.push(None);
+        seat.into_boxed_slice().try_into().map_err(|_| ())
+    }
+
+    pub(crate) fn restore_gc_retry_seat(&mut self, seat: crate::run_loop::GcRetrySeat) {
+        assert!(
+            seat[0].is_none(),
+            "scratch retains no GC purpose or process value"
+        );
+        if self.gc_retry_seat.is_none() {
+            self.gc_retry_seat = Some(seat);
         }
     }
 

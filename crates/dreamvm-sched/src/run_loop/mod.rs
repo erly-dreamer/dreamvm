@@ -456,14 +456,75 @@ fn should_collect_at_boundary(
 /// Original post-dispatch outcome retained while its collection edge retries.
 /// Success has already detached its value through the selected return holder;
 /// this continuation contains no copied resident execution word.
+pub(crate) type GcRetrySeat = Box<[Option<PendingPostDispatchGc>; 1]>;
+
 pub(crate) struct PendingPostDispatchGc {
     pub(crate) generation: dreamvm_process::DirectoryGeneration,
-    pub(crate) result: Result<(), InterpError>,
+    pub(crate) result: Option<Result<(), InterpError>>,
     pub(crate) owned_return_value: Option<OwnedTerm>,
     pub(crate) post_effect: PostBeamSlotEffect,
     pub(crate) on_load_returned: bool,
     pub(crate) selected_native_fiber_wait: bool,
-    pub(crate) state: PendingPostDispatchGcState,
+    pub(crate) state: Option<PendingPostDispatchGcState>,
+}
+
+#[inline(never)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each field moves into the pre-admitted exact GC purpose"
+)]
+fn retain_post_dispatch_gc(
+    seat: &mut GcRetrySeat,
+    generation: dreamvm_process::DirectoryGeneration,
+    result: Result<(), InterpError>,
+    owned_return_value: Option<OwnedTerm>,
+    post_effect: PostBeamSlotEffect,
+    on_load_returned: bool,
+    selected_native_fiber_wait: bool,
+    snapshot: RunningGcSnapshot,
+    x_extent: usize,
+    y_extent: usize,
+    allocation_pressure: bool,
+    heap_capacity_request: Option<usize>,
+    trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
+    start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
+) {
+    assert!(
+        seat[0].is_none(),
+        "an empty seat admits one exact GC purpose"
+    );
+    seat[0] = Some(PendingPostDispatchGc {
+        generation,
+        result: Some(result),
+        owned_return_value,
+        post_effect,
+        on_load_returned,
+        selected_native_fiber_wait,
+        state: Some(PendingPostDispatchGcState::BeforeCollection {
+            snapshot,
+            x_extent,
+            y_extent,
+            allocation_pressure,
+            heap_capacity_request,
+            trace,
+            start_info,
+        }),
+    });
+}
+
+#[inline(never)]
+fn clear_consumed_gc_seat(seat: &mut GcRetrySeat) {
+    let pending = seat[0]
+        .as_ref()
+        .expect("a resumed seat owns its GC purpose");
+    assert!(
+        pending.result.is_none()
+            && pending.owned_return_value.is_none()
+            && pending.state.is_none()
+            && matches!(pending.post_effect, PostBeamSlotEffect::None),
+        "only consumed GC state returns to empty scratch"
+    );
+    seat[0] = None;
 }
 
 pub(crate) enum PendingPostDispatchGcState {
@@ -474,6 +535,7 @@ pub(crate) enum PendingPostDispatchGcState {
         allocation_pressure: bool,
         heap_capacity_request: Option<usize>,
         trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
+        start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
     },
 }
 
@@ -511,9 +573,6 @@ pub(crate) struct RunningGcSnapshot {
     message_queue_data_off_heap: bool,
 }
 
-/// Clears the snapshot collector's process-local heap-cap state at slot exit.
-///
-/// The arena collector gets the same restoration from `ProcessArenaGuard`.
 fn selected_gc_trace_info(
     heap: dreamvm_gc::ProcessHeapObservation,
     stack_words: usize,
@@ -540,6 +599,9 @@ fn selected_gc_trace_info(
     }
 }
 
+/// Clears the snapshot collector's process-local heap-cap state at slot exit.
+///
+/// The arena collector gets the same restoration from `ProcessArenaGuard`.
 struct SnapshotAllocPressureGuard;
 
 impl Drop for SnapshotAllocPressureGuard {
@@ -3829,6 +3891,7 @@ impl Scheduler {
                 let mut post_effect = PostBeamSlotEffect::None;
                 let mut on_load_returned = false;
                 let mut schedule_trace_armed = false;
+                let mut gc_retry_seat: Option<GcRetrySeat> = None;
                 // `finish_slot!` is also used by selected service boundaries
                 // that return before the ordinary schedule-out epilogue. Arm
                 // accounting only after the true slot budget is installed, and
@@ -3871,6 +3934,9 @@ impl Scheduler {
                             on_load_terminal_effect.replace(Some(effect));
                         }
                         fold_slot_reductions!();
+                        if let Some(seat) = gc_retry_seat.take() {
+                            slot.pending_profile_events.restore_gc_retry_seat(seat);
+                        }
                         return (result, post_effect);
                     }};
                 }
@@ -3968,18 +4034,25 @@ impl Scheduler {
                 running_slot.drain_high_priority_signals_before_dispatch =
                     terminal_signal_pending;
                 let service_retry_pending = active_kernel.has_pending_resident_service();
+                let gc_purpose_live = task.pending_post_dispatch_gc.is_some();
+                if gc_purpose_live && terminal_signal_pending {
+                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                    selected_signal_service.replace(Some(erl_pid.clone()));
+                    finish_slot!(RunResult::Waiting(erl_pid));
+                }
                 let completed_gc_waiting = {
                     let process = active_kernel.process();
                     process.has_pending_system_gc() && process.flags.gc_request.is_none()
                 };
-                if completed_gc_waiting && !terminal_signal_pending && !service_retry_pending
+                if completed_gc_waiting && !gc_purpose_live && !terminal_signal_pending && !service_retry_pending
                     && active_kernel
                         .complete_running_selected_system_gc(task, &mut heap_scope)
                         .is_err()
                     {
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                     }
-                if !terminal_signal_pending
+                if !gc_purpose_live
+                    && !terminal_signal_pending
                     && !service_retry_pending
                     && !active_kernel.process().has_pending_system_gc()
                     && active_kernel.process().has_pending_system_code_checks()
@@ -4025,7 +4098,8 @@ impl Scheduler {
                     }
                     finish_slot!(RunResult::Waiting(erl_pid));
                 }
-                if !terminal_signal_pending
+                if !gc_purpose_live
+                    && !terminal_signal_pending
                     && !service_retry_pending
                     && !active_kernel.process().pending_introspect_is_empty()
                 {
@@ -4320,25 +4394,36 @@ impl Scheduler {
 
             let mut operand_materialization_elapsed = std::time::Duration::ZERO;
 
-            let mut resumed_gc = task.pending_post_dispatch_gc.take();
-            if let Some(pending) = resumed_gc.as_ref() {
+            gc_retry_seat = Some(match task.pending_post_dispatch_gc.take() {
+                Some(seat) => seat,
+                None => match slot.pending_profile_events.take_gc_retry_seat() {
+                    Ok(seat) => seat,
+                    Err(()) => {
+                        active_kernel.process_mut().status = ProcessStatus::Runnable;
+                        finish_slot!(RunResult::Yielded(erl_pid));
+                    }
+                },
+            });
+            let resuming_gc = gc_retry_seat.as_ref().expect("an admitted GC seat")[0].is_some();
+            if let Some(pending) = gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut() {
                 assert_eq!(pending.generation, active_kernel.schedule_directory_generation(),
                     "a GC continuation remains in its exact resident task");
-                post_effect = std::mem::replace(&mut resumed_gc.as_mut().unwrap().post_effect, PostBeamSlotEffect::None);
-                on_load_returned = resumed_gc.as_ref().unwrap().on_load_returned;
+                post_effect = std::mem::replace(&mut pending.post_effect, PostBeamSlotEffect::None);
+                on_load_returned = pending.on_load_returned;
             }
-            let mut owned_return_value = resumed_gc.as_mut().and_then(|pending| pending.owned_return_value.take());
+            let mut owned_return_value = gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut().and_then(|pending| pending.owned_return_value.take());
 
             let mut lexical_semantic_read_used = false;
 
-            let mut selected_native_fiber_wait = resumed_gc.as_ref().is_some_and(|pending| pending.selected_native_fiber_wait);
+            let mut selected_native_fiber_wait = gc_retry_seat.as_ref().expect("an admitted GC seat")[0].as_ref().is_some_and(|pending| pending.selected_native_fiber_wait);
 
-            let resuming_gc = resumed_gc.is_some();
             let mut saved_gc_state = None;
-            let (result, wakeups, signal_wakeups, mut deleted_modules, slot_elapsed) =
-                if let Some(pending) = resumed_gc.take() {
-                    saved_gc_state = Some(pending.state);
-                    (pending.result, slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
+            let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) =
+                if let Some(pending) = gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut() {
+                    saved_gc_state = pending.state.take();
+                    let result = pending.result.take().expect("a GC purpose retains one original outcome");
+                    clear_consumed_gc_seat(gc_retry_seat.as_mut().expect("an admitted GC seat"));
+                    (result, slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
                         std::mem::take(slot.deleted_modules_scratch), None)
                 } else {
             let (
@@ -6792,6 +6877,7 @@ impl Scheduler {
                     .record_schedule_boundary(x_extent, y_extent);
             }
             if !resuming_gc {
+            let mut deleted_modules = deleted_modules;
             let _post_slot_trace_flags = task.interp.trace_flags;
             let post_slot_ip = task.interp.ip;
 
@@ -7422,9 +7508,9 @@ impl Scheduler {
                 };
 
                 let selected_heap_observation = heap_scope.observation();
-                let (retained_snapshot, mut gc_trace) = match saved_gc_state.take() {
-                    Some(PendingPostDispatchGcState::BeforeCollection { snapshot, trace, .. }) => (Some(snapshot), trace),
-                    None => (None, None),
+                let (retained_snapshot, mut gc_trace, retained_start_info) = match saved_gc_state.take() {
+                    Some(PendingPostDispatchGcState::BeforeCollection { snapshot, trace, start_info, .. }) => (Some(snapshot), trace, Some(start_info)),
+                    None => (None, None, None),
                 };
                 let gc_snapshot: RunningGcSnapshot = if let Some(snapshot) = retained_snapshot { snapshot } else { active_kernel
                     .with_process(&erl_pid, |p| RunningGcSnapshot {
@@ -7546,17 +7632,18 @@ impl Scheduler {
                     explicit_major || reservation_without_mature_data || gc_snapshot.minor_escalates;
 
                 if will_gc && gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC != 0 {
+                    let start_info = retained_start_info.unwrap_or_else(||
+                        selected_gc_trace_info(selected_heap_observation, task.interp.stack_words,
+                            heap_capacity_request.unwrap_or(0)));
                     macro_rules! retain_gc_before_collection {
                         () => {{
-                            task.pending_post_dispatch_gc = Some(PendingPostDispatchGc {
-                                generation: active_kernel.schedule_directory_generation(),
-                                result, owned_return_value, post_effect,
-                                on_load_returned, selected_native_fiber_wait,
-                                state: PendingPostDispatchGcState::BeforeCollection {
-                                    snapshot: gc_snapshot, x_extent: x_root_extent, y_extent: y_gc_extent,
-                                    allocation_pressure, heap_capacity_request, trace: gc_trace,
-                                },
-                            });
+                            retain_post_dispatch_gc(gc_retry_seat.as_mut().expect("an admitted GC seat"),
+                                active_kernel.schedule_directory_generation(), result,
+                                owned_return_value, post_effect, on_load_returned,
+                                selected_native_fiber_wait, gc_snapshot, x_root_extent,
+                                y_gc_extent, allocation_pressure, heap_capacity_request,
+                                gc_trace, start_info);
+                            task.pending_post_dispatch_gc = gc_retry_seat.take();
                             task.pending_schedule_in = Some(active_kernel.schedule_directory_generation());
                             schedule_trace_armed = false;
                             active_kernel.process_mut().status = ProcessStatus::Runnable;
@@ -7567,8 +7654,7 @@ impl Scheduler {
                     if gc_trace.is_none() {
                         match crate::process_kernel::PendingSelectedGcTrace::capture(
                             &slot.env.vm_registries, erl_pid.clone(), _major_sweep,
-                            selected_gc_trace_info(selected_heap_observation, task.interp.stack_words,
-                                heap_capacity_request.unwrap_or(0)),
+                            start_info,
                         ) {
                             Ok(event) => gc_trace = Some(event),
                             Err(()) => retain_gc_before_collection!(),
@@ -8083,6 +8169,8 @@ impl Scheduler {
                     );
                 }
             }
+
+            slot.pending_profile_events.restore_gc_retry_seat(gc_retry_seat.take().expect("an admitted empty GC seat"));
 
             // End the arena scope before any result arm may exit the process.
             // Region replacement during GC keeps the young field's

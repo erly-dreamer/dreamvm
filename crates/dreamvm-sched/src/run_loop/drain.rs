@@ -1018,6 +1018,40 @@ impl Scheduler {
             return true;
         }
 
+        if self
+            .kernel
+            .with_beam_task(pid, |task| task.pending_post_dispatch_gc.is_some())
+            .unwrap_or(false)
+        {
+            // This task already owns its post-dispatch collection purpose.
+            // Fold the canonical signal prefix, including fatal cancellation,
+            // but do not start another collector or introspection transaction.
+            if self
+                .kernel
+                .with_resident(pid, dreamvm_process::Process::has_pending_signals)
+                .unwrap_or(false)
+            {
+                match self.fold_parked_signals(pid) {
+                    ParkedFoldOutcome::Drained => {}
+                    ParkedFoldOutcome::Yielded => return false,
+                    ParkedFoldOutcome::Terminated => return true,
+                }
+            }
+            let status = self
+                .kernel
+                .with_resident(pid, |process| process.status.clone());
+            if matches!(
+                status,
+                Some(ProcessStatus::Waiting | ProcessStatus::Runnable)
+            ) {
+                self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                    process.status = ProcessStatus::Runnable;
+                });
+                self.kernel.ensure_beam_queued(pid, false);
+            }
+            return true;
+        }
+
         if status == ProcessStatus::TrapWaiting
             && self
                 .kernel

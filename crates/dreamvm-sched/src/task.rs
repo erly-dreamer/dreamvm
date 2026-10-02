@@ -2991,7 +2991,7 @@ pub struct Task<P: SchedulingPolicy> {
 
     /// One original slot outcome waiting only for its GC trace publication.
     /// All escaping values are already canonical owned sources, not heap words.
-    pub(crate) pending_post_dispatch_gc: Option<crate::run_loop::PendingPostDispatchGc>,
+    pub(crate) pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeat>,
 
     /// Original typed operation destination, absent from ordinary processes.
     pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
@@ -3120,7 +3120,7 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &bool = profile_runnable;
         let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
         // The GC continuation retains only owned values and scalar phase metadata.
-        let _: &Option<crate::run_loop::PendingPostDispatchGc> = pending_post_dispatch_gc;
+        let _: &Option<crate::run_loop::GcRetrySeat> = pending_post_dispatch_gc;
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
 
         let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;
