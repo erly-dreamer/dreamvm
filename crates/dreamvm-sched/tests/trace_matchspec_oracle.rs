@@ -53,38 +53,42 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
+use dreamvm_etf::owned_to_etf;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::Pid;
 use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
 
 fn atom(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("ascii atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("ascii atom"))
 }
 
 fn int(n: i64) -> Term {
-    Term::int(n)
+    Term::Integer(i32::try_from(n).expect("fixture integer fits i32"))
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
-    Term::tuple(elems)
+    Term::Tuple(elems)
 }
 
 fn cons(head: Term, tail: Term) -> Term {
-    Term::cons(head, tail)
+    Term::List {
+        elements: vec![head],
+        tail: Box::new(tail),
+    }
 }
 
 fn list(items: Vec<Term>) -> Term {
-    let mut l = Term::nil();
-    for it in items.into_iter().rev() {
-        l = cons(it, l);
+    Term::List {
+        elements: items,
+        tail: Box::new(Term::Nil),
     }
-    l
 }
 
 /// Build a scheduler with the `trace_matchspec` fixture loaded; returns
@@ -188,9 +192,7 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
     }
 
     // Read the tracer's mailbox in order (it never consumed).
-    sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists")
+    take_trace_messages(&mut sched, &tracer_pid)
 }
 
 /// Spawn a process that parks immediately (waits forever), so its mailbox
@@ -254,15 +256,12 @@ fn spawn_parked(sched: &mut Scheduler) -> Pid {
 
 /// Assert `t` is a pid (structural pin: the exact pid number is not asserted).
 fn assert_is_pid(t: &Term) {
-    assert!(
-        matches!(t.view(), ReprView::Pid(_)),
-        "expected a pid, got {t:?}"
-    );
+    assert!(matches!(t, Term::Pid(_)), "expected a pid, got {t:?}");
 }
 
 fn assert_atom(t: &Term, expected: &str) {
-    match t.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected, "atom mismatch"),
+    match t {
+        Term::Atom(a) => assert_eq!(a.as_str(), expected, "atom mismatch"),
         other => panic!("expected atom {expected}, got {other:?}"),
     }
 }
@@ -270,7 +269,7 @@ fn assert_atom(t: &Term, expected: &str) {
 /// Assert a `{trace, Pid, call, {trace_matchspec, classify, [Arg]}}` tuple,
 /// returning nothing -- just validates the shape + the single integer arg.
 fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = &t else {
         panic!("expected trace tuple, got {t:?}");
     };
     let want_len = if expected_appended.is_some() { 5 } else { 4 };
@@ -279,25 +278,16 @@ fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
     assert_is_pid(&elems[1]);
     assert_atom(&elems[2], "call");
     // mfa_tuple: {trace_matchspec, classify, [Arg]}
-    let ReprView::Tuple(mfa) = elems[3].view() else {
+    let Term::Tuple(mfa) = &elems[3] else {
         panic!("expected mfa tuple, got {:?}", elems[3]);
     };
     assert_eq!(mfa.len(), 3);
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "classify");
     // args list [Arg]
-    let ReprView::Cons(cell_h, cell_t) = mfa[2].view() else {
-        panic!("expected args list, got {:?}", mfa[2]);
-    };
-    assert!(
-        matches!(cell_h.view(), ReprView::Int(n) if n == expected_arg),
-        "arg: {:?}",
-        cell_h
-    );
-    assert!(
-        matches!(cell_t.view(), ReprView::Nil),
-        "args must be single-element"
-    );
+    let (cell_h, cell_t) = single_arg(&mfa[2]);
+    assert!(integer(&cell_h) == expected_arg, "arg: {:?}", cell_h);
+    assert!(matches!(cell_t, Term::Nil), "args must be single-element");
     if let Some(app) = expected_appended {
         assert_atom(&elems[4], app);
     }
@@ -307,7 +297,7 @@ fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
 /// -- the `return_to` event the traced classify/1 produces when it returns to
 /// its caller `run_classify/0`.
 fn assert_return_to(t: &Term) {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = &t else {
         panic!("expected return_to tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 4, "return_to tuple arity: {t:?}");
@@ -318,20 +308,20 @@ fn assert_return_to(t: &Term) {
 }
 
 fn assert_return_from(t: &Term, expected_ret: &str) {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = &t else {
         panic!("expected return_from tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 5, "return_from tuple arity: {t:?}");
     assert_atom(&elems[0], "trace");
     assert_is_pid(&elems[1]);
     assert_atom(&elems[2], "return_from");
-    let ReprView::Tuple(mfa) = elems[3].view() else {
+    let Term::Tuple(mfa) = &elems[3] else {
         panic!("expected mfa tuple");
     };
     assert_eq!(mfa.len(), 3);
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "classify");
-    assert!(matches!(mfa[2].view(), ReprView::Int(1)), "arity must be 1");
+    assert!(integer(&mfa[2]) == 1, "arity must be 1");
     assert_atom(&elems[4], expected_ret);
 }
 
@@ -339,7 +329,7 @@ fn assert_return_from(t: &Term, expected_ret: &str) {
 /// 5-tuple, validating the leading 4 elements and the integer arg, and
 /// returning the appended (5th) element for the caller to assert.
 fn call_appended(t: &Term, expected_arg: i64) -> Term {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = &t else {
         panic!("expected trace tuple, got {t:?}");
     };
     assert_eq!(
@@ -350,41 +340,32 @@ fn call_appended(t: &Term, expected_arg: i64) -> Term {
     assert_atom(&elems[0], "trace");
     assert_is_pid(&elems[1]);
     assert_atom(&elems[2], "call");
-    let ReprView::Tuple(mfa) = elems[3].view() else {
+    let Term::Tuple(mfa) = &elems[3] else {
         panic!("expected mfa tuple, got {:?}", elems[3]);
     };
     assert_eq!(mfa.len(), 3);
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "classify");
-    let ReprView::Cons(cell_h, _) = mfa[2].view() else {
-        panic!("expected args list, got {:?}", mfa[2]);
-    };
-    assert!(
-        matches!(cell_h.view(), ReprView::Int(n) if n == expected_arg),
-        "arg: {cell_h:?}"
-    );
+    let (cell_h, _) = single_arg(&mfa[2]);
+    assert!(integer(&cell_h) == expected_arg, "arg: {cell_h:?}");
     elems[4].clone()
 }
 
 /// Assert an `{M, F, Arity}` caller MFA tuple equals `{Mod, Fun, Arity}`.
 fn assert_caller_mfa(t: &Term, m: &str, f: &str, a: i64) {
-    let ReprView::Tuple(mfa) = t.view() else {
+    let Term::Tuple(mfa) = &t else {
         panic!("expected caller MFA tuple, got {t:?}");
     };
     assert_eq!(mfa.len(), 3, "caller MFA must be a 3-tuple: {t:?}");
     assert_atom(&mfa[0], m);
     assert_atom(&mfa[1], f);
-    assert!(
-        matches!(mfa[2].view(), ReprView::Int(n) if n == a),
-        "caller arity: {:?}",
-        mfa[2]
-    );
+    assert!(integer(&mfa[2]) == a, "caller arity: {:?}", mfa[2]);
 }
 
 /// Read a binary term as a UTF-8 string for content assertions.
 fn binary_to_string(t: &Term) -> String {
-    match t.view() {
-        ReprView::Binary(b) => String::from_utf8_lossy(b).into_owned(),
+    match t {
+        Term::Binary(b) => String::from_utf8_lossy(b).into_owned(),
         other => panic!("expected a binary, got {other:?}"),
     }
 }
@@ -397,14 +378,14 @@ fn ms_guard_gate() -> Term {
     // [{['$1'], [{'>','$1',0}], []}]
     let head = list(vec![atom("$1")]);
     let guard = list(vec![tuple(vec![atom(">"), atom("$1"), int(0)])]);
-    let body = Term::nil();
+    let body = Term::Nil;
     list(vec![tuple(vec![head, guard, body])])
 }
 
 fn ms_return_trace() -> Term {
     // [{'_', [], [{return_trace}]}]
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     let body = list(vec![tuple(vec![atom("return_trace")])]);
     list(vec![tuple(vec![head, guard, body])])
 }
@@ -412,7 +393,7 @@ fn ms_return_trace() -> Term {
 fn ms_message() -> Term {
     // [{'_', [], [{message, matched}]}]
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     let body = list(vec![tuple(vec![atom("message"), atom("matched")])]);
     list(vec![tuple(vec![head, guard, body])])
 }
@@ -430,7 +411,7 @@ fn ms_caller() -> Term {
     // The `{caller}` action yields the {M,F,Arity} of the function that
     // CALLED the traced classify/1 -- here run_classify/0.
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     let body = list(vec![tuple(vec![
         atom("message"),
         tuple(vec![atom("caller")]),
@@ -448,7 +429,7 @@ fn ms_fprof_cp() -> Term {
     // to the caller's MFA at eval time. fprof rebuilds the call graph from this
     // `{cp, CP}` annotation + `return_to` events.
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     // The message value `{{cp, {caller}}}`: a 1-tuple (the constructor escape)
     // wrapping `{cp, {caller}}`; the inner `{caller}` stays a 1-tuple form.
     let cp_construct = tuple(vec![tuple(vec![atom("cp"), tuple(vec![atom("caller")])])]);
@@ -462,7 +443,7 @@ fn ms_exception_trace() -> Term {
     // return emits `return_from`, an exception unwinding through the frame emits
     // `exception_from` with `{Class, Value}`.
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     let body = list(vec![tuple(vec![atom("exception_trace")])]);
     list(vec![tuple(vec![head, guard, body])])
 }
@@ -471,7 +452,7 @@ fn ms_process_dump() -> Term {
     // [{'_', [], [{message, {process_dump}}]}]
     // The `{process_dump}` action yields a text-backtrace binary.
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     let body = list(vec![tuple(vec![
         atom("message"),
         tuple(vec![atom("process_dump")]),
@@ -487,7 +468,7 @@ fn ms_enable_return_to() -> Term {
     // `return_to` event -- including the triggering classify(5), since the
     // return happens after the flag is applied.
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     let body = list(vec![tuple(vec![atom("enable_trace"), atom("return_to")])]);
     list(vec![tuple(vec![head, guard, body])])
 }
@@ -499,7 +480,7 @@ fn ms_disable_call() -> Term {
     // classify(5) still emits), then subsequent classify/1 calls find the flag
     // cleared and emit nothing.
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     let body = list(vec![tuple(vec![atom("disable_trace"), atom("call")])]);
     list(vec![tuple(vec![head, guard, body])])
 }
@@ -512,7 +493,7 @@ fn ms_silent_true() -> Term {
     // `if (tracee_flags & F_TRACE_SILENT) return 0;` -- so the freshly-set silent
     // flag SUPPRESSES the CURRENT triggering call event, not just the next.
     let head = atom("_");
-    let guard = Term::nil();
+    let guard = Term::Nil;
     let body = list(vec![tuple(vec![atom("silent"), atom("true")])]);
     list(vec![tuple(vec![head, guard, body])])
 }
@@ -622,10 +603,10 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
 
     // [{'_', [], [{enable_trace, BPid, call}]}] -- the 3-arg P form with B's
     // literal pid as the target.
-    let b_term = Term::pid(b_pid.clone());
+    let b_term = Term::Pid(b_pid.to_erly());
     let ms_term = {
         let head = atom("_");
-        let guard = Term::nil();
+        let guard = Term::Nil;
         let body = list(vec![tuple(vec![
             atom("enable_trace"),
             b_term,
@@ -785,11 +766,11 @@ fn oracle_fprof_cp_annotation_and_return_to() {
     let mut calls = Vec::new();
     let mut return_tos = Vec::new();
     for m in &msgs {
-        let ReprView::Tuple(elems) = m.view() else {
+        let Term::Tuple(elems) = &m else {
             panic!("trace event must be a tuple; got {m:?}");
         };
-        match elems.get(2).and_then(|e| match e.view() {
-            ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+        match elems.get(2).and_then(|e| match e {
+            Term::Atom(a) => Some(a.as_str().to_string()),
             _ => None,
         }) {
             Some(s) if s == "call" => calls.push(m.clone()),
@@ -812,7 +793,7 @@ fn oracle_fprof_cp_annotation_and_return_to() {
 
     // Every call event is {trace, Pid, call, {M,classify,1}, {cp, {M,run_classify,0}}}.
     for call in &calls {
-        let ReprView::Tuple(elems) = call.view() else {
+        let Term::Tuple(elems) = &call else {
             unreachable!()
         };
         assert_eq!(
@@ -824,19 +805,19 @@ fn oracle_fprof_cp_annotation_and_return_to() {
         assert_is_pid(&elems[1]);
         assert_atom(&elems[2], "call");
         // element 4: {M, classify, 1} -- the `arity` flag yields the arity, not args.
-        let ReprView::Tuple(mfa) = elems[3].view() else {
+        let Term::Tuple(mfa) = &elems[3] else {
             panic!("call MFA must be a tuple; got {:?}", elems[3]);
         };
         assert_eq!(mfa.len(), 3, "call MFA must be {{M,F,A}}: {:?}", elems[3]);
         assert_atom(&mfa[0], "trace_matchspec");
         assert_atom(&mfa[1], "classify");
         assert!(
-            matches!(mfa[2].view(), ReprView::Int(1)),
+            integer(&mfa[2]) == 1,
             "arity flag: MFA element must be the arity 1, not args; got {:?}",
             mfa[2]
         );
         // element 5: {cp, {trace_matchspec, run_classify, 0}}.
-        let ReprView::Tuple(cp) = elems[4].view() else {
+        let Term::Tuple(cp) = &elems[4] else {
             panic!(
                 "call event element 5 must be the {{cp,_}} tuple; got {:?}",
                 elems[4]
@@ -854,7 +835,7 @@ fn oracle_fprof_cp_annotation_and_return_to() {
 
     // Every return_to event is {trace, Pid, return_to, {M, run_classify, 0}}.
     for rt in &return_tos {
-        let ReprView::Tuple(elems) = rt.view() else {
+        let Term::Tuple(elems) = &rt else {
             unreachable!()
         };
         assert_eq!(elems.len(), 4, "return_to event must be a 4-tuple: {rt:?}");
@@ -960,40 +941,33 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
         }
     }
 
-    sched
-        .test_with_resident(&tracer_pid, |process| process.inbox.peek_all())
-        .expect("tracer exists")
+    take_trace_messages(&mut sched, &tracer_pid)
 }
 
 /// Assert `t` is `{trace, Pid, call, {trace_matchspec, boom, [Arg]}}`.
 fn assert_boom_call(t: &Term, expected_arg: i64) {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = &t else {
         panic!("expected trace tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 4, "call tuple arity: {t:?}");
     assert_atom(&elems[0], "trace");
     assert_is_pid(&elems[1]);
     assert_atom(&elems[2], "call");
-    let ReprView::Tuple(mfa) = elems[3].view() else {
+    let Term::Tuple(mfa) = &elems[3] else {
         panic!("expected mfa tuple, got {:?}", elems[3]);
     };
     assert_eq!(mfa.len(), 3);
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "boom");
-    let ReprView::Cons(h, t2) = mfa[2].view() else {
-        panic!("expected args list, got {:?}", mfa[2]);
-    };
-    assert!(
-        matches!(h.view(), ReprView::Int(n) if n == expected_arg),
-        "arg: {h:?}"
-    );
-    assert!(matches!(t2.view(), ReprView::Nil), "single-arg list");
+    let (h, t2) = single_arg(&mfa[2]);
+    assert!(integer(&h) == expected_arg, "arg: {h:?}");
+    assert!(matches!(t2, Term::Nil), "single-arg list");
 }
 
 /// Assert `t` is `{trace, Pid, exception_from, {trace_matchspec, boom, 1},
 /// {error, {boom, N}}}` -- the OTP 29.0.5 shape.
 fn assert_boom_exception_from(t: &Term, expected_n: i64) {
-    let ReprView::Tuple(elems) = t.view() else {
+    let Term::Tuple(elems) = &t else {
         panic!("expected exception_from tuple, got {t:?}");
     };
     assert_eq!(elems.len(), 5, "exception_from arity: {t:?}");
@@ -1001,15 +975,15 @@ fn assert_boom_exception_from(t: &Term, expected_n: i64) {
     assert_is_pid(&elems[1]);
     assert_atom(&elems[2], "exception_from");
     // {trace_matchspec, boom, 1}
-    let ReprView::Tuple(mfa) = elems[3].view() else {
+    let Term::Tuple(mfa) = &elems[3] else {
         panic!("expected mfa tuple, got {:?}", elems[3]);
     };
     assert_eq!(mfa.len(), 3);
     assert_atom(&mfa[0], "trace_matchspec");
     assert_atom(&mfa[1], "boom");
-    assert!(matches!(mfa[2].view(), ReprView::Int(1)), "arity must be 1");
+    assert!(integer(&mfa[2]) == 1, "arity must be 1");
     // {error, {boom, N}}
-    let ReprView::Tuple(cv) = elems[4].view() else {
+    let Term::Tuple(cv) = &elems[4] else {
         panic!("expected {{Class,Value}} tuple, got {:?}", elems[4]);
     };
     assert_eq!(
@@ -1019,13 +993,13 @@ fn assert_boom_exception_from(t: &Term, expected_n: i64) {
         elems[4]
     );
     assert_atom(&cv[0], "error");
-    let ReprView::Tuple(reason) = cv[1].view() else {
+    let Term::Tuple(reason) = &cv[1] else {
         panic!("expected {{boom,N}} reason, got {:?}", cv[1]);
     };
     assert_eq!(reason.len(), 2, "reason must be {{boom, N}}: {:?}", cv[1]);
     assert_atom(&reason[0], "boom");
     assert!(
-        matches!(reason[1].view(), ReprView::Int(n) if n == expected_n),
+        integer(&reason[1]) == expected_n,
         "reason N: {:?}",
         reason[1]
     );
@@ -1085,4 +1059,29 @@ fn oracle_exception_trace_emits_return_from_on_normal_return() {
     assert_return_from(&msgs[3], "zero");
     assert_call(&msgs[4], -3, None);
     assert_return_from(&msgs[5], "negative");
+}
+
+fn integer(value: &Term) -> i64 {
+    match value {
+        Term::SmallInteger(value) => i64::from(*value),
+        Term::Integer(value) => i64::from(*value),
+        other => panic!("expected integer, got {other:?}"),
+    }
+}
+fn single_arg(value: &Term) -> (&Term, &Term) {
+    let Term::List { elements, tail } = value else {
+        panic!("expected args list, got {value:?}")
+    };
+    assert_eq!(elements.len(), 1, "single-arg list");
+    (&elements[0], tail.as_ref())
+}
+fn take_trace_messages(scheduler: &mut Scheduler, tracer: &Pid) -> Vec<Term> {
+    let mut messages = Vec::new();
+    while let Some(message) = scheduler
+        .test_take_mailbox_message(tracer)
+        .expect("tracer mailbox owner")
+    {
+        messages.push(owned_to_etf(message).expect("portable trace message"));
+    }
+    messages
 }

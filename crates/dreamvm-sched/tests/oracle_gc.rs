@@ -5,28 +5,11 @@
 //! `gc_stress` fixture via `dreamvm_test_harness::Harness`, and asserts
 //! DREAM's output matches the OTP-verified expected value.
 //!
-//! # What this tests
-//!
-//! The gc_stress.beam fixture (gc_stress:run/2) runs a 500-iteration
-//! integer-arithmetic accumulator. At each scheduler slot boundary, live
-//! register values are pushed to the process heap and `gc_minor` is called
-//! with the current registers as roots. Dead terms (register values from
-//! before the call that are no longer live) are collected. The test
-//! verifies that GC does not corrupt the interpreter's term values: the
-//! final return value must match the C BEAM oracle exactly.
-//!
-//! # GC observable activity
-//!
-//! Each `run_one` slot:
-//!   1. Live registers (`X[0]=N`, `X[1]=Acc`) are pushed to young gen.
-//!   2. `gc_minor` runs with the return value as the root set.
-//!   3. The input arguments (now dead) are collected; the return value
-//!      survives in old gen.
-//!
-//! Over 4 oracle entries (N = 0, 1, 10, 500) the GC exercises minor
-//! collection on each call.  Major GC escalation (counter saturation) is
-//! tested at the unit level in `dreamvm-gc`'s own test suite under
-//! `minor_gc_escalates_to_major_when_counter_saturates`.
+//! The real arithmetic fixture runs through the ordinary selected heap,
+//! interpreter and scheduler. Its results must match the pinned OTP oracle.
+//! Collection follows the process heap's actual allocation policy; these
+//! immediate arithmetic cases do not claim to force collection. The selected
+//! live-GC fixtures separately prove rooted values across collection.
 //!
 //! # Oracle curation policy
 //!
@@ -36,18 +19,29 @@
 //! ADR 0008, regeneration happens only via `cargo xtask gen-gc-oracle` when
 //! the OTP version is bumped.
 
-use dreamvm_term::{ReprView, Term};
+use dreamvm_etf::owned_to_etf;
+use dreamvm_test_harness::Term;
 use dreamvm_test_harness::{CallResult, OracleEntry, assert_matches_oracle, load_oracle};
 
 // ---------------------------------------------------------------------------
 // Oracle helpers
 // ---------------------------------------------------------------------------
 
+fn integer(value: i64) -> Term {
+    if let Ok(value) = u8::try_from(value) {
+        Term::SmallInteger(value)
+    } else if let Ok(value) = i32::try_from(value) {
+        Term::Integer(value)
+    } else {
+        Term::BigInt(value.into())
+    }
+}
+
 /// Parse an arg string as a `Term` integer.
 ///
 /// The gc_stress oracle entries carry integer-only args.
 fn parse_arg(s: &str) -> Term {
-    s.trim().parse::<i64>().map(Term::from).unwrap_or_else(|_| {
+    s.trim().parse::<i64>().map(integer).unwrap_or_else(|_| {
         panic!(
             "oracle arg {:?} is not a valid integer -- gc_stress oracle uses integer args only",
             s
@@ -64,8 +58,7 @@ fn parse_arg(s: &str) -> Term {
 /// For each entry: load the `gc_stress` fixture, call `run/2` with the
 /// oracle's integer arguments, and assert the result via
 /// `assert_matches_oracle`.  The harness uses the full VM stack
-/// (loader -> IR -> interp -> sched) including the slot-boundary GC trigger
-/// added in D2.
+/// (loader -> IR -> interp -> sched) with the selected process heap.
 #[test]
 fn gc_stress_oracle_matches_dream() {
     let oracle_path = concat!(
@@ -103,13 +96,7 @@ fn gc_stress_oracle_matches_dream() {
 // Unit test: GC minor collection is observable (no corruption)
 // ---------------------------------------------------------------------------
 
-/// Verify that `gc_stress:run(10, 0)` returns 195 (the OTP canonical value)
-/// even after the scheduler's slot-boundary GC has pushed register contents
-/// to the heap and collected dead terms.
-///
-/// This is the simplest direct correctness assertion -- no oracle file needed.
-/// It pins the gc_stress result so a regression in the GC trigger would cause
-/// a visible failure here before even reaching the full oracle test.
+/// Verify the real arithmetic fixture returns the pinned OTP result.
 #[test]
 fn gc_stress_run_10_returns_195() {
     let mut harness = dreamvm_test_harness::Harness::new();
@@ -117,12 +104,11 @@ fn gc_stress_run_10_returns_195() {
         .load_fixture("gc_stress")
         .expect("gc_stress fixture must load cleanly");
 
-    let result = harness.call("gc_stress", "run", &[Term::from(10i64), Term::from(0i64)]);
-    result.expect_value(Term::from(195i64));
+    let result = harness.call("gc_stress", "run", &[integer(10i64), integer(0i64)]);
+    result.expect_value(integer(195i64));
 }
 
-/// Verify `gc_stress:run(500, 0)` returns 377250 -- the full 500-iteration
-/// workload that triggers minor GC on slot-boundary collection.
+/// Verify the longer arithmetic case retains the pinned OTP result.
 #[test]
 fn gc_stress_run_500_returns_377250() {
     let mut harness = dreamvm_test_harness::Harness::new();
@@ -130,23 +116,16 @@ fn gc_stress_run_500_returns_377250() {
         .load_fixture("gc_stress")
         .expect("gc_stress fixture must load cleanly");
 
-    let result = harness.call("gc_stress", "run", &[Term::from(500i64), Term::from(0i64)]);
-    result.expect_value(Term::from(377_250i64));
+    let result = harness.call("gc_stress", "run", &[integer(500i64), integer(0i64)]);
+    result.expect_value(integer(377_250i64));
 }
 
 // ---------------------------------------------------------------------------
 // Regression: y_stack latent-slot truncation at GC does not corrupt state
 // ---------------------------------------------------------------------------
 
-/// Verify that the slot-boundary GC's y_stack truncation does not corrupt
-/// a process that allocates Y registers under a try frame and then catches.
-///
-/// `try_catch_test:safe_divide/2` allocates Y slots, enters a try frame,
-/// and on success returns the quotient.  The process runs across multiple
-/// scheduler slots (slot-boundary GC fires at least once), so the truncation
-/// path -- which drops `y_stack[y_gc_extent..]` after GC runs -- is live.
-/// Correct truncation produces the right answer; a bad truncation either
-/// corrupts the return value or panics on a Y-register bounds check.
+/// Verify the real try-frame fixture retains its Y slots and caught result
+/// under the ordinary selected execution and heap path.
 #[test]
 fn gc_truncate_y_stack_latent_slots_does_not_corrupt_try_catch() {
     let mut harness = dreamvm_test_harness::Harness::new();
@@ -158,16 +137,16 @@ fn gc_truncate_y_stack_latent_slots_does_not_corrupt_try_catch() {
     let result = harness.call(
         "try_catch_test",
         "safe_divide",
-        &[Term::from(10i64), Term::from(2i64)],
+        &[integer(10i64), integer(2i64)],
     );
     // Assert {ok, 5}.  If y_stack truncation corrupts the Y-register frame,
     // the result will be wrong or the process will fault before reaching here.
-    let value = result.expect_ok();
-    match value.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            match elems[0].view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
+    let value = owned_to_etf(result.expect_ok()).expect("portable caught result");
+    match &value {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            match &elems[0] {
+                Term::Atom(a) => assert_eq!(
+                    a.as_str(),
                     "ok",
                     "y_stack truncation: first element must be 'ok'"
                 ),
@@ -175,7 +154,7 @@ fn gc_truncate_y_stack_latent_slots_does_not_corrupt_try_catch() {
             }
             assert_eq!(
                 elems[1],
-                Term::from(5i64),
+                integer(5i64),
                 "y_stack truncation: 10 div 2 must be 5"
             );
         }

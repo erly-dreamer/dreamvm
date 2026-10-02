@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_etf::owned_to_etf;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
@@ -53,7 +54,7 @@ fn assert_selected_ok(value: OwnedTerm) {
     let mut visitor = OkVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected hibernate probe returns one ok atom");
+        .unwrap_or_else(|_| panic!("selected hibernate probe returns one ok atom"));
     assert!(visitor.0, "selected hibernate probe visits the ok atom");
 }
 
@@ -80,6 +81,16 @@ fn selected_hibernate_fixture_preserves_zero_arity_behavior() {
             }
             RunResult::Exited(pid, reason, _) if pid == entry => {
                 panic!("selected hibernate probe exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(
+                pid,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if pid == entry => {
+                let (class, _, reason, stacktrace) = exception.into_parts();
+                let reason = owned_to_etf(reason).expect("portable hibernate exception reason");
+                let stacktrace =
+                    owned_to_etf(stacktrace).expect("portable hibernate exception stacktrace");
+                panic!("hibernate probe raised {class:?}: {reason:?}, stacktrace: {stacktrace:?}");
             }
             RunResult::Exception(pid, error) if pid == entry => {
                 panic!("selected hibernate probe raised: {error:?}")

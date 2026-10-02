@@ -575,7 +575,7 @@ fn runtime_intercept_precedes_unrelated_wrapper_autoload() {
     );
     let result = drive_to_exit(&mut sched, &entry_pid);
 
-    let EtfTerm::Tuple(parts) = result else {
+    let EtfTerm::Tuple(parts) = &result else {
         panic!("code:ensure_loaded/1 must return {{module, Module}}, got {result:?}");
     };
     assert_eq!(parts.len(), 2);
@@ -655,7 +655,7 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
     );
 
     let result = drive_to_exit(&mut sched, &entry_pid);
-    let EtfTerm::Tuple(parts) = result else {
+    let EtfTerm::Tuple(parts) = &result else {
         panic!("native wrapper probe must return a tuple, got {result:?}");
     };
     assert_eq!(parts.len(), 4);
@@ -803,7 +803,7 @@ fn native_only_call_does_not_probe_the_code_path() {
         SpawnOpts::default(),
     );
     let result = drive_to_exit(&mut sched, &entry_pid);
-    let EtfTerm::Tuple(parts) = result else {
+    let EtfTerm::Tuple(parts) = &result else {
         panic!("native-only probe must return a tuple, got {result:?}");
     };
     assert_eq!(parts.len(), 4);

@@ -49,7 +49,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
 
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -87,7 +87,7 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 
 /// Lower + register `<caller>.beam`, spawn `caller:run()`, drive to
 /// completion. Returns the entry pid's exit value.
-fn drive_caller(dir: &Path, caller: &str) -> Term {
+fn drive_caller(dir: &Path, caller: &str) -> EtfTerm {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
@@ -109,7 +109,9 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
     );
     for _ in 0..20_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("project spawn result to ETF");
+            }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
@@ -125,9 +127,9 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
     panic!("entry did not reach a terminal state in 20000 slots")
 }
 
-fn atom_str(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+fn atom_str(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
         other => panic!("expected atom, got {other:?}"),
     }
 }
@@ -166,12 +168,12 @@ fn local_spawn_request_monitor_success_reply_then_down() {
     );
 
     let value = drive_caller(&dir, "spawn_request_ok");
-    let ReprView::Tuple(elems) = value.view() else {
+    let EtfTerm::Tuple(elems) = &value else {
         panic!("expected {{Reply, Down}} 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2, "expected 2-tuple, got {value:?}");
 
-    let ReprView::Tuple(reply) = elems[0].view() else {
+    let EtfTerm::Tuple(reply) = &elems[0] else {
         panic!(
             "Reply not a tuple: got {:?} -- the success spawn_reply was not delivered to the caller",
             elems[0]
@@ -184,7 +186,7 @@ fn local_spawn_request_monitor_success_reply_then_down() {
         "spawn must succeed (success spawn_reply)"
     );
 
-    let ReprView::Tuple(down) = elems[1].view() else {
+    let EtfTerm::Tuple(down) = &elems[1] else {
         panic!(
             "Down not a tuple: got {:?} -- the monitor DOWN was not delivered",
             elems[1]
@@ -250,13 +252,13 @@ fn local_spawn_request_arity_mismatch_reply_then_undef_down() {
     );
 
     let value = drive_caller(&dir, "spawn_request_undef");
-    let ReprView::Tuple(elems) = value.view() else {
+    let EtfTerm::Tuple(elems) = &value else {
         panic!("expected {{Reply, Down}} 2-tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2, "expected 2-tuple, got {value:?}");
 
     // The spawn STILL succeeds -- a mismatched arity is NOT a badarg reply.
-    let ReprView::Tuple(reply) = elems[0].view() else {
+    let EtfTerm::Tuple(reply) = &elems[0] else {
         panic!(
             "Reply not a tuple: got {:?} -- OTP sends a SUCCESS spawn_reply even for a doomed arity-mismatched spawn (must not be {{error, badarg}})",
             elems[0]
@@ -271,7 +273,7 @@ fn local_spawn_request_arity_mismatch_reply_then_undef_down() {
 
     // The async DOWN must carry the OTP `undef` stacktrace shape, proving the
     // parked caller was woken AND the exit reason is `undef` not `noproc`.
-    let ReprView::Tuple(down) = elems[1].view() else {
+    let EtfTerm::Tuple(down) = &elems[1] else {
         panic!(
             "Down not a tuple: got {:?} -- the undef monitor DOWN was not delivered (parent never woken?)",
             elems[1]
@@ -285,9 +287,9 @@ fn local_spawn_request_arity_mismatch_reply_then_undef_down() {
 /// `{undef, [{M, F, Args, []}]}` where `Args` is a proper list of `arity`
 /// elements and the trailing element is `[]`. Verified live against OTP
 /// 29.0.5 (`spawn_monitor` / `spawn(M,F,A)` / `spawn_request`).
-fn assert_undef_reason(reason: &Term, module: &str, function: &str, arity: usize) {
-    let ReprView::Tuple(t) = reason.view() else {
-        panic!("reason not a tuple, got {reason:?} -- expected {{undef, [...]}}");
+fn assert_undef_reason(reason: &EtfTerm, module: &str, function: &str, arity: usize) {
+    let EtfTerm::Tuple(t) = reason else {
+        panic!("reason not a tuple, got {reason:?}; expected {{undef, [...]}}");
     };
     assert_eq!(t.len(), 2, "undef reason is a 2-tuple, got {reason:?}");
     assert_eq!(
@@ -297,16 +299,15 @@ fn assert_undef_reason(reason: &Term, module: &str, function: &str, arity: usize
     );
 
     // Second element: a single-element list [{M, F, Args, []}].
-    let ReprView::Cons(frame, tail) = t[1].view() else {
-        panic!("undef stacktrace not a cons, got {:?}", t[1]);
+    let EtfTerm::List { elements, tail } = &t[1] else {
+        panic!("undef stacktrace not a list, got {:?}", t[1]);
     };
-    assert!(
-        matches!(tail.view(), ReprView::Nil),
-        "undef stacktrace must be a single-frame list, got extra tail {tail:?}"
-    );
+    assert!(tail.is_none(), "undef stacktrace must be a proper list");
+    assert_eq!(elements.len(), 1, "undef stacktrace must contain one frame");
+    let frame = &elements[0];
 
     // The frame: {M, F, Args, []}.
-    let ReprView::Tuple(f) = frame.view() else {
+    let EtfTerm::Tuple(f) = frame else {
         panic!("undef frame not a tuple, got {frame:?}");
     };
     assert_eq!(
@@ -319,18 +320,11 @@ fn assert_undef_reason(reason: &Term, module: &str, function: &str, arity: usize
 
     // Third element: the argument list of `arity` elements (OTP carries the
     // actual args, not the arity integer).
-    let mut count = 0usize;
-    let mut cur = f[2].clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(_, t) => {
-                count += 1;
-                cur = t.clone();
-            }
-            other => panic!("frame args not a proper list: {other:?}"),
-        }
-    }
+    let count = match &f[2] {
+        EtfTerm::Nil => 0,
+        EtfTerm::List { elements, tail } if tail.is_none() => elements.len(),
+        other => panic!("frame args not a proper list: {other:?}"),
+    };
     assert_eq!(
         count, arity,
         "frame args list length must equal the call arity"
@@ -338,7 +332,7 @@ fn assert_undef_reason(reason: &Term, module: &str, function: &str, arity: usize
 
     // Fourth element: the location slot, an empty list.
     assert!(
-        matches!(f[3].view(), ReprView::Nil),
+        matches!(f[3], EtfTerm::Nil),
         "undef frame location slot must be [], got {:?}",
         f[3]
     );
@@ -380,7 +374,7 @@ fn spawn_opt_monitor_absent_mfa_wakes_parent_with_undef_down() {
     );
 
     let value = drive_caller(&dir, "spawn_opt_undef");
-    let ReprView::Tuple(down) = value.view() else {
+    let EtfTerm::Tuple(down) = &value else {
         panic!(
             "expected {{down, Reason}}, got {value:?} -- the monitoring parent was not woken by the undef child exit"
         );
@@ -416,7 +410,7 @@ fn spawn_opt_monitor_present_mfa_delivers_normal_down() {
     );
 
     let value = drive_caller(&dir, "spawn_opt_ok");
-    let ReprView::Tuple(down) = value.view() else {
+    let EtfTerm::Tuple(down) = &value else {
         panic!("expected {{down, normal}}, got {value:?}");
     };
     assert_eq!(atom_str(&down[0]), "down");
@@ -513,7 +507,7 @@ fn spawn_two_tuple_mf_exits_badfun_not_panic() {
     // reach a terminal state (or the scheduler would panic mid-slot). Reaching
     // this assertion at all proves the VM survived.
     let value = drive_caller(&dir, "spawn_mf_badfun");
-    let ReprView::Tuple(down) = value.view() else {
+    let EtfTerm::Tuple(down) = &value else {
         panic!(
             "expected {{down, Reason}}, got {value:?} -- the monitoring parent \
              was not woken by the child's badfun exit (or the VM panicked)"
@@ -579,9 +573,9 @@ fn try_around_spawn_two_tuple_mf_does_not_panic_host() {
 /// Assert a reason matches OTP's `spawn({M,F})` child crash:
 /// `{{badfun, {M, F}}, [{erlang, apply, 2, []}]}`. Verified live against OTP
 /// 29.0.5.
-fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
-    let ReprView::Tuple(outer) = reason.view() else {
-        panic!("reason not a tuple, got {reason:?} -- expected {{{{badfun, {{M,F}}}}, ST}}");
+fn assert_badfun_apply_reason(reason: &EtfTerm, module: &str, function: &str) {
+    let EtfTerm::Tuple(outer) = reason else {
+        panic!("reason not a tuple, got {reason:?}; expected {{{{badfun, {{M,F}}}}, ST}}");
     };
     assert_eq!(
         outer.len(),
@@ -590,7 +584,7 @@ fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
     );
 
     // outer[0] = {badfun, {M, F}}
-    let ReprView::Tuple(bf) = outer[0].view() else {
+    let EtfTerm::Tuple(bf) = &outer[0] else {
         panic!("inner reason not a tuple, got {:?}", outer[0]);
     };
     assert_eq!(bf.len(), 2, "badfun is a 2-tuple {{badfun, {{M,F}}}}");
@@ -599,7 +593,7 @@ fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
         "badfun",
         "inner reason tag must be `badfun`"
     );
-    let ReprView::Tuple(mf) = bf[1].view() else {
+    let EtfTerm::Tuple(mf) = &bf[1] else {
         panic!("badfun payload not the {{M,F}} tuple, got {:?}", bf[1]);
     };
     assert_eq!(
@@ -611,14 +605,13 @@ fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
     assert_eq!(atom_str(&mf[1]), function, "badfun payload function");
 
     // outer[1] = [{erlang, apply, 2, []}]
-    let ReprView::Cons(frame, tail) = outer[1].view() else {
-        panic!("stacktrace not a cons, got {:?}", outer[1]);
+    let EtfTerm::List { elements, tail } = &outer[1] else {
+        panic!("stacktrace not a list, got {:?}", outer[1]);
     };
-    assert!(
-        matches!(tail.view(), ReprView::Nil),
-        "stacktrace must be a single-frame list, got extra tail {tail:?}"
-    );
-    let ReprView::Tuple(f) = frame.view() else {
+    assert!(tail.is_none(), "stacktrace must be a proper list");
+    assert_eq!(elements.len(), 1, "stacktrace must contain one frame");
+    let frame = &elements[0];
+    let EtfTerm::Tuple(f) = frame else {
         panic!("stack frame not a tuple, got {frame:?}");
     };
     assert_eq!(
@@ -629,12 +622,12 @@ fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
     assert_eq!(atom_str(&f[0]), "erlang", "frame module");
     assert_eq!(atom_str(&f[1]), "apply", "frame function");
     assert!(
-        matches!(f[2].view(), ReprView::Int(2)),
+        matches!(f[2], EtfTerm::Integer(2)),
         "frame arity slot must be the integer 2, got {:?}",
         f[2]
     );
     assert!(
-        matches!(f[3].view(), ReprView::Nil),
+        matches!(f[3], EtfTerm::Nil),
         "frame location slot must be [], got {:?}",
         f[3]
     );
@@ -683,7 +676,7 @@ fn local_spawn_request_reply_error_only_suppresses_success_reply() {
     );
 
     let value = drive_caller(&dir, "spawn_req_error_only");
-    let ReprView::Tuple(elems) = value.view() else {
+    let EtfTerm::Tuple(elems) = &value else {
         panic!(
             "expected {{got_down, Why}} -- {{reply, error_only}} must suppress the success \
              spawn_reply and deliver only the monitor DOWN. got {value:?}"
@@ -796,7 +789,7 @@ fn local_spawn_request_monitor_custom_down_tag() {
     );
 
     let value = drive_caller(&dir, "spawn_req_monitor_tag");
-    let ReprView::Tuple(elems) = value.view() else {
+    let EtfTerm::Tuple(elems) = &value else {
         panic!("expected {{Reply, Down}} 2-tuple -- got {value:?}");
     };
     assert_eq!(elems.len(), 2, "expected 2-tuple, got {value:?}");
@@ -807,7 +800,7 @@ fn local_spawn_request_monitor_custom_down_tag() {
          spawn_reply tag is still `spawn_reply`. got {:?}",
         elems[0]
     );
-    let ReprView::Tuple(down) = elems[1].view() else {
+    let EtfTerm::Tuple(down) = &elems[1] else {
         panic!(
             "Down not a tuple: got {:?} -- {{monitor, [{{tag, T}}]}} must rename \
              the DOWN tag from 'DOWN' to the custom tag",
@@ -877,7 +870,7 @@ fn local_spawn_request_erpc_multicall_shape() {
     );
 
     let value = drive_caller(&dir, "spawn_req_erpc_shape");
-    let ReprView::Tuple(elems) = value.view() else {
+    let EtfTerm::Tuple(elems) = &value else {
         panic!(
             "expected {{got_custom_down, Pid, Why}} -- the erpc:multicall shape \
              ({{reply, error_only}} + {{reply_tag, T}} + {{monitor, [{{tag, T}}]}}) \
