@@ -3632,3 +3632,9 @@ publishing its exact private child. The Spawn recipe retains the authored
 argument list, and publication uses the existing process signal or Port frame
 transaction after child admission succeeds. Postpublication failures enter the
 existing contained caller terminal path, without replaying child admission.
+
+Selected-send source normalization completes in a separate call before the
+prepared destination stage can import an inbox cohort. The original move-only
+carrier crosses this boundary unchanged, including retries and early terminal
+outcomes. Sibling source-preparation temporaries therefore do not remain on
+the scheduler stack during destination graph admission.

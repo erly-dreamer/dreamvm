@@ -17726,37 +17726,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    fn settle_running_selected_send_with_progress(
+    // Normalization must finish before prepared publication opens the inbox
+    // importer. Keeping sibling producer temporaries in that active frame can
+    // exhaust the ordinary scheduler stack even without recursive calls.
+    #[inline(never)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "normalization returns the original move-only retry or terminal carrier without adding allocation"
+    )]
+    fn prepare_running_selected_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
-        mut pending: crate::task::PendingResidentSend,
-        disposition: &mut crate::task::SelectedPortTracePending,
-    ) -> RunningResidentSendSettlement {
-        *disposition = crate::task::SelectedPortTracePending::ResourceRefusal;
+        pending: crate::task::PendingResidentSend,
+        vm: &dreamvm_bif_erlang::VmRegistries,
+        current_provider_generation: u64,
+    ) -> Result<crate::task::PendingResidentSend, RunningResidentSendSettlement> {
         use crate::task::{
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendPayload,
             PendingResidentSeqTraceSend,
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
         use dreamvm_process::ResidentSendTraceOperation;
-
-        let vm_registries = match self.vm_registries {
-            Some(vm) => vm,
-            None => {
-                let failure = self.abort_pending_nif_init_send(
-                    task,
-                    &mut pending,
-                    Failure::ProgramGeneration,
-                );
-                return RunningResidentSendSettlement::Fatal(failure);
-            }
-        };
-        let vm = vm_registries;
-        let current_provider_generation =
-            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
-
         let pending = match pending {
             PendingResidentSend::BeamUnprepared { request } => {
                 let (target, routes, policy) = match task
@@ -17764,14 +17756,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .selected_send_snapshot(&request, current_provider_generation)
                 {
                     Ok(snapshot) => snapshot,
-                    Err(failure) => return RunningResidentSendSettlement::Fatal(failure),
+                    Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
                 };
                 if selected_send_noconnect_short_circuit(self.context.state, vm, &target, policy) {
                     if let Err(failure) = task
                         .interp
                         .validate_selected_send_completion(&request, current_provider_generation)
                     {
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                     let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
                     let result = match task.interp.prepare_selected_send_atom_completion(
@@ -17781,27 +17773,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         "noconnect",
                     ) {
                         Ok(result) => result,
-                        Err(failure) => return RunningResidentSendSettlement::Fatal(failure),
+                        Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
                     };
                     task.interp.complete_selected_send(request, result);
-                    return RunningResidentSendSettlement::Installed(
+                    return Err(RunningResidentSendSettlement::Installed(
                         crate::task::PendingResidentSendOutcome::BeamContinue,
-                    );
+                    ));
                 }
                 let badarg = match task.interp.selected_send_requires_badarg(&request) {
                     Ok(badarg) => badarg,
-                    Err(failure) => return RunningResidentSendSettlement::Fatal(failure),
+                    Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
                 };
                 if badarg {
                     match self.prepare_running_selected_send_badarg(task, heap_scope, &request) {
                         Ok(true) => {}
                         Ok(false) => {
-                            return RunningResidentSendSettlement::Retry(
+                            return Err(RunningResidentSendSettlement::Retry(
                                 PendingResidentSend::BeamUnprepared { request },
-                            );
+                            ));
                         }
                         Err(failure) => {
-                            return RunningResidentSendSettlement::Fatal(failure);
+                            return Err(RunningResidentSendSettlement::Fatal(failure));
                         }
                     }
                 }
@@ -17813,7 +17805,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 &request,
                                 current_provider_generation,
                             ) {
-                                return RunningResidentSendSettlement::Fatal(failure);
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                             let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
                             let result = match task.interp.prepare_selected_send_completion(
@@ -17823,24 +17815,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             ) {
                                 Ok(result) => result,
                                 Err(failure) => {
-                                    return RunningResidentSendSettlement::Fatal(failure);
+                                    return Err(RunningResidentSendSettlement::Fatal(failure));
                                 }
                             };
                             task.interp.complete_selected_send(request, result);
-                            return RunningResidentSendSettlement::Installed(
+                            return Err(RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
-                            );
+                            ));
                         }
                         Err(dreamvm_port::PortIdentityError::Storage) => {
-                            return RunningResidentSendSettlement::Retry(
+                            return Err(RunningResidentSendSettlement::Retry(
                                 PendingResidentSend::BeamUnprepared { request },
-                            );
+                            ));
                         }
                         Err(
                             dreamvm_port::PortIdentityError::NonLocalPid
                             | dreamvm_port::PortIdentityError::NonLocalPort
                             | dreamvm_port::PortIdentityError::NonLocalRef,
-                        ) => return RunningResidentSendSettlement::Fatal(Failure::Detach),
+                        ) => return Err(RunningResidentSendSettlement::Fatal(Failure::Detach)),
                     }
                 }
                 let sender = self.process().pid.clone();
@@ -17872,9 +17864,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ) {
                             Ok(prepared) => prepared,
                             Err(_) => {
-                                return RunningResidentSendSettlement::Retry(
+                                return Err(RunningResidentSendSettlement::Retry(
                                     PendingResidentSend::BeamUnprepared { request },
-                                );
+                                ));
                             }
                         };
                         (
@@ -17891,20 +17883,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .checked_mul(1 + usize::from(additional_trace_target.is_some()));
                 let mut ordinary = Vec::new();
                 if ordinary_count.is_none_or(|count| ordinary.try_reserve_exact(count).is_err()) {
-                    return RunningResidentSendSettlement::Retry(
+                    return Err(RunningResidentSendSettlement::Retry(
                         PendingResidentSend::BeamUnprepared { request },
-                    );
+                    ));
                 }
-                return RunningResidentSendSettlement::Retry(PendingResidentSend::BeamPreparing {
-                    request,
-                    destination,
-                    trace_target,
-                    additional_trace_target,
-                    seq_trace_receiver,
-                    operation,
-                    routes,
-                    ordinary,
-                });
+                return Err(RunningResidentSendSettlement::Retry(
+                    PendingResidentSend::BeamPreparing {
+                        request,
+                        destination,
+                        trace_target,
+                        additional_trace_target,
+                        seq_trace_receiver,
+                        operation,
+                        routes,
+                        ordinary,
+                    },
+                ));
             }
             PendingResidentSend::BeamPreparing {
                 request,
@@ -17958,7 +17952,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         task.interp.charge_selected_send_detach_reductions(
                             u32::try_from(work_charged).unwrap_or(u32::MAX),
                         );
-                        return RunningResidentSendSettlement::Retry(
+                        return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::BeamPreparing {
                                 request,
                                 destination,
@@ -17969,20 +17963,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 routes,
                                 ordinary,
                             },
-                        );
+                        ));
                     }
                     Ok(Err(
                         crate::root_inventory::RunningResidentSendPreparationFailure::Request(
                             failure,
                         ),
-                    )) => return RunningResidentSendSettlement::Fatal(failure),
+                    )) => return Err(RunningResidentSendSettlement::Fatal(failure)),
                     Ok(Err(
                         crate::root_inventory::RunningResidentSendPreparationFailure::Source(
                             dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
                         ),
                     ))
                     | Err(_) => {
-                        return RunningResidentSendSettlement::Retry(
+                        return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::BeamPreparing {
                                 request,
                                 destination,
@@ -17993,7 +17987,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 routes,
                                 ordinary,
                             },
-                        );
+                        ));
                     }
                     Ok(Err(
                         crate::root_inventory::RunningResidentSendPreparationFailure::Source(_),
@@ -18003,7 +17997,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .abort_selected_send(&request)
                             .err()
                             .unwrap_or(Failure::Detach);
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                 };
                 if destination.is_port() {
@@ -18021,7 +18015,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .abort_selected_send(&request)
                             .err()
                             .unwrap_or(Failure::Detach);
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                     let sender = self.process().pid.clone();
                     let Some(trace_target) = trace_target else {
@@ -18036,7 +18030,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .abort_selected_send(&request)
                             .err()
                             .unwrap_or(Failure::Detach);
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     };
                     let mut ordinary_messages = ordinary_messages.into_iter();
                     for target in std::iter::once(trace_target).chain(additional_trace_target) {
@@ -18068,7 +18062,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         .abort_selected_send(&request)
                                         .err()
                                         .unwrap_or(Failure::UnsupportedPattern);
-                                    return RunningResidentSendSettlement::Fatal(failure);
+                                    return Err(RunningResidentSendSettlement::Fatal(failure));
                                 }
                             };
                             ordinary
@@ -18102,7 +18096,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         .abort_selected_send(&request)
                                         .err()
                                         .unwrap_or(Failure::Detach);
-                                    return RunningResidentSendSettlement::Fatal(failure);
+                                    return Err(RunningResidentSendSettlement::Fatal(failure));
                                 }
                             }
                         }
@@ -18113,17 +18107,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .abort_selected_send(&request)
                                 .err()
                                 .unwrap_or(Failure::Detach);
-                            return RunningResidentSendSettlement::Fatal(failure);
+                            return Err(RunningResidentSendSettlement::Fatal(failure));
                         }
                     };
                     let payload = destination.bind_port_payload(command_data, return_message);
-                    return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
-                        completion: crate::task::PendingResidentSendCompletion::Beam(request),
-                        provider_generation: current_provider_generation,
-                        ordinary,
-                        seq_trace,
-                        payload,
-                    });
+                    return Err(RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::Prepared {
+                            completion: crate::task::PendingResidentSendCompletion::Beam(request),
+                            provider_generation: current_provider_generation,
+                            ordinary,
+                            seq_trace,
+                            payload,
+                        },
+                    ));
                 }
                 let (payload_message, ordinary_messages, seq_trace_event, authored_trace_targets) =
                     sources.into_parts();
@@ -18139,7 +18135,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .abort_selected_send(&request)
                         .err()
                         .unwrap_or(Failure::Detach);
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let sender = self.process().pid.clone();
                 match trace_target {
@@ -18151,7 +18147,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 seq_trace_event,
                                 authored_trace_targets,
                             ));
-                            return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                            return Err(RunningResidentSendSettlement::Fatal(Failure::Detach));
                         }
                         for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
                             let prepared = dreamvm_bif_erlang::trace::
@@ -18176,7 +18172,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         .abort_selected_send(&request)
                                         .err()
                                         .unwrap_or(Failure::UnsupportedPattern);
-                                    return RunningResidentSendSettlement::Fatal(failure);
+                                    return Err(RunningResidentSendSettlement::Fatal(failure));
                                 }
                             };
                             ordinary
@@ -18191,7 +18187,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 seq_trace_event,
                                 authored_trace_targets,
                             ));
-                            return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                            return Err(RunningResidentSendSettlement::Fatal(Failure::Detach));
                         }
                         for ((route, ordinary_message), authored_target) in routes
                             .into_iter()
@@ -18221,7 +18217,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         .abort_selected_send(&request)
                                         .err()
                                         .unwrap_or(Failure::UnsupportedPattern);
-                                    return RunningResidentSendSettlement::Fatal(failure);
+                                    return Err(RunningResidentSendSettlement::Fatal(failure));
                                 }
                             };
                             ordinary
@@ -18249,7 +18245,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     .abort_selected_send(&request)
                                     .err()
                                     .unwrap_or(Failure::Detach);
-                                return RunningResidentSendSettlement::Fatal(failure);
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         }
                     }
@@ -18260,7 +18256,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .abort_selected_send(&request)
                             .err()
                             .unwrap_or(Failure::Detach);
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                 };
                 let payload = destination.bind_payload(sender, payload_message);
@@ -18275,7 +18271,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::RuntimeDebuggerUnprepared { request } => {
                 let target = match task.interp.runtime_debugger_send_target(&request) {
                     Ok(target) => target,
-                    Err(failure) => return RunningResidentSendSettlement::Fatal(failure),
+                    Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
                 };
                 let sender = self.process().pid.clone();
                 let PreparedSelectedSendDestination {
@@ -18291,9 +18287,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ) {
                     Ok(prepared) => prepared,
                     Err(_) => {
-                        return RunningResidentSendSettlement::Retry(
+                        return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::RuntimeDebuggerUnprepared { request },
-                        );
+                        ));
                     }
                 };
                 if matches!(
@@ -18301,20 +18297,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingResidentSendDestination::Dead
                 ) {
                     let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
-                    return match task.interp.prepare_runtime_debugger_send_completion(
-                        &request,
-                        false,
-                        &terms,
-                        self.context.state.atom_table(),
-                    ) {
-                        Ok(result) => {
-                            task.interp.complete_runtime_debugger_send(request, result);
-                            RunningResidentSendSettlement::Installed(
+                    return Err(
+                        match task.interp.prepare_runtime_debugger_send_completion(
+                            &request,
+                            false,
+                            &terms,
+                            self.context.state.atom_table(),
+                        ) {
+                            Ok(result) => {
+                                task.interp.complete_runtime_debugger_send(request, result);
+                                RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                             )
-                        }
-                        Err(failure) => RunningResidentSendSettlement::Fatal(failure),
-                    };
+                            }
+                            Err(failure) => RunningResidentSendSettlement::Fatal(failure),
+                        },
+                    );
                 }
                 let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
                     vm,
@@ -18323,9 +18321,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ) {
                     Ok(routes) => routes,
                     Err(_) => {
-                        return RunningResidentSendSettlement::Retry(
+                        return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::RuntimeDebuggerUnprepared { request },
-                        );
+                        ));
                     }
                 };
                 if routes.iter().any(|route| route.program.is_some()) {
@@ -18334,7 +18332,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .abort_runtime_debugger_send(&request)
                         .err()
                         .unwrap_or(Failure::UnsupportedPattern);
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 if routes
                     .iter()
@@ -18345,13 +18343,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .abort_runtime_debugger_send(&request)
                         .err()
                         .unwrap_or(Failure::ProgramGeneration);
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let mut ordinary = Vec::new();
                 if ordinary.try_reserve_exact(routes.len()).is_err() {
-                    return RunningResidentSendSettlement::Retry(
+                    return Err(RunningResidentSendSettlement::Retry(
                         PendingResidentSend::RuntimeDebuggerUnprepared { request },
-                    );
+                    ));
                 }
                 PendingResidentSend::RuntimeDebuggerPreparing {
                     request,
@@ -18378,13 +18376,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ) {
                     Ok(routes) => routes,
                     Err(_) => {
-                        return RunningResidentSendSettlement::Retry(
+                        return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::NativeUnprepared {
                                 target,
                                 source,
                                 completion,
                             },
-                        );
+                        ));
                     }
                 };
                 if routes.iter().any(|route| route.program.is_some()) {
@@ -18393,7 +18391,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut completion,
                         Failure::UnsupportedPattern,
                     );
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 if routes
                     .iter()
@@ -18404,17 +18402,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut completion,
                         Failure::ProgramGeneration,
                     );
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let mut ordinary = Vec::new();
                 if ordinary.try_reserve_exact(routes.len()).is_err() {
-                    return RunningResidentSendSettlement::Retry(
+                    return Err(RunningResidentSendSettlement::Retry(
                         PendingResidentSend::NativeUnprepared {
                             target,
                             source,
                             completion,
                         },
-                    );
+                    ));
                 }
                 let PreparedSelectedSendDestination {
                     destination,
@@ -18429,13 +18427,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ) {
                     Ok(prepared) => prepared,
                     Err(target) => {
-                        return RunningResidentSendSettlement::Retry(
+                        return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::NativeUnprepared {
                                 target,
                                 source,
                                 completion,
                             },
-                        );
+                        ));
                     }
                 };
                 let admitted = !matches!(
@@ -18445,9 +18443,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 completion.set_rustler_nif_admitted(admitted);
                 if !admitted && completion.complete_rustler_nif() {
                     drop(source);
-                    return RunningResidentSendSettlement::Installed(
+                    return Err(RunningResidentSendSettlement::Installed(
                         crate::task::PendingResidentSendOutcome::RustlerNifComplete,
-                    );
+                    ));
                 }
                 PendingResidentSend::NativePreparing {
                     destination,
@@ -18489,7 +18487,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut completion,
                         Failure::Publication,
                     );
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 if provider_generation != current_provider_generation {
                     drop(sources);
@@ -18498,7 +18496,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut completion,
                         Failure::ProgramGeneration,
                     );
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let (payload_message, ordinary_messages, seq_trace_event, authored_trace_target) =
                     sources.into_parts();
@@ -18510,7 +18508,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     drop((payload_message, ordinary_messages, seq_trace_event));
                     let failure =
                         self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let sender = self.process().pid.clone();
                 for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
@@ -18535,7 +18533,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     &mut completion,
                                     Failure::UnsupportedPattern,
                                 );
-                                return RunningResidentSendSettlement::Fatal(failure);
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         };
                     ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
@@ -18560,7 +18558,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     &mut completion,
                                     Failure::Detach,
                                 );
-                                return RunningResidentSendSettlement::Fatal(failure);
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         }
                     }
@@ -18571,7 +18569,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &mut completion,
                             Failure::Detach,
                         );
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                 };
                 PendingResidentSend::Prepared {
@@ -18598,7 +18596,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .abort_runtime_debugger_send(&request)
                         .err()
                         .unwrap_or(Failure::ProgramGeneration);
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
@@ -18624,14 +18622,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         crate::root_inventory::RunningResidentSendPreparationFailure::Request(
                             failure,
                         ),
-                    )) => return RunningResidentSendSettlement::Fatal(failure),
+                    )) => return Err(RunningResidentSendSettlement::Fatal(failure)),
                     Ok(Err(
                         crate::root_inventory::RunningResidentSendPreparationFailure::Source(
                             dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
                         ),
                     ))
                     | Err(_) => {
-                        return RunningResidentSendSettlement::Retry(
+                        return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::RuntimeDebuggerPreparing {
                                 request,
                                 destination,
@@ -18642,7 +18640,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 routes,
                                 ordinary,
                             },
-                        );
+                        ));
                     }
                     Ok(Err(
                         crate::root_inventory::RunningResidentSendPreparationFailure::Source(_),
@@ -18652,7 +18650,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .abort_runtime_debugger_send(&request)
                             .err()
                             .unwrap_or(Failure::Detach);
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                 };
                 let (payload_message, ordinary_messages, seq_trace_event, authored_trace_target) =
@@ -18668,7 +18666,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .abort_runtime_debugger_send(&request)
                         .err()
                         .unwrap_or(Failure::Detach);
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let sender = self.process().pid.clone();
                 for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
@@ -18688,7 +18686,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     .abort_runtime_debugger_send(&request)
                                     .err()
                                     .unwrap_or(Failure::UnsupportedPattern);
-                                return RunningResidentSendSettlement::Fatal(failure);
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         };
                     ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
@@ -18720,7 +18718,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut completion,
                         Failure::ProgramGeneration,
                     );
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let source = match self.build_running_native_send_source(task, heap_scope, source) {
                     RunningNativeEncodeBuild::Ready {
@@ -18737,10 +18735,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &mut completion,
                             Failure::Publication,
                         );
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                     RunningNativeEncodeBuild::Retry(source) => {
-                        return RunningResidentSendSettlement::Retry(
+                        return Err(RunningResidentSendSettlement::Retry(
                             PendingResidentSend::NativePreparing {
                                 destination,
                                 trace_target,
@@ -18752,7 +18750,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 source,
                                 completion,
                             },
-                        );
+                        ));
                     }
                     RunningNativeEncodeBuild::Fatal => {
                         let failure = self.abort_selected_send_completion(
@@ -18760,7 +18758,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &mut completion,
                             Failure::Detach,
                         );
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                 };
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -18798,7 +18796,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(Err(failure)) => {
                         let retry =
                             crate::task::PendingNativeResidentSendSource::Owned(failure.source);
-                        return match failure.failure {
+                        return Err(match failure.failure {
                             dreamvm_process::ResidentSendSourcePreparationFailure::Storage
                             | dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_) => {
                                 RunningResidentSendSettlement::Retry(
@@ -18828,7 +18826,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 );
                                 RunningResidentSendSettlement::Fatal(failure)
                             }
-                        };
+                        });
                     }
                     Err(_) => {
                         let failure = self.abort_selected_send_completion(
@@ -18836,7 +18834,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &mut completion,
                             Failure::Detach,
                         );
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                 };
                 let (payload_message, ordinary_messages, seq_trace_event, authored_trace_target) =
@@ -18851,7 +18849,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     drop((payload_message, ordinary_messages, seq_trace_event));
                     let failure =
                         self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
-                    return RunningResidentSendSettlement::Fatal(failure);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
                 let sender = self.process().pid.clone();
                 for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
@@ -18876,7 +18874,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     &mut completion,
                                     Failure::UnsupportedPattern,
                                 );
-                                return RunningResidentSendSettlement::Fatal(failure);
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         };
                     ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
@@ -18901,7 +18899,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     &mut completion,
                                     Failure::Detach,
                                 );
-                                return RunningResidentSendSettlement::Fatal(failure);
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
                             }
                         }
                     }
@@ -18912,7 +18910,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &mut completion,
                             Failure::Detach,
                         );
-                        return RunningResidentSendSettlement::Fatal(failure);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
                     }
                 };
                 let payload = destination.bind_payload(sender, payload_message);
@@ -18926,6 +18924,50 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             prepared @ PendingResidentSend::Prepared { .. } => prepared,
             _ => unreachable!("one native send normalizes before destination settlement"),
+        };
+        Ok(pending)
+    }
+
+    fn settle_running_selected_send_with_progress(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        mut pending: crate::task::PendingResidentSend,
+        disposition: &mut crate::task::SelectedPortTracePending,
+    ) -> RunningResidentSendSettlement {
+        *disposition = crate::task::SelectedPortTracePending::ResourceRefusal;
+        use crate::task::{
+            PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendPayload,
+            PendingResidentSeqTraceSend,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let vm_registries = match self.vm_registries {
+            Some(vm) => vm,
+            None => {
+                let failure = self.abort_pending_nif_init_send(
+                    task,
+                    &mut pending,
+                    Failure::ProgramGeneration,
+                );
+                return RunningResidentSendSettlement::Fatal(failure);
+            }
+        };
+        let vm = vm_registries;
+        let current_provider_generation =
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
+
+        let pending = match self.prepare_running_selected_send(
+            task,
+            heap_scope,
+            port_table,
+            pending,
+            vm,
+            current_provider_generation,
+        ) {
+            Ok(pending) => pending,
+            Err(settlement) => return settlement,
         };
 
         let PendingResidentSend::Prepared {
