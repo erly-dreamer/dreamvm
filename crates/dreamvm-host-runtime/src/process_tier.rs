@@ -532,6 +532,8 @@ mod async_effect_cancellation_tests {
         _inbound: UnboundedSender<PendingMessage<TaskBridgePayload>>,
         host_ops: StdReceiver<HostOp>,
         _registry: Arc<ResourceOwnerRegistry>,
+        // Retain the domain owner while selected effects resolve the published process.
+        _table: dreamvm_process::ProcessTable,
     }
 
     fn test_context(node: &str) -> TestContext {
@@ -548,10 +550,16 @@ mod async_effect_cancellation_tests {
             .activate_distribution(&incarnation, &mut reservation)
             .expect("activate process-tier test identity");
         drop(incarnation);
-        let exact_pid = identity_domain
-            .mint_pid(1, 0)
-            .expect("valid test pid belongs to the process-tier domain");
-        let host_op_tx = HostOpSender::without_wake_in_domain(host_op_tx, identity_domain);
+        let table = dreamvm_process::ProcessTable::new_in_domain(
+            Arc::new(dreamvm_atom_table::AtomTable::default()),
+            identity_domain.clone(),
+        );
+        let directory = table.pid_directory_handle();
+        let (exact_pid, _generation) = directory
+            .publish_observation_fixture()
+            .expect("publish process-tier test process");
+        let host_op_tx = HostOpSender::without_wake_in_domain(host_op_tx, identity_domain)
+            .with_pid_directory(directory);
         let registry = Arc::new(ResourceOwnerRegistry::new(
             host_op_tx.identity_domain().clone(),
         ));
@@ -570,6 +578,7 @@ mod async_effect_cancellation_tests {
             _inbound: inbound_tx,
             host_ops,
             _registry: registry,
+            _table: table,
         }
     }
 
@@ -583,7 +592,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn dropping_acknowledged_timer_arm_cancels_before_commit() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("cancel@localhost");
         let pid = ctx.pid.clone();
 
@@ -621,7 +633,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn completed_timer_arm_commits_without_compensation() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("commit@localhost");
         let pid = ctx.pid.clone();
 
@@ -667,7 +682,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn dropping_acknowledged_monitor_does_not_publish_it() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("monitor-cancel@localhost");
         let dead_target = dead_target(&ctx);
 
@@ -697,7 +715,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn completed_monitor_queues_commit_before_returning_handle() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("monitor-commit@localhost");
         let pid = ctx.pid.clone();
         let dead_target = dead_target(&ctx);
@@ -741,7 +762,10 @@ mod async_effect_cancellation_tests {
     fn dropped_link_before_or_after_prepare_ack_never_queues_commit() {
         for acknowledge_before_drop in [false, true] {
             let TestContext {
-                mut ctx, host_ops, ..
+                _table,
+                mut ctx,
+                host_ops,
+                ..
             } = test_context("link-cancel@localhost");
             let target = dead_target(&ctx);
             let mut link = Box::pin(ctx.link(target));
@@ -775,7 +799,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn completed_link_queues_commit_in_the_returning_poll() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("link-commit@localhost");
         let from = ctx.pid.clone();
         let target = dead_target(&ctx);
@@ -814,7 +841,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn completed_preexisting_link_returns_without_a_commit() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("link-existing@localhost");
         let target = dead_target(&ctx);
         let mut link = Box::pin(ctx.link(target));
@@ -842,7 +872,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn monitor_prepare_reports_vm_stop_without_commit() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("monitor-stop@localhost");
         let dead_target = dead_target(&ctx);
 
@@ -868,7 +901,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn dropped_unlink_future_keeps_the_queued_removal() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("unlink-drop@localhost");
         let from = ctx.pid.clone();
         let target = dead_target(&ctx);
@@ -898,7 +934,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn dropped_demonitor_future_keeps_the_queued_removal() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("demonitor-drop@localhost");
         let from = ctx.pid.clone();
         let monitor = ProcessMonitor::new(fresh_process_ref(ctx.host_op_tx.identity_domain()));
@@ -928,7 +967,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn dropped_exit_future_keeps_the_queued_signal() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("exit-drop@localhost");
         let from = ctx.pid.clone();
         let target = dead_target(&ctx);
@@ -963,7 +1005,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn dropped_cancel_timer_future_keeps_the_queued_cancellation() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("cancel-timer-drop@localhost");
         let timer = fresh_process_ref(ctx.host_op_tx.identity_domain());
         let mut cancel = Box::pin(ctx.cancel_timer(&timer));
@@ -994,7 +1039,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn dropped_read_timer_future_keeps_the_queued_query() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("read-timer-drop@localhost");
         let timer = fresh_process_ref(ctx.host_op_tx.identity_domain());
         let mut read = Box::pin(ctx.read_timer(&timer));
@@ -1021,7 +1069,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn failed_node_subscription_enqueue_restores_decode_mask() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("nodes-stop@localhost");
         drop(host_ops);
 
@@ -1039,7 +1090,10 @@ mod async_effect_cancellation_tests {
     #[test]
     fn failed_signal_subscription_enqueue_restores_decode_mask() {
         let TestContext {
-            mut ctx, host_ops, ..
+            _table,
+            mut ctx,
+            host_ops,
+            ..
         } = test_context("signal-stop@localhost");
         drop(host_ops);
 

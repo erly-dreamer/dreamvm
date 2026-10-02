@@ -831,7 +831,13 @@ mod context_tests {
             .to_erly()
     }
 
-    fn router_on(node: &str) -> (ReplyRouter, mpsc::Receiver<HostOp>) {
+    fn router_on(
+        node: &str,
+    ) -> (
+        ReplyRouter,
+        mpsc::Receiver<HostOp>,
+        dreamvm_process::ProcessTable,
+    ) {
         let (tx, rx) = mpsc::channel();
         let live_node = erly_symbols::NodeName::parse(node).expect("valid node name");
         let identity_domain = dreamvm_term::VmIdentityDomain::new();
@@ -843,18 +849,25 @@ mod context_tests {
             .activate_distribution(&incarnation, &mut reservation)
             .expect("activate callback test identity");
         drop(incarnation);
+        let table = dreamvm_process::ProcessTable::new_in_domain(
+            Arc::new(AtomTable::new(1_024)),
+            identity_domain.clone(),
+        );
+        let directory = table.pid_directory_handle();
+        let (service_pid, _) = directory
+            .publish_observation_fixture()
+            .expect("publish callback test subject");
         let mut router = ReplyRouter {
-            host_op_tx: RuntimeHostEffects::trusted(HostOpSender::without_wake_in_domain(
-                tx,
-                identity_domain,
-            )),
+            host_op_tx: RuntimeHostEffects::trusted(
+                HostOpSender::without_wake_in_domain(tx, identity_domain)
+                    .with_pid_directory(directory),
+            ),
             pid_gen: Arc::new(PidGenerator::new()),
             atom_table: Arc::new(AtomTable::new(1_024)),
             service_pid: None,
         };
-        let service_pid = local_pid(&router, 7);
-        router.bind_pid(&service_pid);
-        (router, rx)
+        router.bind_pid(&service_pid.to_erly());
+        (router, rx, table)
     }
 
     // Keep distributed test nodes distinct: the nested-payload regression
@@ -862,7 +875,7 @@ mod context_tests {
     // allowed to win over a concurrent pending reservation for that pair.
     #[test]
     fn effects_queue_in_callback_order() {
-        let (router, rx) = router_on("raw-effects@host");
+        let (router, rx, _table) = router_on("raw-effects@host");
         let mut context = Context::new(&router);
         let destination = EtfTerm::Pid(context.self_pid().clone());
 
@@ -916,7 +929,7 @@ mod context_tests {
 
     #[test]
     fn invalid_values_and_closed_vm_return_typed_errors_without_queueing() {
-        let (router, rx) = router_on("raw-invalid@host");
+        let (router, rx, _table) = router_on("raw-invalid@host");
         let mut context = Context::new(&router);
         let invalid = EtfTerm::Binary(b"not a destination".to_vec());
 
@@ -954,7 +967,7 @@ mod context_tests {
 
     #[test]
     fn unnamed_vm_rejects_remote_monitor_without_queueing() {
-        let (router, rx) = router_on("nonode@nohost");
+        let (router, rx, _table) = router_on("nonode@nohost");
         let mut context = Context::new(&router);
 
         assert!(matches!(
@@ -966,7 +979,7 @@ mod context_tests {
 
     #[test]
     fn demonitor_queues_a_foreign_ref_for_idempotent_local_cleanup() {
-        let (router, rx) = router_on("nonode@nohost");
+        let (router, rx, _table) = router_on("nonode@nohost");
         let mut context = Context::new(&router);
         let foreign = DreamRef::external(
             erly_symbols::Ref::new(atom("other@host"), 0, &[1, 0, 0]).expect("valid foreign ref"),

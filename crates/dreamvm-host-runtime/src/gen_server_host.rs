@@ -43,7 +43,6 @@ use futures_util::FutureExt;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::SubstrateWiring;
 use crate::gen_supervisor_host::StartedChild;
 use crate::hibernate::{Hibernate, HibernateAfter};
 use crate::process_tier::{InitAck, duration_to_relative_ms};
@@ -404,13 +403,15 @@ where
         }
     };
 
-    let wiring = GenServerWiring::Trusted(SubstrateWiring {
-        host_op_tx: sched.host_op_sender(),
+    let wiring = GenServerWiring {
+        effects: ResidentHostEffects::try_bind_current(
+            sched.host_op_sender(),
+            supervisor_pid.clone(),
+        )
+        .expect("admitted gen_server retains its exact directory generation"),
         pid_gen: sched.arc_pid_gen(),
         atom_table: sched.arc_atom_table(),
-        // Push-only: a gen_server answers from its own state.
-        query_tx: None,
-    });
+    };
     Ok(PreparedGenServer {
         pid: supervisor_pid,
         inbound,
@@ -503,18 +504,15 @@ struct PreparedChildGenServer {
     runtime_receiver: ResidentRuntimeReceiver,
 }
 
-enum GenServerWiring {
-    Trusted(SubstrateWiring),
-    Resident {
-        effects: ResidentHostEffects,
-        pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
-    },
+struct GenServerWiring {
+    effects: ResidentHostEffects,
+    pid_gen: Arc<PidGenerator>,
+    atom_table: Arc<AtomTable>,
 }
 
 impl GenServerWiring {
     fn from_runtime(runtime: &ResidentRuntime) -> Self {
-        Self::Resident {
+        Self {
             effects: runtime.resident_effects(),
             pid_gen: runtime.pid_generator(),
             atom_table: runtime.atom_table(),
@@ -522,45 +520,17 @@ impl GenServerWiring {
     }
 
     fn terminal_producer_exit_route(&self, pid: &DreamPid) -> crate::supervise::HostExitRoute {
-        match self {
-            Self::Trusted(wiring) => crate::supervise::HostExitRoute::terminal_producer(
-                pid.clone(),
-                wiring.host_op_tx.clone(),
-            ),
-            Self::Resident { effects, .. } => {
-                debug_assert_eq!(effects.pid(), pid);
-                crate::supervise::HostExitRoute::terminal_producer_for_resident(effects.clone())
-            }
-        }
+        debug_assert_eq!(self.effects.pid(), pid);
+        crate::supervise::HostExitRoute::terminal_producer_for_resident(self.effects.clone())
     }
 
     fn into_substrate(self, pid: &DreamPid) -> (DreamSubstrateTx, Arc<AtomTable>) {
-        match self {
-            Self::Trusted(wiring) => {
-                let atom_table = Arc::clone(&wiring.atom_table);
-                (
-                    DreamSubstrateTx::with_self_pid(
-                        wiring.host_op_tx,
-                        wiring.pid_gen,
-                        wiring.atom_table,
-                        pid.clone(),
-                    ),
-                    atom_table,
-                )
-            }
-            Self::Resident {
-                effects,
-                pid_gen,
-                atom_table,
-            } => {
-                debug_assert_eq!(effects.pid(), pid);
-                let retained = Arc::clone(&atom_table);
-                (
-                    DreamSubstrateTx::with_resident(effects, pid_gen, atom_table),
-                    retained,
-                )
-            }
-        }
+        debug_assert_eq!(self.effects.pid(), pid);
+        let retained = Arc::clone(&self.atom_table);
+        (
+            DreamSubstrateTx::with_resident(self.effects, self.pid_gen, self.atom_table),
+            retained,
+        )
     }
 }
 

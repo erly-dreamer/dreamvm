@@ -14,6 +14,10 @@ mailbox, codec, and erly behavior crates into:
 - BEAM-only adapters for runtime bundles, native child registration, and OTP
   host services.
 
+Direct scheduler gen_server startup binds its effect lane to the admitted
+PID's exact directory generation, including callback replies and terminal
+completion, just as resident runtime startup does.
+
 The crate owns integration rather than protocol semantics. Process state stays
 in `dreamvm-sched`; codecs and message types stay in `dreamvm-nif` and
 `dreamvm-messaging`; gen_server, supervisor, file, I/O, global, pg, and erpc
