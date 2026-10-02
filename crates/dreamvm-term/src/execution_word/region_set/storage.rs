@@ -53312,12 +53312,8 @@ fn b5_trace_traversal_bound(
                 descriptor
                     .validate_vm(source.marker())
                     .map_err(DescriptorPayloadRejection::HamtMap)?;
-                descriptor
-                    .store
-                    .external_lease_census()
-                    .map_err(B5RelocationRejection::PersistentMap)?;
-                // This bound pass validates the same immutable neutral census
-                // but contributes no charge. The reachable trace folds it once.
+                // Store payload adds no B5 worklist entries. The reachable
+                // trace validates its census and folds the binary charge.
                 0
             }
             DescriptorRecordKind::ResidentMapOrigin => {

@@ -531,6 +531,11 @@ No existing owner payload moves on that path. A retained miss pays the ordinary
 physical source, destination and deep-payload charge
 before complete moving-root admission, using the same borrowed plan charger.
 
+Reachability bounds qualify HAMT descriptor ownership without traversing Store
+payloads, which add no B5 worklist entries. The reachable trace validates and
+folds the Store lease census before publication. Origin children retain their
+separate B5 bounds; unrelated Store graphs contribute no binary charge.
+
 Stopped map points may use the existing no-op and fitting append writers with
 an exact local source cohort. This preparation stops before every moving
 candidate, including Flat promotion. A miss retains its source-free receipt
