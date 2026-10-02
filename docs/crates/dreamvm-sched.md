@@ -3438,6 +3438,12 @@ cargo test -p dreamvm-sched --features test-observability \
 cargo test -p dreamvm-sched --test pinned_residency_source_guard
 ```
 
+Local BEAM spawn retains an inherited sequence-trace label as a detached
+source in the pending child intent. Activation imports arguments and label in
+one guarded cohort, then installs the exact token metadata before making the
+child runnable. A failed activation restores those sources to the same claim;
+only successful child publication advances the parent serial.
+
 Scheduler context trace delivery uses the existing source-free system-event
 FIFO. A refused out-edge snapshot retains the completed slot until actual
 snapshot admission, then freezes routes and timestamps across publication

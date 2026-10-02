@@ -1791,7 +1791,7 @@ impl<'a> ChildAdmission<'a> {
             ) => cleanup,
             #[cfg(feature = "beam")]
             crate::resident_store::ResidentExecution::PendingSpawn(
-                crate::resident_store::PendingPlan::Beam(_),
+                crate::resident_store::PendingPlan::Beam(_, _),
             )
             | crate::resident_store::ResidentExecution::Active(_) => {
                 unreachable!("child admission publishes one pending native owner")

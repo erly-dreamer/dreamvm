@@ -298,10 +298,17 @@ impl FiberAttachmentKey {
     }
 }
 
+/// Exact detached label and reset-stamped metadata owned by one pending child.
+#[cfg(feature = "beam")]
+pub(crate) struct PendingBeamSeqTrace {
+    pub(crate) label: dreamvm_term::OwnedTerm,
+    pub(crate) metadata: dreamvm_process::inbox::ResidentSeqTraceMetadata,
+}
+
 /// Post-seat construction authority before one execution owner activates.
 pub(crate) enum PendingPlan {
     #[cfg(feature = "beam")]
-    Beam(SpawnIntent),
+    Beam(SpawnIntent, Option<PendingBeamSeqTrace>),
     #[cfg(feature = "beam")]
     BeamFiber {
         fiber: Option<FiberFuture>,
@@ -493,8 +500,9 @@ impl PendingPlan {
     fn assert_gc_field_contract(&self) {
         match self {
             #[cfg(feature = "beam")]
-            Self::Beam(intent) => {
+            Self::Beam(intent, seq_trace) => {
                 let _: &SpawnIntent = intent;
+                let _: &Option<PendingBeamSeqTrace> = seq_trace;
             }
             #[cfg(feature = "beam")]
             Self::BeamFiber {
@@ -588,7 +596,7 @@ impl ResidentExecution {
     pub(crate) fn terminal_attachment(&self) -> ResidentTerminalAttachment {
         match self {
             #[cfg(feature = "beam")]
-            Self::PendingSpawn(PendingPlan::Beam(_) | PendingPlan::BeamFiber { .. }) => {
+            Self::PendingSpawn(PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. }) => {
                 ResidentTerminalAttachment::None
             }
             Self::PendingSpawn(PendingPlan::RustHost { attachment, .. })
@@ -674,7 +682,7 @@ impl ResidentExecution {
         let fiber = |key: FiberAttachmentKey| key.matches(domain, pid, directory);
         match self {
             #[cfg(feature = "beam")]
-            Self::PendingSpawn(PendingPlan::Beam(_) | PendingPlan::BeamFiber { .. }) => true,
+            Self::PendingSpawn(PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. }) => true,
             Self::PendingSpawn(PendingPlan::RustHost { attachment, .. })
             | Self::Active(ActiveExecution::RustHost(attachment)) => host(*attachment),
             Self::PendingSpawn(PendingPlan::Fiber { attachment, .. })
@@ -690,7 +698,7 @@ impl ResidentExecution {
     fn has_external_attachment(&self) -> bool {
         match self {
             #[cfg(feature = "beam")]
-            Self::PendingSpawn(PendingPlan::Beam(_) | PendingPlan::BeamFiber { .. }) => false,
+            Self::PendingSpawn(PendingPlan::Beam(_, _) | PendingPlan::BeamFiber { .. }) => false,
             Self::PendingSpawn(PendingPlan::RustHost { .. } | PendingPlan::Fiber { .. }) => true,
             Self::Active(ActiveExecution::Taskless) => false,
             #[cfg(feature = "beam")]
@@ -1956,7 +1964,7 @@ impl ResidentStore {
             .prepare_runtime_seat(
                 candidate,
                 &publication,
-                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, None)),
                 InitialMembership::Parked,
             )
             .map_err(|_| SpawnLimitError)?;
@@ -2009,7 +2017,7 @@ impl ResidentStore {
         let seat = match self.prepare_runtime_seat(
             candidate,
             &publication,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, None)),
             InitialMembership::Parked,
         ) {
             Ok(seat) => seat,
@@ -2638,7 +2646,7 @@ impl ResidentStore {
         let address = *self.pending_spawn.order.first()?;
         self.prevalidate_address(address).ok()?;
         let body = self.resident_body(address);
-        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)) = &body.execution else {
+        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, _)) = &body.execution else {
             return None;
         };
         let header = match intent {
@@ -2672,7 +2680,7 @@ impl ResidentStore {
         };
         if !matches!(
             lease.body().execution,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(_))
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(_, _))
         ) {
             lease.restore_origin()?;
             return Ok(false);
@@ -4850,6 +4858,7 @@ pub(crate) struct RunLease<'store> {
 pub(crate) struct PendingBeamIntentClaim<'claim, 'store> {
     lease: &'claim mut RunLease<'store>,
     intent: Option<SpawnIntent>,
+    seq_trace: Option<PendingBeamSeqTrace>,
     pending: Option<PreparedPendingResident>,
 }
 
@@ -4866,6 +4875,18 @@ impl PendingBeamIntentClaim<'_, '_> {
             self.intent.replace(intent).is_none(),
             "one pending-spawn claim restores its intent once"
         );
+    }
+
+    pub(crate) fn take_seq_trace(&mut self) -> Option<PendingBeamSeqTrace> {
+        self.seq_trace.take()
+    }
+
+    pub(crate) fn restore_seq_trace(&mut self, token: Option<PendingBeamSeqTrace>) {
+        assert!(
+            self.seq_trace.is_none(),
+            "one pending child retains its inherited token once"
+        );
+        self.seq_trace = token;
     }
 
     pub(crate) fn process(&self) -> &Process {
@@ -4931,6 +4952,12 @@ impl PendingBeamIntentClaim<'_, '_> {
             ),
             "a terminal pending-spawn claim retains its private zero-task shape"
         );
+        let mut incident = None;
+        catch_terminal_drop(self.seq_trace.take(), &mut incident);
+        if let Some(incident) = incident {
+            crate::host_attachment::retire_panic_contained(incident);
+            tracing::warn!("contained pending child token retirement panic");
+        }
         self.pending.take();
     }
 }
@@ -4947,7 +4974,7 @@ impl Drop for PendingBeamIntentClaim<'_, '_> {
             .expect("an uncommitted pending-spawn claim retains its intent");
         let prior = std::mem::replace(
             &mut self.lease.body_mut().execution,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, self.seq_trace.take())),
         );
         assert!(
             matches!(prior, ResidentExecution::Active(ActiveExecution::Taskless)),
@@ -5094,7 +5121,7 @@ impl<'store> RunLease<'store> {
     ) -> Result<PendingBeamIntentClaim<'_, 'store>, ResidentSeatError> {
         if !matches!(
             self.body().execution,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(_))
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(_, _))
         ) {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -5103,12 +5130,13 @@ impl<'store> RunLease<'store> {
             &mut self.body_mut().execution,
             ResidentExecution::Active(ActiveExecution::Taskless),
         );
-        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)) = prior else {
+        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, seq_trace)) = prior else {
             unreachable!("the pending-spawn variant was checked before withdrawal")
         };
         Ok(PendingBeamIntentClaim {
             lease: self,
             intent: Some(intent),
+            seq_trace,
             pending: Some(pending),
         })
     }
@@ -6309,6 +6337,7 @@ impl<'store> RunLease<'store> {
                 state,
                 reserved,
                 intent,
+                None,
                 false,
                 linked.then_some(dreamvm_process::SelectedLocalSpawnLink { priority: false }),
                 None,
@@ -7565,6 +7594,7 @@ impl ActiveBeamResidentScope<'_> {
         state: &mut ProcessState,
         reserved: dreamvm_process::ReservedProcess,
         intent: SpawnIntent,
+        seq_trace: Option<PendingBeamSeqTrace>,
         system_process: bool,
         link: Option<dreamvm_process::SelectedLocalSpawnLink>,
         monitor: Option<dreamvm_process::SelectedLocalSpawnMonitor>,
@@ -7620,7 +7650,7 @@ impl ActiveBeamResidentScope<'_> {
             .prepare_runtime_seat(
                 candidate,
                 &publication,
-                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent, seq_trace)),
                 InitialMembership::Parked,
             )
             .map_err(|_| SpawnLimitError)?;
@@ -8712,7 +8742,7 @@ mod tests {
         .expect("fixture fiber key");
         let cases = [
             (
-                ResidentExecution::PendingSpawn(PendingPlan::Beam(test_spawn_intent())),
+                ResidentExecution::PendingSpawn(PendingPlan::Beam(test_spawn_intent(), None)),
                 ResidentExecutionKind::PendingSpawn,
             ),
             (
@@ -8905,7 +8935,7 @@ mod tests {
                 .lease(address)
                 .expect("pending child resident");
             lease.body_mut().execution =
-                ResidentExecution::PendingSpawn(PendingPlan::Beam(test_spawn_intent()));
+                ResidentExecution::PendingSpawn(PendingPlan::Beam(test_spawn_intent(), None));
             lease.finish_parked();
             let pending = fixture
                 .store

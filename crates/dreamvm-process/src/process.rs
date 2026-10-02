@@ -5740,6 +5740,52 @@ impl Process {
         self.flags.seq_trace_token = Some(prepared.token);
     }
 
+    /// Prepare the local spawn's canonical send hop without advancing the parent.
+    #[doc(hidden)]
+    pub fn prepare_selected_seq_trace_spawn(&self) -> Option<PreparedResidentSeqTraceSend> {
+        self.prepare_resident_seq_trace_for_bounded_send()
+    }
+
+    /// Detach only the prepared label under the parent's exact current heap.
+    #[doc(hidden)]
+    pub fn detach_selected_seq_trace_spawn_label(
+        &self,
+        prepared: &PreparedResidentSeqTraceSend,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<dreamvm_term::OwnedTerm, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        let cohort = scope.detach_owned_term_cohort(lease, &[prepared.token.fanout_parts().0])?;
+        Ok(cohort
+            .into_terms()
+            .next()
+            .expect("one spawn token retains its detached label"))
+    }
+
+    /// Commit the parent hop only after the private child publishes successfully.
+    #[doc(hidden)]
+    pub fn commit_selected_seq_trace_spawn(&mut self, prepared: PreparedResidentSeqTraceSend) {
+        self.commit_resident_seq_trace_for_bounded_send(prepared);
+    }
+
+    /// Install the child's imported label without borrowing the parent's word.
+    #[doc(hidden)]
+    pub fn commit_selected_spawn_seq_trace(
+        &mut self,
+        label: dreamvm_gc::ProcessBuiltTerm,
+        metadata: crate::inbox::ResidentSeqTraceMetadata,
+        owner_nil: ExecutionWord,
+    ) {
+        let current = metadata.selected_serial_pair().1;
+        let is_current = metadata.is_current();
+        self.commit_selected_seq_trace_token(label, metadata, owner_nil, true);
+        if is_current {
+            // OTP erl_process.c initializes the child's private counters from
+            // the inherited serial, preserving the token's wire LastCnt.
+            self.rare_mut().seq_trace_lastcnt =
+                crate::inbox::seq_trace_counter_from_serial(current);
+        }
+    }
+
     /// Prepare print serial state without advancing the caller's counters.
     #[doc(hidden)]
     pub fn prepare_selected_seq_trace_print(&self) -> Option<PreparedResidentSeqTraceSend> {

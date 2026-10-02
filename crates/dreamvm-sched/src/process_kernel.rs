@@ -30354,6 +30354,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             built,
             retirement_incident,
         } = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        // Snapshot only after the caller's result build, which may relocate
+        // its heap. The prepared parent token remains exact until publication.
+        let parent_token = self.process().prepare_selected_seq_trace_spawn();
+        let inherited = if let Some(prepared) = parent_token.as_ref() {
+            let lease = self.context.state.term_domain_lease();
+            let label = self
+                .process()
+                .detach_selected_seq_trace_spawn_label(prepared, heap_scope, lease)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            Some(crate::resident_store::PendingBeamSeqTrace {
+                label,
+                metadata: prepared.selected_metadata(),
+            })
+        } else {
+            None
+        };
         let ResidentAccess::Current(parent) = &mut self.context.residents else {
             return Err(ResidentStatelessBifFailure::Dispatch);
         };
@@ -30362,6 +30378,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 self.context.state,
                 reserved,
                 intent,
+                inherited,
                 system_process,
                 link,
                 monitor,
@@ -30373,6 +30390,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             published, child,
             "one reserved local child publishes its exact PID"
         );
+        if let Some(prepared) = parent_token {
+            self.process_mut().commit_selected_seq_trace_spawn(prepared);
+        }
         task.interp
             .finish_direct_process_bif_return_build(call, built)
             .expect("a leased local-spawn call retains its prepared return destination");
@@ -47926,10 +47946,17 @@ impl ProcessKernel {
         &self,
         pid: &DreamPid,
         generation: Option<dreamvm_process::DirectoryGeneration>,
+        operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
     ) -> bool {
         let Some(generation) = generation else {
             return true;
         };
+        if operation == dreamvm_trace::registry::SelectedScheduleTraceOperation::InExiting {
+            return self
+                .residents
+                .pending_owner_exit_schedule_state(pid)
+                .is_some_and(|(actual, _, complete)| actual == generation && !complete);
+        }
         self.state.pid_directory_handle().directory_generation(pid) == Some(generation)
             && self.with_beam_task(pid, |_| ()).is_some()
             && self
@@ -63954,7 +63981,7 @@ impl ProcessKernel {
         let dreamvm_process::SpawnIntent::Mfa {
             module: intent_module,
             function: intent_function,
-            args,
+            mut args,
         } = intent
         else {
             claim.restore_intent(intent);
@@ -63991,6 +64018,54 @@ impl ProcessKernel {
             return SelectedPendingBeamActivation::Stale;
         }
 
+        let mut inherited = claim.take_seq_trace();
+        let plan = if inherited.is_some() {
+            let extended = expected_arity.checked_add(1);
+            let prepared = extended
+                .ok_or(RegionSetTermBuildRejection::Capacity)
+                .and_then(|count| {
+                    PreparedTermBuildPlan::build(count, move |builder, roots| {
+                        let mut arguments = Vec::new();
+                        arguments
+                            .try_reserve_exact(expected_arity)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        for ordinal in 0..expected_arity {
+                            let root = roots
+                                .get(ordinal)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                            arguments.push(builder.existing(root)?);
+                        }
+                        let arguments = builder.tuple(&arguments)?;
+                        let label = builder.existing(
+                            roots
+                                .get(expected_arity)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        let pair = builder.tuple(&[arguments, label])?;
+                        builder.select_result(pair)
+                    })
+                });
+            match prepared {
+                Ok(prepared) if args.try_reserve_exact(1).is_ok() => prepared,
+                Ok(_) | Err(_) => {
+                    claim.restore_seq_trace(inherited);
+                    claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
+                        module: intent_module,
+                        function: intent_function,
+                        args,
+                    });
+                    drop(claim);
+                    let _ = lease.restore_origin_pinned_activation(&activation);
+                    return SelectedPendingBeamActivation::Retry;
+                }
+            }
+        } else {
+            plan
+        };
+        let mut inherited_metadata = inherited.take().map(|token| {
+            args.push(token.label);
+            token.metadata
+        });
         let mut owned = Some(args);
         let mut plan = Some(plan);
         let build = claim.with_heap_scope_pinned_activation(&activation, |process, mut heap_scope, store| {
@@ -64003,6 +64078,9 @@ impl ProcessKernel {
             else {
                 return SelectedPendingBeamBuild::Retry;
             };
+            if inherited_metadata.is_some() && process.prepare_selected_seq_trace_default().is_err() {
+                return SelectedPendingBeamBuild::Retry;
+            }
             let root_plan = RootCountPlan::taskless(process);
             let authorities = TasklessResidentRootAuthorities {
                 state: state_roots,
@@ -64050,6 +64128,12 @@ impl ProcessKernel {
                 }
             };
             let (built, _objects, _words, retirement_incident) = commit.into_parts();
+            let (built, label) = if inherited_metadata.is_some() {
+                match heap_scope.split_built_pair(built) {
+                    Ok([arguments, label]) => (arguments, Some(label)),
+                    Err(_) => return SelectedPendingBeamBuild::Fatal,
+                }
+            } else { (built, None) };
             let projection = interp
                 .with_selected_spawn_argument_slots(expected_arity, |slots| {
                     heap_scope.unpack_built_tuple_into_slice(built, slots)
@@ -64058,6 +64142,10 @@ impl ProcessKernel {
             drop(retained_zero_roots);
             if projection.is_err() {
                 return SelectedPendingBeamBuild::Fatal;
+            }
+            if let Some(label) = label {
+                process.commit_selected_spawn_seq_trace(label,
+                    inherited_metadata.take().expect("one imported child label retains its exact metadata"), heap_scope.nil());
             }
             interp.ip = entry_ip;
             SelectedPendingBeamBuild::Ready {
@@ -64068,7 +64156,16 @@ impl ProcessKernel {
 
         match build {
             SelectedPendingBeamBuild::Retry => {
-                let args = owned.expect("a retry retains every selected spawn argument");
+                let mut args = owned.expect("a retry retains every selected spawn argument");
+                let token = inherited_metadata.take().map(|metadata| {
+                    crate::resident_store::PendingBeamSeqTrace {
+                        label: args
+                            .pop()
+                            .expect("a retry retains the appended inherited label"),
+                        metadata,
+                    }
+                });
+                claim.restore_seq_trace(token);
                 drop(plan);
                 claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
                     module: intent_module,
@@ -64080,8 +64177,15 @@ impl ProcessKernel {
                 SelectedPendingBeamActivation::Retry
             }
             SelectedPendingBeamBuild::Fatal => {
-                drop(owned);
-                drop(plan);
+                if let Some(incident) =
+                    retire_selected_send_values((owned, plan, inherited_metadata))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    report_running_resident_stateless_build_retirement(
+                        true,
+                        "spawn inherited source refusal",
+                    );
+                }
                 claim.commit_taskless();
                 lease.finish_parked_pinned_activation(&activation);
                 SelectedPendingBeamActivation::Fatal
