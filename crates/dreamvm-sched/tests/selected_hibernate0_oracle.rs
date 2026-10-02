@@ -25,7 +25,16 @@ fn scenario() -> (
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse hibernate_reclaim.beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower hibernate fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+        .expect("committed pinned OTP spawn/1 wrapper");
+    let erlang = dreamvm_loader::parse_beam(erlang).expect("parse pinned erlang module");
+    let erlang = lower(&erlang, &BifTable::new()).expect("lower pinned erlang module");
+    scheduler
+        .activate_portable_module(Arc::new(erlang))
+        .expect("activate pinned erlang module");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact hibernate fixture owner");

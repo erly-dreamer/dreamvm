@@ -20,16 +20,16 @@
 //! The wheel stamps the arming scheduler's home into every minted ref (its third
 //! id word), so the BIF recovers the arming scheduler from the ref alone
 //! (`dreamvm_timer::arming_home_of_ref`) and routes a
-//! `CrossSchedSignal::AccessTimer` to that home through the by-home control
+//! `CrossSchedSignal::SelectedTimerAccess` to that home through the by-home control
 //! router. The owner consults its wheel under `&mut` using the same
 //! `TimerWheel::cancel` / `read` operations as the local path and replies via the
-//! shared `IntrospectReply` leg (the `suspend_process` reply primitive). This is
+//! selected timer completion leg. This is
 //! OTP's `esdp->no`-in-the-ref discipline (`erl_hl_timer.c` `access_bif_timer`).
 //!
 //! # Determinism
 //!
 //! Two real `Scheduler`s over one shared `Environment`, with the caller A fixed
-//! on scheduler 0 and the timer armed directly into scheduler 1's wheel
+//! on scheduler 0 and the timer armed by real BEAM code on scheduler 1's wheel
 //! (encoding arming-home 1 into the ref). A calls `cancel_timer` / `read_timer`;
 //! driving both schedulers a bounded number of slots settles the
 //! request -> consult-wheel -> ack -> resume round-trip. No thread races.
@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_ir::lower;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::Pid as DreamPid;
@@ -50,128 +50,87 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
     pid.local_parts(domain)
         .expect("the placement directory only tracks pids owned by this VM")
 }
-use dreamvm_term::{AtomIndex, OffHeapTerm, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Ref as DreamRef};
+use erly_etf::Term as EtfTerm;
 
 const SCHED_A: usize = 0; // the caller's fixed admission home
 const SCHED_B: usize = 1; // the arming scheduler (its wheel holds the timer)
 
-/// A module `do_op/1` that tail-calls `erlang:<op>(X0)` where X0 is a timer ref;
-/// the BIF result (remaining-ms integer or `false`) becomes the process's exit
-/// value, so the cross-scheduler round-trip's answer is directly observable.
-fn access_module(atoms: &AtomTable, suffix: &str, op: &str) -> (DreamModule, AtomIndex) {
-    let canonical = [
-        format!("xta_{suffix}"),
-        "do_op".into(),
-        "erlang".into(),
-        op.into(),
-    ]
-    .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
-    let atom_image = dreamvm_ir::PortableModuleAtomImage::deduplicated(canonical.clone())
-        .expect("portable atom image");
-    let [module_atom, function_atom, erlang_atom, op_atom] = &canonical;
-    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let erlang = atom_image.locus_of(erlang_atom).expect("erlang locus");
-    let op_locus = atom_image.locus_of(op_atom).expect("operation locus");
+const FIXTURE: &str = "selected_inbox_timer_authority";
 
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        // tail-call erlang:<op>(X0) -- X0 already holds the ref arg at entry.
-        Instruction::CallExtOnly {
-            arity: 1,
-            dest: ExtFunc {
-                module: erlang,
-                function: op_locus,
-                arity: 1,
-                bif_slot: None,
-            },
-        },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 1,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, atoms.intern("do_op").expect("entry atom"))
+fn spawn_entry(scheduler: &mut Scheduler, function: &str, args: Vec<OwnedTerm>) -> DreamPid {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
+        .expect("parse real timer fixture");
+    let environment = scheduler.arc_environment();
+    let module =
+        lower(&repr, environment.bifs.bif_table.as_ref()).expect("lower real timer fixture");
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate real timer fixture");
+    let function = scheduler.atom_table().intern(function).expect("entry atom");
+    scheduler.spawn_activated_module(module, EntryPoint { function, args }, SpawnOpts::default())
 }
 
-/// A module `do_async/2` that calls `erlang:cancel_timer(X0, X1)` NON-tail (X1 is
-/// the opts list, e.g. `[{async, true}]`), discards the synchronous `ok`, then
-/// parks in a receive loop so the process stays ALIVE to receive the async
-/// `{cancel_timer, Ref, Result}` info message the owner later delivers.
-fn async_cancel_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let canonical = [
-        format!("xtaa_{suffix}"),
-        "do_async".into(),
-        "erlang".into(),
-        "cancel_timer".into(),
-    ]
-    .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
-    let atom_image =
-        dreamvm_ir::PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [module_atom, function_atom, erlang_atom, cancel_atom] = &canonical;
-    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let erlang = atom_image.locus_of(erlang_atom).expect("erlang locus");
-    let cancel = atom_image
-        .locus_of(cancel_atom)
-        .expect("cancel_timer locus");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        // call erlang:cancel_timer(X0=ref, X1=opts); returns `ok`, ignored.
-        Instruction::CallExt {
-            arity: 2,
-            dest: ExtFunc {
-                module: erlang,
-                function: cancel,
-                arity: 2,
-                bif_slot: None,
-            },
-        },
-        // Park: keep the process alive so the async info message can arrive.
-        Instruction::Label { n: 2 },
-        Instruction::LoopRec {
-            fail: Label(3),
-            dst: Register::X(0),
-        },
-        Instruction::Wait { start: Label(3) },
-        Instruction::Label { n: 3 },
-        Instruction::Wait { start: Label(2) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
+fn run_entry(
+    scheds: &mut [Scheduler],
+    home: usize,
+    function: &str,
+    args: Vec<OwnedTerm>,
+) -> OwnedTerm {
+    let pid = spawn_entry(&mut scheds[home], function, args);
+    for _ in 0..400 {
+        if let RunResult::Exited(exited, reason, value) = scheds[home].run_one()
+            && exited == pid
+        {
+            assert!(
+                matches!(reason, dreamvm_sched::SchedulerExitReason::Normal),
+                "unexpected exit: {reason:?}"
+            );
+            return value;
         }
+        let _ = scheds[1 - home].run_one();
     }
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 2,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, atoms.intern("do_async").expect("entry atom"))
+    panic!("real timer fixture {function} did not finish within 400 slots");
+}
+
+#[derive(Default)]
+struct ReferenceVisitor(Option<DreamRef>);
+impl OwnedTermVisitor for ReferenceVisitor {
+    type Error = &'static str;
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        match event {
+            OwnedTermVisitEvent::Reference(reference) if self.0.is_none() => {
+                self.0 = Some(reference)
+            }
+            _ => return Err("expected one reference"),
+        }
+        Ok(())
+    }
+}
+fn reference(value: &OwnedTerm) -> DreamRef {
+    let mut visitor = ReferenceVisitor::default();
+    value
+        .clone()
+        .visit_consuming(&mut visitor)
+        .unwrap_or_else(|_| panic!("timer returns an exact reference"));
+    visitor.0.expect("reference event")
+}
+fn remaining_ms(value: OwnedTerm, delay: u64) {
+    let value = dreamvm_etf::owned_to_etf(value).expect("export timer answer");
+    match value {
+        EtfTerm::SmallInteger(ms) => assert!(ms > 0 && u64::from(ms) <= delay),
+        EtfTerm::Integer(ms) => assert!(ms > 0 && ms as u64 <= delay),
+        other => panic!("timer must return positive remaining milliseconds, got {other:?}"),
+    }
 }
 
 fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<LocalPidKey, usize>>>) {
     const N: usize = 2;
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let primary = Scheduler::new(AtomTable::default(), bifs);
     let identity_domain = primary.vm_identity_domain().clone();
     let set = SchedulerSet::build_with_home_of(
         primary,
@@ -187,53 +146,17 @@ fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<LocalPidKey, usize>>>) {
     (set.into_schedulers(), placement)
 }
 
-/// Arm a timer (large delay so it never fires during the test) directly into
-/// scheduler B's wheel and return the minted ref. The ref carries arming-home B
-/// (OTP's word-one thread-id field) once B's outbox is installed.
-fn arm_on_b(scheds: &mut [Scheduler], delay_ms: u64) -> DreamRef {
-    let now = dreamvm_timer::now_ms();
-    // A self-addressed timer is fine: we only exercise cancel/read routing, not
-    // fire-time delivery. The dest/msg content is irrelevant to the access path.
-    let dest = OffHeapTerm::detach(&Term::from(0i64));
-    let payload = OffHeapTerm::detach(&Term::from(0i64));
-    scheds[SCHED_B].test_with_resident_ops(|residents| {
-        residents.start_timer(
-            now,
-            delay_ms,
-            dest,
-            payload,
-            dreamvm_timer::DeliveryKind::Wrapped,
-        )
-    })
+/// Arm through the ordinary BEAM producer on the selected wheel home.
+fn arm_on(scheds: &mut [Scheduler], home: usize, delay_ms: u64) -> OwnedTerm {
+    run_entry(
+        scheds,
+        home,
+        "arm",
+        vec![OwnedTerm::portable_small(delay_ms as i64).unwrap()],
+    )
 }
-
-/// Spawn `do_op/1` on scheduler A with the ref arg; drive both schedulers until A
-/// exits, returning its exit value (the BIF result).
-fn run_access(scheds: &mut [Scheduler], op: &str, suffix: &str, timer_ref: &DreamRef) -> Term {
-    let (module, func) = access_module(scheds[SCHED_A].atom_table(), suffix, op);
-    let ref_arg = Term::reference(timer_ref.clone());
-    let module = scheds[SCHED_A]
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate timer access module");
-    let a = scheds[SCHED_A].spawn_activated_module(
-        module,
-        EntryPoint {
-            function: func,
-            args: vec![ref_arg],
-        },
-        SpawnOpts::default(),
-    );
-
-    for _ in 0..400 {
-        if let RunResult::Exited(pid, _, value) = scheds[SCHED_A].run_one()
-            && pid == a
-        {
-            return value;
-        }
-        // Drive B so it drains the AccessTimer request + routes the reply back.
-        let _ = scheds[SCHED_B].run_one();
-    }
-    panic!("caller A never exited within 400 slots");
+fn run_access(scheds: &mut [Scheduler], op: &str, timer: &OwnedTerm) -> OwnedTerm {
+    run_entry(scheds, SCHED_A, op, vec![timer.clone()])
 }
 
 /// `read_timer/1` on a sibling-armed timer returns the remaining ms (NOT `false`),
@@ -242,7 +165,8 @@ fn run_access(scheds: &mut [Scheduler], op: &str, suffix: &str, timer_ref: &Drea
 fn read_timer_finds_sibling_armed_timer() {
     let (mut scheds, _placement) = two_scheds();
     let delay = 60_000;
-    let timer_ref = arm_on_b(&mut scheds, delay);
+    let timer = arm_on(&mut scheds, SCHED_B, delay);
+    let timer_ref = reference(&timer);
 
     // Sanity: the ref carries arming-home B (scheduler 1), so it will route.
     assert_eq!(
@@ -251,17 +175,8 @@ fn read_timer_finds_sibling_armed_timer() {
         "the timer ref must encode its arming scheduler for cross-sched routing"
     );
 
-    let value = run_access(&mut scheds, "read_timer", "read", &timer_ref);
-    match value.view() {
-        ReprView::Int(ms) => assert!(
-            ms > 0 && ms <= delay as i64,
-            "read_timer must return the remaining ms ({delay}), got {ms}"
-        ),
-        other => panic!(
-            "read_timer on a sibling-armed timer must return remaining ms, not {other:?} \
-             (pre-#126 this MISSED the sibling wheel and returned false)"
-        ),
-    }
+    let value = run_access(&mut scheds, "read_timer", &timer);
+    remaining_ms(value, delay);
 
     // Non-destructive: the timer is still live in B's wheel.
     assert!(
@@ -280,7 +195,8 @@ fn read_timer_finds_sibling_armed_timer() {
 fn cancel_timer_removes_sibling_armed_timer() {
     let (mut scheds, _placement) = two_scheds();
     let delay = 60_000;
-    let timer_ref = arm_on_b(&mut scheds, delay);
+    let timer = arm_on(&mut scheds, SCHED_B, delay);
+    let timer_ref = reference(&timer);
 
     assert!(
         scheds[SCHED_B].test_with_resident_ops(|residents| {
@@ -291,17 +207,8 @@ fn cancel_timer_removes_sibling_armed_timer() {
         "the timer is armed in B's wheel before the cancel"
     );
 
-    let value = run_access(&mut scheds, "cancel_timer", "cancel", &timer_ref);
-    match value.view() {
-        ReprView::Int(ms) => assert!(
-            ms > 0 && ms <= delay as i64,
-            "cancel_timer must return the remaining ms ({delay}), got {ms}"
-        ),
-        other => panic!(
-            "cancel_timer on a sibling-armed timer must return remaining ms, not {other:?} \
-             (pre-#126 this MISSED the sibling wheel and returned false; the timer still fired)"
-        ),
-    }
+    let value = run_access(&mut scheds, "cancel_timer", &timer);
+    remaining_ms(value, delay);
 
     // The timer was removed from B's wheel -> it will NOT fire. Firing the wheel
     // past the (now-cancelled) deadline yields zero deliveries.
@@ -325,28 +232,14 @@ fn cancel_timer_removes_sibling_armed_timer() {
 #[test]
 fn read_timer_local_same_scheduler_fast_path() {
     let (mut scheds, _placement) = two_scheds();
-    let now = dreamvm_timer::now_ms();
     let delay = 60_000;
-    // Arm on scheduler A (the caller's own scheduler).
-    let dest = OffHeapTerm::detach(&Term::from(0i64));
-    let payload = OffHeapTerm::detach(&Term::from(0i64));
-    let timer_ref = scheds[SCHED_A].test_with_resident_ops(|residents| {
-        residents.start_timer(
-            now,
-            delay,
-            dest,
-            payload,
-            dreamvm_timer::DeliveryKind::Wrapped,
-        )
-    });
+    let timer = arm_on(&mut scheds, SCHED_A, delay);
+    let timer_ref = reference(&timer);
     // The ref encodes arming-home A (scheduler 0) == the caller's home -> local.
     assert_eq!(dreamvm_timer::arming_home_of_ref(&timer_ref), Some(SCHED_A));
 
-    let value = run_access(&mut scheds, "read_timer", "local", &timer_ref);
-    match value.view() {
-        ReprView::Int(ms) => assert!(ms > 0 && ms <= delay as i64),
-        other => panic!("local read_timer must return remaining ms, got {other:?}"),
-    }
+    let value = run_access(&mut scheds, "read_timer", &timer);
+    remaining_ms(value, delay);
 }
 
 /// `cancel_timer/2` with `[{async, true}]` on a sibling-armed timer returns `ok`
@@ -357,36 +250,11 @@ fn read_timer_local_same_scheduler_fast_path() {
 fn async_cancel_timer_of_sibling_delivers_info_message() {
     let (mut scheds, _placement) = two_scheds();
     let delay = 60_000;
-    let timer_ref = arm_on_b(&mut scheds, delay);
+    let timer = arm_on(&mut scheds, SCHED_B, delay);
+    let timer_ref = reference(&timer);
     assert_eq!(dreamvm_timer::arming_home_of_ref(&timer_ref), Some(SCHED_B));
 
-    // Build `[{async, true}]` as the opts arg.
-    let atoms = scheds[SCHED_A].atom_table();
-    let async_atom = Term::atom_indexed(atoms.intern("async").expect("intern async"));
-    let true_atom = Term::atom_indexed(atoms.intern("true").expect("intern true"));
-    let opts = Term::cons(Term::tuple(vec![async_atom, true_atom]), Term::nil());
-    let ref_arg = Term::reference(timer_ref.clone());
-
-    let (module, func) = async_cancel_module(scheds[SCHED_A].atom_table(), "async");
-    let module = scheds[SCHED_A]
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate async timer module");
-    let a = scheds[SCHED_A].spawn_activated_module(
-        module,
-        EntryPoint {
-            function: func,
-            args: vec![ref_arg, opts],
-        },
-        SpawnOpts::default(),
-    );
-
-    // Drive: A calls cancel_timer async (returns ok, parks in receive); B drains
-    // the AccessTimer request, cancels its wheel entry, and sends the info message
-    // back cross-scheduler; A ingests it.
-    for _ in 0..400 {
-        let _ = scheds[SCHED_A].run_one();
-        let _ = scheds[SCHED_B].run_one();
-    }
+    let reply = run_entry(&mut scheds, SCHED_A, "async_cancel", vec![timer.clone()]);
 
     // The timer was cancelled on B's wheel.
     assert!(
@@ -398,24 +266,20 @@ fn async_cancel_timer_of_sibling_delivers_info_message() {
         "async cancel_timer must remove the sibling-armed timer"
     );
 
-    // A received `{cancel_timer, Ref, RemainingMs}` (RemainingMs a positive int).
-    let got = scheds[SCHED_A]
-        .test_with_resident(&a, |a_proc| {
-            a_proc.inbox.message_iter().any(|m| {
-                let ReprView::Tuple(t) = m.view() else {
-                    return false;
-                };
-                t.len() == 3
-                    && matches!(t.first().map(|e| e.view()), Some(ReprView::Atom(x)) if x.atom().as_str() == "cancel_timer")
-                    && matches!(t.get(1).map(|e| e.view()), Some(ReprView::Ref(rr)) if rr == &timer_ref)
-                    && matches!(t.get(2).map(|e| e.view()), Some(ReprView::Int(ms)) if ms > 0)
-            })
-        })
-        .expect("caller A still alive (parked in receive)");
+    let expected_ref = dreamvm_etf::owned_to_etf(timer).expect("export reference");
+    let reply = dreamvm_etf::owned_to_etf(reply).expect("export asynchronous reply");
+    let EtfTerm::Tuple(fields) = &reply else {
+        panic!("async timer reply must be a tuple")
+    };
+    assert_eq!(fields.len(), 3);
+    assert_eq!(
+        fields[0],
+        EtfTerm::Atom(erly_symbols::Atom::known("cancel_timer"))
+    );
+    assert_eq!(fields[1], expected_ref);
     assert!(
-        got,
-        "async cancel_timer/2 must deliver {{cancel_timer, Ref, RemainingMs}} to the \
-         caller across schedulers"
+        matches!(fields[2], EtfTerm::SmallInteger(ms) if ms > 0)
+            || matches!(fields[2], EtfTerm::Integer(ms) if ms > 0)
     );
 }
 
@@ -435,14 +299,16 @@ fn async_cancel_timer_of_sibling_delivers_info_message() {
 /// merely that it would have had the right shape.
 #[test]
 fn a_fiber_armed_timer_encodes_its_arming_scheduler() {
-    use dreamvm_fiber::{DEFAULT_STACK_BYTES, Fiber, FiberBuild, FiberFuture, normal_result_term};
+    use dreamvm_fiber::{
+        DEFAULT_STACK_BYTES, Fiber, FiberBuild, FiberFuture, selected_normal_completion,
+    };
     use dreamvm_messaging::Delivery;
 
     let (mut scheds, placement) = two_scheds();
     let armed: Arc<Mutex<Option<DreamRef>>> = Arc::new(Mutex::new(None));
     let armed_in_body = Arc::clone(&armed);
 
-    let body = move |fiber: &mut Fiber| -> dreamvm_fiber::FiberOutcome {
+    let body = move |fiber: &mut Fiber| -> dreamvm_error::TrapCompletion {
         let own = fiber.self_pid();
         let timer = fiber
             .send_after(own, std::time::Duration::from_millis(1), 7_u64)
@@ -455,7 +321,7 @@ fn a_fiber_armed_timer_encodes_its_arming_scheduler() {
                 break;
             }
         }
-        Ok(normal_result_term())
+        selected_normal_completion()
     };
 
     let fiber = dreamvm_sched::fiber::spawn_fiber(
@@ -482,10 +348,9 @@ fn a_fiber_armed_timer_encodes_its_arming_scheduler() {
         if let RunResult::Exited(pid, reason, _) = scheds[SCHED_B].run_one()
             && pid == fiber
         {
-            assert_eq!(
-                reason,
-                dreamvm_process::ExitReason::Normal,
-                "the fiber must exit normally once its timer message arrives"
+            assert!(
+                matches!(reason, dreamvm_sched::SchedulerExitReason::Normal),
+                "the fiber must exit normally once its timer message arrives: {reason:?}"
             );
             exited = true;
             break;

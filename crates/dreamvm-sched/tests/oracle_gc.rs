@@ -33,7 +33,18 @@ fn integer(value: i64) -> Term {
     } else if let Ok(value) = i32::try_from(value) {
         Term::Integer(value)
     } else {
-        Term::BigInt(value.into())
+        let mut digits = value.unsigned_abs().to_le_bytes().to_vec();
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Term::BigInt(erly_etf::BigInt {
+            sign: if value < 0 {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            },
+            digits,
+        })
     }
 }
 

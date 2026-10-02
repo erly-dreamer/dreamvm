@@ -302,7 +302,10 @@ fn assert_undef_reason(reason: &EtfTerm, module: &str, function: &str, arity: us
     let EtfTerm::List { elements, tail } = &t[1] else {
         panic!("undef stacktrace not a list, got {:?}", t[1]);
     };
-    assert!(tail.is_none(), "undef stacktrace must be a proper list");
+    assert!(
+        matches!(tail.as_ref(), EtfTerm::Nil),
+        "undef stacktrace must be a proper list"
+    );
     assert_eq!(elements.len(), 1, "undef stacktrace must contain one frame");
     let frame = &elements[0];
 
@@ -322,7 +325,7 @@ fn assert_undef_reason(reason: &EtfTerm, module: &str, function: &str, arity: us
     // actual args, not the arity integer).
     let count = match &f[2] {
         EtfTerm::Nil => 0,
-        EtfTerm::List { elements, tail } if tail.is_none() => elements.len(),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements.len(),
         other => panic!("frame args not a proper list: {other:?}"),
     };
     assert_eq!(
@@ -608,7 +611,10 @@ fn assert_badfun_apply_reason(reason: &EtfTerm, module: &str, function: &str) {
     let EtfTerm::List { elements, tail } = &outer[1] else {
         panic!("stacktrace not a list, got {:?}", outer[1]);
     };
-    assert!(tail.is_none(), "stacktrace must be a proper list");
+    assert!(
+        matches!(tail.as_ref(), EtfTerm::Nil),
+        "stacktrace must be a proper list"
+    );
     assert_eq!(elements.len(), 1, "stacktrace must contain one frame");
     let frame = &elements[0];
     let EtfTerm::Tuple(f) = frame else {

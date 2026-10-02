@@ -140,7 +140,7 @@ fn term_is_fiber_ok_99(t: &EtfTerm) -> bool {
     };
     e.len() == 2
         && matches!(&e[0], EtfTerm::Atom(a) if a.as_str() == "fiber_ok")
-        && matches!(&e[1], EtfTerm::Integer(99))
+        && matches!(&e[1], EtfTerm::SmallInteger(99))
 }
 
 fn term_is_rust_panic(t: &EtfTerm) -> bool {
@@ -396,6 +396,13 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
     // pending_trap -> the FiberFuture -> the corosensei coroutine. Dropping a
     // suspended coroutine force-unwinds its stack, running the DropProbe.
     sched.terminate_process(&fiber_pid, ExitReason::Kill);
+    // The close transaction can retain the parked stack until its next drive.
+    for _ in 0..200_000 {
+        if !sched.test_contains_resident(&fiber_pid) {
+            break;
+        }
+        let _ = sched.run_one();
+    }
 
     assert!(
         !sched.test_contains_resident(&fiber_pid),
@@ -915,7 +922,7 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
             if trace.len() == 4
                 && matches!(&trace[2], EtfTerm::Atom(a)
                     if a.as_str() == "receive")
-                && trace[3] == EtfTerm::Integer(99)),
+                && trace[3] == EtfTerm::SmallInteger(99)),
         "receive event must carry the unmatched message, got {events:?}"
     );
 

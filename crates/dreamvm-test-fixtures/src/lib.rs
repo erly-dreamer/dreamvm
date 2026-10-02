@@ -1676,6 +1676,11 @@ static SELECTED_SELF_GC_SETTLEMENT_BEAM: &[u8] =
 static SELECTED_YIELD_SETTLEMENT_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_yield_settlement.beam");
 
+// Real selected inbox GC and timer authority fixture. Source:
+// sources/selected_inbox_timer_authority.erl. OTP 29.0.5.
+static SELECTED_INBOX_TIMER_AUTHORITY_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_inbox_timer_authority.beam");
+
 // Selected receive-candidate source-stability oracle. Source:
 // sources/selected_receive_candidate_source_stability.erl. OTP 29.0.5.
 static SELECTED_RECEIVE_CANDIDATE_SOURCE_STABILITY_BEAM: &[u8] =
@@ -2649,6 +2654,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "selected_spawn_opt_oracle" => SELECTED_SPAWN_OPT_ORACLE_BEAM,
         "loader_candidate_oracle" => LOADER_CANDIDATE_ORACLE_BEAM,
         "selected_yield_settlement" => SELECTED_YIELD_SETTLEMENT_BEAM,
+        "selected_inbox_timer_authority" => SELECTED_INBOX_TIMER_AUTHORITY_BEAM,
         "selected_receive_candidate_source_stability" => {
             SELECTED_RECEIVE_CANDIDATE_SOURCE_STABILITY_BEAM
         }
@@ -3138,6 +3144,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "dream_socket_option_table_probe",
         "dream_socket_ip_structured_opts_probe",
         "selected_process_dictionary",
+        "selected_inbox_timer_authority",
         "selected_receive_candidate_source_stability",
         "selected_self_gc_settlement",
         "selected_send_destinations",
