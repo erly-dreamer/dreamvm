@@ -1235,6 +1235,10 @@ pub enum ResidentRelationshipTraceTarget {
 
 #[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
+    Schedule {
+        operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
+        mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    },
     Call {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
@@ -1267,6 +1271,10 @@ enum ResidentCallTraceRecipeKind {
 
 #[derive(Clone, Debug)]
 enum ResidentCallTraceShape {
+    Schedule {
+        operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
+        mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    },
     Call {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
@@ -1389,6 +1397,13 @@ impl ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// Exact scheduler event with its canonical current MFA, or zero.
+    Schedule {
+        tracee: dreamvm_term::Pid,
+        operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
+        mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
     /// `{trace, Tracee, link | unlink | getting_linked | getting_unlinked, Target}`.
     Relationship {
         tracee: dreamvm_term::Pid,
@@ -2306,6 +2321,14 @@ impl ResidentCallTraceRecipe {
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
         match self.kind {
+            ResidentCallTraceRecipeKind::Schedule { operation, mfa } => {
+                ResidentTracePortParts::Schedule {
+                    tracee: self.tracee,
+                    operation,
+                    mfa,
+                    timestamp: self.timestamp,
+                }
+            }
             ResidentCallTraceRecipeKind::Call {
                 module,
                 function,
@@ -2374,6 +2397,21 @@ impl ResidentCallTraceRecipe {
                     timestamp: self.timestamp,
                 }
             }
+        }
+    }
+
+    /// Retain a source-free scheduler context event for destination-owned publication.
+    #[doc(hidden)]
+    pub fn schedule_event(
+        tracee: dreamvm_term::Pid,
+        operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
+        mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee,
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::Schedule { operation, mfa },
         }
     }
 
@@ -2514,6 +2552,12 @@ impl ResidentCallTraceRecipe {
         let tracee = self.tracee.clone();
         let timestamp = self.timestamp;
         let shape = match &self.kind {
+            ResidentCallTraceRecipeKind::Schedule { operation, mfa } => {
+                ResidentCallTraceShape::Schedule {
+                    operation: *operation,
+                    mfa: mfa.clone(),
+                }
+            }
             ResidentCallTraceRecipeKind::Call {
                 module,
                 function,
@@ -2587,6 +2631,7 @@ impl ResidentCallTraceRecipe {
             ))?;
             let tracee = builder.pid(plan_tracee)?;
             let operation = builder.atom(erly_symbols::Atom::known(match &plan_shape {
+                ResidentCallTraceShape::Schedule { operation, .. } => operation.atom_name(),
                 ResidentCallTraceShape::Call { .. } => "call",
                 ResidentCallTraceShape::Return { value, .. } => {
                     if *value {
@@ -2608,6 +2653,15 @@ impl ResidentCallTraceRecipe {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let data = match &plan_shape {
+                ResidentCallTraceShape::Schedule { mfa, .. } => match mfa {
+                    Some((module, function, arity)) => {
+                        let module = builder.atom(module.clone())?;
+                        let function = builder.atom(function.clone())?;
+                        let arity = builder.unsigned_integer(u64::from(*arity))?;
+                        builder.tuple(&[module, function, arity])?
+                    }
+                    None => builder.small(0)?,
+                },
                 ResidentCallTraceShape::Call {
                     module,
                     function,
@@ -2767,6 +2821,10 @@ impl ResidentCallTraceRecipe {
         shape: ResidentCallTraceShape,
     ) -> Self {
         let kind = match shape {
+            ResidentCallTraceShape::Schedule { operation, mfa } => {
+                debug_assert!(roots.is_empty());
+                ResidentCallTraceRecipeKind::Schedule { operation, mfa }
+            }
             ResidentCallTraceShape::Call {
                 module,
                 function,

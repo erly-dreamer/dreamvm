@@ -176,6 +176,36 @@ pub enum SelectedProcTraceSnapshotRejection {
     Allocation,
 }
 
+/// Scheduler context boundary observed before or after an execution slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedScheduleTraceOperation {
+    In,
+    Out,
+    InExiting,
+    OutExiting,
+    OutExited,
+}
+impl SelectedScheduleTraceOperation {
+    #[must_use]
+    pub fn atom_name(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+            Self::InExiting => "in_exiting",
+            Self::OutExiting => "out_exiting",
+            Self::OutExited => "out_exited",
+        }
+    }
+    #[must_use]
+    pub fn flag(self) -> u32 {
+        match self {
+            Self::In | Self::Out => crate::flags::TRACE_SCHED,
+            _ => crate::flags::TRACE_SCHED_EXIT,
+        }
+    }
+}
+
 /// Selected message-event class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
@@ -1582,6 +1612,24 @@ impl SessionMap {
         &self,
         tracee: &ErlPid,
     ) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
+        self.selected_process_routes_with_flag(tracee, crate::flags::TRACE_PROCS)
+    }
+
+    /// Freeze exact per-session scheduler destinations in registration order.
+    #[doc(hidden)]
+    pub fn selected_schedule_routes(
+        &self,
+        tracee: &ErlPid,
+        operation: SelectedScheduleTraceOperation,
+    ) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
+        self.selected_process_routes_with_flag(tracee, operation.flag())
+    }
+
+    fn selected_process_routes_with_flag(
+        &self,
+        tracee: &ErlPid,
+        flag: u32,
+    ) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
         let mut routes = Vec::new();
         routes
             .try_reserve_exact(self.0.len())
@@ -1592,7 +1640,7 @@ impl SessionMap {
             else {
                 continue;
             };
-            if flags & crate::flags::TRACE_PROCS == 0 {
+            if flags & flag == 0 {
                 continue;
             }
             let Some(destination) = association.destination() else {

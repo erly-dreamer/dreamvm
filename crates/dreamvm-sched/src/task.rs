@@ -2122,6 +2122,7 @@ impl PendingSelectedPortTrace {
         debug_assert!(matches!(
             self.parts,
             dreamvm_process::inbox::ResidentTracePortParts::Relationship { .. }
+                | dreamvm_process::inbox::ResidentTracePortParts::Schedule { .. }
         ));
         let mut charged = 0usize;
         if let Some(source) = self.role(0) {
@@ -2313,6 +2314,12 @@ impl PendingSelectedPortTrace {
 
         let mut segments = Vec::new();
         let (tracee, timestamp, arity, operation) = match &self.parts {
+            Parts::Schedule {
+                tracee,
+                timestamp,
+                operation,
+                ..
+            } => (tracee, *timestamp, 4, operation.atom_name()),
             Parts::Relationship {
                 tracee,
                 timestamp,
@@ -2397,6 +2404,15 @@ impl PendingSelectedPortTrace {
             Event::Atom(erly_symbols::Atom::known(operation)),
         )?;
         match &self.parts {
+            Parts::Schedule { mfa, .. } => match mfa {
+                Some((module, function, arity)) => {
+                    push_port_trace_tuple(&mut segments, 3)?;
+                    push_port_trace_scalar(&mut segments, Event::Atom(module.clone()))?;
+                    push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
+                    push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
+                }
+                None => push_port_trace_scalar(&mut segments, Event::Small(0))?,
+            },
             Parts::Call {
                 module,
                 function,
@@ -2443,6 +2459,7 @@ impl PendingSelectedPortTrace {
             | Parts::Send { .. } => {}
         }
         match &self.parts {
+            Parts::Schedule { .. } => {}
             Parts::Relationship { target, .. } => match target {
                 dreamvm_process::inbox::ResidentRelationshipTraceTarget::Pid(pid) => {
                     push_port_trace_scalar(&mut segments, Event::Pid(pid.clone()))?;
