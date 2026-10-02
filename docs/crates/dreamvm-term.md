@@ -465,9 +465,12 @@ typed record space and existing fault gates remain required. Without a
 physical baseline, the existing immediate-only eligibility and reachable
 binary scan remain unchanged.
 
-Outer resident HAMT membership and GetMapElements lookups use the existing
-checkpoint schedule in a qualified unordered lookup mode. They discover only
-the prefix needed for the current candidate, retaining the same full bounded
-reservation, charged cursor progress, version checks and collection refresh.
-The matched value reuses its discovered checkpoint without advancing discovery.
-Nested map keys, equality and exact hash retain their complete schedule gates.
+Outer resident HAMT membership and GetMapElements lookups hash the key with
+the canonical bounded engine, then traverse the existing overlay-first and
+immutable-base collision route. The same workspace retains only the exact
+logical source receipt, activated qualification, key role and phase progress.
+Collision positions remain distinct from representation positions. Exact
+comparison, descendant admission and collection refresh reuse the selected
+point-query machinery. A matched route imports its qualified base value or
+pins its current overlay value into the original GetMapElements selection.
+Flat maps and nested semantic ordering retain their existing paths.
