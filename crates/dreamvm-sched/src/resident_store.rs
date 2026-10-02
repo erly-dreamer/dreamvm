@@ -7641,13 +7641,11 @@ impl ActiveBeamResidentScope<'_> {
             parent,
             group_leader,
             system_process,
+            trace_flags,
             linked,
             priority_link,
             monitor_ref.clone(),
         )?;
-        if let Some(flags) = trace_flags {
-            candidate.flags.trace_flags = flags;
-        }
         #[cfg(all(test, feature = "test-observability"))]
         let fail_publication = std::mem::take(&mut self.store.fail_next_beam_child_publication);
         let seat = self

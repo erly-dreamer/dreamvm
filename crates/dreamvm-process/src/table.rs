@@ -11072,6 +11072,7 @@ impl RuntimeResidentCandidate {
         parent: Pid,
         group_leader: Pid,
         system_process: bool,
+        trace_flags: Option<u32>,
         link: bool,
         priority_link: bool,
         monitor_ref: Option<DreamRef>,
@@ -11090,6 +11091,9 @@ impl RuntimeResidentCandidate {
             )
             .map_err(|_| SpawnLimitError)?;
         process.flags.system_process = system_process;
+        if let Some(flags) = trace_flags {
+            process.flags.trace_flags = flags;
+        }
         process.parent = Some(parent.clone());
         process.group_leader = Some(group_leader);
         if link {
