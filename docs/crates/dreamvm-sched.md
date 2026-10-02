@@ -3677,8 +3677,11 @@ nonmoving tail with its exact key, value and accumulator pins before complete
 root admission. A successful append preserves all existing coordinates and
 snapshot qualification. A miss retains the prepared receipt for the original
 complete inventory and lexical snapshot refresh after any owner movement.
-Both attempts retain their existing physical work charges and publication
-uses the same atomic snapshot result partition.
+A bounded tuple-and-cons attempt charges its local preparation and append
+work before touching storage. Only a retained miss charges complete source
+payloads and movement before root inventory admission. Other plan shapes retain
+the original complete precharge. Publication uses the same atomic snapshot
+result partition.
 
 GetMapElements descendant projection uses the existing qualified nonmoving
 RegionSet resolver with the holder's exact source and destination slots.

@@ -41500,20 +41500,35 @@ impl RunningYieldingResumeDestination<'_, '_> {
             }
         };
         let lease = self.resident.context.state.term_domain_lease();
-        if self
+        let precharge = self
             .heap_scope
-            .charge_term_build_attempt(lease, pins.len(), &plan, |work| {
+            .charge_bounded_term_tail_attempt(lease, pins.len(), &plan, |work| {
                 self.task.interp.charge_resident_yielding_reductions(
                     u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
                 );
             })
-            .is_err()
-        {
-            if let Some(incident) = retire_selected_send_values(plan) {
-                crate::host_attachment::retire_panic_contained(incident);
+            .and_then(|bounded| {
+                if bounded {
+                    Ok(true)
+                } else {
+                    self.heap_scope
+                        .charge_term_build_attempt(lease, pins.len(), &plan, |work| {
+                            self.task.interp.charge_resident_yielding_reductions(
+                                u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                            );
+                        })
+                        .map(|()| false)
+                }
+            });
+        let bounded_precharge = match precharge {
+            Ok(bounded) => bounded,
+            Err(_) => {
+                if let Some(incident) = retire_selected_send_values(plan) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(dreamvm_error::YieldingResumeFailure::Build);
             }
-            return Err(dreamvm_error::YieldingResumeFailure::Build);
-        }
+        };
         let atom_table = self.resident.context.state.arc_atom_table();
         let pending = match self
             .heap_scope
@@ -41537,6 +41552,30 @@ impl RunningYieldingResumeDestination<'_, '_> {
             x_extent,
             y_extent,
         );
+        if bounded_precharge
+            && self
+                .heap_scope
+                .charge_pending_term_tail_build_attempt(
+                    lease,
+                    root_plan.capacity(),
+                    pending.as_ref().expect("one tail miss retains its receipt"),
+                    |work| {
+                        self.task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                    },
+                )
+                .is_err()
+        {
+            if let Some(incident) = retire_selected_send_values(
+                pending
+                    .take()
+                    .expect("one refused tail charge retains its receipt"),
+            ) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(dreamvm_error::YieldingResumeFailure::Build);
+        }
         let process = self.resident.process();
         let process_walk_extent = process
             .inbox
