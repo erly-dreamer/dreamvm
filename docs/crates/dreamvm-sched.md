@@ -153,9 +153,12 @@ prepared receipt, precharge the existing moving transaction, and admit the
 complete running inventory before growth and semantic refresh.
 
 Yielding non-cons results qualify their retained local roots before trying
-the existing nonmoving term-tail writer. Fitting results publish without
-enumerating unrelated roots. Shape and capacity misses retain that prepared
-receipt and admit the complete running inventory before moving installation.
+the existing nonmoving term-tail writer. Eligible plans charge only their
+bounded local build before that attempt. Fitting results, including rootless
+inline returns, publish without walking retained source payloads or unrelated
+roots. Shape and capacity misses retain that prepared receipt, charge the
+complete moving transaction, and admit the complete running inventory before
+moving installation.
 Larger pin cohorts retain the original complete-inventory route. Preparation
 and inventory work remain conservatively charged before fallible admission.
 

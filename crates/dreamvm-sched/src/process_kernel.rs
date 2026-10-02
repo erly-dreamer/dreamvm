@@ -41433,24 +41433,39 @@ impl RunningYieldingResumeDestination<'_, '_> {
             }
         };
         let lease = self.resident.context.state.term_domain_lease();
-        if self
+        let precharge = self
             .heap_scope
-            .charge_term_build_attempt(lease, pins.len(), &plan, |work| {
+            .charge_bounded_term_tail_attempt(lease, pins.len(), &plan, |work| {
                 self.task.interp.charge_resident_yielding_reductions(
                     u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
                 );
             })
-            .is_err()
-        {
-            if let Some(incident) = retire_selected_send_values(plan) {
-                crate::host_attachment::retire_panic_contained(incident);
-                report_running_resident_stateless_build_retirement(
-                    true,
-                    "yielding tail precharge refusal",
-                );
+            .and_then(|bounded| {
+                if bounded {
+                    Ok(true)
+                } else {
+                    self.heap_scope
+                        .charge_term_build_attempt(lease, pins.len(), &plan, |work| {
+                            self.task.interp.charge_resident_yielding_reductions(
+                                u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                            );
+                        })
+                        .map(|()| false)
+                }
+            });
+        let bounded_precharge = match precharge {
+            Ok(bounded) => bounded,
+            Err(_) => {
+                if let Some(incident) = retire_selected_send_values(plan) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    report_running_resident_stateless_build_retirement(
+                        true,
+                        "yielding tail precharge refusal",
+                    );
+                }
+                return Err(dreamvm_error::YieldingResumeFailure::Build);
             }
-            return Err(dreamvm_error::YieldingResumeFailure::Build);
-        }
+        };
         let atom_table = self.resident.context.state.arc_atom_table();
         let pending = match self
             .heap_scope
@@ -41470,12 +41485,13 @@ impl RunningYieldingResumeDestination<'_, '_> {
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => return Ok(built),
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
         };
-        self.build_pending_yielding_tail(pending)
+        self.build_pending_yielding_tail(pending, bounded_precharge)
     }
 
     fn build_pending_yielding_tail(
         &mut self,
         pending: dreamvm_gc::PreparedProcessRegionTermTailBuild,
+        bounded_precharge: bool,
     ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
@@ -41485,6 +41501,30 @@ impl RunningYieldingResumeDestination<'_, '_> {
             x_extent,
             y_extent,
         );
+        if bounded_precharge
+            && self
+                .heap_scope
+                .charge_pending_term_tail_build_attempt(
+                    self.resident.context.state.term_domain_lease(),
+                    root_plan.capacity(),
+                    &pending,
+                    |work| {
+                        self.task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                    },
+                )
+                .is_err()
+        {
+            if let Some(incident) = retire_selected_send_values(pending) {
+                crate::host_attachment::retire_panic_contained(incident);
+                report_running_resident_stateless_build_retirement(
+                    true,
+                    "yielding tail moving precharge refusal",
+                );
+            }
+            return Err(dreamvm_error::YieldingResumeFailure::Build);
+        }
         let slab_extent = match self.task.interp.resident_yielding_root_storage_extent() {
             Ok(extent) => extent,
             Err(failure) => {
