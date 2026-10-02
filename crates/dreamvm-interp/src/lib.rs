@@ -11715,6 +11715,178 @@ mod selected_resident_yielding_snapshot_tests {
             wrapper.map_snapshots.slots[0].postcollection_source_category_ordinal,
             Some(1)
         );
+
+        // A ready association owns semantic K/V roles separately from the
+        // local accumulator, even when their numeric slot indices overlap.
+        use core::convert::Infallible;
+        use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap, atom_registry};
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = domain.mint_pid(17, 0).unwrap();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let literals = lease
+            .activate_module_literal_image(
+                &[dreamvm_term::ModuleLiteralInput::etf(&erly_etf::Term::Nil)],
+                dreamvm_term::ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::MIN,
+                    NonZeroU64::MIN,
+                ),
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let capability = literals.lexical_semantic_capability();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut map = proof.nil();
+        heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let key = builder.small(31)?;
+                let value = builder.small(47)?;
+                let map = builder.singleton_map(key, value)?;
+                builder.select_result(map)
+            })
+            .unwrap();
+            scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut map);
+        });
+        wrapper.roots.slots[2].value = Some(map);
+        wrapper.map_snapshots.slots[0].semantic_roots.clear();
+        let mut process =
+            heap.with_term_scope(|scope| super::Process::new_in_term_scope(pid, scope));
+        heap.with_term_scope(|mut scope| {
+            let slot = &mut wrapper.map_snapshots.slots[0];
+            let mut roots = vec![map];
+            let mut ready = None;
+            for _ in 0..128 {
+                use dreamvm_term::PreparedResidentMapSnapshotProgress as Progress;
+                let progress = scope
+                    .start_or_resume_resident_map_snapshot(
+                        &lease,
+                        3,
+                        &mut slot.semantics,
+                        dreamvm_term::PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                        &capability,
+                        0,
+                        0,
+                        dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward,
+                        dreamvm_term::RegionSetPersistentMapSnapshotRole::Association,
+                        slot.order,
+                        64,
+                    )
+                    .unwrap();
+                match progress {
+                    Progress::Pending { .. } => {}
+                    Progress::NeedPairCapacity { .. } => {
+                        slot.semantics.try_reserve_pending_pair_capacity().unwrap()
+                    }
+                    Progress::NeedBindingCapacity { .. } => slot
+                        .semantics
+                        .try_reserve_pending_binding_capacity()
+                        .unwrap(),
+                    Progress::NeedResidentIdentityCapacity { .. } => slot
+                        .semantics
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap(),
+                    Progress::NeedScheduleCapacity { .. } => slot
+                        .semantics
+                        .try_reserve_pending_hybrid_schedule_capacity()
+                        .unwrap(),
+                    Progress::NeedResidentSemanticRoot { need, .. } => {
+                        let mut child = scope.nil();
+                        scope
+                            .fulfill_nonmoving_map_update_resident_semantic_root(
+                                &lease,
+                                roots[need.source_role()],
+                                3,
+                                need.source_role(),
+                                &need,
+                                &mut child,
+                            )
+                            .unwrap();
+                        let role = roots.len();
+                        roots.push(child);
+                        slot.semantics
+                            .bind_resident_semantic_root(&need, role)
+                            .unwrap();
+                    }
+                    Progress::Ready { entry, .. } => {
+                        ready = Some(entry);
+                        break;
+                    }
+                    other => panic!("one association must become ready: {other:?}"),
+                }
+            }
+            let entry = ready.expect("one-pair snapshot remains bounded");
+            slot.semantic_roots.extend_from_slice(&roots[1..]);
+            slot.ready_entry = Some(entry);
+            slot.ready_has_more = Some(false);
+            process.yielding_bif = Some(wrapper);
+            let snapshot = dreamvm_error::YieldingMapSnapshotId::from_resident_parts(
+                NonZeroU64::new(7).unwrap(),
+                0,
+                NonZeroU64::new(3).unwrap(),
+            );
+            let mut prepared = process
+                .prepare_resident_yielding_map_snapshot_step(snapshot, root(0))
+                .unwrap();
+            let pins = process
+                .pin_resident_yielding_map_snapshot_association(&mut scope, &prepared)
+                .unwrap();
+            let mut fields = [scope.nil(); 3];
+            for (pin, field) in pins.into_iter().zip(&mut fields) {
+                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let value = builder.existing(&roots[0])?;
+                    builder.select_result(value)
+                })
+                .unwrap();
+                let built = match scope
+                    .try_term_tail_build(&lease, plan, vec![pin], |atom| {
+                        Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+                    })
+                    .unwrap()
+                {
+                    dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => built,
+                    _ => panic!("an existing immediate root needs no capacity"),
+                };
+                built.publish_into(field);
+            }
+            assert_eq!(
+                fields,
+                [
+                    proof.small(31).unwrap(),
+                    proof.small(47).unwrap(),
+                    proof.small(10).unwrap()
+                ]
+            );
+            prepared.position += 1;
+            assert!(matches!(
+                process.pin_resident_yielding_map_snapshot_association(&mut scope, &prepared),
+                Err(YieldingResumeFailure::InvalidRoot)
+            ));
+            prepared.position -= 1;
+            let slot = &mut process.yielding_bif.as_mut().unwrap().map_snapshots.slots[0];
+            slot.semantic_root_admission = Some(slot.semantic_roots.len());
+            assert!(matches!(
+                process.pin_resident_yielding_map_snapshot_association(&mut scope, &prepared),
+                Err(YieldingResumeFailure::InvalidRoot)
+            ));
+            let slot = &process.yielding_bif.as_ref().unwrap().map_snapshots.slots[0];
+            assert_eq!(slot.position, 0);
+            assert_eq!(slot.checkpoint, prepared.checkpoint);
+            assert_eq!(slot.ready_entry, Some(entry));
+            assert_eq!(slot.ready_has_more, Some(false));
+        });
     }
 }
 
