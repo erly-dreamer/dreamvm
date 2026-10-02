@@ -15488,7 +15488,7 @@ mod selected_tests {
 
         let (mut close, marker) = state
             .prepare_selected_resident_close(&pid, generation, false, |_, _| -> Result<_, ()> {
-                Ok((37_u8, Vec::<CompletionSender>::new()))
+                Ok((37_u8, Vec::<SelectedClosedCaller>::new()))
             })
             .expect("the admitted retry prepares the exact close");
         assert_eq!(marker, 37);
