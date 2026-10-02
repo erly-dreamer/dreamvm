@@ -5946,11 +5946,12 @@ impl ProcessTermScope<'_> {
             })
     }
 
-    /// Install a fitting tuple/cons literal cohort without moving resident roots.
+    /// Install a fitting tuple/cons and empty-map literal cohort without moving roots.
     ///
     /// The exact prepared batch is returned on a shape or capacity miss. Only
     /// its complete-root fallback may move storage; ready values retain the
     /// ordinary opaque, thread-bound publication cohort.
+    /// The callback charges sealed source extents before graph preparation.
     #[doc(hidden)]
     #[allow(
         clippy::type_complexity,
@@ -5960,6 +5961,7 @@ impl ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         prepared: PreparedModuleLiteralValueBatch,
+        charge: impl FnMut(usize),
     ) -> Result<
         Result<ProcessBuiltTermCohort, PreparedModuleLiteralValueBatch>,
         (
@@ -5971,7 +5973,7 @@ impl ProcessTermScope<'_> {
         let commit = self
             .heap
             .region_set
-            .try_install_prepared_direct_module_literal_batch(lease, prepared, base)?;
+            .try_install_prepared_direct_module_literal_batch(lease, prepared, base, charge)?;
         match commit {
             Ok(commit) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());

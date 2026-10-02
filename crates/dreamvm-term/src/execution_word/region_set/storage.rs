@@ -27084,11 +27084,12 @@ impl RegionSetOwner {
         }
     }
 
-    /// Consume a fitting activated tuple/cons batch through the existing vacant-tail writer.
+    /// Consume fitting activated tuple/cons and empty-map graphs through one tail write.
     ///
     /// Shape and capacity misses return the original batch for complete-root
-    /// installation. No resident root moves, descriptor or binary lease changes,
-    /// or publication epoch advances. Refusal preserves the exact source batch.
+    /// installation. Existing resident roots and descriptors retain their loci;
+    /// empty maps occupy checked vacant slots without adding binary leases or
+    /// advancing the publication epoch. Refusal preserves the exact source batch.
     #[doc(hidden)]
     #[allow(
         clippy::type_complexity,
@@ -27099,6 +27100,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         prepared: PreparedModuleLiteralValueBatch,
         binary_base: RegionSetFragmentInstallVHeapBase,
+        charge: impl FnMut(usize),
     ) -> Result<
         Result<RegionSetOwnedTermCohortInstallCommit, PreparedModuleLiteralValueBatch>,
         (
@@ -27111,6 +27113,7 @@ impl RegionSetOwner {
             prepared,
             binary_base,
             OwnedTermImportBatchFaultSelector::default(),
+            charge,
         )
     }
 
@@ -27124,6 +27127,7 @@ impl RegionSetOwner {
         prepared: PreparedModuleLiteralValueBatch,
         binary_base: RegionSetFragmentInstallVHeapBase,
         faults: OwnedTermImportBatchFaultSelector,
+        mut charge: impl FnMut(usize),
     ) -> Result<
         Result<RegionSetOwnedTermCohortInstallCommit, PreparedModuleLiteralValueBatch>,
         (
@@ -27186,23 +27190,30 @@ impl RegionSetOwner {
                 .try_reserve_exact(sources.len())
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             let mut next_direct = source.descriptor.young_len;
+            let mut next_descriptor = source.descriptor.cold_len;
             let mut root_count = 0usize;
             for (index, fragment) in sources.iter().enumerate() {
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
-                let plan = FragmentCopyPlan::prepare_qualified(
+                let Some(plan) = FragmentCopyPlan::prepare_qualified_direct_charging(
                     fragment,
                     next_direct,
-                    source.descriptor.cold_len,
+                    next_descriptor,
                     &copy_faults,
                     &source,
                     &lease.vm_identity_domain(),
-                    true,
                     Some((&sources[..index], &plans)),
-                )?;
-                if !plan.descriptor_inputs.is_empty()
-                    || plan.binary_inputs.iter().any(Option::is_some)
+                    &mut charge,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if plan.descriptor_inputs.iter().any(|input| {
+                    !matches!(input,
+                    Some(PreparedFragmentDescriptor::FlatMap(map)) if map.pair_count == 0
+                        && map.source_children.is_empty() && map.destination_children.is_empty())
+                }) || plan.binary_inputs.iter().any(Option::is_some)
                     || plan.direct_starts.len() != plan.direct_words
                     || plan.objects().iter().any(|object| {
                         object.reused.is_none()
@@ -27221,6 +27232,9 @@ impl RegionSetOwner {
                                             kind: DirectKind::Cons,
                                             ..
                                         }
+                                    ) | (
+                                        FragmentObjectShape::HamtMap,
+                                        FragmentCopyPlacement::Cold { .. }
                                     )
                                 ))
                     })
@@ -27230,15 +27244,31 @@ impl RegionSetOwner {
                 next_direct = next_direct
                     .checked_add(plan.direct_words)
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                next_descriptor = next_descriptor
+                    .checked_add(plan.descriptor_inputs.len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 root_count = root_count
                     .checked_add(plan.exported().len())
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 plans.push(plan);
                 faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(index + 1))?;
             }
-            if next_direct > source.descriptor.young_capacity {
+            if next_direct > source.descriptor.young_capacity
+                || next_descriptor > source.descriptor.cold_capacity
+            {
                 return Ok(None);
             }
+            let record_count = next_descriptor - source.descriptor.cold_len;
+            let Some(record_plans) =
+                Self::prepare_empty_flat_map_tail_layout(&source, record_count)?
+            else {
+                return Ok(None);
+            };
+            charge(
+                record_count
+                    .saturating_mul(size_of::<ResidentFlatMapDescriptor>())
+                    .saturating_mul(128),
+            );
             for index in source.descriptor.young_len..next_direct {
                 if source
                     .start(DirectSpace::Young, index)
@@ -27257,7 +27287,7 @@ impl RegionSetOwner {
             }
             copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
             faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let (tail, starts, exported) = Self::prepare_direct_literal_tail(
+            let (mut tail, starts, exported) = Self::prepare_direct_literal_tail(
                 &source,
                 &sources,
                 &plans,
@@ -27284,6 +27314,13 @@ impl RegionSetOwner {
             }
             let literal_origins =
                 source.prepare_nonmoving_literal_origins(lease, &sources, &plans)?;
+            tail.records = Self::prepare_empty_flat_map_tail_records(
+                &source,
+                &mut plans,
+                &record_plans,
+                &copy_faults,
+            )?;
+            tail.cold_end = next_descriptor;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
             self.publication_marker()
                 .expect("a borrowed destination retains its marker")
@@ -28252,39 +28289,11 @@ impl RegionSetOwner {
                 return Ok(None);
             }
             let record_count = next_descriptor - descriptor.cold_len;
-            let occupied_end = if descriptor.cold_len == 0 {
-                source.direct.through_cold_slots.size()
-            } else {
-                let last = source
-                    .record_pointer(descriptor.cold_len - 1)
-                    .map_err(map_fragment_relocation_rejection)?
-                    .1;
-                last.offset
-                    .checked_add(last.kind.layout().size())
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?
-                    .max(source.direct.through_cold_slots.size())
-            };
-            let mut layout = Layout::from_size_align(occupied_end, source.allocation.align())
-                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-            let mut record_plans = Vec::new();
-            record_plans
-                .try_reserve_exact(record_count)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            for _ in 0..record_count {
-                let kind = DescriptorRecordKind::ResidentFlatMap;
-                let (next, offset) = layout
-                    .extend(kind.layout())
-                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                layout = next;
-                record_plans.push(DescriptorRecordPlan { kind, offset });
-            }
-            if record_count != 0
-                && (layout.pad_to_align().size() > source.allocation.size()
-                    || source.allocation.align()
-                        < DescriptorRecordKind::ResidentFlatMap.layout().align())
-            {
+            let Some(record_plans) =
+                Self::prepare_empty_flat_map_tail_layout(&source, record_count)?
+            else {
                 return Ok(None);
-            }
+            };
             charge(
                 record_count
                     .saturating_mul(size_of::<ResidentFlatMapDescriptor>())
@@ -28432,57 +28441,12 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             let literal_origins =
                 source.prepare_nonmoving_literal_origins(lease, &sources, &plans)?;
-            let mut records = Vec::new();
-            records
-                .try_reserve_exact(record_count)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            let mut ordinal = 0usize;
-            for copy_plan in &mut plans {
-                for input in &mut copy_plan.descriptor_inputs {
-                    let Some(PreparedFragmentDescriptor::FlatMap(map)) = input.take() else {
-                        unreachable!("only qualified empty Flat maps reached record preparation")
-                    };
-                    let record = ResidentFlatMapDescriptor::new(
-                        0,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        Box::new([]),
-                    )
-                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                    debug_assert!(
-                        map.source_children.is_empty() && map.destination_children.is_empty()
-                    );
-                    let record_plan = record_plans[ordinal];
-                    validate_record_extent(
-                        record_plan.offset,
-                        record_plan.kind.layout(),
-                        source.allocation.size(),
-                    )
-                    .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
-                    let locator =
-                        PackedDescriptorRecordLocator::new(record_plan.kind, record_plan.offset)
-                            .map_err(map_fragment_build_rejection)?;
-                    records.push((
-                        record_plan,
-                        Some(PreparedTermBuildTailRecord::Resident(
-                            ResidentDescriptorInput::FlatMap(record),
-                        )),
-                        ColdDescriptorSlot {
-                            generation: DescriptorSlotGeneration::INITIAL,
-                            locator,
-                        },
-                    ));
-                    ordinal += 1;
-                    copy_faults.check_allocation(
-                        FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
-                    )?;
-                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal))?;
-                    copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(
-                        ordinal,
-                    ))?;
-                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal))?;
-                }
-            }
-            tail.records = records;
+            tail.records = Self::prepare_empty_flat_map_tail_records(
+                &source,
+                &mut plans,
+                &record_plans,
+                &copy_faults,
+            )?;
             tail.cold_end = next_descriptor;
             let first_byte = descriptor.young_len / STARTS_PER_BYTE;
             let end_byte = packed_start_bytes(young_end).map_err(map_fragment_build_rejection)?;
@@ -28555,6 +28519,118 @@ impl RegionSetOwner {
                 }
             }
         }
+    }
+
+    fn prepare_empty_flat_map_tail_layout(
+        source: &LiveB5Source<'_>,
+        record_count: usize,
+    ) -> Result<Option<Vec<DescriptorRecordPlan>>, FragmentHeapCopyRejection> {
+        let descriptor = source.descriptor;
+        let occupied_end = if descriptor.cold_len == 0 {
+            source.direct.through_cold_slots.size()
+        } else {
+            let last = source
+                .record_pointer(descriptor.cold_len - 1)
+                .map_err(map_fragment_relocation_rejection)?
+                .1;
+            last.offset
+                .checked_add(last.kind.layout().size())
+                .ok_or(FragmentHeapCopyRejection::Capacity)?
+                .max(source.direct.through_cold_slots.size())
+        };
+        let mut layout = Layout::from_size_align(occupied_end, source.allocation.align())
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+        let mut record_plans = Vec::new();
+        record_plans
+            .try_reserve_exact(record_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for _ in 0..record_count {
+            let kind = DescriptorRecordKind::ResidentFlatMap;
+            let (next, offset) = layout
+                .extend(kind.layout())
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+            layout = next;
+            record_plans.push(DescriptorRecordPlan { kind, offset });
+        }
+        if record_count != 0
+            && (layout.pad_to_align().size() > source.allocation.size()
+                || source.allocation.align()
+                    < DescriptorRecordKind::ResidentFlatMap.layout().align())
+        {
+            return Ok(None);
+        }
+        Ok(Some(record_plans))
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "the existing tail writer consumes checked record triples"
+    )]
+    fn prepare_empty_flat_map_tail_records(
+        source: &LiveB5Source<'_>,
+        plans: &mut [FragmentCopyPlan],
+        record_plans: &[DescriptorRecordPlan],
+        copy_faults: &FragmentHeapCopyFaultSelector,
+    ) -> Result<
+        Vec<(
+            DescriptorRecordPlan,
+            Option<PreparedTermBuildTailRecord>,
+            ColdDescriptorSlot,
+        )>,
+        FragmentHeapCopyRejection,
+    > {
+        let record_count = record_plans.len();
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(record_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut ordinal = 0usize;
+        for copy_plan in plans {
+            for input in &mut copy_plan.descriptor_inputs {
+                let Some(PreparedFragmentDescriptor::FlatMap(map)) = input.take() else {
+                    unreachable!("only qualified empty Flat maps reached record preparation")
+                };
+                let record = ResidentFlatMapDescriptor::new(
+                    0,
+                    FlatMapPhysicalOrder::CanonicalAtBuild,
+                    Box::new([]),
+                )
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                debug_assert!(
+                    map.source_children.is_empty() && map.destination_children.is_empty()
+                );
+                let record_plan = record_plans[ordinal];
+                validate_record_extent(
+                    record_plan.offset,
+                    record_plan.kind.layout(),
+                    source.allocation.size(),
+                )
+                .map_err(|rejection| map_fragment_relocation_rejection(rejection.into()))?;
+                let locator =
+                    PackedDescriptorRecordLocator::new(record_plan.kind, record_plan.offset)
+                        .map_err(map_fragment_build_rejection)?;
+                records.push((
+                    record_plan,
+                    Some(PreparedTermBuildTailRecord::Resident(
+                        ResidentDescriptorInput::FlatMap(record),
+                    )),
+                    ColdDescriptorSlot {
+                        generation: DescriptorSlotGeneration::INITIAL,
+                        locator,
+                    },
+                ));
+                ordinal += 1;
+                copy_faults.check_allocation(
+                    FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+                )?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(ordinal))?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(
+                    ordinal,
+                ))?;
+                copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(ordinal))?;
+            }
+        }
+        Ok(records)
     }
 
     fn try_install_inline_imported_tuple_update(
@@ -64333,6 +64409,7 @@ mod tests {
                 OwnedTermImportBatchFaultSelector::selected(
                     OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
                 ),
+                |_| {},
             )
             .err()
             .expect("the all-inline source still observes output-scratch refusal");
@@ -64345,6 +64422,7 @@ mod tests {
                 young_binary_words: 41,
                 old_binary_words: 43,
             },
+            |_| {},
         ) {
             Ok(Ok(commit)) => commit,
             _ => panic!("inline literals fit a header-only owner without backing"),
@@ -64387,6 +64465,7 @@ mod tests {
                 &foreign.lease,
                 batch,
                 RegionSetFragmentInstallVHeapBase::default(),
+                |_| {},
             )
             .err()
             .expect("a foreign destination must refuse");
@@ -64408,6 +64487,7 @@ mod tests {
             &domain.lease,
             batch,
             RegionSetFragmentInstallVHeapBase::default(),
+            |_| {},
         ) {
             Ok(Err(batch)) => batch,
             _ => panic!("an empty owner needs the ordinary capacity fallback"),
@@ -64453,6 +64533,7 @@ mod tests {
                     OwnedTermImportBatchFaultSelector::selected(
                         OwnedTermImportBatchFaultPoint::Copy(fault),
                     ),
+                    |_| {},
                 )
                 .err()
                 .unwrap_or_else(|| panic!("direct shortcut must refuse at {fault:?}"));
@@ -64502,6 +64583,7 @@ mod tests {
                     young_binary_words: base.young_words,
                     old_binary_words: base.old_words,
                 },
+                |_| {},
             )
             .unwrap_or_else(|(_, failure)| panic!("direct install refused: {failure:?}"))
             .unwrap_or_else(|_| panic!("the reserved direct tail must fit"));

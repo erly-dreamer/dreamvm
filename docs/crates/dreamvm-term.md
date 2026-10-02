@@ -112,11 +112,14 @@ Refusal retains the original batch. Compound batches retain their ordinary
 complete-root moving import path and contained source retirement. Both paths share
 the same output encoding and output-scratch fault check.
 
-Activated tuple/cons-only batches can use the existing checked direct-tail
-writer before resident root admission when capacity fits. Complete source plans
-and exact destination qualification precede every write; initialized lengths
-publish last. Resident coordinates, scope epoch, descriptor ownership, and
-binary accounting stay unchanged. Shape or capacity misses return the same
+Activated tuple/cons graphs containing empty FlatMap literals can use the
+existing checked tail writer before resident root admission when direct words,
+cold slots and typed record bytes fit. Ordinary literal batches and fused record
+updates share empty-map record preparation. Complete source plans and exact
+destination qualification precede every write; initialized lengths publish
+last. Retained resident coordinates, scope epoch, descriptor ownership and
+binary accounting stay unchanged. Source backing and copied record work are
+charged before publication without scanning unrelated resident payloads. Shape or capacity misses return the same
 roles, backings, roots, HAMT cohort, and source-VM receipt to the complete-root
 fallback. Typed refusal likewise retains that batch; successful source
 retirement contains every final drop. These fitting direct writes do not move

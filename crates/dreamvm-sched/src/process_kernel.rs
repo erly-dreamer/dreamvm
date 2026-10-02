@@ -23510,15 +23510,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     _ => OperandMaterializationFailure::ActivatedLiteralUnavailable,
                 })?;
-            let literals =
-                match heap_scope.try_install_direct_module_literal_batch(term_lease, literals) {
-                    Ok(Ok(built)) => return Ok((prepared_target, built)),
-                    Ok(Err(literals)) => literals,
-                    Err((literals, _failure)) => {
-                        let _retirement_incident = literals.retire_contained();
-                        return Err(OperandMaterializationFailure::HeapInstall);
-                    }
-                };
+            let literals = match heap_scope.try_install_direct_module_literal_batch(
+                term_lease,
+                literals,
+                |work| {
+                    task.interp.charge_resident_yielding_reductions(
+                        u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                    );
+                },
+            ) {
+                Ok(Ok(built)) => return Ok((prepared_target, built)),
+                Ok(Err(literals)) => literals,
+                Err((literals, _failure)) => {
+                    let _retirement_incident = literals.retire_contained();
+                    return Err(OperandMaterializationFailure::HeapInstall);
+                }
+            };
 
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
@@ -24460,9 +24467,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .try_install_inline_module_literal_batch(term_lease, literals)
                     .and_then(|attempt| match attempt {
                         Ok(built) => Ok(Ok(built)),
-                        Err(literals) => {
-                            heap_scope.try_install_direct_module_literal_batch(term_lease, literals)
-                        }
+                        Err(literals) => heap_scope.try_install_direct_module_literal_batch(
+                            term_lease,
+                            literals,
+                            |work| {
+                                task.interp.charge_resident_yielding_reductions(
+                                    u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                                );
+                            },
+                        ),
                     });
                 let installed = match nonmoving {
                     Ok(Ok(built)) => {
@@ -29319,8 +29332,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         _ => ResidentStatelessBifFailure::LiteralInstall,
                     })?;
-                let direct =
-                    heap_scope.try_install_direct_module_literal_batch(term_lease, literals);
+                let direct = heap_scope.try_install_direct_module_literal_batch(
+                    term_lease,
+                    literals,
+                    |work| {
+                        task.interp.charge_resident_yielding_reductions(
+                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                        );
+                    },
+                );
                 let built = match direct {
                     Ok(Ok(built)) => built,
                     Ok(Err(literals)) => {
