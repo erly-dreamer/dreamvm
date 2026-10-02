@@ -7146,6 +7146,7 @@ impl PreparedMapUpdateHybridScheduleState {
 enum PreparedMapUpdateHybridScheduleMode {
     Ordered,
     UnorderedHash,
+    UnorderedLookup,
 }
 
 struct PreparedMapUpdateHybridSchedule {
@@ -7157,6 +7158,22 @@ struct PreparedMapUpdateHybridSchedule {
     mode: PreparedMapUpdateHybridScheduleMode,
     bindings: PersistentSemanticPlanBindingSession,
     order_semantic: PreparedLexicalSemanticWorkspace,
+}
+
+impl PreparedMapUpdateHybridSchedule {
+    fn has_lookup_prefix(&self) -> bool {
+        self.requester == PreparedMapUpdateSemanticTaskTarget::Main
+            && self.mode == PreparedMapUpdateHybridScheduleMode::UnorderedLookup
+            && matches!(
+                self.state,
+                PreparedMapUpdateHybridScheduleState::DiscoverBase(_)
+                    | PreparedMapUpdateHybridScheduleState::DiscoverOverlay { .. }
+            )
+    }
+
+    fn entries_are_projectable(&self) -> bool {
+        self.state.entries_are_projectable() || self.has_lookup_prefix()
+    }
 }
 
 #[derive(Clone)]
@@ -7966,7 +7983,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .and_then(|index| self.hybrid_schedules.get(*index))
                 .filter(|schedule| {
                     schedule.parent_role == *parent_role
-                        && schedule.state.entries_are_projectable()
+                        && schedule.entries_are_projectable()
                         && schedule.entries.get(*pair).map(|entry| entry.checkpoint)
                             == Some(*checkpoint)
                 })
@@ -8214,7 +8231,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                         }
                         schedule.state = match schedule.mode {
-                            PreparedMapUpdateHybridScheduleMode::UnorderedHash => {
+                            PreparedMapUpdateHybridScheduleMode::UnorderedHash
+                            | PreparedMapUpdateHybridScheduleMode::UnorderedLookup => {
                                 PreparedMapUpdateHybridScheduleState::ReadyUnordered
                             }
                             PreparedMapUpdateHybridScheduleMode::Ordered => {
@@ -8561,12 +8579,12 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .filter(|schedule| {
                 schedule.parent_role == parent_role
                     && schedule.version.matches(descriptor)
-                    && schedule.state.entries_are_projectable()
+                    && schedule.entries_are_projectable()
                     && schedule.entries.get(pair).map(|entry| entry.checkpoint)
                         == Some(PreparedMapUpdateHybridEntryCheckpoint::Base(checkpoint))
             })
             .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-        if schedule.entries.len() != schedule.version.logical_len {
+        if !schedule.has_lookup_prefix() && schedule.entries.len() != schedule.version.logical_len {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
         let selected = descriptor
@@ -8794,9 +8812,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             }
                             PreparedLexicalSemanticPurpose::MapMembership
                             | PreparedLexicalSemanticPurpose::GetMapElements
-                                if outer_lookup_map =>
+                                if outer_lookup_map
+                                    && target == PreparedMapUpdateSemanticTaskTarget::Main =>
                             {
-                                PreparedMapUpdateHybridScheduleMode::UnorderedHash
+                                PreparedMapUpdateHybridScheduleMode::UnorderedLookup
                             }
                             PreparedLexicalSemanticPurpose::ExactEquality
                             | PreparedLexicalSemanticPurpose::MapMembership
@@ -8825,18 +8844,57 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 PreparedMapUpdateHybridEntrySide::Value,
                             )
                         };
-                        match self.step_hybrid_schedule(owner, roots, parent_role, mode, target)? {
-                            PreparedHybridScheduleStep::NeedCapacity => {
-                                return Ok(
+                        let outer_lookup = outer_lookup_map
+                            && target == PreparedMapUpdateSemanticTaskTarget::Main
+                            && matches!(
+                                purpose,
+                                PreparedLexicalSemanticPurpose::MapMembership
+                                    | PreparedLexicalSemanticPurpose::GetMapElements
+                            );
+                        let prefix_available = if outer_lookup {
+                            let schedule = self
+                                .hybrid_schedule_indices
+                                .get(&parent_role)
+                                .copied()
+                                .and_then(|index| self.hybrid_schedules.get(index));
+                            if let Some(schedule) = schedule {
+                                if schedule.parent_role != parent_role
+                                    || schedule.requester != target
+                                    || schedule.mode != mode
+                                    || !schedule.version.matches(descriptor)
+                                {
+                                    return Err(
+                                        PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                                    );
+                                }
+                                schedule.entries_are_projectable()
+                                    && schedule.entries.get(pair).is_some()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !prefix_available {
+                            match self.step_hybrid_schedule(
+                                owner,
+                                roots,
+                                parent_role,
+                                mode,
+                                target,
+                            )? {
+                                PreparedHybridScheduleStep::NeedCapacity => {
+                                    return Ok(
                                 PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity,
                             );
-                            }
-                            PreparedHybridScheduleStep::Advanced => {
-                                return Ok(
+                                }
+                                PreparedHybridScheduleStep::Advanced => {
+                                    return Ok(
                                     PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule,
                                 );
+                                }
+                                PreparedHybridScheduleStep::Ready => {}
                             }
-                            PreparedHybridScheduleStep::Ready => {}
                         }
                         if mode == PreparedMapUpdateHybridScheduleMode::Ordered
                             && self
@@ -8879,9 +8937,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                             ) && schedule.requester != target
                                                 && schedule.order_semantic.is_active()
                                     }
-                                    PreparedMapUpdateHybridScheduleMode::UnorderedHash => {
+                                    PreparedMapUpdateHybridScheduleMode::UnorderedHash
+                            | PreparedMapUpdateHybridScheduleMode::UnorderedLookup => {
                                         schedule.state
                                             == PreparedMapUpdateHybridScheduleState::ReadyUnordered
+                                            || outer_lookup && schedule.has_lookup_prefix()
                                     }
                                 }
                             })
@@ -9199,7 +9259,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     .filter(|schedule| {
                         schedule.parent_role == *parent_role
                             && schedule.version.same_action_receipt(version)
-                            && schedule.state.entries_are_projectable()
+                            && schedule.entries_are_projectable()
                             && schedule.entries.len() == *pair_count
                     })
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
@@ -9541,7 +9601,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             .and_then(|schedule| {
                                 (schedule.parent_role == *parent_role
                                     && schedule.version.same_action_receipt(version)
-                                    && schedule.state.entries_are_projectable())
+                                    && schedule.entries_are_projectable())
                                 .then(|| schedule.entries.get(*pair))
                                 .flatten()
                             })
@@ -33822,7 +33882,8 @@ impl RegionSetOwner {
                             PreparedMapUpdateHybridScheduleMode::Ordered => {
                                 schedule.state == PreparedMapUpdateHybridScheduleState::ReadyOrdered
                             }
-                            PreparedMapUpdateHybridScheduleMode::UnorderedHash => {
+                            PreparedMapUpdateHybridScheduleMode::UnorderedHash
+                            | PreparedMapUpdateHybridScheduleMode::UnorderedLookup => {
                                 schedule.state
                                     == PreparedMapUpdateHybridScheduleState::ReadyUnordered
                             }
@@ -41282,7 +41343,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             .filter(|schedule| {
                 schedule.parent_role == role
                     && schedule.version.matches(descriptor)
-                    && schedule.state.entries_are_projectable()
+                    && schedule.entries_are_projectable()
             })
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         if schedule.entries.get(pair).map(|entry| entry.checkpoint)
@@ -41571,12 +41632,15 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     .filter(|schedule| {
                         schedule.parent_role == role
                             && schedule.version.matches(descriptor)
-                            && matches!(
-                                schedule.state,
-                                PreparedMapUpdateHybridScheduleState::ReadyOrdered
-                                    | PreparedMapUpdateHybridScheduleState::ReadyUnordered
-                            )
-                            && schedule.entries.len() == pair_count
+                            && (schedule.has_lookup_prefix()
+                                || matches!(
+                                    schedule.state,
+                                    PreparedMapUpdateHybridScheduleState::ReadyOrdered
+                                        | PreparedMapUpdateHybridScheduleState::ReadyUnordered
+                                ))
+                            && schedule.version.logical_len == pair_count
+                            && (schedule.has_lookup_prefix()
+                                || schedule.entries.len() == pair_count)
                     })
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 let entry = schedule
@@ -86380,9 +86444,10 @@ mod tests {
             .unwrap(),
             PreparedLexicalSemanticResult::Membership(Some(1))
         );
+        assert_eq!(workspace.hybrid_schedules[0].entries.len(), 2);
         assert_eq!(
-            workspace.hybrid_schedules[0].state,
-            PreparedMapUpdateHybridScheduleState::ReadyUnordered
+            workspace.hybrid_schedules[0].mode,
+            PreparedMapUpdateHybridScheduleMode::UnorderedLookup
         );
 
         workspace.clear();
@@ -86406,9 +86471,10 @@ mod tests {
             .unwrap(),
             PreparedLexicalSemanticResult::Membership(Some(1))
         );
+        assert_eq!(workspace.hybrid_schedules[0].entries.len(), 2);
         assert_eq!(
-            workspace.hybrid_schedules[0].state,
-            PreparedMapUpdateHybridScheduleState::ReadyUnordered
+            workspace.hybrid_schedules[0].mode,
+            PreparedMapUpdateHybridScheduleMode::UnorderedLookup
         );
         owner
             .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
@@ -86457,6 +86523,28 @@ mod tests {
             .unwrap(),
             PreparedLexicalSemanticResult::Membership(Some(0))
         );
+        // The first base key completes without discovering the later overlay.
+        // Collection must preserve that prefix's value selection and cursor.
+        assert_eq!(workspace.hybrid_schedules[0].entries.len(), 1);
+        assert!(matches!(
+            workspace.hybrid_schedules[0].state,
+            PreparedMapUpdateHybridScheduleState::DiscoverBase(_)
+        ));
+        let identity = owner.owner_identity().unwrap();
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+            .unwrap();
+        assert_ne!(owner.owner_identity().unwrap(), identity);
+        owner
+            .refresh_map_update_candidate_semantics_after_collection(
+                &domain.lease,
+                57,
+                &mut workspace,
+                &roots,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(workspace.hybrid_schedules[0].entries.len(), 1);
         let base = owner
             .finish_map_update_get_map_elements_selection(
                 &domain.lease,

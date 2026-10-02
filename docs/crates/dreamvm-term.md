@@ -464,3 +464,10 @@ HAMT Store must still prove zero external lease words, and vacant cold slots,
 typed record space and existing fault gates remain required. Without a
 physical baseline, the existing immediate-only eligibility and reachable
 binary scan remain unchanged.
+
+Outer resident HAMT membership and GetMapElements lookups use the existing
+checkpoint schedule in a qualified unordered lookup mode. They discover only
+the prefix needed for the current candidate, retaining the same full bounded
+reservation, charged cursor progress, version checks and collection refresh.
+The matched value reuses its discovered checkpoint without advancing discovery.
+Nested map keys, equality and exact hash retain their complete schedule gates.
