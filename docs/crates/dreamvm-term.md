@@ -115,11 +115,14 @@ the same output encoding and output-scratch fault check.
 Resident semantic role canonicalization and BEAM family classification share
 an immediate classifier for small integers, atoms and nil without constructing
 an owned semantic source whose scalar result would be discarded. It retains targeted owner and current VM marker qualification
-before scalar validation, including canonical atom admission. Object roles
+before scalar validation, including canonical atom admission. These pure family
+checks freshly upgrade the marker's weak domain edge and retain retired-domain
+refusal without taking an unused node/creation wire snapshot. Identity-bearing
+semantic projection continues to take the canonical wire snapshot. Object roles
 continue through the existing semantic projection and identity binding.
 Qualified resident Flat map roles reuse the targeted descriptor projection,
 including exact slot, payload, owner generation and epoch checks. The same
-owner marker's current VM identity is checked before canonical-order admission;
+owner marker's term-domain liveness is checked before canonical-order admission;
 invalid or other descriptor kinds retain generic semantic projection.
 
 Activated tuple/cons graphs containing frozen FlatMap or external fun literals

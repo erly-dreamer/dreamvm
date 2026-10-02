@@ -1322,6 +1322,16 @@ impl PublicationTargetMarker {
         }
     }
 
+    /// Validate the marker's nonowning term-domain edge for a lexical read
+    /// that does not project local identities into wire vocabulary.
+    pub(super) fn validate_domain_liveness(&self) -> Result<(), TermDomainClockRejection> {
+        let _state = self
+            .domain
+            .upgrade()
+            .ok_or(TermDomainClockRejection::Terminal)?;
+        Ok(())
+    }
+
     pub(super) fn current_vm_wire_identity(
         &self,
     ) -> Result<(erly_symbols::Atom, u32), TermDomainClockRejection> {

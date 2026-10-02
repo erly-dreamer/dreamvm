@@ -7908,7 +7908,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
                 })?
                 .marker
-                .current_vm_wire_identity()
+                .validate_domain_liveness()
                 .map_err(|_| {
                     map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
                 })?;
@@ -42327,7 +42327,7 @@ fn qualified_immediate_term_class(
         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
     source
         .marker()
-        .current_vm_wire_identity()
+        .validate_domain_liveness()
         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
     let class = match decoded {
         DecodedExecutionWord::Small(value) => {
