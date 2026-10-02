@@ -2597,7 +2597,7 @@ fn prepare_selected_spawn_seq_trace(
 fn prepare_selected_rootless_trace(
     state: &mut ProcessState,
     mut port_table: Option<&mut dreamvm_port::PortTable>,
-    tracee: &DreamPid,
+    _tracee: &DreamPid,
     routes: &[dreamvm_trace::registry::SelectedProcTraceRoute],
     mut recipe: impl FnMut(
         usize,
@@ -2611,12 +2611,15 @@ fn prepare_selected_rootless_trace(
     payloads.try_reserve_exact(routes.len()).map_err(|_| ())?;
     let mut work_charged = 0usize;
     for (index, route) in routes.iter().enumerate() {
-        let Some(destination) =
-            selected_builtin_tracer_destination(&route.destination, tracee, port_table.as_deref())?
+        let recipe = recipe(index, route);
+        let Some(destination) = selected_builtin_tracer_destination(
+            &route.destination,
+            recipe.selected_tracee(),
+            port_table.as_deref(),
+        )?
         else {
             continue;
         };
-        let recipe = recipe(index, route);
         match destination {
             Destination::Process(tracer) => {
                 let Some(route) = state.prepare_resident_delivery_route(&tracer)? else {
@@ -30873,12 +30876,56 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let observer = self.process().pid.clone();
-        let routes = if let Some(vm) = self.vm_registries {
-            dreamvm_bif_erlang::trace::snapshot_selected_proc_routes(vm, &observer)
+        let mut trace_sessions = self.vm_registries.map(|vm| {
+            vm.trace
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let routes = if let Some(sessions) = trace_sessions.as_ref() {
+            sessions
+                .selected_proc_routes(&observer)
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
         } else {
             Vec::new()
         };
+        let inheritance = trace_sessions
+            .as_ref()
+            .map(|sessions| sessions.prepare_selected_spawn_trace_source(&observer, link.is_some()))
+            .transpose()
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let child_trace = if let Some(inheritance) = inheritance.as_ref() {
+            Some(
+                trace_sessions
+                    .as_mut()
+                    .expect("spawn source retains its trace guard")
+                    .prepare_selected_spawn_trace_target(&child, inheritance)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+            )
+        } else {
+            None
+        };
+        let child_flags = child_trace.as_ref().map(|trace| trace.aggregate_flags());
+        let child_routes = child_trace.as_ref().map_or(&[][..], |trace| trace.routes());
+        let linked = link.is_some();
+        let mut ordinary_routes = Vec::new();
+        let route_count = routes
+            .len()
+            .checked_add(child_routes.len())
+            .and_then(|count| count.checked_mul(if linked { 2 } else { 1 }))
+            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+        ordinary_routes
+            .try_reserve_exact(route_count)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        ordinary_routes.extend(routes.iter().cloned());
+        if linked {
+            ordinary_routes.extend(routes.iter().cloned());
+        }
+        ordinary_routes.extend(child_routes.iter().cloned());
+        if linked {
+            ordinary_routes.extend(child_routes.iter().cloned());
+        }
+        let parent_event_count = routes.len() * if linked { 2 } else { 1 };
+        let child_route_count = child_routes.len();
         let trace_module = module.clone();
         let trace_function = function.clone();
         let source = {
@@ -30904,7 +30951,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // A route owns the exact authored list, not reconstructed registers.
         // It shares the detached immutable backing retained by child arguments.
         let seq_active = self.process().prepare_selected_seq_trace_spawn().is_some();
-        let trace_arguments = (!routes.is_empty() || seq_active).then(|| source.clone());
+        let trace_arguments = (!ordinary_routes.is_empty() || seq_active).then(|| source.clone());
         let seq_options = if seq_active && let Some(argument) = options_argument {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
@@ -31042,21 +31089,52 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.context.state,
             Some(port_table),
             &observer,
-            &routes,
-            |_, route| {
-                dreamvm_process::ResidentCallTraceRecipe::spawn_event(
-                    observer.clone(),
-                    child.clone(),
-                    trace_module.clone(),
-                    trace_function.clone(),
-                    trace_arguments
-                        .as_ref()
-                        .expect("a spawn route retains its authored arguments")
-                        .clone(),
-                    dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
-                        route.flags,
-                    )),
-                )
+            &ordinary_routes,
+            |index, route| {
+                let timestamp = dreamvm_trace::message::snapshot_timestamp(
+                    dreamvm_trace::flags::ts_type(route.flags),
+                );
+                if index < routes.len() {
+                    dreamvm_process::ResidentCallTraceRecipe::spawn_event(
+                        observer.clone(),
+                        child.clone(),
+                        trace_module.clone(),
+                        trace_function.clone(),
+                        trace_arguments
+                            .as_ref()
+                            .expect("a spawn route retains its authored arguments")
+                            .clone(),
+                        timestamp,
+                    )
+                } else if index < parent_event_count {
+                    dreamvm_process::ResidentCallTraceRecipe::relationship_event(
+                        observer.clone(),
+                        dreamvm_process::inbox::ResidentRelationshipTraceOperation::Link,
+                        dreamvm_process::inbox::ResidentRelationshipTraceTarget::Pid(child.clone()),
+                        timestamp,
+                    )
+                } else if index < parent_event_count + child_route_count {
+                    dreamvm_process::ResidentCallTraceRecipe::spawned_event(
+                        child.clone(),
+                        observer.clone(),
+                        trace_module.clone(),
+                        trace_function.clone(),
+                        trace_arguments
+                            .as_ref()
+                            .expect("a spawned route retains its authored arguments")
+                            .clone(),
+                        timestamp,
+                    )
+                } else {
+                    dreamvm_process::ResidentCallTraceRecipe::relationship_event(
+                        child.clone(),
+                        dreamvm_process::inbox::ResidentRelationshipTraceOperation::GettingLinked,
+                        dreamvm_process::inbox::ResidentRelationshipTraceTarget::Pid(
+                            observer.clone(),
+                        ),
+                        timestamp,
+                    )
+                }
             },
         )
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
@@ -31071,6 +31149,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 reserved,
                 intent,
                 inherited,
+                child_flags,
                 system_process,
                 link,
                 monitor,
@@ -31082,6 +31161,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             published, child,
             "one reserved local child publishes its exact PID"
         );
+        let retired_associations = child_trace.map(|prepared| {
+            trace_sessions
+                .as_mut()
+                .expect("spawn child retains its trace guard")
+                .commit_selected_link_trace_target(child.clone(), prepared)
+                .1
+        });
+        if let Some(inheritance) = inheritance.as_ref() {
+            let flags = trace_sessions
+                .as_mut()
+                .expect("spawn source retains its trace guard")
+                .commit_selected_link_trace_source(&observer, inheritance);
+            self.process_mut().flags.trace_flags = flags;
+        }
+        drop(trace_sessions);
         if let Some(prepared) = parent_token {
             self.process_mut().commit_selected_seq_trace_spawn(prepared);
             if let Some(events) = seq_trace.as_ref() {
@@ -31113,7 +31207,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop((trace_arguments, routes));
+                drop((
+                    trace_arguments,
+                    routes,
+                    ordinary_routes,
+                    inheritance,
+                    retired_associations,
+                ));
             })),
             &mut containment.terminal.holder_drop_panic,
         );

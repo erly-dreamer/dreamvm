@@ -2403,6 +2403,13 @@ impl ResidentCallTraceRecipeFailure {
 }
 
 impl ResidentCallTraceRecipe {
+    /// Exact process identity used by the selected tracer destination check.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_tracee(&self) -> &dreamvm_term::Pid {
+        &self.tracee
+    }
+
     /// Consume the exact event for the existing source-free IP port encoder.
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
@@ -3041,9 +3048,7 @@ impl ResidentCallTraceRecipe {
             return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
         }
         match self.kind {
-            ResidentCallTraceRecipeKind::Spawn {
-                spawned, arguments, ..
-            } => roots.push(arguments),
+            ResidentCallTraceRecipeKind::Spawn { arguments, .. } => roots.push(arguments),
             ResidentCallTraceRecipeKind::Call {
                 arguments, result, ..
             } => {

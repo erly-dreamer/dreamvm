@@ -6338,6 +6338,7 @@ impl<'store> RunLease<'store> {
                 reserved,
                 intent,
                 None,
+                None,
                 false,
                 linked.then_some(dreamvm_process::SelectedLocalSpawnLink { priority: false }),
                 None,
@@ -7595,6 +7596,7 @@ impl ActiveBeamResidentScope<'_> {
         reserved: dreamvm_process::ReservedProcess,
         intent: SpawnIntent,
         seq_trace: Option<PendingBeamSeqTrace>,
+        trace_flags: Option<u32>,
         system_process: bool,
         link: Option<dreamvm_process::SelectedLocalSpawnLink>,
         monitor: Option<dreamvm_process::SelectedLocalSpawnMonitor>,
@@ -7643,6 +7645,9 @@ impl ActiveBeamResidentScope<'_> {
             priority_link,
             monitor_ref.clone(),
         )?;
+        if let Some(flags) = trace_flags {
+            candidate.flags.trace_flags = flags;
+        }
         #[cfg(all(test, feature = "test-observability"))]
         let fail_publication = std::mem::take(&mut self.store.fail_next_beam_child_publication);
         let seat = self
