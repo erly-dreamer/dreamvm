@@ -4660,6 +4660,11 @@ pub enum PreparedMapUpdateCandidateSemanticProgress {
         work_charged: usize,
         selected: Option<usize>,
     },
+    /// Complete an outer hash-routed query without exposing a collision ordinal.
+    ReadyRoutedMembership {
+        work_charged: usize,
+        found: bool,
+    },
     ReadyOrder {
         work_charged: usize,
         order: core::cmp::Ordering,

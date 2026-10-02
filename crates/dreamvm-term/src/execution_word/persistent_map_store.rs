@@ -8239,6 +8239,14 @@ impl PersistentMapUpdateQueryRoute {
             })
     }
 
+    /// Retain the value of this exact collision route for map selection.
+    pub(super) fn candidate_value_import(
+        &self,
+        candidate: usize,
+    ) -> Result<PersistentMapPairRoot, PersistentMapRejection> {
+        Ok(self.candidate_value(candidate)?.clone_for_map_pair_import())
+    }
+
     pub(super) fn try_prepare_selected_remove(
         self,
         candidate: usize,
