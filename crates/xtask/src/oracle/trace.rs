@@ -400,9 +400,10 @@ fn trace_fixture_for(name: &str) -> &str {
         n if n.starts_with("procs") => "trace_o2_events",
         "dbg_smoke" => "dbg_trace_smoke",
         "self_gc_delivery" => "trace_self_gc",
-        "seq_trace_send_recv" | "seq_trace_term_label" | "seq_trace_serial_state" => {
-            "seq_trace_events"
-        }
+        "seq_trace_send_recv"
+        | "seq_trace_term_label"
+        | "seq_trace_serial_state"
+        | "seq_trace_spawn" => "seq_trace_events",
         _ => "unknown",
     }
 }
@@ -439,7 +440,8 @@ scenarios() ->
      {{"self_gc_delivery", fun() -> self_gc_delivery_scenario() end}},
      {{"seq_trace_send_recv", fun() -> seq_trace_scenario(run) end}},
      {{"seq_trace_term_label", fun() -> seq_trace_scenario(run_term_label) end}},
-     {{"seq_trace_serial_state", fun() -> seq_trace_serial_state_scenario() end}}
+     {{"seq_trace_serial_state", fun() -> seq_trace_serial_state_scenario() end}},
+     {{"seq_trace_spawn", fun() -> seq_trace_scenario(run_spawn_events) end}}
     ].
 
 seq_trace_serial_state_scenario() ->

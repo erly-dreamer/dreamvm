@@ -286,3 +286,14 @@ events = [
     "{seq_trace,{tag,7},{receive,{0,1},$pid,$pid,hello}}",
     "{seq_trace,{tag,7},{print,{1,2},$pid,[],done}}",
 ]
+
+# Synthetic local spawn request and reply preserve full graph and order.
+[[scenarios]]
+name = "seq_trace_spawn"
+fixture = "seq_trace_events"
+events = [
+    "{seq_trace,{spawn_label,[7,8]},{send,{0,1},$pid,$pid,{spawn_request,$ref,$pid,$pid,{seq_trace_events,spawn_child,2},[],spawn_reply,[$pid,{spawn_label,[7,8]}]}}}",
+    "{seq_trace,{spawn_label,[7,8]},{receive,{0,1},$pid,$pid,{spawn_request,$ref,$pid,$pid,{seq_trace_events,spawn_child,2},[],spawn_reply,[$pid,{spawn_label,[7,8]}]}}}",
+    "{seq_trace,{spawn_label,[7,8]},{send,{1,2},$pid,$pid,{spawn_reply,$ref,ok,$pid}}}",
+    "{seq_trace,{spawn_label,[7,8]},{receive,{1,2},$pid,$pid,{spawn_reply,$ref,ok,$pid}}}",
+]

@@ -3646,3 +3646,10 @@ once and reused by both graphs (and the monitor when present). Successful
 child publication emits request SEND and RECEIVE, ordinary spawn tracing,
 then reply SEND and RECEIVE through existing destination cohorts. Refusal
 occurs before publication; no partial child effect is replayed.
+
+Local spawn reserves child trace associations under the same registry guard
+as the source inheritance snapshot. Child flags are installed before its
+pending execution seat publishes; successful admission then publishes the
+reserved rows and clears source one-shot flags. The ordinary destination
+cohort orders parent spawn and link before child spawned and getting_linked,
+with one Port batch admission, between the sequential request and reply.

@@ -626,6 +626,7 @@ fn replay(name: &str) -> Vec<String> {
         "self_gc_delivery" => run_fixture_result("trace_self_gc", "run"),
         "seq_trace_send_recv" => run_seq_trace("run"),
         "seq_trace_term_label" => run_seq_trace("run_term_label"),
+        "seq_trace_spawn" => run_seq_trace("run_spawn_events"),
         "seq_trace_serial_state" => run_fixture_result("seq_trace_events", "run_serial_state"),
         other => panic!(
             "trace_oracle.toml has scenario `{other}` with no DREAM replay; \

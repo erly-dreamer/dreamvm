@@ -33,7 +33,7 @@
 %%   - erts/emulator/beam/bif.c::seq_trace_2 / seq_trace_print_1 (the BIFs)
 %%   - lib/kernel/src/seq_trace.erl::set_system_tracer/1 (the tracer registry)
 -module(seq_trace_events).
--export([run/0, run_term_label/0, run_serial_state/0]).
+-export([run/0, run_term_label/0, run_serial_state/0, run_spawn_events/0, spawn_child/2]).
 
 run() ->
     erlang:seq_trace(label, 17),
@@ -153,3 +153,20 @@ run_serial_state() ->
      AfterWholeTokenClear,
      AfterReset,
      FreshAfterReset}.
+
+%% Capture the synthetic spawn request/reply while retaining a compound label
+%% through child collection. The ordinary acknowledgement has no token.
+run_spawn_events() ->
+    Label = {spawn_label, [7,8]},
+    erlang:seq_trace(label, Label),
+    erlang:seq_trace(send, true),
+    erlang:seq_trace('receive', true),
+    spawn(?MODULE, spawn_child, [self(), Label]),
+    erlang:seq_trace(sequential_trace_token, []),
+    receive child_gc_done -> ok end.
+
+spawn_child(Parent, Label) ->
+    true = erts_internal:garbage_collect(major),
+    {label, Label} = erlang:seq_trace_info(label),
+    erlang:seq_trace(sequential_trace_token, []),
+    Parent ! child_gc_done.
