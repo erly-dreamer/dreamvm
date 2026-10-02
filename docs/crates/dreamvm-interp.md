@@ -1827,3 +1827,12 @@ RegionSet projection requalifies the scheduler owner, logical need and source
 before assigning that slot last. It performs no heap mutation or movement and
 therefore enumerates no complete root inventory. Other semantic consumers keep
 their existing complete-root transactions; refusal restores the same admission.
+
+Selected ETS hashing can finish a resident tuple containing two canonical atoms
+through an owner-qualified lexical projection before acquiring graph semantic
+work. The term owner supplies the same exact hash stream and work charge; the
+interpreter accepts it only when that charge fits the remaining reductions and
+existing slice bound. Active lexical holders, pending workspace state, and
+instruction barriers retain their original resume precedence. Shape and budget
+misses keep the existing bounded hash continuation, and this projection neither
+admits roots nor consumes or resets the shared graph-read lease flag.

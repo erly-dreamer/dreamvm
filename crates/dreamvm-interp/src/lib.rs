@@ -46202,6 +46202,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let terms = proc_ctx
             .term_context
             .ok_or(InterpError::MissingLexicalTermLender)?;
+        let holder = &process.resident_lexical_semantic;
+        let no_pending_hash = holder.identity.is_none()
+            && holder.roots.is_empty()
+            && holder.semantic_root_admission.is_none()
+            && holder.semantics.is_clear()
+            && proc_ctx.lexical_semantics.as_ref().is_none_or(|context| {
+                context.workspace.is_clear() && !context.workspace.has_instruction_barrier()
+            });
+        if no_pending_hash {
+            let work_budget = usize::try_from(*fcalls)
+                .unwrap_or(0)
+                .min(SEMANTIC_SLICE_WORK);
+            let source = match resident {
+                Some(word) => LexicalSemanticOperand::Resident(word),
+                None => resolve_lexical_semantic_operand(
+                    operand,
+                    process,
+                    cur_module.activated_module(),
+                )?,
+            };
+            if let LexicalSemanticOperand::Resident(word) = source {
+                let ready = with_selected_resident_term(terms, word, |value| {
+                    value.try_exact_hash_atom_pair(work_budget).map_err(|_| ())
+                })
+                .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                if let Some((hash, work_charged)) = ready {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    return Ok(hash);
+                }
+            }
+        }
         let context = proc_ctx
             .lexical_semantics
             .as_mut()

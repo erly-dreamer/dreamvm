@@ -404,3 +404,10 @@ its logical outputs without entering the backing writer. Unchanged initialized
 lengths are checked before that return; no absent canonical descriptor is formed
 or written. Source retirement and binary-accounting results retain their ordinary
 transaction paths.
+
+A scoped resident atom-pair tuple can finish exact lexical hashing without a
+resumable graph workspace when its entire canonical work fits the caller's
+remaining slice, capped at 64 transitions. The charge includes root, tuple
+header, child dispatch, atom values, bounded byte chunks, child folding and
+finalization. Shape and budget misses preserve the ordinary resumable path;
+atom byte lengths prove the complete charge before any name hashing begins.

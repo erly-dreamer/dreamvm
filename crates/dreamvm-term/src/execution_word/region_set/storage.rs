@@ -13321,6 +13321,41 @@ impl RegionSetTermRef<'_> {
         })))
     }
 
+    /// Hash a pair of atoms when its complete lexical work fits this slice.
+    ///
+    /// Returns the digest and the ordinary lexical hash work charge. Other
+    /// shapes and insufficient budgets return `None` without hashing names.
+    ///
+    /// # Errors
+    ///
+    /// Returns the existing scoped tuple or atom projection rejection.
+    pub fn try_exact_hash_atom_pair(
+        &self,
+        work_budget: usize,
+    ) -> Result<Option<(u64, usize)>, RegionSetTermProjectionRejection> {
+        let work_budget = work_budget.min(64);
+        // Root value, tuple header, two child dispatch/value/feed transitions,
+        // and tuple finalization precede the two bounded atom byte streams.
+        if work_budget < 11 || self.tuple_arity()? != Some(2) {
+            return Ok(None);
+        }
+        let left = self.with_tuple_element(0, |child| child.as_atom())?;
+        let right = self.with_tuple_element(1, |child| child.as_atom())?;
+        let (Some(left), Some(right)) = (left.transpose()?.flatten(), right.transpose()?.flatten())
+        else {
+            return Ok(None);
+        };
+        let chunks = |atom: &Atom| atom.as_str().len().div_ceil(64).max(1);
+        let work_charged = 9 + chunks(&left) + chunks(&right);
+        if work_charged > work_budget {
+            return Ok(None);
+        }
+        let mut tuple = lexical_tuple_hasher(2);
+        crate::exact_hash_atom(&left).hash(&mut tuple);
+        crate::exact_hash_atom(&right).hash(&mut tuple);
+        Ok(Some((tuple.finish(), work_charged)))
+    }
+
     /// Lend the head and tail of one direct cons cell.
     ///
     /// Returns `Ok(None)` for every other term family. Both child views share
@@ -86337,6 +86372,90 @@ mod tests {
             crate::exact_hash_atom_tuple3([&names[0], &names[1], &names[2]])
         );
         owner.close();
+
+        for (right, charge) in [
+            (Atom::known("kernel"), 11),
+            (Atom::from_utf8(&[b'z'; 193]).unwrap(), 14),
+        ] {
+            let left = Atom::known("sticky");
+            let pair_owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: FreshDirectInput {
+                        words: vec![
+                            ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                            ObjectStorageWord::execution(
+                                ExecutionWord::atom(atom_registry::intern_atom(&left).index())
+                                    .unwrap(),
+                            ),
+                            ObjectStorageWord::execution(
+                                ExecutionWord::atom(atom_registry::intern_atom(&right).index())
+                                    .unwrap(),
+                            ),
+                        ]
+                        .into_boxed_slice(),
+                        starts: vec![
+                            DirectStartShape::Boxed,
+                            DirectStartShape::Interior,
+                            DirectStartShape::Interior,
+                        ]
+                        .into_boxed_slice(),
+                        capacity: 3,
+                    },
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: Box::new([]),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 0,
+                },
+            )
+            .unwrap();
+            let word = LiveB5Source::open(&pair_owner)
+                .unwrap()
+                .direct_root_word(DirectSpace::Young, 0)
+                .unwrap();
+            let before = owner_projection_state(&pair_owner);
+            let fast = pair_owner
+                .with_owner_term_ref(word, |term| {
+                    assert_eq!(term.try_exact_hash_atom_pair(charge - 1).unwrap(), None);
+                    term.try_exact_hash_atom_pair(charge).unwrap().unwrap()
+                })
+                .unwrap();
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            let mut charged = 0;
+            let normal = loop {
+                match pair_owner
+                    .start_or_resume_lexical_semantic_hash(
+                        &mut workspace,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Resident(word),
+                        1,
+                    )
+                    .unwrap()
+                {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged } => {
+                        charged += work_charged
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                        work_charged, ..
+                    } => {
+                        charged += work_charged;
+                        workspace.try_reserve_pending_hash_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        work_charged,
+                        result: PreparedLexicalSemanticResult::Hash(hash),
+                    } => {
+                        charged += work_charged;
+                        break hash;
+                    }
+                    other => panic!("pair hash returned {other:?}"),
+                }
+            };
+            assert_eq!(fast, (normal, charged));
+            assert_eq!(charged, charge);
+            assert_eq!(owner_projection_state(&pair_owner), before);
+            pair_owner.close();
+        }
     }
 
     #[test]
