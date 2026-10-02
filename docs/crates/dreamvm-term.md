@@ -437,3 +437,14 @@ installation, and faults leave the original owner and roots unchanged.
 HAMT point append carries the existing baseline only when its new Store
 contains no retained binary words. Unchanged Store binaries require the
 ordinary replacement accounting even when incoming origin roles are immediate.
+
+A rooted semantic pair invocation lazily borrows one opened reader across its
+bounded steps. Each step borrows the current role identities and schedules;
+every return drops the reader before root admission or owner movement. The
+workspace retains rooted operation state and never retains a reader.
+
+Exact and equivalent equality skip recursive comparison of an identical
+qualified resident object, including shared descendants. Both projections
+must resolve to the same live word in the same owner; role numbers alone do
+not prove identity across sources. The visit charges its ordinary transition,
+and different objects retain the existing semantic comparison.

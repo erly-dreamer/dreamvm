@@ -33901,6 +33901,7 @@ impl RegionSetOwner {
         // a duplicate-role rebind returns before the upper holder can change.
         // Requalify both roots on the next invocation, including after movement.
         let mut canonical_roots = None;
+        let mut open_source = None;
         loop {
             if let Some(role) = workspace.pending_resident_role {
                 match workspace.canonicalize_resident_role(self, roots, role) {
@@ -34113,6 +34114,28 @@ impl RegionSetOwner {
                 }
             }
 
+            // Only this immutable invocation borrows the opened reader. Each
+            // step reborrows the current identity and schedule tables; no
+            // reader enters the workspace or survives a root-admission return.
+            if open_source.is_none()
+                && (matches!(left, PreparedLexicalSemanticOperandRef::Resident(_))
+                    || matches!(right, PreparedLexicalSemanticOperandRef::Resident(_)))
+            {
+                match LiveB5Source::open_region_set_detach(self) {
+                    Ok(source) => open_source = Some(source),
+                    Err(_) => {
+                        workspace.clear();
+                        return Err(PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                map_lexical_semantic_rejection(
+                                    PersistentMapRejection::InvalidFragmentProjection,
+                                ),
+                            ),
+                            work_charged,
+                        });
+                    }
+                }
+            }
             let sources = (|| {
                 Ok::<_, PersistentMapRejection>((
                     self.map_update_semantic_operand_source(
@@ -34122,6 +34145,7 @@ impl RegionSetOwner {
                         &workspace.resident_identities,
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
+                        open_source.as_ref(),
                     )?,
                     self.map_update_semantic_operand_source(
                         roots,
@@ -34130,6 +34154,7 @@ impl RegionSetOwner {
                         &workspace.resident_identities,
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
+                        open_source.as_ref(),
                     )?,
                 ))
             })();
@@ -34473,6 +34498,7 @@ impl RegionSetOwner {
                 &workspace.resident_identities,
                 &workspace.hybrid_schedules,
                 &workspace.hybrid_schedule_indices,
+                None,
             )
             .and_then(|source| {
                 source.prepare_get_map_elements_value_selection(
@@ -40931,6 +40957,28 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         })
     }
 
+    fn from_open_source(
+        owner: &'source RegionSetOwner,
+        source: &'source LiveB5Source<'source>,
+        roots: PreparedMapUpdateResidentRootSet<'source>,
+        root_role: usize,
+        identities: &'source HashMap<LiveSemanticObject, usize>,
+        hybrid_schedules: &'source [PreparedMapUpdateHybridSchedule],
+        hybrid_schedule_indices: &'source HashMap<usize, usize>,
+    ) -> Result<Self, PersistentMapRejection> {
+        let word = roots
+            .word(root_role)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok(Self {
+            source: LiveRegionSemanticSource::from_open_source(owner, source, word)?,
+            roots,
+            root_role,
+            identities,
+            hybrid_schedules,
+            hybrid_schedule_indices,
+        })
+    }
+
     fn live_root_value(
         &self,
         role: usize,
@@ -42774,6 +42822,10 @@ impl RegionSetOwner {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the optional invocation-local reader shares the existing exact role and workspace projections"
+    )]
     fn map_update_semantic_operand_source<'source>(
         &'source self,
         roots: PreparedMapUpdateResidentRootSet<'source>,
@@ -42782,17 +42834,33 @@ impl RegionSetOwner {
         identities: &'source HashMap<LiveSemanticObject, usize>,
         hybrid_schedules: &'source [PreparedMapUpdateHybridSchedule],
         hybrid_schedule_indices: &'source HashMap<usize, usize>,
+        open_source: Option<&'source LiveB5Source<'source>>,
     ) -> Result<PreparedLexicalSemanticSource<'source>, PersistentMapRejection> {
         match operand {
-            PreparedLexicalSemanticOperandRef::Resident(_) => RootedLiveRegionSemanticSource::new(
-                self,
-                roots,
-                canonical_role.ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
-                identities,
-                hybrid_schedules,
-                hybrid_schedule_indices,
-            )
-            .map(PreparedLexicalSemanticSource::RootedResident),
+            PreparedLexicalSemanticOperandRef::Resident(_) => {
+                let role =
+                    canonical_role.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                match open_source {
+                    Some(source) => RootedLiveRegionSemanticSource::from_open_source(
+                        self,
+                        source,
+                        roots,
+                        role,
+                        identities,
+                        hybrid_schedules,
+                        hybrid_schedule_indices,
+                    ),
+                    None => RootedLiveRegionSemanticSource::new(
+                        self,
+                        roots,
+                        role,
+                        identities,
+                        hybrid_schedules,
+                        hybrid_schedule_indices,
+                    ),
+                }
+                .map(PreparedLexicalSemanticSource::RootedResident)
+            }
             PreparedLexicalSemanticOperandRef::Activated(term) => {
                 Ok(PreparedLexicalSemanticSource::Activated(term))
             }
@@ -43907,6 +43975,39 @@ impl RegionSetOwner {
                                     }
                                 }
                                 (SemanticValue::Object(left), SemanticValue::Object(right)) => {
+                                    // OTP utils.c::eq skips identical terms at every
+                                    // nested visit. A rooted role alone is not identity:
+                                    // both sources must name this same resident owner
+                                    // and resolve their roles to the same live word.
+                                    if matches!(
+                                        relation,
+                                        PreparedLexicalSemanticRelation::ExactEquality
+                                            | PreparedLexicalSemanticRelation::EquivalentEquality
+                                    ) && let (
+                                        PreparedLexicalSemanticSource::RootedResident(left_source),
+                                        PreparedLexicalSemanticSource::RootedResident(right_source),
+                                        PreparedLexicalSemanticObjectLocus::RootedResident(
+                                            left_role,
+                                        ),
+                                        PreparedLexicalSemanticObjectLocus::RootedResident(
+                                            right_role,
+                                        ),
+                                    ) = (&left_source, &right_source, left, right)
+                                        && core::ptr::eq(
+                                            left_source.source.owner,
+                                            right_source.source.owner,
+                                        )
+                                        && let (Some(left_word), Some(right_word)) = (
+                                            left_source.roots.word(left_role),
+                                            right_source.roots.word(right_role),
+                                        )
+                                        && left_word.raw() == right_word.raw()
+                                    {
+                                        workspace.pair_tasks.pop();
+                                        work_charged += 1;
+                                        *failure_work_charged = work_charged;
+                                        continue;
+                                    }
                                     workspace.scalar_cursor =
                                         Some(PreparedLexicalSemanticScalarCursor::HeaderPair {
                                             left,
@@ -72927,6 +73028,113 @@ mod tests {
             }
         }
         assert!(charged > 0);
+
+        let distinct = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(17)?;
+            let left = builder.tuple(&[value])?;
+            let right = builder.tuple(&[value])?;
+            let result = builder.tuple(&[left, right])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(collected_roots.len(), Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let distinct = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                collected_roots.into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                distinct,
+            )
+            .unwrap();
+        let mut left = ExecutionWord::nil();
+        let mut right = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(distinct.exported_root, 0, &mut left)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(distinct.exported_root, 1, &mut right)
+            .unwrap();
+        assert_ne!(left, right);
+        for purpose in [
+            PreparedLexicalSemanticPurpose::ExactEquality,
+            PreparedLexicalSemanticPurpose::EquivalentEquality,
+        ] {
+            for (right, aliased) in [(left, true), (right, false)] {
+                let mut roots = vec![left, right];
+                let mut pair = PreparedMapUpdateCandidateSemanticWorkspace::new();
+                let mut first_work = None;
+                for _ in 0..16 {
+                    let progress = owner
+                        .start_or_resume_map_update_semantic_pair(
+                            &domain.lease,
+                            39,
+                            &mut pair,
+                            PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                            &capability,
+                            purpose,
+                            PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                            Some(0),
+                            None,
+                            PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                            Some(1),
+                            None,
+                            1,
+                        )
+                        .unwrap();
+                    match progress {
+                        PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                            work_charged: 0,
+                            ..
+                        } => pair.try_reserve_pending_pair_capacity().unwrap(),
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                            work_charged: 0,
+                        } => pair.try_reserve_pending_resident_identity_capacity().unwrap(),
+                        progress => {
+                            first_work = Some(progress);
+                            break;
+                        }
+                    }
+                }
+                let first_work = first_work.expect("root identity admission remains bounded");
+                if aliased {
+                    assert!(matches!(
+                        first_work,
+                        PreparedMapUpdateCandidateSemanticProgress::Ready {
+                            work_charged: 1,
+                            equal: true,
+                        }
+                    ));
+                    assert!(pair.is_clear());
+                } else {
+                    assert!(matches!(
+                        first_work,
+                        PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 1 }
+                    ));
+                    assert!(matches!(
+                        try_finish_map_update_semantic_pair_for_test(
+                            &owner,
+                            &domain.lease,
+                            &capability,
+                            39,
+                            &mut pair,
+                            &mut roots,
+                            purpose,
+                            0,
+                            1,
+                            None,
+                            1,
+                        )
+                        .unwrap(),
+                        PreparedLexicalSemanticResult::Equality(true)
+                    ));
+                }
+            }
+        }
         owner.close();
     }
 
