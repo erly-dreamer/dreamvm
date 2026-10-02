@@ -57,14 +57,45 @@ candidate, observation, and quarantine contracts are rejected scaffolding.
 The first production layout is an explicit 64-bit pointer contract. A
 non-64-bit target fails compilation before it can construct an execution word
 or owner. `ProcessHeap` holds one eight-byte, eight-aligned niche-encoded
-handle. The allocation begins with one 32-byte, eight-aligned B5 header: the
+handle. The allocation begins with one 56-byte, eight-aligned B5 header: the
 exact 24-byte `PublicationTargetMarker` followed by one private eight-byte
-layout-format word. An inhabited owner then lays out, in order through checked
+layout-format word and a private safe vector of qualified literal origins.
+An inhabited owner then lays out, in order through checked
 `Layout::extend` and final padding, the canonical descriptor, young words,
 young exact-start metadata, old words, old exact-start metadata, and cold
-slots. An empty owner allocates only the 32-byte header and no direct or cold
+slots. An empty owner allocates only the 56-byte header and no direct or cold
 backing. Section offsets are results of the checked layout, never hard-coded
 pointer arithmetic. There is no candidate discriminant.
+
+#### Qualified literal identity metadata
+
+Repeated calls returning the same module literal must preserve physical
+aliasing, including after collection. The real `map_ops_test` fixture observes
+this through pinned OTP's `erts_debug:same/2`; copying each fetch independently
+does not satisfy that contract. Exact activation qualification and original
+Fragment object coordinates identify an origin, without retaining callable
+code or comparing values for equality.
+
+The origin vector belongs to the existing allocation header. This adds fixed
+header overhead while preserving the eight-byte process owner handle and the
+single audited allocation, initialization, projection, and retirement paths.
+Its empty state allocates no separate storage. Metadata capacity contributes
+to physical memory accounting and is reserved fallibly before publication;
+it does not change logical BEAM binary heap charges.
+
+Origin coordinates are weak metadata, not collection roots. Collection keeps
+only entries whose objects are traced and rewrites them through the existing
+forwarding map. Moving builds and imports prepare rewrites before the same
+atomic owner replacement. Nonmoving appends prepare new entries before the
+existing tail writer publishes initialized lengths. Detached values carry
+qualified origins through their existing immutable Fragment owner, with
+receiving VM qualification before reuse.
+
+This correctness amendment introduces no representation selector, attached
+value authority, new physical reader, or additional unsafe kernel. Existing
+layout, provenance, rollback, retirement, fault, and Miri obligations cover
+the enlarged header and its typed metadata lifecycle. The literal identity
+differential must pass before accepting the integrated authority.
 
 The selected layout retains ADR 0041's exact semantic contract:
 

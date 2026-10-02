@@ -1772,17 +1772,19 @@ impl LayoutFormatWord {
     }
 }
 
-/// The exact 32-byte header selected by ADR 0049.
+/// The selected header and weak literal provenance metadata under ADR 0049.
 #[repr(C)]
 struct B5Header {
     marker: PublicationTargetMarker,
     layout_format: LayoutFormatWord,
+    // Coordinates are weak metadata, never additional collection roots.
+    literal_origins: Vec<ResidentLiteralOrigin>,
 }
 
 const _: () = {
     assert!(size_of::<PublicationTargetMarker>() == 24);
     assert!(align_of::<PublicationTargetMarker>() == 8);
-    assert!(size_of::<B5Header>() == 32);
+    assert!(size_of::<B5Header>() == 56);
     assert!(align_of::<B5Header>() == 8);
     assert!(size_of::<CanonicalDescriptor>() == 48);
     assert!(align_of::<CanonicalDescriptor>() == 8);
@@ -1800,8 +1802,6 @@ struct B5Handle(NonNull<B5Header>);
 #[doc(hidden)]
 pub struct RegionSetOwner {
     handle: Option<B5Handle>,
-    // These coordinates are weak metadata, never additional collection roots.
-    literal_origins: Vec<ResidentLiteralOrigin>,
 }
 
 #[derive(Clone)]
@@ -20343,7 +20343,7 @@ impl<'owner> LiveB5Source<'owner> {
                 descriptor: CanonicalDescriptor::default(),
                 direct: DirectLayout::reconstruct(CanonicalDescriptor::default())?,
                 records: Some(Box::new([])),
-                literal_origins: &owner.literal_origins,
+                literal_origins: &owner.live_header()?.literal_origins,
                 _owner: PhantomData,
             });
         }
@@ -20400,7 +20400,7 @@ impl<'owner> LiveB5Source<'owner> {
                 finish_exact_box(records, descriptor.cold_len)
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
             ),
-            literal_origins: &owner.literal_origins,
+            literal_origins: &owner.live_header()?.literal_origins,
             _owner: PhantomData,
         })
     }
@@ -20416,7 +20416,7 @@ impl<'owner> LiveB5Source<'owner> {
                 descriptor: CanonicalDescriptor::default(),
                 direct: DirectLayout::reconstruct(CanonicalDescriptor::default())?,
                 records: None,
-                literal_origins: &owner.literal_origins,
+                literal_origins: &owner.live_header()?.literal_origins,
                 _owner: PhantomData,
             });
         }
@@ -20431,7 +20431,7 @@ impl<'owner> LiveB5Source<'owner> {
             descriptor,
             direct,
             records: None,
-            literal_origins: &owner.literal_origins,
+            literal_origins: &owner.live_header()?.literal_origins,
             _owner: PhantomData,
         })
     }
@@ -22252,7 +22252,6 @@ struct PreparedTermBuildTail<'plan> {
 }
 
 struct B5Draft {
-    literal_origins: Vec<ResidentLiteralOrigin>,
     base: Option<NonNull<u8>>,
     layout: Layout,
     plan: B5LayoutPlan,
@@ -22269,7 +22268,6 @@ struct B5Draft {
 impl B5Draft {
     fn new(base: NonNull<u8>, plan: B5LayoutPlan) -> Self {
         Self {
-            literal_origins: Vec::new(),
             base: Some(base),
             layout: plan.allocation,
             plan,
@@ -22382,7 +22380,6 @@ impl B5Draft {
         let handle = B5Handle(base.cast::<B5Header>());
         RegionSetOwner {
             handle: Some(handle),
-            literal_origins: core::mem::take(&mut self.literal_origins),
         }
     }
 }
@@ -22514,6 +22511,21 @@ impl RegionSetOwner {
         } else {
             read_canonical_descriptor(base, allocation)
         }
+    }
+
+    /// Return physical storage retained for weak activated literal provenance.
+    /// This charge is separate from BEAM term and binary virtual-heap words.
+    ///
+    /// # Errors
+    ///
+    /// Returns a closed-owner or physical-capacity overflow rejection.
+    #[doc(hidden)]
+    pub fn literal_origin_metadata_bytes(&self) -> Result<usize, B5ProjectionRejection> {
+        self.live_header()?
+            .literal_origins
+            .capacity()
+            .checked_mul(size_of::<ResidentLiteralOrigin>())
+            .ok_or(B5ProjectionRejection::AllocationExtentMismatch)
     }
 
     /// Return the exact occupied young direct-word extent.
@@ -35385,6 +35397,7 @@ impl RegionSetOwner {
             draft.base().as_ptr().cast::<B5Header>().write(B5Header {
                 marker,
                 layout_format,
+                literal_origins: Vec::new(),
             });
         }
         draft.header_initialized = true;
@@ -35699,7 +35712,6 @@ impl RegionSetOwner {
         );
         candidate.handle = None;
         self.handle = Some(replacement);
-        self.literal_origins = core::mem::take(&mut candidate.literal_origins);
         B5RetirementGuard::new(previous, retirement).finish()
     }
 
@@ -39097,12 +39109,20 @@ impl RegionSetOwner {
         });
     }
 
-    fn live_base_and_layout(&self) -> Result<(NonNull<u8>, Layout), B5ProjectionRejection> {
+    fn live_header(&self) -> Result<&B5Header, B5ProjectionRejection> {
         let handle = self.handle.ok_or(B5ProjectionRejection::Closed)?;
-        let base = handle.0.cast::<u8>();
         // SAFETY: a live handle names the initialized leading header.
-        let header = unsafe { &*handle.0.as_ptr() };
+        Ok(unsafe { &*handle.0.as_ptr() })
+    }
+
+    fn live_base_and_layout(&self) -> Result<(NonNull<u8>, Layout), B5ProjectionRejection> {
+        let header = self.live_header()?;
         let layout = header.layout_format.decode()?;
+        let base = self
+            .handle
+            .ok_or(B5ProjectionRejection::Closed)?
+            .0
+            .cast::<u8>();
         Ok((base, layout))
     }
 
@@ -39456,12 +39476,16 @@ fn begin_stopped_replacement(
     #[cfg(test)]
     update_test_lifecycle(|snapshot| snapshot.allocations += 1);
     let mut draft = B5Draft::new(base, plan);
+    let destination = DirectLayout::reconstruct(descriptor.unwrap_or_default())?;
+    let literal_origins =
+        source.prepare_literal_origin_relocation(draft.base(), &destination, collection)?;
     // SAFETY: the checked allocation begins with one aligned header and that
     // complete extent is still uninitialized.
     unsafe {
         draft.base().as_ptr().cast::<B5Header>().write(B5Header {
             marker,
             layout_format,
+            literal_origins,
         });
     }
     draft.header_initialized = true;
@@ -39485,9 +39509,6 @@ fn begin_stopped_replacement(
         draft.descriptor_initialized = true;
         faults.check(RelocationFaultPoint::AfterDescriptor)?;
     }
-    let destination = DirectLayout::reconstruct(descriptor.unwrap_or_default())?;
-    draft.literal_origins =
-        source.prepare_literal_origin_relocation(draft.base(), &destination, collection)?;
     Ok((draft, destination))
 }
 
