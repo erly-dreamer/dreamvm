@@ -379,7 +379,29 @@ fn run_procs(extra_flags: u32) -> Vec<String> {
 // --- dbg smoke scenario (self-driving dbg_trace_smoke fixture) --------------
 
 fn run_dbg_smoke() -> Vec<String> {
-    let (mut sched, module) = build_sched("dbg_trace_smoke");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("trace fixture runtime");
+    let _entered = runtime.enter();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut sched = Scheduler::new(AtomTable::default(), bifs.clone());
+    for name in ["erlang", "lists"] {
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name).expect("pinned trace wrapper");
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse pinned wrapper");
+        let module = lower(&repr, &bifs).expect("lower pinned wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate pinned wrapper");
+    }
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("dbg_trace_smoke"))
+        .expect("parse dbg trace fixture");
+    let module = sched
+        .activate_portable_module(Arc::new(lower(&repr, &bifs).expect("lower dbg fixture")))
+        .expect("activate dbg fixture");
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let entry = sched.spawn_activated_module(
         module,
@@ -405,7 +427,25 @@ fn run_dbg_smoke() -> Vec<String> {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("dbg_trace_smoke:run/0 raised: {err:?}");
             }
-            RunResult::Drained => break,
+            RunResult::Exception(
+                pid,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) => {
+                let (class, flags, reason, stacktrace) = exception.into_parts();
+                panic!(
+                    "dbg trace child {pid:?} raised {class:?} ({flags:?}): {:?}, stacktrace: {:?}",
+                    owned_to_etf(reason),
+                    owned_to_etf(stacktrace)
+                );
+            }
+            RunResult::Exception(pid, error) => panic!("dbg trace child {pid:?} raised {error:?}"),
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Abnormal(reason), _) => {
+                panic!(
+                    "dbg trace child {pid:?} exits abnormally: {:?}",
+                    owned_to_etf(reason)
+                )
+            }
+            RunResult::Drained => std::thread::yield_now(),
             _ => {}
         }
     }
