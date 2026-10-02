@@ -40,6 +40,9 @@ canonical-prefix validation. A source from another owner cannot qualify a
 payload, and no borrowed projection survives owner mutation.
 Callable metadata reuses one complete checked directory view for external-word
 validation, descriptor qualification, and its typed payload projection.
+A callable environment projection likewise lends one complete immutable source
+for the fun and every captured child. It validates the exact output length and
+all children before copying any root, then drops the reader at the call boundary.
 
 A bounded rooted semantic pair qualifies its two canonical root roles once per
 invocation. The immutable owner and role slices remain borrowed while tasks

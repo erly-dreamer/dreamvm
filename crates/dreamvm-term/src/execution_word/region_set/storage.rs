@@ -36366,37 +36366,51 @@ impl RegionSetOwner {
         fun: ExecutionWord,
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.validate_owner_term_word(fun)
+        let source = LiveB5Source::open(self)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let term = RegionSetTermRef {
-            owner: self,
-            word: fun,
-            _thread_bound: PhantomData,
+        let validate_word = |word: ExecutionWord| {
+            let decoded = word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            match decoded {
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil => Ok(()),
+                DecodedExecutionWord::NonValue => {
+                    Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                }
+                DecodedExecutionWord::Direct(reference) => source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map(|_| ())
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                DecodedExecutionWord::External(reference) => source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            }
         };
-        let Some(metadata) = term.fun_metadata()? else {
-            return Ok(false);
-        };
-        if metadata.environment_len != output_slots.len() {
-            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
-        }
-
+        validate_word(fun)?;
         let DecodedExecutionWord::External(reference) = fun
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         else {
-            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            return Ok(false);
         };
         let one_based_slot = NonZeroU32::new(reference.owner_slot())
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let qualified = self
-            .descriptor_reference(one_based_slot)
+            .descriptor_reference_in_source(one_based_slot, Some(&source))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if qualified.kind != DescriptorRecordKind::ResidentFun {
+            return Ok(false);
+        }
         let descriptor = self
-            .project_fun_descriptor(qualified)
+            .project_fun_descriptor_in_source(qualified, Some(&source))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if descriptor.environment.len() != output_slots.len() {
+            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+        }
         for child in descriptor.environment {
-            self.validate_owner_term_word(*child)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            validate_word(*child)?;
         }
         output_slots.copy_from_slice(descriptor.environment);
         Ok(true)
