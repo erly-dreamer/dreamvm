@@ -3732,3 +3732,10 @@ point installer. Its receipt uses the key role for both key and unused value
 qualification. A miss retains that same receipt under the stopped lease, then
 rebinds both roles to the complete key ordinal before moving installation. No
 local word cohort survives owner movement or becomes a separate root owner.
+
+Yielding comparison descendants lend their exact original root identities or
+previously admitted descendant and the pending nil tail to the existing
+nonmoving resolver. Wrapper generation, purpose, root slot generations and
+pending need are requalified before projection. Fulfillment assigns only that
+tail and retains the existing bind, duplicate retirement and charged retry
+protocol. Base-fragment materialization keeps its separate moving transaction.

@@ -42271,26 +42271,24 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     .task
                     .interp
                     .prepare_resident_yielding_semantic_pair_root(need)?;
-                let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
-                let root_plan = RootCountPlan::running(
-                    self.resident.process(),
-                    &self.task.interp,
-                    x_extent,
-                    y_extent,
-                );
-                let fulfilled = self.resident.with_running_root_inventory(
-                    self.task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        inventory.fulfill_yielding_semantic_pair_root(
-                            self.heap_scope,
-                            term_lease,
-                            &mut admission,
-                        )
-                    },
-                );
+                let term_lease = self.resident.context.state.term_domain_lease();
+                let fulfilled = self
+                    .task
+                    .interp
+                    .with_resident_yielding_semantic_pair_root_slots(
+                        &mut admission,
+                        |generation, source_role, need, source, target| {
+                            self.heap_scope
+                                .fulfill_nonmoving_map_update_resident_semantic_root(
+                                    term_lease,
+                                    source,
+                                    generation,
+                                    source_role,
+                                    need,
+                                    target,
+                                )
+                        },
+                    );
                 match fulfilled {
                     Ok(Ok(())) => self
                         .task
