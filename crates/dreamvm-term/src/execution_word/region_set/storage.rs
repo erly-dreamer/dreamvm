@@ -22946,7 +22946,7 @@ impl RegionSetOwner {
     /// completed. Every resident child now names a checked complete-inventory
     /// ordinal. Bounded cons construction first uses the audited nonmoving
     /// writer when vacant capacity suffices. Sealed tuple, immutable binary,
-    /// match-context, fun, pid and ordinary or magic reference graphs also append when their checked word and
+    /// match-context, fun, flat-map, pid and ordinary or magic reference graphs also append when their checked word and
     /// record tails fit. Other construction rewrites the complete root cohort
     /// and result into one replacement candidate,
     /// visible after its single stopped swap. Immediate-only builds retain
@@ -24708,7 +24708,7 @@ impl RegionSetOwner {
         Ok(commit)
     }
 
-    /// Append fitting mixed cons, tuple, binary, context, fun and identity graphs.
+    /// Append fitting cons, tuple, flat-map, binary, context, fun and identity graphs.
     fn try_install_prepared_term_tail(
         &mut self,
         lease: &SchedulerTermLease,
@@ -24730,6 +24730,7 @@ impl RegionSetOwner {
                         | TermBuildNode::MatchContext { .. }
                         | TermBuildNode::Tuple { .. }
                         | TermBuildNode::Fun { .. }
+                        | TermBuildNode::FlatMap { .. }
                         | TermBuildNode::Pid { .. }
                         | TermBuildNode::Ref { .. }
                         | TermBuildNode::MagicRef { .. }
@@ -24790,6 +24791,7 @@ impl RegionSetOwner {
                     Some(DescriptorRecordKind::ResidentMatchContext)
                 }
                 TermBuildNode::Fun { .. } => Some(DescriptorRecordKind::ResidentFun),
+                TermBuildNode::FlatMap { .. } => Some(DescriptorRecordKind::ResidentFlatMap),
                 TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
@@ -25055,6 +25057,64 @@ impl RegionSetOwner {
                         words.push(ObjectStorageWord::execution(word));
                     }
                     None
+                }
+                TermBuildNode::FlatMap {
+                    pair_count,
+                    children: staged_children,
+                } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let child_count = pair_count
+                        .checked_mul(2)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    if staged_children.len() != child_count {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let slot = descriptor
+                        .cold_len
+                        .checked_add(records.len())
+                        .and_then(|n| n.checked_add(1))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .and_then(NonZeroU32::new)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let mut children = Vec::new();
+                    children
+                        .try_reserve_exact(child_count)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    if !has_exact_capacity(&children, child_count) {
+                        return Err(RegionSetTermBuildRejection::Allocation);
+                    }
+                    for (index, value) in staged_children.iter().copied().enumerate() {
+                        children.push(resolve_term_build_value(
+                            plan,
+                            roots,
+                            &[],
+                            value,
+                            &source,
+                            source.base,
+                            &source.direct,
+                            descriptor.young_len,
+                            descriptor.cold_len,
+                            RelocationWordLocation::DescriptorChild {
+                                one_based_slot: slot,
+                                index,
+                            },
+                            &mut work,
+                        )?);
+                    }
+                    let children = finish_exact_box(children, child_count)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    Some(ResidentDescriptorInput::FlatMap(
+                        ResidentFlatMapDescriptor::new(
+                            *pair_count,
+                            FlatMapPhysicalOrder::CanonicalAtBuild,
+                            children,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    ))
                 }
                 TermBuildNode::Fun {
                     module,
@@ -76751,6 +76811,97 @@ mod tests {
         assert_eq!(appended.replacement_old_binary_words, 43);
         owner
             .with_owner_term_ref(appended.exported_root, |tuple| {
+                for index in 0..2 {
+                    tuple
+                        .with_tuple_element(index, |child| assert_eq!(child.word, retained))
+                        .unwrap()
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        // An ordered map result uses the same qualified pin and vacant typed
+        // record tail, preserving both retained roots and duplicate values.
+        let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([retained, appended.exported_root]),
+                B5Growth {
+                    young_capacity: descriptor.young_capacity,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity + 1,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("map reserve: {:?}", failure.rejection));
+        owner = grown.owner;
+        let retained = grown.roots[0];
+        let tuple = grown.roots[1];
+        let pin = owner
+            .with_owner_term_ref(retained, |term| term.pin().unwrap())
+            .unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let local = owner
+            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), vec![pin])
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let value = builder.existing(roots.get(0).unwrap())?;
+            let first = builder.small(1)?;
+            let second = builder.small(2)?;
+            let map = builder
+                .canonical_map_from_destination_ordered_roots(&[(first, value), (second, value)])?;
+            builder.select_result(map)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            1,
+        )
+        .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 41,
+            old_binary_words: 43,
+        };
+        let before = owner_projection_state(&owner);
+        let before_identity = owner.owner_identity().unwrap();
+        // Fail the new descriptor's exact child box, before the audited writer.
+        arm_exact_box_overcapacity_fault();
+        let (plan, rejection) =
+            match owner.try_install_prepared_term_tail_build(&domain.lease, &local, plan, base) {
+                Err(failure) => failure,
+                Ok(_) => panic!("map child scratch must refuse before publication"),
+            };
+        assert!(matches!(rejection, RegionSetTermBuildRejection::Allocation));
+        assert_eq!(owner_projection_state(&owner), before);
+        let map = match owner
+            .try_install_prepared_term_tail_build(&domain.lease, &local, plan, base)
+            .unwrap_or_else(|(_, rejection)| panic!("map append: {rejection:?}"))
+        {
+            Ok(commit) => commit,
+            Err(_) => panic!("the reserved map record tail must fit"),
+        };
+        assert!(map.rewritten_existing_roots.is_none());
+        assert_eq!(owner.owner_identity().unwrap(), before_identity);
+        assert_eq!(map.replacement_young_binary_words, 41);
+        assert_eq!(map.replacement_old_binary_words, 43);
+        let after = owner_projection_state(&owner);
+        assert_eq!(after.base_address, before.base_address);
+        assert_eq!(after.requested_bytes, before.requested_bytes);
+        assert_eq!(after.direct_words, before.direct_words);
+        assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 1);
+        assert_eq!(
+            &after.descriptors[..before.descriptors.len()],
+            before.descriptors.as_ref()
+        );
+        assert!(
+            matches!(after.descriptors.last(), Some(DescriptorProjectionState::FlatMap {
+            pair_count: 2, order: FlatMapPhysicalOrder::CanonicalAtBuild, children, ..
+        }) if children.as_ref() == [ExecutionWord::small(1).unwrap(), retained,
+                                   ExecutionWord::small(2).unwrap(), retained])
+        );
+        owner
+            .with_owner_term_ref(tuple, |tuple| {
                 for index in 0..2 {
                     tuple
                         .with_tuple_element(index, |child| assert_eq!(child.word, retained))
