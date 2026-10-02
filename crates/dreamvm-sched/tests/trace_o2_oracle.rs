@@ -196,14 +196,19 @@ fn run_scenario_with_exit_retry(extra_flags: u32, refuse_exit_preparation: bool)
     // refusal proves a real in_exiting/out_exiting pair before final close.
     #[cfg(feature = "fault-inject")]
     let mut rearmed_exit_refusal = false;
+    // A temporarily empty run queue is not completion: selected cleanup can
+    // still own a timer-backed retry and the original tracee terminal.
+    let mut tracee_exited = false;
     // Drive until the tracee exits.
     for _ in 0..50_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, _) if pid == tracee_pid => break,
+            RunResult::Exited(pid, _, _) if pid == tracee_pid => {
+                tracee_exited = true;
+                break;
+            }
             RunResult::Exception(pid, err) if pid == tracee_pid => {
                 panic!("tracee raised: {err:?}");
             }
-            RunResult::Drained => break,
             _ => {}
         }
         #[cfg(feature = "fault-inject")]
@@ -216,6 +221,10 @@ fn run_scenario_with_exit_retry(extra_flags: u32, refuse_exit_preparation: bool)
         }
     }
 
+    assert!(
+        tracee_exited,
+        "the real tracee must finish its retained cleanup within the original drive bound"
+    );
     #[cfg(feature = "fault-inject")]
     if refuse_exit_preparation {
         assert!(
