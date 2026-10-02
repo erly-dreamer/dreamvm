@@ -1963,10 +1963,11 @@ impl Scheduler {
                 return true;
             }
             if let Some(request) = self.pending_profile_events.capture_front() {
-                if !self
-                    .kernel
-                    .schedule_retry_is_live(&request.tracee, request.resume_generation)
-                {
+                if !self.kernel.schedule_retry_is_live(
+                    &request.tracee,
+                    request.resume_generation,
+                    request.operation,
+                ) {
                     self.pending_profile_events.pop();
                     continue;
                 }
@@ -1978,10 +1979,11 @@ impl Scheduler {
                 continue;
             }
             if let Some(event) = self.pending_profile_events.schedule_front() {
-                if !self
-                    .kernel
-                    .schedule_retry_is_live(&event.tracee, event.resume_generation)
-                {
+                if !self.kernel.schedule_retry_is_live(
+                    &event.tracee,
+                    event.resume_generation,
+                    event.operation,
+                ) {
                     self.pending_profile_events.pop();
                     continue;
                 }

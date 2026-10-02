@@ -3443,6 +3443,61 @@ impl ResidentStore {
         Some((body.process.pid.clone(), pending.retry_not_before_ms()))
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn pending_owner_exit_schedule_state(
+        &self,
+        pid: &Pid,
+    ) -> Option<(DirectoryGeneration, bool, bool)> {
+        let address = self
+            .pending_owner_exit
+            .order
+            .iter()
+            .copied()
+            .find(|address| {
+                self.prevalidate_pending_owner_exit_address(*address)
+                    .is_ok()
+                    && self.resident_body(*address).process.pid == *pid
+            })?;
+        self.prevalidate_pending_owner_exit_address(address).ok()?;
+        self.resident_body(address)
+            .pending_owner_exit
+            .as_ref()
+            .map(crate::process_kernel::PendingSelectedResidentTerminal::schedule_exit_state)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_pending_owner_exit_schedule_entry(
+        &mut self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        published: bool,
+    ) {
+        let address = self
+            .pending_owner_exit
+            .order
+            .iter()
+            .copied()
+            .find(|address| {
+                address.directory == generation
+                    && self
+                        .prevalidate_pending_owner_exit_address(*address)
+                        .is_ok()
+                    && self.resident_body(*address).process.pid == *pid
+            });
+        let Some(address) = address else {
+            return;
+        };
+        if self
+            .prevalidate_pending_owner_exit_address(address)
+            .is_err()
+        {
+            return;
+        }
+        if let Some(pending) = self.resident_body_mut(address).pending_owner_exit.as_mut() {
+            pending.set_schedule_exit_entry(published);
+        }
+    }
+
     /// Whether the indexed owner-exit front already owns its directory close.
     pub(crate) fn pending_owner_exit_front_is_closing(&self) -> Result<bool, ResidentSeatError> {
         let Some(address) = self.pending_owner_exit.order.first().copied() else {

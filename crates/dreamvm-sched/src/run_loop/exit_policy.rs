@@ -914,6 +914,57 @@ impl Scheduler {
         let candidates = self.kernel.pending_owner_exit_retry_len();
         let mut active_completion = None;
         for _ in 0..candidates {
+            let Some((pid, generation, entry_published, cleanup_complete)) =
+                self.kernel.due_owner_exit_schedule_entry(now)
+            else {
+                break;
+            };
+            // A cleanup-complete close is only retrying its final edge. It
+            // does not enter another exiting execution slice.
+            if !cleanup_complete {
+                if !self.pending_profile_events.schedule_pair_fits() {
+                    break;
+                }
+                if !entry_published {
+                    let capture = crate::process_kernel::PendingSelectedScheduleCapture {
+                        tracee: pid.clone(),
+                        resume_generation: Some(generation),
+                        operation:
+                            dreamvm_trace::registry::SelectedScheduleTraceOperation::InExiting,
+                        mfa: None,
+                        scheduler_id: self.id.get(),
+                    };
+                    match capture.capture(&self.env.vm_registries) {
+                        Err(()) => {
+                            self.pending_profile_events.push_capture(capture);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Ok(Some(event)) => {
+                            match self
+                                .kernel
+                                .publish_schedule_trace(&mut self.io.port_table, &event)
+                            {
+                                Err(()) => {
+                                    self.pending_profile_events.push_schedule(event);
+                                    break;
+                                }
+                                Ok((work, incident)) => {
+                                    self.env
+                                        .vm_registries
+                                        .runtime_metrics
+                                        .add_reductions(work as u64);
+                                    if let Err(incident) = incident {
+                                        crate::host_attachment::retire_panic_contained(incident);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.kernel
+                    .consume_owner_exit_schedule_entry(&pid, generation);
+            }
             let Some(work) = self.kernel.drive_due_pending_owner_exit(now) else {
                 break;
             };
@@ -927,6 +978,30 @@ impl Scheduler {
                 }
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Deferred => {}
                 crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked => {}
+            }
+            if !cleanup_complete
+                && self
+                    .kernel
+                    .owner_exit_schedule_slice_is_parked(&pid, generation)
+            {
+                let capture = crate::process_kernel::PendingSelectedScheduleCapture {
+                    tracee: pid,
+                    resume_generation: None,
+                    operation: dreamvm_trace::registry::SelectedScheduleTraceOperation::OutExiting,
+                    mfa: None,
+                    scheduler_id: self.id.get(),
+                };
+                match capture.capture(&self.env.vm_registries) {
+                    Ok(None) => {}
+                    Ok(Some(event)) => {
+                        self.pending_profile_events.push_schedule(event);
+                        break;
+                    }
+                    Err(()) => {
+                        self.pending_profile_events.push_capture(capture);
+                        break;
+                    }
+                }
             }
             if active_completion.is_some() {
                 break;

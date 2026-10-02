@@ -3444,6 +3444,10 @@ snapshot admission, then freezes routes and timestamps across publication
 retry. The late `out_exited` boundary follows scheduler cleanup and precedes
 physical close. Its retained original terminal marks completed cleanup so
 retry and shutdown cannot replay resource retirement or replace its close.
+Due owner-exit slices gate `in_exiting` against the exact pending terminal
+generation, including a closing owner. The same terminal retains the admitted
+entry across publication refusal. A slice that parks before cleanup completes
+emits `out_exiting`; a final-edge retry emits only `out_exited`.
 
 Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,
 and the unclassified `other` remainder. Scheduler and runnable-process profile

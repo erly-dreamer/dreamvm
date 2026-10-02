@@ -2217,7 +2217,7 @@ impl PendingSelectedScheduleCapture {
 pub(crate) struct PendingSelectedScheduleTrace {
     pub(crate) tracee: DreamPid,
     pub(crate) resume_generation: Option<dreamvm_process::DirectoryGeneration>,
-    operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
+    pub(crate) operation: dreamvm_trace::registry::SelectedScheduleTraceOperation,
     mfa: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
     scheduler_id: u32,
     routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
@@ -6212,6 +6212,8 @@ pub(crate) struct PreparedResidentTerminal {
     exit_trace_snapshot_pending: bool,
     #[cfg(feature = "beam")]
     selected_prefix_drained: bool,
+    #[cfg(feature = "beam")]
+    schedule_exit_entry_published: bool,
 }
 
 enum ResidentExitMode<'ticket> {
@@ -8048,6 +8050,32 @@ pub(crate) enum PendingSelectedResidentTerminal {
 }
 
 impl PendingSelectedResidentTerminal {
+    #[cfg(feature = "beam")]
+    pub(crate) fn schedule_exit_state(&self) -> (dreamvm_process::DirectoryGeneration, bool, bool) {
+        let (prepared, cleanup_complete) = match self {
+            Self::Prepare { prepared, .. } | Self::LivePanic { prepared, .. } => (prepared, false),
+            Self::DeferredOverride { prepared, .. }
+            | Self::PreparedContainment { prepared, .. } => {
+                (&prepared.prepared, prepared.scheduler_cleanup_complete)
+            }
+        };
+        (
+            prepared.directory,
+            prepared.schedule_exit_entry_published,
+            cleanup_complete,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_schedule_exit_entry(&mut self, published: bool) {
+        let prepared = match self {
+            Self::Prepare { prepared, .. } | Self::LivePanic { prepared, .. } => prepared,
+            Self::DeferredOverride { prepared, .. }
+            | Self::PreparedContainment { prepared, .. } => &mut prepared.prepared,
+        };
+        prepared.schedule_exit_entry_published = published;
+    }
+
     pub(crate) fn prepared_closing(&self) -> Option<&PreparedSelectedResidentTerminal> {
         match self {
             Self::DeferredOverride { prepared, .. }
@@ -10325,6 +10353,8 @@ fn prepare_resident_terminal(
         exit_trace_snapshot_pending: false,
         #[cfg(feature = "beam")]
         selected_prefix_drained: true,
+        #[cfg(feature = "beam")]
+        schedule_exit_entry_published: false,
     })
 }
 
@@ -10397,6 +10427,8 @@ fn prepare_active_resident_terminal(
         exit_trace_snapshot_pending: false,
         #[cfg(feature = "beam")]
         selected_prefix_drained: true,
+        #[cfg(feature = "beam")]
+        schedule_exit_entry_published: false,
     })
 }
 
@@ -47917,6 +47949,11 @@ impl ProcessKernel {
         let Some(generation) = event.resume_generation else {
             return;
         };
+        if event.operation == dreamvm_trace::registry::SelectedScheduleTraceOperation::InExiting {
+            self.residents
+                .set_pending_owner_exit_schedule_entry(&event.tracee, generation, true);
+            return;
+        }
         if self
             .state
             .pid_directory_handle()
@@ -53161,6 +53198,38 @@ impl ProcessKernel {
     /// scheduler cleanup policy. A deferred panic advances its staged reason
     /// under taskless root authority and returns the already prepared close
     /// only after every frozen owner adopts the replacement.
+    #[cfg(feature = "beam")]
+    pub(crate) fn due_owner_exit_schedule_entry(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<(DreamPid, dreamvm_process::DirectoryGeneration, bool, bool)> {
+        let pid = due_pending_owner_exit_pid(&mut self.residents, now_ms)?;
+        let (generation, published, complete) =
+            self.residents.pending_owner_exit_schedule_state(&pid)?;
+        Some((pid, generation, published, complete))
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn owner_exit_schedule_slice_is_parked(
+        &self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+    ) -> bool {
+        self.residents
+            .pending_owner_exit_schedule_state(pid)
+            .is_some_and(|(actual, _, complete)| actual == generation && !complete)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn consume_owner_exit_schedule_entry(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+    ) {
+        self.residents
+            .set_pending_owner_exit_schedule_entry(pid, generation, false);
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn drive_due_pending_owner_exit(
         &mut self,
