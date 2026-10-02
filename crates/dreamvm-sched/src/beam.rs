@@ -813,7 +813,7 @@ pub(crate) struct PendingSelectedCompletedSlot {
     pub(crate) on_load_effect: Option<crate::task::OnLoadCoordinatorTerminalEffect>,
 }
 
-enum PendingSelectedSystemEvent {
+pub(crate) enum PendingSelectedSystemEvent {
     Profile(dreamvm_bif_erlang::system_profile::SelectedProfileEvent),
     Capture(crate::process_kernel::PendingSelectedScheduleCapture),
     Schedule(crate::process_kernel::PendingSelectedScheduleTrace),
@@ -932,6 +932,12 @@ impl PendingSelectedSystemProfiles {
         };
         self.pop();
         Some(slot)
+    }
+
+    pub(crate) fn take_shutdown_front(&mut self) -> Option<PendingSelectedSystemEvent> {
+        let event = self.entries[0].take()?;
+        self.pop();
+        Some(event)
     }
 
     pub(crate) fn pop(&mut self) {
@@ -1302,6 +1308,42 @@ impl Drop for Scheduler {
         // journal before consuming the embedded kernel authority so no later
         // cleanup unwind can make their typed destinations unreachable.
         let mut effects = std::mem::take(&mut self.on_load_terminal_effects);
+        // The out gate can retain an already extracted original close. Consume
+        // it before the embedded sweep so halt cannot replace its monitor,
+        // link, notification, or startup-ticket publication tail.
+        effects.reserve(self.pending_profile_events.len);
+        while let Some(event) = self.pending_profile_events.take_shutdown_front() {
+            match event {
+                PendingSelectedSystemEvent::Profile(event) => {
+                    self.env
+                        .vm_registries
+                        .cancel_selected_system_profile_delivery(event.sequence);
+                }
+                PendingSelectedSystemEvent::CompletedSlot(slot) => {
+                    if let Some(effect) = slot.on_load_effect {
+                        effects.push_back(effect);
+                    }
+                    if let Some(prepared) = slot.driven.prepared_terminal {
+                        retain_first_panic(
+                            self.finish_system_slot_close_for_shutdown(prepared),
+                            &mut first_panic,
+                        );
+                    }
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(slot.driven.value);
+                        })),
+                        &mut first_panic,
+                    );
+                }
+                event => retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(event);
+                    })),
+                    &mut first_panic,
+                ),
+            }
+        }
 
         self.retire_arrival_notices_for_shutdown();
 

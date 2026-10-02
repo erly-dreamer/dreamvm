@@ -560,6 +560,46 @@ impl Scheduler {
         let _ = self.finish_prepared_selected_process_immediately(prepared);
     }
 
+    /// Cancel withheld system edges while completing the original selected
+    /// close. Teardown never reconstructs a halt for an already extracted tail.
+    pub(crate) fn finish_system_slot_close_for_shutdown(
+        &mut self,
+        mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
+    ) -> std::thread::Result<()> {
+        let pid = prepared.pid().clone();
+        let ports = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.close_owned_ports_with_reason(&pid, prepared.reason())
+        }));
+        match ports {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                let services = self.kernel.services.clone();
+                let retired = self
+                    .io
+                    .port_table
+                    .shutdown_close_ports_for_owner(&pid, |closed| {
+                        let (port, _, data) = closed.into_parts();
+                        let _ = services.unregister_port(&port);
+                        drop(data);
+                    })
+                    .expect("the original close keeps its exact local owner");
+                if let Some(incident) = retired {
+                    prepared.retain_preclose_panic(Err(incident));
+                }
+            }
+            Err(incident) => prepared.retain_preclose_panic(Err(incident)),
+        }
+        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.cleanup_owned_ets_tables(&pid);
+            self.cleanup_owned_resources(&pid);
+        }));
+        prepared.retain_preclose_panic(cleanup);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.kernel
+                .finish_prepared_selected_resident_terminal(prepared);
+        }))
+    }
+
     /// Apply scheduler-owned cleanup and close one already prepared selected
     /// owner exit. Active BEAM preparation reaches this tail only after its
     /// current-slot prefix was folded under the withdrawn running inventory.
