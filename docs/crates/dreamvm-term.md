@@ -456,3 +456,11 @@ qualified resident object, including shared descendants. Both projections
 must resolve to the same live word in the same owner; role numbers alone do
 not prove identity across sources. The visit charges its ordinary transition,
 and different objects retain the existing semantic comparison.
+
+A fitting HAMT point append may carry the process holder's exact physical
+binary-vheap baseline when new origin children alias already qualified
+same-owner words. All existing spaces and records remain in place. The new
+HAMT Store must still prove zero external lease words, and vacant cold slots,
+typed record space and existing fault gates remain required. Without a
+physical baseline, the existing immediate-only eligibility and reachable
+binary scan remain unchanged.
