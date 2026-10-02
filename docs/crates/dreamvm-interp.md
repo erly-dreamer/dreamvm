@@ -1844,3 +1844,8 @@ barrier and positive remaining reductions. Pending work, capacity or child-root
 requests, duplicate-root retirement, and errors retain the allowance. Map
 membership and map-element selection retain their instruction barriers and
 therefore keep their original resume precedence.
+
+A committed exception unwind retires the abandoned instruction's resident
+semantic holder and task-owned workspace barrier before the caught execution
+frontier runs. Failed unwind preparation retains that authority; deliberate
+resident transaction failure retires it with the other private requests.

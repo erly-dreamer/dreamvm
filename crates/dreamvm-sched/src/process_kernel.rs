@@ -39348,13 +39348,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         match transaction {
             Ok((outputs, non_value, terminal_terms, caught_exception_value)) => {
-                task.interp.finish_resident_exception_unwind(
+                let disposition = task.interp.finish_resident_exception_unwind(
                     request,
                     outputs,
                     non_value,
                     terminal_terms,
                     caught_exception_value,
-                )
+                )?;
+                task.finish_lexical_semantic_instruction();
+                Ok(disposition)
             }
             Err(failure) => match task.interp.abort_resident_exception_unwind(request) {
                 Ok(()) => Err(failure),
@@ -39391,6 +39393,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .finish_owner_minted_value(owner_nil, owner_nil),
         };
         task.interp.finish_resident_transaction_failure(exception);
+        task.finish_lexical_semantic_instruction();
     }
 
     /// Lend one complete selected hibernate holder to its exact collection.

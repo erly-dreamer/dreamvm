@@ -38670,6 +38670,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // X0 through X3 after unwind, and retaining it can exclude the newly
         // published stacktrace from the next slot-boundary root scan.
         self.gc_live_hint = None;
+        // The abandoned instruction cannot retain semantic roots or a
+        // same-IP continuation across the exception's execution frontier.
+        self.finish_resident_lexical_semantic();
         self.parked_resident_ets_folds.truncate(
             self.parked_resident_ets_folds
                 .len()
@@ -66726,12 +66729,29 @@ mod tests {
             stack_words: 3,
             heap_top: 0,
         });
+        process
+            .prepare_resident_lexical_pair(
+                process.ip,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+                Some(dead),
+                Some(preserved),
+            )
+            .expect("the abandoned comparison retains its exact roots");
 
         finish_test_caught_unwind(&mut process, 3);
 
         assert_eq!(process.y_top, 3);
         assert_eq!(process.y_stack[2], preserved);
         assert_eq!(process.y_stack[3], proof.nil());
+        assert!(process.resident_lexical_semantic.identity.is_none());
+        assert!(process.resident_lexical_semantic.roots.is_empty());
+        assert!(
+            process
+                .resident_lexical_semantic
+                .semantic_root_admission
+                .is_none()
+        );
+        assert!(process.resident_lexical_semantic.semantics.is_clear());
     }
 
     /// A caught unwind below the active watermark retires every physical Y
