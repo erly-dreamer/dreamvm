@@ -61358,7 +61358,7 @@ mod tests {
             let base = owner.scan_binary_vheap(&roots).unwrap();
             assert_eq!(base.young_words, 128);
             assert_eq!(base.old_words, 128);
-            let make_plan = || {
+            let make_plan = |local: bool| {
                 PreparedTermBuildPlan::build(2, |builder, roots| {
                     let source = builder.existing(roots.get(0).unwrap())?;
                     let old_binary = builder.existing(roots.get(1).unwrap())?;
@@ -61376,8 +61376,12 @@ mod tests {
                     crate::PreparedModuleLiteralValueBatch::empty(),
                     |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
                     TermBuildRootMap::from_complete_inventory_ordinals(
-                        roots.len(),
-                        Box::new([0, 3]),
+                        if local { 2 } else { roots.len() },
+                        if local {
+                            Box::new([0, 1])
+                        } else {
+                            Box::new([0, 3])
+                        },
                     )
                     .unwrap(),
                 )
@@ -61400,7 +61404,7 @@ mod tests {
                         .install_prepared_same_vm_module_literal_term_build_with_fault(
                             &domain.lease,
                             roots.clone(),
-                            make_plan(),
+                            make_plan(false),
                             RegionSetFragmentInstallVHeapBase {
                                 young_binary_words: base.young_words,
                                 old_binary_words: base.old_words,
@@ -61415,11 +61419,70 @@ mod tests {
                     assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
                 }
             }
+            let prepared = if build_binary {
+                let local = [roots[0], roots[3]];
+                let mut pending = match owner.try_install_prepared_record_build(
+                    &domain.lease,
+                    &local,
+                    make_plan(true),
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: base.young_words,
+                        old_binary_words: base.old_words,
+                    },
+                ) {
+                    Ok(Err(pending)) => pending,
+                    Ok(Ok(_)) => panic!("a new binary must retain the record cohort for inventory"),
+                    Err((_, rejection)) => panic!("local record attempt refused: {rejection:?}"),
+                };
+                assert_eq!(owner_projection_state(&owner), before);
+                assert!(matches!(
+                    pending.rebind_record_roots(
+                        &local,
+                        &roots,
+                        TermBuildRootMap::from_complete_inventory_ordinals(
+                            roots.len(),
+                            Box::new([0]),
+                        )
+                        .unwrap(),
+                    ),
+                    Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+                ));
+                let mut wrong = roots.to_vec();
+                wrong[3] = ExecutionWord::small(97).unwrap();
+                assert!(matches!(
+                    pending.rebind_record_roots(
+                        &local,
+                        &wrong,
+                        TermBuildRootMap::from_complete_inventory_ordinals(
+                            roots.len(),
+                            Box::new([0, 3]),
+                        )
+                        .unwrap(),
+                    ),
+                    Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+                ));
+                assert_eq!(owner_projection_state(&owner), before);
+                assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
+                pending
+                    .rebind_record_roots(
+                        &local,
+                        &roots,
+                        TermBuildRootMap::from_complete_inventory_ordinals(
+                            roots.len(),
+                            Box::new([0, 3]),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                pending
+            } else {
+                make_plan(false)
+            };
             let commit = owner
                 .install_prepared_same_vm_module_literal_term_build(
                     &domain.lease,
                     roots.clone(),
-                    make_plan(),
+                    prepared,
                     RegionSetFragmentInstallVHeapBase {
                         young_binary_words: base.young_words,
                         old_binary_words: base.old_words,
@@ -61487,6 +61550,42 @@ mod tests {
                     }
                 })
                 .unwrap();
+            if !build_binary {
+                let local = [roots[0], roots[3]];
+                let before_append = owner_projection_state(&owner);
+                let appended = match owner.try_install_prepared_record_build(
+                    &domain.lease,
+                    &local,
+                    make_plan(true),
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: base.young_words,
+                        old_binary_words: base.old_words,
+                    },
+                ) {
+                    Ok(Ok(commit)) => commit,
+                    Ok(Err(_)) => panic!("the fitting local record must append"),
+                    Err((_, rejection)) => panic!("local record append refused: {rejection:?}"),
+                };
+                let after_append = owner_projection_state(&owner);
+                assert_eq!(after_append.base_address, before_append.base_address);
+                assert_eq!(after_append.requested_bytes, before_append.requested_bytes);
+                assert_eq!(
+                    after_append.descriptor.cold_len,
+                    before_append.descriptor.cold_len
+                );
+                assert!(appended.rewritten_existing_roots.is_none());
+                assert_eq!(appended.replacement_young_binary_words, base.young_words);
+                assert_eq!(appended.replacement_old_binary_words, base.old_words);
+                let mut alias = ExecutionWord::nil();
+                owner
+                    .project_owner_tuple_element_into(appended.exported_root, 3, &mut alias)
+                    .unwrap();
+                assert_eq!(
+                    alias, local[1],
+                    "the old binary stays an exact physical alias"
+                );
+                assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
+            }
             owner.close();
         }
     }
