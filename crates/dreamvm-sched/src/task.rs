@@ -2981,6 +2981,10 @@ pub struct Task<P: SchedulingPolicy> {
     /// This scalar purpose marker owns no execution word or heap inventory.
     pub(crate) pending_schedule_in: Option<dreamvm_process::DirectoryGeneration>,
 
+    /// One original slot outcome waiting only for its GC trace publication.
+    /// All escaping values are already canonical owned sources, not heap words.
+    pub(crate) pending_post_dispatch_gc: Option<crate::run_loop::PendingPostDispatchGc>,
+
     /// Original typed operation destination, absent from ordinary processes.
     pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
 
@@ -3060,6 +3064,7 @@ impl<P: SchedulingPolicy> Task<P> {
             module,
             profile_runnable: false,
             pending_schedule_in: None,
+            pending_post_dispatch_gc: None,
             on_load_destination: None,
 
             pending_resident_materialization: None,
@@ -3087,6 +3092,7 @@ impl<P: SchedulingPolicy> Task<P> {
             module,
             profile_runnable,
             pending_schedule_in,
+            pending_post_dispatch_gc,
             on_load_destination,
 
             pending_resident_materialization,
@@ -3105,6 +3111,8 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
         let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
+        // The GC continuation retains only owned values and scalar phase metadata.
+        let _: &Option<crate::run_loop::PendingPostDispatchGc> = pending_post_dispatch_gc;
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
 
         let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;

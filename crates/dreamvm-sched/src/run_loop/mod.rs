@@ -453,7 +453,35 @@ fn should_collect_at_boundary(
     young_full || allocation_pressure || explicit_gc || heap_capacity_request || binary_vheap_full
 }
 
-struct RunningGcSnapshot {
+/// Original post-dispatch outcome retained while its collection edge retries.
+/// Success has already detached its value through the selected return holder;
+/// this continuation contains no copied resident execution word.
+pub(crate) struct PendingPostDispatchGc {
+    pub(crate) generation: dreamvm_process::DirectoryGeneration,
+    pub(crate) result: Result<(), InterpError>,
+    pub(crate) owned_return_value: Option<OwnedTerm>,
+    pub(crate) post_effect: PostBeamSlotEffect,
+    pub(crate) on_load_returned: bool,
+    pub(crate) selected_native_fiber_wait: bool,
+    pub(crate) state: PendingPostDispatchGcState,
+}
+
+pub(crate) enum PendingPostDispatchGcState {
+    BeforeCollection {
+        snapshot: RunningGcSnapshot,
+        x_extent: usize,
+        y_extent: usize,
+        allocation_pressure: bool,
+        heap_capacity_request: Option<usize>,
+        trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
+    },
+    AfterCollection {
+        trace: crate::process_kernel::PendingSelectedGcTrace,
+        max_heap_killed: bool,
+    },
+}
+
+pub(crate) struct RunningGcSnapshot {
     heap_before_gc: usize,
     young_limit: usize,
     /// Whether the process's off-heap binary payload has passed its virtual-heap

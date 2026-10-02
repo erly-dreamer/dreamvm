@@ -2283,6 +2283,80 @@ impl PendingSelectedScheduleTrace {
     }
 }
 
+/// Exact routes and scalar collection edge retained across publication refusal.
+#[cfg(feature = "beam")]
+pub(crate) struct PendingSelectedGcTrace {
+    tracee: DreamPid,
+    routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    timestamps: Vec<dreamvm_trace::message::TraceTimestampSnapshot>,
+    major: bool,
+    start: bool,
+    info: dreamvm_process::inbox::ResidentGcTraceInfo,
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedGcTrace {
+    pub(crate) fn capture(
+        vm: &dreamvm_bif_erlang::VmRegistries,
+        tracee: DreamPid,
+        major: bool,
+        info: dreamvm_process::inbox::ResidentGcTraceInfo,
+    ) -> Result<Self, ()> {
+        let routes = vm
+            .trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected_gc_routes(&tracee)
+            .map_err(|_| ())?;
+        let mut timestamps = Vec::new();
+        timestamps.try_reserve_exact(routes.len()).map_err(|_| ())?;
+        timestamps.extend(routes.iter().map(|route| {
+            dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags))
+        }));
+        Ok(Self {
+            tracee,
+            routes,
+            timestamps,
+            major,
+            start: true,
+            info,
+        })
+    }
+
+    pub(crate) fn finish_collection(&mut self, info: dreamvm_process::inbox::ResidentGcTraceInfo) {
+        assert!(self.start, "a collection changes its retained edge once");
+        self.start = false;
+        self.info = info;
+        for (timestamp, route) in self.timestamps.iter_mut().zip(&self.routes) {
+            *timestamp = dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
+                route.flags,
+            ));
+        }
+    }
+
+    fn prepare(
+        &self,
+        state: &mut ProcessState,
+        port_table: &mut dreamvm_port::PortTable,
+    ) -> Result<PreparedSelectedRelationshipTrace, ()> {
+        prepare_selected_rootless_trace(
+            state,
+            Some(port_table),
+            &self.tracee,
+            &self.routes,
+            |index, _| {
+                dreamvm_process::ResidentCallTraceRecipe::garbage_collection(
+                    self.tracee.clone(),
+                    self.major,
+                    self.start,
+                    self.info,
+                    self.timestamps[index],
+                )
+            },
+        )
+    }
+}
+
 #[cfg(feature = "beam")]
 fn prepare_selected_relationship_trace(
     state: &mut ProcessState,
@@ -12115,6 +12189,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
         event: &PendingSelectedScheduleTrace,
+    ) -> Result<(usize, std::thread::Result<()>), ()> {
+        let prepared = event.prepare(self.context.state, port_table)?;
+        let work = prepared.work_charged;
+        Ok((
+            work,
+            publish_selected_relationship_trace(&mut self.context, Some(port_table), prepared),
+        ))
+    }
+
+    /// Publish one retained GC edge under the collecting process's exact lease.
+    pub(crate) fn publish_running_gc_trace(
+        &mut self,
+        port_table: &mut dreamvm_port::PortTable,
+        event: &PendingSelectedGcTrace,
     ) -> Result<(usize, std::thread::Result<()>), ()> {
         let prepared = event.prepare(self.context.state, port_table)?;
         let work = prepared.work_charged;
