@@ -567,33 +567,36 @@ impl Scheduler {
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
     ) -> std::thread::Result<()> {
         let pid = prepared.pid().clone();
-        let ports = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.close_owned_ports_with_reason(&pid, prepared.reason())
-        }));
-        match ports {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                let services = self.kernel.services.clone();
-                let retired = self
-                    .io
-                    .port_table
-                    .shutdown_close_ports_for_owner(&pid, |closed| {
-                        let (port, _, data) = closed.into_parts();
-                        let _ = services.unregister_port(&port);
-                        drop(data);
-                    })
-                    .expect("the original close keeps its exact local owner");
-                if let Some(incident) = retired {
-                    prepared.retain_preclose_panic(Err(incident));
+        if !prepared.scheduler_cleanup_complete() {
+            let ports = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.close_owned_ports_with_reason(&pid, prepared.reason())
+            }));
+            match ports {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    let services = self.kernel.services.clone();
+                    let retired = self
+                        .io
+                        .port_table
+                        .shutdown_close_ports_for_owner(&pid, |closed| {
+                            let (port, _, data) = closed.into_parts();
+                            let _ = services.unregister_port(&port);
+                            drop(data);
+                        })
+                        .expect("the original close keeps its exact local owner");
+                    if let Some(incident) = retired {
+                        prepared.retain_preclose_panic(Err(incident));
+                    }
                 }
+                Err(incident) => prepared.retain_preclose_panic(Err(incident)),
             }
-            Err(incident) => prepared.retain_preclose_panic(Err(incident)),
+            let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.cleanup_owned_ets_tables(&pid);
+                self.cleanup_owned_resources(&pid);
+            }));
+            prepared.retain_preclose_panic(cleanup);
+            prepared.finish_scheduler_cleanup();
         }
-        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.cleanup_owned_ets_tables(&pid);
-            self.cleanup_owned_resources(&pid);
-        }));
-        prepared.retain_preclose_panic(cleanup);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.kernel
                 .finish_prepared_selected_resident_terminal(prepared);
@@ -617,39 +620,16 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
-        let (ready, incident) =
-            crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
-                &mut self.io.port_table,
-                &mut prepared,
-            );
-        if let Some(incident) = incident {
-            prepared.retain_preclose_panic(Err(incident));
-        }
-        if !ready {
-            let next_attempt = prepared.retry_attempt().saturating_add(1);
-            let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
-            self.kernel.park_prepared_selected_owner_exit_retry(
-                prepared,
-                next_attempt,
-                dreamvm_timer::now_ms().saturating_add(delay),
-            );
-            self.schedule_timer_wake(delay);
-            return None;
-        }
-        // OTP traces process exit before continuing into owned-port cleanup.
-        // Taking the complete prepared cohort before a retry prevents replay.
-        let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.kernel
-                .commit_prepared_selected_exit_trace(&mut self.io.port_table, &mut prepared)
-        }))
-        .and_then(|result| result);
-        prepared.retain_preclose_panic(trace);
-        let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.close_owned_ports_with_reason(&pid, prepared.reason())
-        }));
-        match port_cleanup {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+        if !prepared.scheduler_cleanup_complete() {
+            let (ready, incident) =
+                crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
+                    &mut self.io.port_table,
+                    &mut prepared,
+                );
+            if let Some(incident) = incident {
+                prepared.retain_preclose_panic(Err(incident));
+            }
+            if !ready {
                 let next_attempt = prepared.retry_attempt().saturating_add(1);
                 let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
                 self.kernel.park_prepared_selected_owner_exit_retry(
@@ -660,25 +640,53 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
                 return None;
             }
-            Err(incident) => prepared.retain_preclose_panic(Err(incident)),
-        }
-        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if !preserve_transient_route {
-                if let Some(key) = self.apply_result_route_key(&pid) {
-                    self.io.apply_result_routes.remove(&key);
+            // OTP traces process exit before continuing into owned-port cleanup.
+            // Taking the complete prepared cohort before a retry prevents replay.
+            let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.kernel
+                    .commit_prepared_selected_exit_trace(&mut self.io.port_table, &mut prepared)
+            }))
+            .and_then(|result| result);
+            prepared.retain_preclose_panic(trace);
+            let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.close_owned_ports_with_reason(&pid, prepared.reason())
+            }));
+            match port_cleanup {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    let next_attempt = prepared.retry_attempt().saturating_add(1);
+                    let delay =
+                        crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                    self.kernel.park_prepared_selected_owner_exit_retry(
+                        prepared,
+                        next_attempt,
+                        dreamvm_timer::now_ms().saturating_add(delay),
+                    );
+                    self.schedule_timer_wake(delay);
+                    return None;
                 }
-                self.io.eval_runners.retain(|_, runner| runner != &pid);
+                Err(incident) => prepared.retain_preclose_panic(Err(incident)),
             }
-            for (reference, target) in prepared.port_monitors_out() {
-                let _ = self
-                    .io
-                    .port_table
-                    .remove_port_monitor(&target.port, reference);
-            }
-            self.cleanup_owned_ets_tables(&pid);
-            self.cleanup_owned_resources(&pid);
-        }));
-        prepared.retain_preclose_panic(cleanup);
+            let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !preserve_transient_route {
+                    if let Some(key) = self.apply_result_route_key(&pid) {
+                        self.io.apply_result_routes.remove(&key);
+                    }
+                    self.io.eval_runners.retain(|_, runner| runner != &pid);
+                }
+                for (reference, target) in prepared.port_monitors_out() {
+                    let _ = self
+                        .io
+                        .port_table
+                        .remove_port_monitor(&target.port, reference);
+                }
+                self.cleanup_owned_ets_tables(&pid);
+                self.cleanup_owned_resources(&pid);
+            }));
+            prepared.retain_preclose_panic(cleanup);
+            prepared.finish_scheduler_cleanup();
+        }
+        let mut prepared = self.gate_selected_physical_close(prepared)?;
         let completion = prepared.take_active_completion();
         let mut external_reason =
             (node_down || completion.is_some()).then(|| prepared.take_reason());
@@ -741,37 +749,16 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
-        let (ready, incident) =
-            crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
-                &mut self.io.port_table,
-                &mut prepared,
-            );
-        if let Some(incident) = incident {
-            prepared.retain_preclose_panic(Err(incident));
-        }
-        if !ready {
-            let next_attempt = prepared.retry_attempt().saturating_add(1);
-            let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
-            self.kernel.park_prepared_selected_owner_exit_retry(
-                prepared,
-                next_attempt,
-                dreamvm_timer::now_ms().saturating_add(delay),
-            );
-            self.schedule_timer_wake(delay);
-            return None;
-        }
-        let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.kernel
-                .commit_prepared_selected_exit_trace(&mut self.io.port_table, &mut prepared)
-        }))
-        .and_then(|result| result);
-        prepared.retain_preclose_panic(trace);
-        let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.close_owned_ports_with_reason(&pid, prepared.reason())
-        }));
-        match port_cleanup {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+        if !prepared.scheduler_cleanup_complete() {
+            let (ready, incident) =
+                crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
+                    &mut self.io.port_table,
+                    &mut prepared,
+                );
+            if let Some(incident) = incident {
+                prepared.retain_preclose_panic(Err(incident));
+            }
+            if !ready {
                 let next_attempt = prepared.retry_attempt().saturating_add(1);
                 let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
                 self.kernel.park_prepared_selected_owner_exit_retry(
@@ -782,25 +769,51 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
                 return None;
             }
-            Err(incident) => prepared.retain_preclose_panic(Err(incident)),
-        }
-        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if !preserve_transient_route {
-                if let Some(key) = self.apply_result_route_key(&pid) {
-                    self.io.apply_result_routes.remove(&key);
+            let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.kernel
+                    .commit_prepared_selected_exit_trace(&mut self.io.port_table, &mut prepared)
+            }))
+            .and_then(|result| result);
+            prepared.retain_preclose_panic(trace);
+            let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.close_owned_ports_with_reason(&pid, prepared.reason())
+            }));
+            match port_cleanup {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    let next_attempt = prepared.retry_attempt().saturating_add(1);
+                    let delay =
+                        crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                    self.kernel.park_prepared_selected_owner_exit_retry(
+                        prepared,
+                        next_attempt,
+                        dreamvm_timer::now_ms().saturating_add(delay),
+                    );
+                    self.schedule_timer_wake(delay);
+                    return None;
                 }
-                self.io.eval_runners.retain(|_, runner| runner != &pid);
+                Err(incident) => prepared.retain_preclose_panic(Err(incident)),
             }
-            for (reference, target) in prepared.port_monitors_out() {
-                let _ = self
-                    .io
-                    .port_table
-                    .remove_port_monitor(&target.port, reference);
-            }
-            self.cleanup_owned_ets_tables(&pid);
-            self.cleanup_owned_resources(&pid);
-        }));
-        prepared.retain_preclose_panic(cleanup);
+            let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !preserve_transient_route {
+                    if let Some(key) = self.apply_result_route_key(&pid) {
+                        self.io.apply_result_routes.remove(&key);
+                    }
+                    self.io.eval_runners.retain(|_, runner| runner != &pid);
+                }
+                for (reference, target) in prepared.port_monitors_out() {
+                    let _ = self
+                        .io
+                        .port_table
+                        .remove_port_monitor(&target.port, reference);
+                }
+                self.cleanup_owned_ets_tables(&pid);
+                self.cleanup_owned_resources(&pid);
+            }));
+            prepared.retain_preclose_panic(cleanup);
+            prepared.finish_scheduler_cleanup();
+        }
+        let mut prepared = self.gate_selected_physical_close(prepared)?;
         let completion = prepared.take_active_completion();
         let mut external_reason =
             (node_down || completion.is_some()).then(|| prepared.take_reason());
@@ -843,6 +856,54 @@ impl Scheduler {
             std::panic::resume_unwind(payload);
         }
         active_completion
+    }
+
+    /// Admit the late source-free edge before consuming the original close.
+    /// Cleanup is already complete; destination refusal retains that phase and
+    /// the original terminal rather than replaying scheduler-owned cleanup.
+    fn gate_selected_physical_close(
+        &mut self,
+        mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
+    ) -> Option<crate::process_kernel::PreparedSelectedResidentTerminal> {
+        if prepared.schedule_close_handed_off() {
+            return Some(prepared);
+        }
+        if !self.pending_profile_events.schedule_pair_fits() {
+            let attempt = prepared.retry_attempt().saturating_add(1);
+            let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt);
+            self.kernel.park_prepared_selected_owner_exit_retry(
+                prepared,
+                attempt,
+                dreamvm_timer::now_ms().saturating_add(delay),
+            );
+            self.schedule_timer_wake(delay);
+            return None;
+        }
+        let pid = prepared.pid().clone();
+        let capture = crate::process_kernel::PendingSelectedScheduleCapture {
+            tracee: pid.clone(),
+            resume_generation: None,
+            operation: dreamvm_trace::registry::SelectedScheduleTraceOperation::OutExited,
+            mfa: None,
+            scheduler_id: self.id.get(),
+        };
+        let event = capture.capture(&self.env.vm_registries);
+        prepared.hand_off_schedule_close();
+        match event {
+            Ok(None) => return Some(prepared),
+            Ok(Some(event)) => self.pending_profile_events.push_schedule(event),
+            Err(()) => self.pending_profile_events.push_capture(capture),
+        }
+        self.pending_profile_events
+            .push_completed_slot(crate::PendingSelectedCompletedSlot {
+                driven: crate::process_kernel::DrivenBeam {
+                    value: (RunResult::Waiting(pid), super::PostBeamSlotEffect::None),
+                    prepared_terminal: Some(prepared),
+                    owner_exit_retry_delay_ms: None,
+                },
+                on_load_effect: None,
+            });
+        None
     }
 
     /// Drive one bounded FIFO pass over due selected owner-exit retries.

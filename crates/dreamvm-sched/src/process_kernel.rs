@@ -8648,6 +8648,10 @@ fn assemble_selected_owner_exit_post_close(
         exit_prepare_cursor: 0,
         #[cfg(feature = "beam")]
         exit_port_batch: None,
+        #[cfg(feature = "beam")]
+        scheduler_cleanup_complete: false,
+        #[cfg(feature = "beam")]
+        schedule_close_handed_off: false,
     });
     let _ = reason;
     let _ = retry;
@@ -8891,6 +8895,10 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
                 exit_prepare_cursor: 0,
                 #[cfg(feature = "beam")]
                 exit_port_batch: None,
+                #[cfg(feature = "beam")]
+                scheduler_cleanup_complete: false,
+                #[cfg(feature = "beam")]
+                schedule_close_handed_off: false,
             };
             prepared.mark_contained_after_claim();
             let closing =
@@ -9800,9 +9808,34 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     exit_prepare_cursor: usize,
     #[cfg(feature = "beam")]
     exit_port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
+    #[cfg(feature = "beam")]
+    scheduler_cleanup_complete: bool,
+    #[cfg(feature = "beam")]
+    schedule_close_handed_off: bool,
 }
 
 impl PreparedSelectedResidentTerminal {
+    #[cfg(feature = "beam")]
+    pub(crate) fn scheduler_cleanup_complete(&self) -> bool {
+        self.scheduler_cleanup_complete
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn finish_scheduler_cleanup(&mut self) {
+        self.scheduler_cleanup_complete = true;
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn schedule_close_handed_off(&self) -> bool {
+        self.schedule_close_handed_off
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn hand_off_schedule_close(&mut self) {
+        assert!(self.scheduler_cleanup_complete);
+        self.schedule_close_handed_off = true;
+    }
+
     pub(crate) fn closing_resident(&self) -> &PreparedClosingResident {
         &self.closing
     }
@@ -52493,6 +52526,10 @@ impl ProcessKernel {
             exit_prepare_cursor: 0,
             #[cfg(feature = "beam")]
             exit_port_batch: None,
+            #[cfg(feature = "beam")]
+            scheduler_cleanup_complete: false,
+            #[cfg(feature = "beam")]
+            schedule_close_handed_off: false,
         };
         terminal.retain_preclose_panic(source_retirement);
         let selection = terminal.select_supplemental_roles(&mut lease, host_attachments);

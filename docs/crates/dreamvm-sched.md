@@ -3438,6 +3438,13 @@ cargo test -p dreamvm-sched --features test-observability \
 cargo test -p dreamvm-sched --test pinned_residency_source_guard
 ```
 
+Scheduler context trace delivery uses the existing source-free system-event
+FIFO. A refused out-edge snapshot retains the completed slot until actual
+snapshot admission, then freezes routes and timestamps across publication
+retry. The late `out_exited` boundary follows scheduler cleanup and precedes
+physical close. Its retained original terminal marks completed cleanup so
+retry and shutdown cannot replay resource retirement or replace its close.
+
 Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,
 and the unclassified `other` remainder. Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
