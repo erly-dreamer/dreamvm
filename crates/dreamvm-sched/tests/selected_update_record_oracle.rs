@@ -125,11 +125,13 @@ fn run_pinned_otp() -> Option<String> {
     let eval = format!(
         "{{module,update_record_test}} = code:load_abs(\"{}\"), \
          P = {{point,1,2,3}}, \
-         io:format(\"~0p~n~0p~n~0p~n~0p~n\", \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
          [update_record_test:shift_x_sum(P,4), \
           update_record_test:shift_xy_sum(P,4,5), \
           update_record_test:self_late(P,9), \
-          update_record_test:literal_update(P)]), halt().",
+          update_record_test:literal_update(P), \
+          update_record_test:compound_literal_update(P), \
+          update_record_test:self_late(P,{{replacement,{{nested,19}}}})]), halt().",
         fixture_stem.display()
     );
     let output = Command::new(erl)
@@ -165,7 +167,7 @@ fn selected_update_record_matches_pinned_otp() {
         vec![Token::Small(1)]
     );
     assert_eq!(
-        scenario.run("literal_update", vec![input]),
+        scenario.run("literal_update", vec![input.clone()]),
         vec![
             Token::BeginTuple(4),
             Token::Atom("point".to_owned()),
@@ -176,9 +178,42 @@ fn selected_update_record_matches_pinned_otp() {
         ]
     );
 
+    assert_eq!(
+        scenario.run("compound_literal_update", vec![input.clone()]),
+        vec![
+            Token::BeginTuple(4),
+            Token::Atom("point".to_owned()),
+            Token::BeginTuple(2),
+            Token::Atom("selected_update_record".to_owned()),
+            Token::BeginTuple(2),
+            Token::Atom("nested".to_owned()),
+            Token::Small(17),
+            Token::End,
+            Token::End,
+            Token::Small(2),
+            Token::Small(3),
+            Token::End,
+        ]
+    );
+    let compound_value = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::known("replacement")),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("nested")),
+            EtfTerm::Integer(19),
+        ]),
+    ]);
+    assert_eq!(
+        scenario.run("self_late", vec![input, compound_value]),
+        vec![Token::Small(1)]
+    );
+
     let Some(otp) = run_pinned_otp() else {
         eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
         return;
     };
-    assert_eq!(otp, "523\n573\n1\n{point,selected_update_record,2,3}\n");
+    assert_eq!(
+        otp,
+        "523\n573\n1\n{point,selected_update_record,2,3}\n\
+         {point,{selected_update_record,{nested,17}},2,3}\n1\n"
+    );
 }

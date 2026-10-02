@@ -7,7 +7,7 @@
 -module(update_record_test).
 -record(point, {x = 0, y = 0, z = 0}).
 -export([shift_x/2, shift_xy/3, shift_x_sum/2, shift_xy_sum/3,
-         self_late/2, literal_update/1]).
+         self_late/2, literal_update/1, compound_literal_update/1]).
 
 shift_x(P, Dx) ->
     P#point{x = P#point.x + Dx}.
@@ -35,3 +35,8 @@ self_late(P, Value) ->
 
 literal_update(P) ->
     P#point{x = selected_update_record}.
+
+%% The replacement is one activated compound literal; untouched fields retain
+%% the original record values.
+compound_literal_update(P) ->
+    P#point{x = {selected_update_record, {nested, 17}}}.
