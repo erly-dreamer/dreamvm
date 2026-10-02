@@ -129,7 +129,7 @@ use dreamvm_native_code::{
 use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps};
 #[cfg(test)]
-use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
+use dreamvm_process::ProcessTable;
 
 use dreamvm_term::{
     ActivatedModuleLiteralSelection, ActivatedModuleLiteralSemanticCapability,
@@ -11846,7 +11846,7 @@ mod selected_resident_yielding_snapshot_tests {
             let mut fields = [scope.nil(); 3];
             for (pin, field) in pins.into_iter().zip(&mut fields) {
                 let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-                    let value = builder.existing(&roots[0])?;
+                    let value = builder.existing(roots.get(0).expect("one exact pin root"))?;
                     builder.select_result(value)
                 })
                 .unwrap();
@@ -11854,7 +11854,7 @@ mod selected_resident_yielding_snapshot_tests {
                     .try_term_tail_build(&lease, plan, vec![pin], |atom| {
                         Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
                     })
-                    .unwrap()
+                    .unwrap_or_else(|_| panic!("an exact immediate pin must qualify"))
                 {
                     dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => built,
                     _ => panic!("an existing immediate root needs no capacity"),
