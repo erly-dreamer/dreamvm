@@ -11642,6 +11642,123 @@ mod selected_resident_yielding_snapshot_tests {
             .unwrap();
         let capability = literals.lexical_semantic_capability();
         let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+        // Exact-key ordering of a HAMT descends through its tuple keys. The
+        // resulting need must use the snapshot semantic namespace, not role zero.
+        let nested_literal = erly_etf::Term::Map(
+            (0..33)
+                .map(|key| {
+                    let integer = erly_etf::Term::SmallInteger(key);
+                    (erly_etf::Term::Tuple(vec![integer.clone()]), integer)
+                })
+                .collect(),
+        );
+        let nested_literals = lease
+            .activate_module_literal_image(
+                &[dreamvm_term::ModuleLiteralInput::etf(&nested_literal)],
+                dreamvm_term::ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::new(2).unwrap(),
+                    NonZeroU64::MIN,
+                ),
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let imported = dreamvm_term::ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![nested_literals.select_role(&nested_literals.roles()[0]).unwrap()],
+            &lease,
+        ).unwrap();
+        let mut nested_map = proof.nil();
+        heap.with_term_scope(|mut scope| {
+            let commit = scope
+                .prepare_same_vm_module_literal_batch_install(&lease, imported, |_| {
+                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
+                })
+                .unwrap()
+                .install()
+                .unwrap();
+            commit
+                .into_parts()
+                .0
+                .into_values()
+                .next()
+                .unwrap()
+                .publish_into(&mut nested_map);
+        });
+        wrapper.roots.slots[2].value = Some(nested_map);
+        wrapper.map_snapshots.slots[0].semantic_roots.clear();
+        let mut nested_process =
+            heap.with_term_scope(|scope| super::Process::new_in_term_scope(pid.clone(), scope));
+        nested_process.yielding_bif = Some(wrapper);
+        let snapshot = dreamvm_error::YieldingMapSnapshotId::from_resident_parts(
+            NonZeroU64::new(7).unwrap(),
+            0,
+            NonZeroU64::new(3).unwrap(),
+        );
+        let mut fulfilled_nested_source = false;
+        heap.with_term_scope(|mut scope| {
+            for _ in 0..128 {
+                use dreamvm_term::PreparedResidentMapSnapshotProgress as Progress;
+                let progress = {
+                    let slot = &mut nested_process.yielding_bif.as_mut().unwrap()
+                        .map_snapshots.slots[0];
+                    scope.start_or_resume_resident_map_snapshot(
+                        &lease,
+                        3,
+                        &mut slot.semantics,
+                        dreamvm_term::PreparedMapUpdateResidentRootSet::new(
+                            &[nested_map], &slot.semantic_roots,
+                        ),
+                        &capability,
+                        0,
+                        0,
+                        dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward,
+                        dreamvm_term::RegionSetPersistentMapSnapshotRole::Association,
+                        slot.order,
+                        64,
+                    ).unwrap()
+                };
+                match progress {
+                    Progress::Pending { .. } => {}
+                    Progress::NeedPairCapacity { .. } => nested_process
+                        .reserve_resident_yielding_map_snapshot(snapshot, super::YieldingMapSnapshotReservation::Pair).unwrap(),
+                    Progress::NeedBindingCapacity { .. } => nested_process
+                        .reserve_resident_yielding_map_snapshot(snapshot, super::YieldingMapSnapshotReservation::Binding).unwrap(),
+                    Progress::NeedResidentIdentityCapacity { .. } => nested_process
+                        .reserve_resident_yielding_map_snapshot(snapshot, super::YieldingMapSnapshotReservation::ResidentIdentity).unwrap(),
+                    Progress::NeedScheduleCapacity { .. } => nested_process
+                        .reserve_resident_yielding_map_snapshot(snapshot, super::YieldingMapSnapshotReservation::Schedule).unwrap(),
+                    Progress::NeedResidentSemanticRoot { need, .. } => {
+                        let source_role = need.source_role();
+                        let mut admission = nested_process
+                            .prepare_resident_yielding_map_snapshot_semantic_root(snapshot, need)
+                            .unwrap();
+                        nested_process
+                            .with_resident_yielding_map_snapshot_semantic_root_slots(
+                                &mut admission,
+                                |generation, role, need, source, target| {
+                                    assert_eq!(role, source_role);
+                                    scope.fulfill_nonmoving_lexical_map_update_resident_semantic_root(
+                                        &lease, &capability, source, generation, role, need, target,
+                                    )
+                                },
+                            )
+                            .unwrap()
+                            .unwrap();
+                        nested_process
+                            .finish_resident_yielding_map_snapshot_semantic_root(admission)
+                            .unwrap();
+                        if source_role != 0 {
+                            fulfilled_nested_source = true;
+                            break;
+                        }
+                    }
+                    other => panic!("nested keys must request a descendant: {other:?}"),
+                }
+            }
+        });
+        assert!(fulfilled_nested_source);
+        wrapper = nested_process.yielding_bif.take().unwrap();
+        wrapper.map_snapshots.slots[0].semantics.clear();
+        wrapper.map_snapshots.slots[0].semantic_roots.clear();
         let mut map = proof.nil();
         heap.with_term_scope(|mut scope| {
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {

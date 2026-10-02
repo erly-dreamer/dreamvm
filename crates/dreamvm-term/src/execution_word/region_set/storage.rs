@@ -87896,33 +87896,84 @@ mod tests {
             )
             .unwrap();
         let capability = qualification.lexical_semantic_capability();
-        let mut owner = RegionSetOwner::build(
-            &domain.lease,
-            FreshB5Input {
-                young: FreshDirectInput::empty(),
-                old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
-                    ResidentFlatMapDescriptor::new(
-                        3,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        vec![
-                            ExecutionWord::small(1).unwrap(),
-                            ExecutionWord::small(10).unwrap(),
-                            ExecutionWord::small(2).unwrap(),
-                            ExecutionWord::small(20).unwrap(),
-                            ExecutionWord::small(3).unwrap(),
-                            ExecutionWord::small(30).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
-                ))]
-                .into_boxed_slice(),
-                hamt_descriptors: Box::new([]),
-                descriptor_capacity: 1,
-            },
-        )
-        .unwrap();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), Vec::new()).unwrap(),
+        );
+        let mut owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        let mut map = external_word(1);
+        for number in 1..=3 {
+            let (frozen_key, _) = fragments.tuple_root(&[number]);
+            let hash = store.map_update_hash_for_test(&frozen_key).unwrap();
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let element = builder.small(number)?;
+                let tuple = builder.tuple(&[element])?;
+                builder.select_result(tuple)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+            )
+            .unwrap();
+            let built = owner
+                .install_prepared_term_build(
+                    &domain.lease,
+                    Box::new([map]),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    plan,
+                )
+                .unwrap();
+            map = built.rewritten_existing_roots.as_ref().unwrap()[0];
+            let key = built.exported_root;
+            let value = ExecutionWord::small(number * 10).unwrap();
+            let receipt = owner
+                .prepare_map_update_point_receipt(
+                    &domain.lease,
+                    78,
+                    0,
+                    map,
+                    1,
+                    key,
+                    2,
+                    value,
+                    hash,
+                    PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+                )
+                .unwrap();
+            let RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots,
+                result_root_ordinal,
+                ..
+            } = owner
+                .install_prepared_map_update_point(
+                    &domain.lease,
+                    78,
+                    Box::new([map, key, value]),
+                    receipt,
+                )
+                .unwrap()
+            else {
+                panic!("the new tuple key publishes a resident overlay")
+            };
+            map = rewritten_existing_roots[result_root_ordinal];
+        }
+        let key_number = |owner: &RegionSetOwner, key: ExecutionWord| {
+            let DecodedExecutionWord::Direct(key) = key.decode().unwrap() else {
+                panic!("the admitted tuple key must remain direct");
+            };
+            let source = LiveB5Source::open_region_set_detach(owner).unwrap();
+            let (space, start, _) = source
+                .direct_coordinate(key, RelocationWordLocation::Root(0))
+                .unwrap();
+            source
+                .word(space, start + 1)
+                .unwrap()
+                .decode_execution()
+                .unwrap()
+                .decode()
+                .unwrap()
+        };
         let mut cross_vm_workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
         cross_vm_workspace.receipt_update_generation = Some(79);
         cross_vm_workspace.receipt_source =
@@ -87932,7 +87983,7 @@ mod tests {
                 &cross_vm.lease,
                 79,
                 &mut cross_vm_workspace,
-                PreparedMapUpdateResidentRootSet::new(&[external_word(1)], &[]),
+                PreparedMapUpdateResidentRootSet::new(&[map], &[]),
                 &capability,
                 0,
                 0,
@@ -87960,7 +88011,7 @@ mod tests {
             Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(0)),
             "cross-VM rejection leaves the retained receipt exact"
         );
-        let mut stale_roots = vec![external_word(1)];
+        let mut stale_roots = vec![map];
         let mut stale_workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
         let mut stale_rejected_bind = false;
         let mut skip_stale_collection = true;
@@ -88004,9 +88055,10 @@ mod tests {
             })
         ));
 
-        let mut roots = vec![external_word(1)];
+        let mut roots = vec![map];
         let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
         let mut collected_pending_need = false;
+        let mut observed_nested_source = false;
         let mut observed = Vec::new();
         for position in 0..3 {
             let entry = loop {
@@ -88026,6 +88078,14 @@ mod tests {
                     )
                     .unwrap();
                 match progress {
+                    PreparedResidentMapSnapshotProgress::Pending { work_charged: 1 } => {}
+                    PreparedResidentMapSnapshotProgress::NeedPairCapacity {
+                        work_charged: 0, ..
+                    } => workspace.try_reserve_pending_pair_capacity().unwrap(),
+                    PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
+                        work_charged: 0,
+                        ..
+                    } => workspace.try_reserve_pending_binding_capacity().unwrap(),
                     PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
                         work_charged: 0,
                     } => workspace
@@ -88035,7 +88095,8 @@ mod tests {
                         work_charged: 0,
                         need,
                     } => {
-                        if !collected_pending_need {
+                        observed_nested_source |= need.source_role() > 0;
+                        if !collected_pending_need && need.source_role() > 0 {
                             owner
                                 .compact_stopped_roots(
                                     &domain.lease,
@@ -88095,7 +88156,7 @@ mod tests {
                 }
             };
             assert_eq!(entry.base_checkpoint(), None);
-            let key = roots[entry.key_role().unwrap()].decode().unwrap();
+            let key = key_number(&owner, roots[entry.key_role().unwrap()]);
             let value = roots[entry.value_role().unwrap()].decode().unwrap();
             observed.push((key, value));
             if position < 2 {
@@ -88148,6 +88209,10 @@ mod tests {
             PreparedResidentMapSnapshotProgress::End { work_charged: 0 }
         ));
         assert!(collected_pending_need);
+        assert!(
+            observed_nested_source,
+            "nested keys must request a descendant of an admitted role"
+        );
 
         let mut representation_roots = vec![roots[0]];
         let mut representation = PreparedMapUpdateCandidateSemanticWorkspace::new();
@@ -88176,10 +88241,10 @@ mod tests {
         };
         assert_eq!(entry.base_checkpoint(), None);
         assert_eq!(entry.value_role(), None);
-        assert_eq!(
-            representation_roots[entry.key_role().unwrap()].decode(),
-            Ok(DecodedExecutionWord::Small(3))
-        );
+        assert!(matches!(
+            key_number(&owner, representation_roots[entry.key_role().unwrap()]),
+            DecodedExecutionWord::Small(1..=3)
+        ));
 
         owner.close();
     }
