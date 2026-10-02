@@ -9260,7 +9260,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         schedule.parent_role == *parent_role
                             && schedule.version.same_action_receipt(version)
                             && schedule.entries_are_projectable()
-                            && schedule.entries.len() == *pair_count
+                            && schedule.version.logical_len == *pair_count
+                            && (schedule.has_lookup_prefix()
+                                || schedule.entries.len() == *pair_count)
                     })
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
                 let entry = schedule
@@ -86580,6 +86582,98 @@ mod tests {
             .unwrap(),
             PreparedLexicalSemanticResult::Membership(None)
         );
+        workspace.clear();
+        // Add a later overlay so the first overlay hit also binds its child
+        // and selects its value before the whole schedule is discovered.
+        roots.truncate(2);
+        let key = ExecutionWord::small(2).unwrap();
+        let value = ExecutionWord::small(20).unwrap();
+        let store = owner
+            .map_update_hamt_descriptor(roots[0])
+            .unwrap()
+            .store
+            .clone();
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(2))
+            .unwrap();
+        let receipt = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                58,
+                0,
+                roots[0],
+                2,
+                key,
+                3,
+                value,
+                hash,
+                PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                58,
+                vec![roots[0], roots[1], key, value].into_boxed_slice(),
+                receipt,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots,
+            ..
+        } = commit
+        else {
+            panic!("a second overlay must publish");
+        };
+        roots = rewritten_existing_roots.into_vec();
+        roots.truncate(2);
+        let descriptor = owner.map_update_hamt_descriptor(roots[0]).unwrap();
+        let first = descriptor.origins.map.iter().next().unwrap();
+        let live = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let first_key = live
+            .qualify_resident_map_origin(
+                descriptor,
+                *first.key(),
+                ResidentMapOriginRole::Key,
+                RelocationWordLocation::Root(0),
+            )
+            .unwrap();
+        roots.push(first_key.descriptor.child(first_key.offset).unwrap());
+        workspace.clear();
+        assert_eq!(
+            try_finish_map_update_semantic_pair_for_test(
+                &owner,
+                &domain.lease,
+                &capability,
+                58,
+                &mut workspace,
+                &mut roots,
+                PreparedLexicalSemanticPurpose::GetMapElements,
+                0,
+                2,
+                None,
+                1,
+            )
+            .unwrap(),
+            PreparedLexicalSemanticResult::Membership(Some(1)),
+        );
+        assert_eq!(workspace.hybrid_schedules[0].entries.len(), 2);
+        assert_eq!(workspace.hybrid_schedules[0].version.logical_len, 3);
+        assert!(workspace.hybrid_schedules[0].has_lookup_prefix());
+        let first_overlay = owner
+            .finish_map_update_get_map_elements_selection(
+                &domain.lease,
+                58,
+                &mut workspace,
+                PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                &capability,
+                PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                Some(0),
+                None,
+            )
+            .unwrap();
+        assert_eq!(first_overlay.len(), 1);
+        assert_eq!(workspace.hybrid_schedules[0].entries.len(), 2);
         workspace.clear();
         owner.close();
     }
