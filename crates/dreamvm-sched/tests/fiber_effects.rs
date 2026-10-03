@@ -22,8 +22,8 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::{Delivery, Dest, KernelMask, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{
-    DistMonitorTarget, DistSendTarget, ExitReason, FiberPark, PendingDistMonitor, PendingDistSend,
-    ProcessStatus, SpawnOpts,
+    DistMonitorTarget, DistSendTarget, ExitReason, FiberPark, PendingDistMonitor,
+    PendingOwnedDistSend, ProcessStatus, SpawnOpts,
 };
 use dreamvm_sched::fiber::spawn_fiber as spawn_dream_fiber;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
@@ -297,7 +297,7 @@ fn drive_until_exit(
 fn claim_remote_calls(
     sched: &mut Scheduler,
     expected: usize,
-) -> (Vec<PendingDistMonitor>, Vec<PendingDistSend>) {
+) -> (Vec<PendingDistMonitor>, Vec<PendingOwnedDistSend>) {
     let mut monitors = Vec::new();
     let mut sends = Vec::new();
     for _ in 0..20_000 {
@@ -2050,14 +2050,14 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
 
     let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
-    let down = Term::tuple(vec![
-        atom_b(b"DOWN"),
-        Term::reference(local_ref(&sched, &monitor.ref_)),
-        atom_b(b"process"),
-        Term::pid(remote),
-        atom_b(b"noconnection"),
-    ]);
-    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, down)));
+    sched
+        .dist_inbox_sender()
+        .push(dreamvm_resources::DistEvent::MonitorPExit {
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(fiber_pid.clone()),
+            ref_: monitor.ref_.clone(),
+            from: dreamvm_resources::DistMonitorObject::Pid(remote),
+            reason: dreamvm_resources::SelectedEtfExitReason::Noconnection,
+        });
 
     let (reason, _) =
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the DOWN must resume the fiber");
@@ -2097,14 +2097,21 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
 
     let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
-    let down = Term::tuple(vec![
-        atom_b(b"DOWN"),
-        Term::reference(local_ref(&sched, &monitor.ref_)),
-        atom_b(b"process"),
-        Term::pid(remote),
-        atom_b(b"shutdown"),
-    ]);
-    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&fiber_pid, down)));
+    sched
+        .dist_inbox_sender()
+        .push(dreamvm_resources::DistEvent::MonitorPExit {
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(fiber_pid.clone()),
+            ref_: monitor.ref_.clone(),
+            from: dreamvm_resources::DistMonitorObject::Pid(remote),
+            reason: dreamvm_resources::SelectedEtfExitReason::abnormal(
+                dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+                    &erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
+                    sched.vm_identity_domain(),
+                    dreamvm_etf::SelectedEtfTermBuildLimits::new(16, 1024),
+                )
+                .expect("compile the exact remote exit reason"),
+            ),
+        });
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the remote exit DOWN must resume the fiber");
@@ -2607,14 +2614,14 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
 
     let (mut monitors, _requests) = claim_remote_calls(&mut sched, 1);
     let monitor = monitors.pop().expect("remote multi-call monitor queued");
-    let down = Term::tuple(vec![
-        atom_b(b"DOWN"),
-        Term::reference(local_ref(&sched, &monitor.ref_)),
-        atom_b(b"process"),
-        Term::pid(remote),
-        atom_b(b"noconnection"),
-    ]);
-    assert!(sched.test_with_resident_ops(|residents| residents.deliver_routed(&client, down)));
+    sched
+        .dist_inbox_sender()
+        .push(dreamvm_resources::DistEvent::MonitorPExit {
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(client.clone()),
+            ref_: monitor.ref_.clone(),
+            from: dreamvm_resources::DistMonitorObject::Pid(remote),
+            reason: dreamvm_resources::SelectedEtfExitReason::Noconnection,
+        });
 
     let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("noconnection must complete the remote slot");
