@@ -47,6 +47,12 @@ fn build_vm() -> Vm {
         dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("otp/erlang fixture present"),
     )
     .expect("otp/erlang must load");
+    // demonitor/2 with flush enters the pinned selective-receive wrapper.
+    vm.load_bytes(
+        dreamvm_test_fixtures::otp_fixture_bytes("erts_internal")
+            .expect("otp/erts_internal fixture present"),
+    )
+    .expect("otp/erts_internal must load");
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
     )
