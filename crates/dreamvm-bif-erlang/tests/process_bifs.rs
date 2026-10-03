@@ -20,6 +20,26 @@ use dreamvm_term::{Pid, ReprView, Term};
 // Helpers
 // ---------------------------------------------------------------------------
 
+// Real selected-runtime replacements retain local identities inside BEAM.
+fn selected_case(function: &str, case: &str) -> dreamvm_test_harness::CallResult {
+    let mut harness = dreamvm_test_harness::Harness::new();
+    harness.load_fixture("process_bifs_selected").expect("committed process fixture");
+    harness.call("process_bifs_selected", function, &[erly_etf::Term::Atom(
+        erly_symbols::Atom::from_utf8(case.as_bytes()).unwrap(),
+    )])
+}
+fn selected_badarg(function: &str, case: &str) {
+    let exception = selected_case(function, case).expect_exception();
+    let (class, _, reason, _) = exception.into_parts();
+    assert_eq!(class, dreamvm_error::Class::Error);
+    assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("badarg")));
+}
+fn selected_true(function: &str, case: &str) {
+    selected_case(function, case).expect_value(
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")));
+}
+
 fn make_table() -> ProcessTable {
     ProcessTable::new(Arc::new(AtomTable::default()))
 }
@@ -74,49 +94,12 @@ fn dispatch(
 
 #[test]
 fn group_leader_0_returns_self_when_unset() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let result = dispatch(&table, "erlang", "group_leader", 0, &caller, &[], &mut pt)
-        .expect("group_leader/0 must not raise");
-
-    // When group_leader is None (unset), the BIF returns self().
-    match result.view() {
-        ReprView::Pid(p) => assert_eq!(p, &caller, "unset group_leader must return self()"),
-        other => panic!("expected Pid, got {other:?}"),
-    }
+    selected_true("group", "unset");
 }
 
 #[test]
 fn group_leader_0_returns_set_leader() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let leader = spawn_in(&mut pt);
-
-    // Set the GL via group_leader/2.
-    let leader_term = Term::pid(leader.clone());
-    let caller_term = Term::pid(caller.clone());
-    dispatch(
-        &table,
-        "erlang",
-        "group_leader",
-        2,
-        &caller,
-        &[leader_term, caller_term],
-        &mut pt,
-    )
-    .expect("group_leader/2 must not raise");
-
-    // group_leader/0 should now return the set leader.
-    let result = dispatch(&table, "erlang", "group_leader", 0, &caller, &[], &mut pt)
-        .expect("group_leader/0 must not raise after GL set");
-
-    match result.view() {
-        ReprView::Pid(p) => assert_eq!(p, &leader, "group_leader/0 must return the set leader"),
-        other => panic!("expected Pid, got {other:?}"),
-    }
+    selected_true("group", "set");
 }
 
 // ---------------------------------------------------------------------------
@@ -125,32 +108,7 @@ fn group_leader_0_returns_set_leader() {
 
 #[test]
 fn group_leader_2_returns_true_on_success() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let leader = spawn_in(&mut pt);
-    let target = spawn_in(&mut pt);
-
-    let leader_term = Term::pid(leader.clone());
-    let target_term = Term::pid(target.clone());
-
-    let result = dispatch(
-        &table,
-        "erlang",
-        "group_leader",
-        2,
-        &caller,
-        &[leader_term, target_term],
-        &mut pt,
-    )
-    .expect("group_leader/2 must not raise");
-
-    match result.view() {
-        ReprView::Atom(a) => {
-            assert_eq!(a.atom().as_str(), "true", "group_leader/2 must return true")
-        }
-        other => panic!("expected atom 'true', got {other:?}"),
-    }
+    selected_true("group", "success");
 }
 
 #[test]
@@ -182,79 +140,17 @@ fn group_leader_2_accepts_external_leader_for_local_target() {
 
 #[test]
 fn group_leader_2_raises_badarg_for_non_pid_leader() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let target = spawn_in(&mut pt);
-
-    let not_a_pid = Term::from(42_i64);
-    let target_term = Term::pid(target.clone());
-
-    let err = dispatch(
-        &table,
-        "erlang",
-        "group_leader",
-        2,
-        &caller,
-        &[not_a_pid, target_term],
-        &mut pt,
-    )
-    .expect_err("group_leader/2 must raise badarg for non-pid leader");
-
-    assert_eq!(
-        err.class,
-        dreamvm_error::Class::Error,
-        "exception class must be error"
-    );
+    selected_badarg("group", "non_pid_leader");
 }
 
 #[test]
 fn group_leader_2_raises_badarg_for_non_pid_target() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let leader = spawn_in(&mut pt);
-
-    let leader_term = Term::pid(leader.clone());
-    let not_a_pid = Term::from(42_i64);
-
-    let err = dispatch(
-        &table,
-        "erlang",
-        "group_leader",
-        2,
-        &caller,
-        &[leader_term, not_a_pid],
-        &mut pt,
-    )
-    .expect_err("group_leader/2 must raise badarg for non-pid target");
-
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    selected_badarg("group", "non_pid_target");
 }
 
 #[test]
 fn group_leader_2_raises_badarg_for_dead_target() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let leader = spawn_in(&mut pt);
-    let dead_target = dead_pid(&pt); // not in the process table
-
-    let leader_term = Term::pid(leader.clone());
-    let dead_term = Term::pid(dead_target.clone());
-
-    let err = dispatch(
-        &table,
-        "erlang",
-        "group_leader",
-        2,
-        &caller,
-        &[leader_term, dead_term],
-        &mut pt,
-    )
-    .expect_err("group_leader/2 must raise badarg for a dead target pid");
-
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    selected_badarg("group", "dead_target");
 }
 
 // ---------------------------------------------------------------------------
@@ -860,102 +756,22 @@ fn abs_true_opts() -> Term {
 
 #[test]
 fn start_timer_3_over_monotonic_end_raises_badarg() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    // A relative delay far past ERTS_MONOTONIC_END (~274 years): OTP badarg.
-    let err = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        3,
-        &caller,
-        &[
-            Term::from(OTP_MONOTONIC_END_MS + 1_000_000),
-            dest,
-            atom_term("x"),
-        ],
-        &mut pt,
-    )
-    .expect_err("start_timer/3 past ERTS_MONOTONIC_END must raise badarg");
-    assert_badarg(&err, "start_timer/3 over-limit");
+    selected_badarg("timer", "start_relative_over_end");
 }
 
 #[test]
 fn send_after_3_over_monotonic_end_raises_badarg() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let err = dispatch(
-        &table,
-        "erlang",
-        "send_after",
-        3,
-        &caller,
-        &[
-            Term::from(OTP_MONOTONIC_END_MS + 1_000_000),
-            dest,
-            atom_term("x"),
-        ],
-        &mut pt,
-    )
-    .expect_err("send_after/3 past ERTS_MONOTONIC_END must raise badarg");
-    assert_badarg(&err, "send_after/3 over-limit");
+    selected_badarg("timer", "send_relative_over_end");
 }
 
 #[test]
 fn start_timer_4_abs_over_monotonic_end_raises_badarg() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    // An ABSOLUTE deadline one ms past the fixed end boundary: OTP badarg.
-    let err = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        4,
-        &caller,
-        &[
-            Term::from(OTP_MONOTONIC_END_MS + 1),
-            dest,
-            atom_term("x"),
-            abs_true_opts(),
-        ],
-        &mut pt,
-    )
-    .expect_err("start_timer/4 {abs,true} past end must raise badarg");
-    assert_badarg(&err, "start_timer/4 abs over-limit");
+    selected_badarg("timer", "start_absolute_over_end");
 }
 
 #[test]
 fn send_after_4_abs_over_monotonic_end_raises_badarg() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let err = dispatch(
-        &table,
-        "erlang",
-        "send_after",
-        4,
-        &caller,
-        &[
-            Term::from(OTP_MONOTONIC_END_MS + 1),
-            dest,
-            atom_term("x"),
-            abs_true_opts(),
-        ],
-        &mut pt,
-    )
-    .expect_err("send_after/4 {abs,true} past end must raise badarg");
-    assert_badarg(&err, "send_after/4 abs over-limit");
+    selected_badarg("timer", "send_absolute_over_end");
 }
 
 #[test]
@@ -1001,29 +817,7 @@ fn start_timer_4_abs_at_monotonic_end_succeeds() {
 
 #[test]
 fn start_timer_3_small_time_still_succeeds() {
-    // Guard against an over-eager bound: an ordinary short relative delay must
-    // keep working (the bound only rejects past-end values).
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dest = Term::pid(caller.clone());
-
-    let r = dispatch(
-        &table,
-        "erlang",
-        "start_timer",
-        3,
-        &caller,
-        &[Term::from(50_i64), dest, atom_term("x")],
-        &mut pt,
-    )
-    .expect("start_timer/3 with a 50ms delay must succeed");
-    assert!(
-        matches!(r.view(), ReprView::Ref(_)),
-        "a normal short timer must return a ref"
-    );
-    let _ = dispatch(&table, "erlang", "cancel_timer", 1, &caller, &[r], &mut pt)
-        .expect("cancel must not raise");
+    selected_true("timer", "short");
 }
 
 // ---------------------------------------------------------------------------
