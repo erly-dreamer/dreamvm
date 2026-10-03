@@ -1412,6 +1412,7 @@ mod tests {
 
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
         let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut sched = Scheduler::new(AtomTable::default(), bifs);
@@ -1490,6 +1491,7 @@ mod tests {
 
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
         let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut sched = Scheduler::new(AtomTable::default(), bifs);
@@ -1544,6 +1546,7 @@ mod tests {
 
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
         let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut sched = Scheduler::new(AtomTable::default(), bifs);
@@ -1567,6 +1570,7 @@ mod tests {
     fn kernel_io_bring_up_boot_succeeds_with_no_user_yet() {
         let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
         let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut sched = Scheduler::new(AtomTable::default(), bifs);
