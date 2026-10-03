@@ -2600,9 +2600,14 @@ CPU queue; all-family queries also include IO. Active-task queries include
 currently executing work. Lists and totals follow
 `erl_bif_info.c::statistics_1` and `erl_process.c::erts_run_queues_len`.
 Scheduler wall-time statistics return `undefined` while disabled. Enabled
-queries raise `notsup`: the retained wall-time producer measures normal dispatch
-only and lacks exact active scheduler and dirty-thread spans. Its partial
-records are not exposed as complete statistics.
+queries raise `notsup` until stable dirty scheduler execution seats supply
+those records. Normal-home wall clocks share actual live phase boundaries,
+settle ongoing prefixes, and include scheduler work while excluding sleep and
+paused outer invocations. Enabling resets wall counters independently of
+microstate counters; disabling settles and freezes them. The preloaded public
+wrapper and `kernel_refc` own per-caller enable counts and monitor cleanup;
+only the low-level mode writer is native. Normal component records are not
+exposed as complete statistics.
 
 The selected microstate reader settles live normal-home phase prefixes under
 its per-VM counter lock and emits canonical state maps, including pristine
@@ -2635,9 +2640,9 @@ Prior values and validation inputs are observed together, while caller heap
 construction and resource retirement run outside the guard. Publication
 rechecks that revision and live sequential-tracer validity before installing
 the terminal and updating the existing scalar owners. Refusal preserves the
-prior state. Both internal wall-time entry points reach this same effect;
-both return the previous boolean without a separate yielding mutation or
-thread-local VM fallback.
+prior state. The native low-level wall-time writer returns the prior boolean
+through this effect. The public internal wrapper remains BEAM code and
+reaches that writer through `kernel_refc` after reference-count transitions.
 
 `VmRegistries` retains only the current selected system-profile settings,
 canonical trace sessions, scalar system-flag owners, and canonical owned

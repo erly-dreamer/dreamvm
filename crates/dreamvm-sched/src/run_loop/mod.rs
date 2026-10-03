@@ -4492,9 +4492,6 @@ impl Scheduler {
             };
             dreamvm_gc::set_stack_words(task.interp.stack_words);
 
-            let sched_wall_time_on = dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(
-                &slot.env.vm_registries,
-            );
             let long_schedule_timing_on =
                 dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
                     &slot.env.vm_registries,
@@ -4553,7 +4550,7 @@ impl Scheduler {
             ) = loop {
 
                 msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Emulator);
-                slot_timing_on = sched_wall_time_on || long_schedule_timing_on;
+                slot_timing_on = long_schedule_timing_on;
 
                 if let Some(pending) = task.pending_fiber_relationship.take() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
@@ -7160,64 +7157,6 @@ impl Scheduler {
             // (the Drained arm above, OTP `sched_waiting`). A process scheduled out
             // that leaves other runnable work does not idle the scheduler, so no
             // `inactive` is due -- the scheduler stays active for the next slot.
-
-            // Scheduler wall-time accumulation (`scheduler_wall_time`).
-            //
-            // When measurement is enabled, the dispatch slot span (`slot_elapsed`,
-            // the `Dispatcher::run` call) is the scheduler's *active* (busy) time
-            // for this slot -- the per-scheduler `ActiveTime` of
-            // `statistics(scheduler_wall_time)`. We charge it both to this
-            // scheduler's per-id active accumulator (the real multi-scheduler
-            // `[{Id, Active, Total}]` shape) and to the global `active_us` mirror
-            // that the single-scheduler `statistics(scheduler_wall_time)` interp
-            // handler reads. `TotalTime` is wall-clock-since-enable, computed at
-            // gather time from the shared epoch (NOT summed here), so utilisation =
-            // Active/Total reflects the scheduler's busy fraction of wall time
-            // rather than the always-1.0 active==total of summed slot spans.
-            //
-            // Disabled is one `Relaxed` bool load with no further work (OTP's
-            // zero-cost-when-disabled contract). This mirrors OTP's
-            // `sched_wall_time_change(esdp, 1 /* working */)` bracket around each
-            // process context-switch.
-            //
-            // OTP source: `erts/emulator/beam/erl_process.c` (`sched_wall_time`).
-            if sched_wall_time_on && let Some(slot_elapsed) = slot_elapsed {
-                use std::sync::atomic::Ordering;
-                let elapsed_us = slot_elapsed.as_micros() as u64;
-                dreamvm_bif_erlang::scheduler_wall_time::record_active(
-                    &slot.env.vm_registries,
-                    slot.id.get(),
-                    elapsed_us,
-                );
-                // Global mirrors for the single-scheduler `statistics(scheduler_
-                // wall_time)` interp handler: `active_us` is the summed busy time,
-                // `total_us` is refreshed to wall-since-enable so the handler reads
-                // an honest `Active <= Total` pair (the handler cannot compute the
-                // epoch delta itself -- it lives in `dreamvm-interp`, which does not
-                // own the scheduler clock). Updated at slot end so `total_us` is at
-                // most one slot stale.
-                //
-                // The summed `active_us` is the right value at the shipped N=1
-                // default (one scheduler, active <= wall). At N>1 the summed busy
-                // time across concurrently-running schedulers could exceed wall, so
-                // we clamp to `total_us` to keep the single-line handler's
-                // `Active <= Total` invariant; the faithful per-scheduler triples
-                // come from `scheduler_wall_time::statistics_result` (the
-                // multi-scheduler accessor) instead.
-                let total_us = dreamvm_bif_erlang::scheduler_wall_time::total_us_since_enable(
-                    &slot.env.vm_registries,
-                );
-                let prev_active = slot.env.vm_registries.active_us.load(Ordering::Relaxed);
-                let new_active = prev_active.saturating_add(elapsed_us).min(total_us);
-                slot.env
-                    .vm_registries
-                    .active_us
-                    .store(new_active, Ordering::Relaxed);
-                slot.env
-                    .vm_registries
-                    .total_us
-                    .store(total_us, Ordering::Relaxed);
-            }
 
             // system_monitor({long_schedule, N}) hook.
             //

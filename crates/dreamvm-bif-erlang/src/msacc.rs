@@ -122,6 +122,7 @@ impl MsaccState {
 pub struct MsaccCounters {
     // The current home phase is retained even while accumulation is disabled.
     live_span: Option<LiveSpan>,
+    wall_active_ns: u64,
     /// Nanoseconds in the `aux` state (per-slot drains).
     pub aux_ns: u64,
     /// Nanoseconds in the `emulator` state (BEAM dispatch).
@@ -141,8 +142,14 @@ struct LiveSpan {
 }
 
 impl MsaccCounters {
-    fn settle_live_span(&mut self, now: std::time::Instant, enabled: bool) {
+    fn settle_live_span(&mut self, now: std::time::Instant, enabled: bool, wall_enabled: bool) {
         if let Some(span) = self.live_span {
+            if wall_enabled && span.state != MsaccState::Sleep {
+                self.wall_active_ns = self.wall_active_ns.saturating_add(
+                    u64::try_from(now.saturating_duration_since(span.start).as_nanos())
+                        .unwrap_or(u64::MAX),
+                );
+            }
             if enabled {
                 self.add(
                     span.state,
@@ -285,7 +292,12 @@ pub fn transition_home_phase(
     let now = std::time::Instant::now();
     let enabled = vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let home = counters.entry(sched_id).or_default();
-    home.settle_live_span(now, enabled);
+    home.settle_live_span(
+        now,
+        enabled,
+        vm.wall_time_enabled
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
     home.live_span = state.map(|state| LiveSpan { state, start: now });
 }
 
@@ -305,9 +317,90 @@ pub fn settle_live_home_prefixes(
     let now = std::time::Instant::now();
     let enabled = vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed);
     for home in counters.values_mut() {
-        home.settle_live_span(now, enabled);
+        home.settle_live_span(
+            now,
+            enabled,
+            vm.wall_time_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
     }
     counters
+}
+
+/// Change normal-home wall accounting at the exact shared phase boundary.
+///
+/// The selected caller must publish its prior result before calling this
+/// writer. Enabling resets only wall counters; microstate counters and actual
+/// phases remain intact. Disabling settles and freezes the active prefixes.
+///
+/// # Panics
+///
+/// Panics if an accounting owner lock is poisoned.
+pub fn set_wall_time_enabled(vm: &crate::vm_registries::VmRegistries, enable: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut homes = vm.msacc_counters.lock().expect("msacc_counters poisoned");
+    let previous = vm.wall_time_enabled.load(Ordering::Relaxed);
+    if previous == enable {
+        return previous;
+    }
+    let now = std::time::Instant::now();
+    let msacc_enabled = vm.msacc_enabled.load(Ordering::Relaxed);
+    for home in homes.values_mut() {
+        home.settle_live_span(now, msacc_enabled, previous);
+        if enable {
+            home.wall_active_ns = 0;
+        }
+    }
+    if enable {
+        *vm.sched_wall_enabled_at
+            .lock()
+            .expect("wall epoch poisoned") = Some(now);
+    }
+    vm.wall_time_enabled.store(enable, Ordering::Relaxed);
+    previous
+}
+
+/// Settle and copy the actual normal-home wall clocks, including offline homes.
+///
+/// This is a component snapshot, not the complete BEAM result: dirty scheduler
+/// records must come from their own actual execution seats before publication.
+///
+/// # Errors
+///
+/// Returns allocation failure before constructing snapshot rows.
+///
+/// # Panics
+///
+/// Panics if an accounting owner lock is poisoned or a scheduler ID exceeds u32.
+pub fn normal_wall_time_snapshot(
+    vm: &crate::vm_registries::VmRegistries,
+) -> Result<Option<Vec<(u32, u64, u64)>>, std::collections::TryReserveError> {
+    use std::sync::atomic::Ordering;
+    let mut homes = vm.msacc_counters.lock().expect("msacc_counters poisoned");
+    if !vm.wall_time_enabled.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let now = std::time::Instant::now();
+    let epoch = vm
+        .sched_wall_enabled_at
+        .lock()
+        .expect("wall epoch poisoned");
+    let elapsed =
+        now.saturating_duration_since(epoch.expect("enabled wall accounting has its epoch"));
+    let total = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let msacc_enabled = vm.msacc_enabled.load(Ordering::Relaxed);
+    for home in homes.values_mut() {
+        home.settle_live_span(now, msacc_enabled, true);
+    }
+    let count = vm.total_schedulers.load(Ordering::Relaxed);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count)?;
+    for id in 1..=count {
+        let id = u32::try_from(id).expect("configured scheduler identity fits u32");
+        let active = homes.get(&id).map_or(0, |home| home.wall_active_ns / 1_000);
+        rows.push((id, active, total));
+    }
+    Ok(Some(rows))
 }
 
 /// Set the msacc enable flag, returning the prior state as a boolean.
@@ -335,7 +428,7 @@ pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option
     if changes {
         let now = std::time::Instant::now();
         for home in counters.values_mut() {
-            home.settle_live_span(now, prev);
+            home.settle_live_span(now, prev, vm.wall_time_enabled.load(Ordering::Relaxed));
         }
     }
     match new_state {
@@ -345,11 +438,13 @@ pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option
         None => {
             counters.retain(|_, home| {
                 let live_span = home.live_span;
+                let wall_active_ns = home.wall_active_ns;
                 *home = MsaccCounters {
                     live_span,
+                    wall_active_ns,
                     ..MsaccCounters::default()
                 };
-                live_span.is_some()
+                live_span.is_some() || wall_active_ns != 0
             });
         }
         Some(_) => {}
@@ -396,10 +491,29 @@ mod tests {
         assert_eq!(vm.msacc_counters.lock().unwrap()[&1].emulator_ns, retained);
         assert!(!set_enabled_on(&vm, Some(true)));
 
+        assert!(!set_wall_time_enabled(&vm, true));
+        let rows = normal_wall_time_snapshot(&vm).unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 1);
+        assert!(rows[0].1 <= rows[0].2);
+        let before_reset = vm.msacc_counters.lock().unwrap()[&1].wall_active_ns;
+        assert!(set_enabled_on(&vm, None));
+        assert!(vm.msacc_counters.lock().unwrap()[&1].wall_active_ns >= before_reset);
+        let before_wall_noop = vm.msacc_counters.lock().unwrap()[&1];
+        assert!(set_wall_time_enabled(&vm, true));
+        assert_eq!(vm.msacc_counters.lock().unwrap()[&1], before_wall_noop);
+
         let inner_vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
         {
             let inner = HomePhaseScope::enter(std::sync::Arc::clone(&inner_vm), 2, MsaccState::Aux);
             assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_none());
+            let paused_wall = vm.msacc_counters.lock().unwrap()[&1].wall_active_ns;
+            let rows = normal_wall_time_snapshot(&vm).unwrap().unwrap();
+            assert!(rows[0].1 <= rows[0].2);
+            assert_eq!(
+                vm.msacc_counters.lock().unwrap()[&1].wall_active_ns,
+                paused_wall
+            );
             inner.set_phase(MsaccState::Gc);
             assert_eq!(
                 inner_vm.msacc_counters.lock().unwrap()[&2]
@@ -461,6 +575,22 @@ mod tests {
                 .state,
             MsaccState::Emulator
         );
+        assert!(set_wall_time_enabled(&vm, false));
+        let frozen_wall = vm.msacc_counters.lock().unwrap()[&1].wall_active_ns;
+        assert!(normal_wall_time_snapshot(&vm).unwrap().is_none());
+        drop(settle_live_home_prefixes(&vm));
+        assert_eq!(
+            vm.msacc_counters.lock().unwrap()[&1].wall_active_ns,
+            frozen_wall
+        );
+        // A fresh enable resets only wall counters, leaving the phase and
+        // independently accumulating microstate values intact.
+        let msacc_before = vm.msacc_counters.lock().unwrap()[&1];
+        assert!(!set_wall_time_enabled(&vm, true));
+        let reenabled = vm.msacc_counters.lock().unwrap()[&1];
+        assert_eq!(reenabled.wall_active_ns, 0);
+        assert!(reenabled.emulator_ns >= msacc_before.emulator_ns);
+        assert_eq!(reenabled.live_span.unwrap().state, MsaccState::Emulator);
         drop(home);
         assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_none());
     }

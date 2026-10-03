@@ -2849,8 +2849,8 @@ fn system_flag_negative_value_raises_badarg() {
 // Task #120: erts_internal:scheduler_wall_time/1 + erlang:statistics/1
 //,-------------------------------------------------------------------------
 
-/// `erts_internal:scheduler_wall_time(true)` returns a list with one
-/// `{SchedId, ActiveUs, TotalUs}` tuple after some work has been done.
+/// Enabling wall-time measurement exposes normal and dirty CPU scheduler
+/// `{SchedId, ActiveUs, TotalUs}` records through `statistics/1`.
 /// The values must be non-negative integers and `TotalUs >= ActiveUs`.
 #[test]
 fn scheduler_wall_time_enable_returns_accumulator_list() {
@@ -2877,14 +2877,15 @@ fn scheduler_wall_time_enable_returns_accumulator_list() {
              SWT = erlang:statistics(scheduler_wall_time),\n\
              % Disable again (cleanup).\n\
              _DisablePrev = erts_internal:scheduler_wall_time(false),\n\
-             {Prev, SWT}.\n",
+             {Prev, SWT, erlang:system_info(schedulers) +\n\
+              erlang:system_info(dirty_cpu_schedulers)}.\n",
     );
 
     let value = drive_caller(&dir, "swt_enable");
     let Term::Tuple(elems) = &value else {
-        panic!("expected 2-tuple, got {value:?}");
+        panic!("expected result tuple, got {value:?}");
     };
-    assert_eq!(elems.len(), 2, "expected {{Prev, SWT}} 2-tuple");
+    assert_eq!(elems.len(), 3, "expected {{Prev, SWT, Count}} tuple");
 
     // Prev must be `false` (measurement was disabled before this call).
     match &elems[0] {
@@ -2914,7 +2915,7 @@ fn scheduler_wall_time_enable_returns_accumulator_list() {
                     Some(n) => n,
                     other => panic!("TotalUs must be int, got {other:?}"),
                 };
-                assert_eq!(id, 1, "single scheduler must have id 1");
+                assert_eq!(id, (count + 1) as i64, "scheduler ids are contiguous");
                 assert!(active >= 0, "active_us must be >= 0");
                 assert!(total >= 0, "total_us must be >= 0");
                 assert!(
@@ -2927,19 +2928,16 @@ fn scheduler_wall_time_enable_returns_accumulator_list() {
         count += 1;
     }
     assert_eq!(
-        count, 1,
-        "single scheduler: list must have exactly one entry"
+        count as i64,
+        term_to_i64(&elems[2]).expect("scheduler count"),
+        "wall-time includes normal and dirty CPU scheduler seats"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// At `+S3`, `erlang:statistics(scheduler_wall_time)` returns one entry per
-/// normal scheduler (ids 1, 2, 3), with `Active=0` for the idle ones,
-/// matching OTP's one-record-per-scheduler gather
-/// (`erl_process.c::erts_get_sched_wall_time`). This harness drives a single
-/// scheduler thread, so only scheduler 1 records busy time; 2 and 3 are idle
-/// and must still appear with `Active=0`.
+/// Wall-time reports every normal scheduler and dirty CPU scheduler seat,
+/// including normal schedulers that this single-threaded harness leaves idle.
 #[test]
 fn scheduler_wall_time_reports_all_schedulers_at_plus_s3() {
     let Some(erlc) = erlc_path() else {
@@ -2960,14 +2958,19 @@ fn scheduler_wall_time_reports_all_schedulers_at_plus_s3() {
              _ = erlang:abs(-42),\n\
              SWT = erlang:statistics(scheduler_wall_time),\n\
              _ = erts_internal:scheduler_wall_time(false),\n\
-             SWT.\n",
+             {SWT, erlang:system_info(schedulers) +\n\
+              erlang:system_info(dirty_cpu_schedulers)}.\n",
     );
 
     let value = drive_caller_with_scheduler_count(&dir, "swt_s3", 3);
 
     // Collect the {Id, Active, Total} triples, sorted-by-id as DREAM emits.
     let mut ids = Vec::new();
-    let cur = value.clone();
+    let Term::Tuple(fields) = &value else {
+        panic!("expected wall-time and count");
+    };
+    let expected = term_to_i64(&fields[1]).expect("scheduler count");
+    let cur = fields[0].clone();
     for head in collect_list(&cur).iter() {
         match head {
             Term::Tuple(t) if t.len() == 3 => {
@@ -2985,17 +2988,16 @@ fn scheduler_wall_time_reports_all_schedulers_at_plus_s3() {
     }
     assert_eq!(
         ids,
-        vec![1, 2, 3],
-        "+S3 must report one entry per normal scheduler (ids 1,2,3)"
+        (1..=expected).collect::<Vec<_>>(),
+        "wall-time must report all normal and dirty CPU scheduler ids"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// OTP gathers statistics from every normal scheduler, including schedulers
-/// parked by `+S N:M`. With four total and two online schedulers, both
-/// scheduler wall-time and DREAM's normal-scheduler msacc subset therefore
-/// contain four records rather than two.
+/// parked by `+S N:M`. Wall-time also includes dirty CPU seats, while
+/// DREAM's normal-scheduler msacc subset contains all four normal records.
 #[test]
 fn scheduler_statistics_include_offline_schedulers_at_plus_s4_2() {
     let Some(erlc) = erlc_path() else {
@@ -3016,7 +3018,8 @@ fn scheduler_statistics_include_offline_schedulers_at_plus_s4_2() {
              MSA = erlang:statistics(microstate_accounting),\n\
              Result = {erlang:system_info(schedulers),\n\
                        erlang:system_info(schedulers_online),\n\
-                       erlang:length(SWT), erlang:length(MSA)},\n\
+                       erlang:length(SWT), erlang:length(MSA),\n\
+                       erlang:system_info(dirty_cpu_schedulers)},\n\
              _ = erts_internal:scheduler_wall_time(false),\n\
              Result.\n",
     );
@@ -3032,7 +3035,10 @@ fn scheduler_statistics_include_offline_schedulers_at_plus_s4_2() {
             other => panic!("statistics fixture field must be an integer, got {other:?}"),
         })
         .collect();
-    assert_eq!(values, vec![4, 2, 4, 4]);
+    assert_eq!(values[0], 4);
+    assert_eq!(values[1], 2);
+    assert_eq!(values[2], 4 + values[4]);
+    assert_eq!(values[3], 4);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3106,7 +3112,7 @@ fn scheduler_wall_time_disable_returns_undefined_from_statistics() {
 
     let value = drive_caller(&dir, "swt_disable");
     let Term::Tuple(elems) = &value else {
-        panic!("expected 2-tuple, got {value:?}");
+        panic!("expected result tuple, got {value:?}");
     };
     assert_eq!(elems.len(), 2);
 
@@ -3160,37 +3166,38 @@ fn scheduler_wall_time_re_enable_resets_accumulators() {
 
     let value = drive_caller(&dir, "swt_reset");
 
-    // Must be a list with one entry.
+    // Every normal and dirty CPU scheduler record must remain well-formed.
     match &value {
-        Term::List { elements, tail } if elements.len() == 1 => {
-            let head = &elements[0];
-            // Tail must be nil (single-element list).
-            assert!(
-                matches!(tail.as_ref(), Term::Nil),
-                "single-scheduler list must have one element"
-            );
-            match head {
-                Term::Tuple(t) if t.len() == 3 => {
-                    // After reset, both counters start from 0.  We cannot
-                    // assert total == 0 (slots may fire between enable and
-                    // the statistics call), but we can assert both are >= 0
-                    // and that the entry is well-formed.
-                    let active = match term_to_i64(&t[1]) {
-                        Some(n) => n,
-                        other => panic!("ActiveUs must be int, got {other:?}"),
-                    };
-                    let total = match term_to_i64(&t[2]) {
-                        Some(n) => n,
-                        other => panic!("TotalUs must be int, got {other:?}"),
-                    };
-                    assert!(active >= 0, "active_us after reset must be >= 0");
-                    assert!(total >= 0, "total_us after reset must be >= 0");
-                    assert!(
-                        total >= active,
-                        "total ({total}) must be >= active ({active}) after reset"
-                    );
+        Term::List { elements, tail } if !elements.is_empty() => {
+            for head in elements {
+                // The gathered scheduler list must be proper.
+                assert!(
+                    matches!(tail.as_ref(), Term::Nil),
+                    "wall-time list must be proper"
+                );
+                match head {
+                    Term::Tuple(t) if t.len() == 3 => {
+                        // After reset, both counters start from 0.  We cannot
+                        // assert total == 0 (slots may fire between enable and
+                        // the statistics call), but we can assert both are >= 0
+                        // and that the entry is well-formed.
+                        let active = match term_to_i64(&t[1]) {
+                            Some(n) => n,
+                            other => panic!("ActiveUs must be int, got {other:?}"),
+                        };
+                        let total = match term_to_i64(&t[2]) {
+                            Some(n) => n,
+                            other => panic!("TotalUs must be int, got {other:?}"),
+                        };
+                        assert!(active >= 0, "active_us after reset must be >= 0");
+                        assert!(total >= 0, "total_us after reset must be >= 0");
+                        assert!(
+                            total >= active,
+                            "total ({total}) must be >= active ({active}) after reset"
+                        );
+                    }
+                    other => panic!("expected 3-tuple in list, got {other:?}"),
                 }
-                other => panic!("expected 3-tuple in list, got {other:?}"),
             }
         }
         other => panic!("expected non-empty list from swt_reset, got {other:?}"),

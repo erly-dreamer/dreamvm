@@ -620,48 +620,11 @@ pub struct VmRegistries {
     pub(crate) line_bp_count: AtomicUsize,
 
     // -----------------------------------------------------------------------
-    // Scheduler wall-time accumulators
-    // -----------------------------------------------------------------------
-    //
-    // OTP tracks per-scheduler active/total wall-time in `ErtsSchedulerData`
-    // (`erl_process.c::erts_get_sched_wall_time`).  DREAM has one scheduler;
-    // the single-entry list `[{1, ActiveUs, TotalUs}]` mirrors the OTP shape.
-    //
-    // Semantics:
-    //   - `total_us` -- microseconds elapsed in dispatched slots since
-    //     measurement was last enabled.  Updated by `Scheduler::run_one` for
-    //     every slot that executes a process.
-    //   - `active_us` -- same as `total_us` for now; DREAM's single scheduler
-    //     is "working" any time a slot fires (there is no idle-spin inside the
-    //     slot loop: when the pool is drained, `run_one` returns `Drained`
-    //     without entering the timing block at all).  The field is kept separate
-    //     to match OTP's two-counter contract and to allow proper idle accounting
-    //     once a background idle-spin is added.
-    //   - `wall_time_enabled` -- toggled by `erts_internal:scheduler_wall_time/1`.
-    //     When disabled both counters are frozen; enabling resets both to zero
-    //     so that callers always see deltas from the enable point (matching OTP's
-    //     `init_sched_wall_time` reset on enable).
-    //
-    // All three fields use `Relaxed` ordering: there is one writer (the scheduler
-    // slot loop) and one reader (the BIF call, which also runs inside the same
-    // slot). Strict ordering is not required between unrelated memory operations.
-    /// Whether `scheduler_wall_time` measurement is currently active.
+    // Scheduler wall-time control. Normal-home active spans are retained in
+    // the same live phase records as microstate accounting. The epoch and
+    // flag are changed under that owner lock; no dispatch-only mirror remains.
+    /// Whether actual normal-home wall spans accumulate in the shared phase owner.
     pub wall_time_enabled: AtomicBool,
-    /// Microseconds spent in active (process-dispatching) scheduler slots
-    /// since measurement was enabled.
-    pub active_us: AtomicU64,
-    /// Microseconds spent in dispatched scheduler slots since measurement was
-    /// enabled.
-    pub total_us: AtomicU64,
-
-    /// Per-scheduler-id accumulated *active* (busy) microseconds since
-    /// `scheduler_wall_time` was last enabled, keyed by `SchedulerId` (`1..=N`).
-    ///
-    /// A scheduler flushes its busy slot span here at slot end while
-    /// `wall_time_enabled` is set (one lock acquisition per slot, only when
-    /// enabled). Cleared on the enabling transition so the retained counters
-    /// measure activity since enable. Mirrors `msacc_counters`.
-    pub sched_wall_active_us: std::sync::Mutex<HashMap<u32, u64>>,
 
     /// The `Instant` at which `scheduler_wall_time` was enabled, or `None` when
     /// it has never been enabled.
@@ -867,7 +830,7 @@ pub struct VmRegistries {
     // Live per-scheduler run-queue observation
     // -----------------------------------------------------------------------
     //
-    // OTP's `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`
+    // OTP's `statistics(run_queue_lengths | active_tasks | total_*)`
     // walk every run queue reading its atomic length + the executing flag
     // (`erl_process.c::erts_run_queues_len`). DREAM's per-scheduler run queues
     // live in `dreamvm-sched` (each scheduler owns an owner-only queue plus its
@@ -884,7 +847,7 @@ pub struct VmRegistries {
     /// whether it is executing a process this instant (the OTP `ERTS_RUNQ_FLG_EXEC`
     /// analogue). `None` before the pool installs it -- the synchronous
     /// no-runtime boot (escript / `dream_erl` / epp) and unit tests -- where
-    /// `statistics/1` falls back to a single-scheduler quiescent snapshot.
+    /// selected statistics refuse a missing observer rather than inventing queues.
     ///
     /// Read behind a `Mutex` (installed once, read per `statistics/1` call which
     /// is not on any hot path); the closure itself reads the opaque live queue
@@ -1349,9 +1312,6 @@ impl VmRegistries {
             line_breakpoints: RwLock::new(HashSet::new()),
             line_bp_count: AtomicUsize::new(0),
             wall_time_enabled: AtomicBool::new(false),
-            active_us: AtomicU64::new(0),
-            total_us: AtomicU64::new(0),
-            sched_wall_active_us: std::sync::Mutex::new(HashMap::new()),
             sched_wall_enabled_at: std::sync::Mutex::new(None),
             online_schedulers: AtomicUsize::new(1),
             total_schedulers: AtomicUsize::new(1),
@@ -1401,8 +1361,9 @@ impl VmRegistries {
 
     /// Take a live per-normal-scheduler run-queue snapshot: `(run_queue_len,
     /// executing)` in scheduler-id order, or `None` when no pool observer is
-    /// installed (synchronous no-runtime boot / unit tests). Read by
-    /// `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`.
+    /// installed. Selected readers report the missing authority rather than
+    /// inventing a quiescent fallback. Read by
+    /// `statistics(run_queue_lengths | active_tasks | total_*)`.
     pub fn run_queue_snapshot(&self) -> Option<Vec<(u64, bool)>> {
         let observer = self.run_queue_observer.lock().ok()?.clone()?;
         Some(observer())

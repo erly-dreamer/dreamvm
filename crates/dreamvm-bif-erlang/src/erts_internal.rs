@@ -1802,65 +1802,9 @@ pub fn bif_erts_internal_scheduler_wall_time_selected<'call>(
     outcome
 }
 
-/// `erts_internal:system_flag_scheduler_wall_time(Enable) -> boolean()`.
-///
-/// Reference-counts scheduler wall-time enablement via `kernel_refc` and
-/// returns the *previous* enable state.  The underlying NIF
-/// `erts_internal:scheduler_wall_time/1` sets per-scheduler accumulator mode.
-///
-/// DREAM uses the current VM's accounting flag and returns its previous
-/// boolean. The scheduler prepares that result before enabling, disabling,
-/// or resetting the accounting epoch. Internal accounting calls use the same
-/// writer and return the previous boolean.
-///
-/// `Enable` must be a boolean atom; anything else is `badarg` (matching the C
-/// BIF's argument validation).
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:745`
-/// (`system_flag_scheduler_wall_time/1` calls `kernel_refc:scheduler_wall_time/1`);
-/// `erts/emulator/beam/erl_bif_info.c:4166` (underlying C BIF).
-
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "system_flag_scheduler_wall_time",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_erts_internal_system_flag_scheduler_wall_time_selected<'call>(
-    _caller: &dreamvm_term::Pid,
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    process: &mut dreamvm_process::process_bif::ProcessBifContext<'_>,
-) -> NativeOutcome<'call> {
-    let enable = match args.with_term_ref(0, |value| value.as_atom()) {
-        Ok(Ok(Some(atom))) if atom.as_str() == "true" => true,
-        Ok(Ok(Some(atom))) if atom.as_str() == "false" => false,
-        Ok(Ok(_)) => return call.raise(ExceptionSpec::Badarg).expect("badarg terminal"),
-        Ok(Err(rejection)) => {
-            return call
-                .raise(crate::arith::selected_projection_exception(rejection))
-                .expect("projection exception terminal");
-        }
-        Err(rejection) => {
-            return call
-                .raise(crate::arith::selected_access_exception(rejection))
-                .expect("argument exception terminal");
-        }
-    };
-    let outcome = match call.return_atom(args, Atom::known("ok")) {
-        Ok(outcome) => outcome,
-        Err(rejection) => return selected_scalar_install_failure(call, rejection),
-    };
-    if matches!(&outcome, NativeOutcome::Return(_)) {
-        process
-            .select_system_flag(
-                dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime { enable },
-            )
-            .expect("wall-time wrapper owns one system flag effect");
-    }
-    outcome
-}
+// The preloaded system_flag_scheduler_wall_time wrapper and kernel_refc
+// retain per-caller reference counts and monitor cleanup. Only the low-level
+// scheduler_wall_time setter above is native.
 
 // ---------------------------------------------------------------------------
 // Debug / internal diagnostics group
