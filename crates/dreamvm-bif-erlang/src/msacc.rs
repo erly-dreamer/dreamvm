@@ -361,6 +361,9 @@ pub fn set_wall_time_enabled(vm: &crate::vm_registries::VmRegistries, enable: bo
     previous
 }
 
+// Stable scheduler identity, active microseconds, and total microseconds.
+type SchedulerWallTimeRows = Vec<(u32, u64, u64)>;
+
 /// Settle and copy the actual normal-home wall clocks, including offline homes.
 ///
 /// This is a component snapshot, not the complete BEAM result: dirty scheduler
@@ -375,7 +378,7 @@ pub fn set_wall_time_enabled(vm: &crate::vm_registries::VmRegistries, enable: bo
 /// Panics if an accounting owner lock is poisoned or a scheduler ID exceeds u32.
 pub fn normal_wall_time_snapshot(
     vm: &crate::vm_registries::VmRegistries,
-) -> Result<Option<Vec<(u32, u64, u64)>>, std::collections::TryReserveError> {
+) -> Result<Option<SchedulerWallTimeRows>, std::collections::TryReserveError> {
     wall_time_snapshot_inner(vm, None)
 }
 
@@ -391,7 +394,7 @@ pub fn normal_wall_time_snapshot(
 pub fn wall_time_snapshot(
     vm: &crate::vm_registries::VmRegistries,
     include_io: bool,
-) -> Result<Option<Vec<(u32, u64, u64)>>, std::collections::TryReserveError> {
+) -> Result<Option<SchedulerWallTimeRows>, std::collections::TryReserveError> {
     let _setter = vm.system_flags.lock_selected_setter();
     if !vm
         .wall_time_enabled
@@ -412,7 +415,7 @@ pub fn wall_time_snapshot(
 fn wall_time_snapshot_inner(
     vm: &crate::vm_registries::VmRegistries,
     include_io: Option<bool>,
-) -> Result<Option<Vec<(u32, u64, u64)>>, std::collections::TryReserveError> {
+) -> Result<Option<SchedulerWallTimeRows>, std::collections::TryReserveError> {
     use std::sync::atomic::Ordering;
     let mut homes = vm.msacc_counters.lock().expect("msacc_counters poisoned");
     if !vm.wall_time_enabled.load(Ordering::Relaxed) {
@@ -466,6 +469,10 @@ pub fn set_enabled(new_state: Option<bool>) -> bool {
 }
 
 /// Change microstate accounting for the explicitly owning VM.
+///
+/// # Panics
+///
+/// Panics if the accounting owner lock is poisoned.
 pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option<bool>) -> bool {
     use std::sync::atomic::Ordering;
     let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
