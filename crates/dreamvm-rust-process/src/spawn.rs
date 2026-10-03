@@ -59,9 +59,10 @@ pub fn prepare_reserved_rust_process<T: RustProcess>(
 /// Returns [`SpawnLimitError`] when the process table has reached its configured
 /// process-count limit. No pid or host resource is allocated on failure.
 ///
-/// Native hosts use off-heap mailbox residency because they do not reach a
-/// bytecode process's garbage-collection boundary. A forwarded owned message
-/// can outlive the scheduler slot without borrowing a resident heap.
+/// Native hosts enforce the Erlang-facing off-heap mailbox flag. The scheduler
+/// still owns their resident message storage and heap collection. Receiving
+/// detaches an immutable owned message before removing its mailbox entry; that
+/// message can outlive the scheduler slot without borrowing the resident heap.
 #[doc(hidden)]
 pub fn spawn_rust_process<T: RustProcess>(
     impl_value: T,

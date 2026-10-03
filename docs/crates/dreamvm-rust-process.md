@@ -78,11 +78,18 @@ Application work that waits on I/O or performs blocking calls belongs in the
 async, thread, or fiber process homes exposed by `dreamvm-native`, not in this
 callback.
 
-Every native process forces `message_queue_data = off_heap`. Native hosts do
-not execute bytecode and therefore have no ordinary interpreter GC boundary;
-keeping mailbox terms outside their BEAM heap prevents uncollected mailbox
-copies. It also makes a term safe to forward to a host task that may consume it
-after the scheduler turn ends.
+Every native process forces the Erlang-facing
+`message_queue_data = off_heap` flag. This flag does not place the canonical
+mailbox outside the resident heap. Scheduler-owned native delivery imports
+payloads under the exact RustHost heap lease, with the complete process, Store,
+state, and native attachment root inventory available to moving installation
+and collection. Native hosts do not execute bytecode, but their heap operations
+still use this scheduler-owned root and collection authority.
+
+A native receive detaches the selected message and trace token into immutable
+owned terms before removing the mailbox coordinate. Those owned values can
+outlive the scheduler turn and reach a host task without borrowing the resident
+heap.
 
 ### Exit and panic behavior
 

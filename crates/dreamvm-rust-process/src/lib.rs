@@ -84,10 +84,11 @@
 //! SDK.
 //!
 //! Every native process is spawned with `message_queue_data = off_heap`.
-//! Native hosts run no bytecode and therefore reach no ordinary interpreter GC
-//! boundary; keeping mailbox terms outside the BEAM heap prevents uncollected
-//! mailbox copies and makes a term safe to forward to a host task that may
-//! consume it after the scheduler turn ends.
+//! This Erlang-facing flag does not move the mailbox outside the resident heap.
+//! The scheduler owns message installation and heap collection with the native
+//! process's complete live roots. A receive detaches an immutable owned message
+//! before removing its mailbox entry, so a host task can consume that message
+//! after the scheduler turn without borrowing the resident heap.
 //!
 //! # Features
 //!
