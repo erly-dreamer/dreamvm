@@ -52332,7 +52332,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         if module_name == "code"
             && arity == 0
-            && matches!(func_name, "get_path" | "compiler_dir" | "objfile_extension")
+            && matches!(
+                func_name,
+                "get_path" | "compiler_dir" | "objfile_extension" | "root_dir" | "lib_dir"
+            )
         {
             // OTP code.erl serves these path queries from code_server. The
             // selected code path is the same owner used by path mutations.
@@ -52358,6 +52361,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
             }
             let answer = match func_name {
+                "root_dir" | "lib_dir" => {
+                    let path = code_path.read().ok()?;
+                    let root = resolve_dream_root(Some(&path));
+                    let directory = if func_name == "lib_dir" {
+                        std::path::PathBuf::from(root)
+                            .join("lib")
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        root
+                    };
+                    ResidentCompatibilityBuildAnswer::Charlist(directory)
+                }
                 "get_path" => {
                     let path = code_path.read().ok()?;
                     let dirs = path
