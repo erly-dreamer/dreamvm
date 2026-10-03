@@ -7179,6 +7179,49 @@ impl Scenario {
 }
 
 #[test]
+fn selected_get_map_elements_tuple_keys_match_pinned_otp() {
+    let key = |name| EtfTerm::Tuple(vec![etf_atom("b_var"), name]);
+    let first = key(etf_integer(1));
+    let second = key(etf_atom("named"));
+    let missing = key(etf_integer(2));
+    let map = EtfTerm::Map(vec![
+        (first.clone(), etf_integer(10)),
+        (second.clone(), etf_integer(20)),
+    ]);
+    let mut scenario = Scenario::new(FIXTURE);
+    let actual = etf_list(vec![
+        scenario.run_etf("get_pair", vec![map.clone(), first.clone(), second]),
+        scenario.run_etf(
+            "get_pair_guarded",
+            vec![map, first, missing, etf_atom("sentinel")],
+        ),
+    ]);
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP for tuple-key differential");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Map = #{{{{b_var,1}} => 10, {{b_var,named}} => 20}}, \
+         Result = [map_ops_test:get_pair(Map,{{b_var,1}},{{b_var,named}}), \
+                   map_ops_test:get_pair_guarded(Map,{{b_var,1}},{{b_var,2}},sentinel)], \
+         ok = file:write_file(\"/dev/stdout\",term_to_binary(Result)), halt().",
+        fixture.display(),
+    );
+    let output = Command::new(otp.root().join("bin/erl"))
+        .args(["-noshell", "-eval", &eval])
+        .output()
+        .expect("run pinned OTP tuple-key differential");
+    assert!(
+        output.status.success(),
+        "OTP tuple-key differential failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let expected = erly_etf::decode_with_prefix(&output.stdout)
+        .expect("OTP tuple-key differential emits one ETF list");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn selected_get_map_elements_matches_pinned_otp() {
     let mut scenario = Scenario::new(FIXTURE);
     assert_eq!(
