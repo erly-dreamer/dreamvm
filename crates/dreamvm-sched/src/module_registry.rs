@@ -210,18 +210,32 @@ impl ExportLookup for ModuleRegistryExportLookup {
     ) -> Result<Vec<(Atom, Atom, u32)>, dreamvm_bif_traits::TraceFunctionSnapshotRejection> {
         // The canonical code publisher prunes trace state while holding this
         // writer, then swaps its callable snapshot before releasing it.
-        let _writer = self.owner.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writer = self
+            .owner
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.owner.load();
-        let entries = if include_locals { &current.all_functions } else { &current.exports };
+        let entries = if include_locals {
+            &current.all_functions
+        } else {
+            &current.exports
+        };
         let matches = |(m, f, a): &&ExportEntry| {
             module.is_none_or(|wanted| *m == *wanted)
                 && function.is_none_or(|wanted| *f == *wanted)
                 && arity.is_none_or(|wanted| *a == wanted)
         };
-        charge(entries.len().saturating_mul(2usize.saturating_add(core::mem::size_of::<ExportEntry>()))));
+        charge(
+            entries
+                .len()
+                .saturating_mul(2usize.saturating_add(core::mem::size_of::<ExportEntry>())),
+        );
         let count = entries.iter().filter(matches).count();
         let mut result = Vec::new();
-        result.try_reserve_exact(count).map_err(|_| dreamvm_bif_traits::TraceFunctionSnapshotRejection::Allocation)?;
+        result
+            .try_reserve_exact(count)
+            .map_err(|_| dreamvm_bif_traits::TraceFunctionSnapshotRejection::Allocation)?;
         result.extend(entries.iter().filter(matches).cloned());
         Ok(result)
     }

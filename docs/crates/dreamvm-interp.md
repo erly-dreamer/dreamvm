@@ -26,7 +26,7 @@ not enter the runtime. `fconv` delegates bignum coercion to `dreamvm-term`'s
 shared OTP-compatible machine-word limb conversion.
 
 Local `call` and `call_only` to a function entry select its registered public
-process BIF after preparing ordinary local tracing and return frames.
+process or stateless BIF after preparing ordinary local tracing and return frames.
 The lowered `call_last` uses the same tail path after deallocation. Argument
 lending and parked completion use the existing native entry holder under the
 callee's exact module generation and instruction position. This also covers
@@ -34,6 +34,8 @@ OTP wrappers such as `prim_file:write_file/3` calling local `open/2`, without
 running a second native file implementation or constructing OTP's native
 descriptor representation. Private NIF registrations remain available only
 through the loader's binding of actual `nif_start` instructions.
+The same local boundary lets `erts_internal:term_to_string/1` enter its
+registered `/2` provider through the real OTP wrapper.
 Local entry dispatch leaves a bound native entry to its actual NIF instruction
 after label and line metadata. A retained callback therefore issues and resumes
 at one instruction position rather than first issuing at the entry label.

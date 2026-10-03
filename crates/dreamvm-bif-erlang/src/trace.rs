@@ -788,7 +788,11 @@ pub fn publish_selected_call_pattern_options_if_generation(
         f.try_reserve_exact(function.len()).ok()?;
         m.push_str(module);
         f.push_str(function);
-        Some(MfaKey { module: m, function: f, arity })
+        Some(MfaKey {
+            module: m,
+            function: f,
+            arity,
+        })
     }
     fn state<'patterns, T>(
         patterns: &'patterns std::collections::HashMap<MfaKey, T>,
@@ -796,12 +800,31 @@ pub fn publish_selected_call_pattern_options_if_generation(
     ) -> Option<&'patterns T> {
         covering.iter().find_map(|key| patterns.get(key))
     }
-    charge(functions.len().saturating_mul(core::mem::size_of::<(MfaKey, MfaKey, MfaKey, [MfaKey; 4])>()));
+    charge(functions.len().saturating_mul(core::mem::size_of::<(
+        MfaKey,
+        MfaKey,
+        MfaKey,
+        [MfaKey; 4],
+    )>()));
     let mut keys = Vec::new();
     let admitted = keys.try_reserve_exact(functions.len()).is_ok()
         && functions.iter().all(|(m, f, a)| {
-            charge(m.as_str().len().saturating_add(f.as_str().len()).saturating_mul(7).saturating_add(32));
-            let (Some(count), Some(global), Some(local), Some(exact), Some(any_arity), Some(any_function), Some(any_module)) = (
+            charge(
+                m.as_str()
+                    .len()
+                    .saturating_add(f.as_str().len())
+                    .saturating_mul(7)
+                    .saturating_add(32),
+            );
+            let (
+                Some(count),
+                Some(global),
+                Some(local),
+                Some(exact),
+                Some(any_arity),
+                Some(any_function),
+                Some(any_module),
+            ) = (
                 key_for(m.as_str(), f.as_str(), *a),
                 key_for(m.as_str(), f.as_str(), *a),
                 key_for(m.as_str(), f.as_str(), *a),
@@ -809,27 +832,63 @@ pub fn publish_selected_call_pattern_options_if_generation(
                 key_for(m.as_str(), f.as_str(), u32::MAX),
                 key_for(m.as_str(), "$all$", u32::MAX),
                 key_for("$all$", "$all$", u32::MAX),
-            ) else { return false; };
-            keys.push((count, global, local, [exact, any_arity, any_function, any_module]));
+            )
+            else {
+                return false;
+            };
+            keys.push((
+                count,
+                global,
+                local,
+                [exact, any_arity, any_function, any_module],
+            ));
             true
         });
-    let mut sessions = vm.trace.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm
+        .trace
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
     let missing_session = session_id != SESSION_DEFAULT && sessions.get(session_id).is_none();
     if !admitted || missing_session || current_generation != expected_generation {
-        return Err(SelectedTracePatternPublicationConflict { publication, current_generation, missing_session, storage_refused: !admitted });
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation,
+            missing_session,
+            storage_refused: !admitted,
+        });
     }
     let registry = sessions.get_or_default_mut(session_id);
-    let registry_work = registry.patterns.len().saturating_add(registry.local_patterns.len()).saturating_add(registry.call_count_patterns.len()).saturating_mul(2);
+    let registry_work = registry
+        .patterns
+        .len()
+        .saturating_add(registry.local_patterns.len())
+        .saturating_add(registry.call_count_patterns.len())
+        .saturating_mul(2);
     charge(registry_work.saturating_add(functions.len().saturating_mul(16)));
     if registry.patterns.try_reserve(functions.len() + 1).is_err()
-        || registry.local_patterns.try_reserve(functions.len() + 1).is_err()
-        || registry.call_count_patterns.try_reserve(functions.len()).is_err()
+        || registry
+            .local_patterns
+            .try_reserve(functions.len() + 1)
+            .is_err()
+        || registry
+            .call_count_patterns
+            .try_reserve(functions.len())
+            .is_err()
         || registry.call_counts.try_reserve(functions.len()).is_err()
     {
-        return Err(SelectedTracePatternPublicationConflict { publication, current_generation, missing_session: false, storage_refused: true });
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation,
+            missing_session: false,
+            storage_refused: true,
+        });
     }
-    let was_calls = registry.patterns.values().chain(registry.local_patterns.values()).any(|value| !matches!(value, MatchSpecValue::Disable));
+    let was_calls = registry
+        .patterns
+        .values()
+        .chain(registry.local_patterns.values())
+        .any(|value| !matches!(value, MatchSpecValue::Disable));
     let was_count = profile_patterns_have_active(&registry.call_count_patterns);
     let enabling = !matches!(&publication, SelectedTracePatternPublication::Disable);
     let ordinary = options.local || options.call_count.is_none();
@@ -839,44 +898,86 @@ pub fn publish_selected_call_pattern_options_if_generation(
             SelectedTracePatternPublication::Disable => MatchSpecValue::Disable,
             SelectedTracePatternPublication::Program(program) => MatchSpecValue::MatchSpec(program),
         };
-        if options.local { registry.local_patterns.insert(key, value); }
-        else { registry.patterns.insert(key, value); }
+        if options.local {
+            registry.local_patterns.insert(key, value);
+        } else {
+            registry.patterns.insert(key, value);
+        }
     }
     for (count_key, global_key, local_key, covering) in keys {
         if !options.local && options.call_count.is_none() && enabling {
-            registry.local_patterns.insert(local_key, MatchSpecValue::Disable);
+            registry
+                .local_patterns
+                .insert(local_key, MatchSpecValue::Disable);
             registry.call_counts.remove(&count_key);
-            registry.call_count_patterns.insert(count_key, ProfilePatternState::Disabled);
+            registry
+                .call_count_patterns
+                .insert(count_key, ProfilePatternState::Disabled);
             continue;
         }
         if let Some(operation) = options.call_count {
             let previous = state(&registry.call_count_patterns, &covering).copied();
-            let installed = matches!(previous, Some(ProfilePatternState::Active | ProfilePatternState::Paused));
+            let installed = matches!(
+                previous,
+                Some(ProfilePatternState::Active | ProfilePatternState::Paused)
+            );
             let shared_breakpoint = installed
-                || state(&registry.local_patterns, &covering).is_some_and(|value| !matches!(value, MatchSpecValue::Disable))
-                || state(&registry.meta_patterns, &covering).is_some_and(|value| !matches!(value.match_spec, MatchSpecValue::Disable))
-                || state(&registry.call_time_patterns, &covering).is_some_and(|value| !matches!(value, ProfilePatternState::Disabled))
-                || state(&registry.call_memory_patterns, &covering).is_some_and(|value| !matches!(value, ProfilePatternState::Disabled));
+                || state(&registry.local_patterns, &covering)
+                    .is_some_and(|value| !matches!(value, MatchSpecValue::Disable))
+                || state(&registry.meta_patterns, &covering)
+                    .is_some_and(|value| !matches!(value.match_spec, MatchSpecValue::Disable))
+                || state(&registry.call_time_patterns, &covering)
+                    .is_some_and(|value| !matches!(value, ProfilePatternState::Disabled))
+                || state(&registry.call_memory_patterns, &covering)
+                    .is_some_and(|value| !matches!(value, ProfilePatternState::Disabled));
             let next = match operation {
                 SelectedCallCountOperation::Disable => ProfilePatternState::Disabled,
                 SelectedCallCountOperation::Pause if installed => ProfilePatternState::Paused,
-                SelectedCallCountOperation::Pause | SelectedCallCountOperation::Restart if !shared_breakpoint => continue,
+                SelectedCallCountOperation::Pause | SelectedCallCountOperation::Restart
+                    if !shared_breakpoint =>
+                {
+                    continue;
+                }
                 _ => ProfilePatternState::Active,
             };
-            if !matches!(operation, SelectedCallCountOperation::Pause) || !installed { registry.call_counts.remove(&count_key); }
+            if !matches!(operation, SelectedCallCountOperation::Pause) || !installed {
+                registry.call_counts.remove(&count_key);
+            }
             registry.call_count_patterns.insert(count_key, next);
-            if next != ProfilePatternState::Disabled { registry.patterns.insert(global_key, MatchSpecValue::Disable); }
+            if next != ProfilePatternState::Disabled {
+                registry
+                    .patterns
+                    .insert(global_key, MatchSpecValue::Disable);
+            }
         } else if options.local && enabling {
-            registry.patterns.insert(global_key, MatchSpecValue::Disable);
+            registry
+                .patterns
+                .insert(global_key, MatchSpecValue::Disable);
         }
     }
-    let is_calls = registry.patterns.values().chain(registry.local_patterns.values()).any(|value| !matches!(value, MatchSpecValue::Disable));
+    let is_calls = registry
+        .patterns
+        .values()
+        .chain(registry.local_patterns.values())
+        .any(|value| !matches!(value, MatchSpecValue::Disable));
     let is_count = profile_patterns_have_active(&registry.call_count_patterns);
-    for (before, after, counter) in [(was_calls, is_calls, &vm.sessions_with_patterns), (was_count, is_count, &vm.sessions_with_call_count)] {
-        match (before, after) { (false, true) => { counter.fetch_add(1, Ordering::Relaxed); }, (true, false) => decrement_session_counter(counter), _ => {} }
+    for (before, after, counter) in [
+        (was_calls, is_calls, &vm.sessions_with_patterns),
+        (was_count, is_count, &vm.sessions_with_call_count),
+    ] {
+        match (before, after) {
+            (false, true) => {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => decrement_session_counter(counter),
+            _ => {}
+        }
     }
-    let next = current_generation.checked_add(1).expect("selected trace-pattern generation exhausted");
-    vm.selected_trace_pattern_generation.store(next, Ordering::Release);
+    let next = current_generation
+        .checked_add(1)
+        .expect("selected trace-pattern generation exhausted");
+    vm.selected_trace_pattern_generation
+        .store(next, Ordering::Release);
     Ok(next)
 }
 
@@ -2157,7 +2258,9 @@ pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, mod
         let count_before = profile_patterns_have_active(&registry.call_count_patterns);
         forget_module_in_ordinary_surface(&mut registry.patterns, module);
         forget_module_in_ordinary_surface(&mut registry.local_patterns, module);
-        registry.call_count_patterns.retain(|key, _| key.module != module);
+        registry
+            .call_count_patterns
+            .retain(|key, _| key.module != module);
         registry.call_counts.retain(|key, _| key.module != module);
         if count_before && !profile_patterns_have_active(&registry.call_count_patterns) {
             decrement_session_counter(&vm.sessions_with_call_count);
