@@ -1,33 +1,17 @@
 //! Differential oracle test for `dreamvm-bif-erlang`.
 //!
 //! Loads the committed oracle TOML from
-//! `tests/oracles/bif_oracle.toml`, iterates each entry, calls the
-//! corresponding BIF directly via `BifTable::dispatch`, and asserts DREAM's
+//! `tests/oracles/bif_oracle.toml`, iterates each entry, runs the
+//! corresponding BIF through the selected scheduler, and asserts DREAM's
 //! output matches the OTP-verified expected value.
 //!
-//! # Design
-//!
-//! This test calls BIFs directly -- not through the full VM pipeline -- because
-//! `dreamvm-bif-erlang` sits at layer 6 and the oracle answers a per-BIF
-//! behavioural question that does not require the interpreter or loader.
-//!
-//! The TOML entries carry a `function` extension field (beyond the shared
-//! `OracleEntry` schema) that routes each entry to the correct BIF. Arity is
-//! inferred from `args.len()`.
-//!
-//! # v0.2 scope
-//!
-//! - Integer-valued return entries: compared via `str::parse::<i64>`.
-//! - Boolean atom return entries (`"true"` / `"false"`): compared by atom identity.
-//! - Exception entries: asserted as `Err(_)`.
-//! - Atom-valued arg entries (e.g. `is_integer(foo)`): deferred until
-//!   `parse_term_notation` supports atom notation.
-
+//! The scheduler supplies exact resident argument, continuation, and return
+//! ownership. Expected values and exception classes retain pinned OTP
+//! provenance in the oracle file.
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::NativeOutcome;
-use dreamvm_term::Term;
 use dreamvm_test_harness::load_oracle;
+use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
 // Extended oracle entry -- reads the `function` extra field.
@@ -93,8 +77,8 @@ fn parse_expected(s: &str) -> Term {
 
 /// Assert every entry in `bif_oracle.toml` holds against DREAM's BIF table.
 ///
-/// Each entry is called via `BifTable::dispatch` with args parsed from the
-/// oracle's integer notation. The test panics on the first mismatch with a
+/// Each entry is run with portable arguments parsed from the
+/// oracle notation. The test panics on the first mismatch with a
 /// diff-shaped diagnostic.
 #[test]
 fn bif_oracle_passes() {
@@ -112,6 +96,10 @@ fn bif_oracle_passes() {
     );
 
     let bif_table = BifTable::new();
+    let mut harness = dreamvm_test_harness::Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("load real apply wrapper");
 
     for entry in &oracle.entries {
         // Skip process-aware BIF entries: they live in ProcessBifTable, not
@@ -139,70 +127,41 @@ fn bif_oracle_passes() {
                 )
             });
 
-        // Dispatch.
-        let result = bif_table.dispatch(bif_ref, &args);
-
-        match (&result, &entry.expected_value, &entry.expected_exception) {
-            // Normal return expected.
-            (NativeOutcome::Return(got), Some(expected_str), None) => {
-                let expected = parse_expected(expected_str);
+        // The selected scheduler owns continuations and their complete roots.
+        let _ = bif_ref;
+        let result = harness.call(
+            "fun_call_test",
+            "apply_local",
+            &[
+                Term::Export(erly_etf::Export {
+                    module: "erlang".parse().expect("module atom"),
+                    function: entry.function.parse().expect("function atom"),
+                    arity: u8::try_from(arity).expect("oracle arity fits export"),
+                }),
+                Term::List {
+                    elements: args,
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+        );
+        match (&entry.expected_value, &entry.expected_exception) {
+            (Some(expected), None) => result.expect_value(parse_expected(expected)),
+            (None, Some(class)) => {
+                let exception = result.expect_exception();
+                let expected_class = match class.as_str() {
+                    "error" => dreamvm_error::Class::Error,
+                    "exit" => dreamvm_error::Class::Exit,
+                    "throw" => dreamvm_error::Class::Throw,
+                    other => panic!("unknown oracle exception class: {other}"),
+                };
                 assert_eq!(
-                    *got,
-                    expected,
-                    "oracle entry {:?}: erlang:{}/{}({}) -- expected {:?}, got {:?}",
-                    entry.name,
-                    entry.function,
-                    arity,
-                    entry.args.join(", "),
-                    expected_str,
-                    got
+                    exception.class(),
+                    expected_class,
+                    "oracle entry {:?}",
+                    entry.name
                 );
             }
-            (NativeOutcome::Trap(_), _, _) => {
-                unreachable!(
-                    "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-                )
-            }
-            (NativeOutcome::ApplyFunCall { .. }, _, _) => unreachable!("not an HO BIF"),
-
-            // Exception expected.
-            (NativeOutcome::Except(_), None, Some(_class_str)) => {
-                // The BIF raised an exception as expected. Class-level
-                // assertion is deferred to v0.2 (requires atom-term comparison).
-            }
-
-            // Mismatch: expected Ok but got Err.
-            (NativeOutcome::Except(e), Some(expected_str), None) => {
-                panic!(
-                    "oracle entry {:?}: erlang:{}/{}({}) -- expected value {:?} but got exception: {:?}",
-                    entry.name,
-                    entry.function,
-                    arity,
-                    entry.args.join(", "),
-                    expected_str,
-                    e
-                );
-            }
-
-            // Mismatch: expected exception but got Ok.
-            (NativeOutcome::Return(t), None, Some(class_str)) => {
-                panic!(
-                    "oracle entry {:?}: erlang:{}/{}({}) -- expected exception {:?} but got Ok({:?})",
-                    entry.name,
-                    entry.function,
-                    arity,
-                    entry.args.join(", "),
-                    class_str,
-                    t
-                );
-            }
-
-            // Malformed entry.
-            _ => panic!(
-                "oracle entry {:?}: malformed -- exactly one of expected_value or \
-                 expected_exception must be set",
-                entry.name
-            ),
+            _ => panic!("oracle entry {:?}: expected value or exception", entry.name),
         }
     }
 
