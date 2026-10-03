@@ -1828,15 +1828,14 @@ is dropped with its exact `+P` and publication reservations if task or placement
 preparation stops. Direct undefined entry is a typed pre-admission error;
 BEAM-visible asynchronous `undef` remains on the SpawnIntent path.
 
-In the selected build, `EntryPoint` carries canonical `OwnedTerm` arguments
-rather than resident `Term` words. Direct facade and boot inputs first become
+`EntryPoint` carries canonical `OwnedTerm` arguments rather than resident
+execution words. Direct facade and boot inputs first become
 portable ETF, then `prepare_selected_direct_entry` constructs their independent
 owners before process reservation begins. Admission validates the function,
 reserves the process and placement, prepares the interpreter argument slots,
 and installs the complete batch through the child's purpose-named fresh-root
 scope. Task construction and pid publication occur only after that import
-commits. The default build retains its cfg-isolated raw `Term` entry and
-`ProcessImpl::new` plus `set_args` path.
+commits.
 
 The embedded boot driver follows that same direct-admission transaction. The
 scheduler first ensures the VM-local `erl_prim_loader` persistent config through
@@ -3841,6 +3840,13 @@ allowance. Pending work, capacity service, allocation refusal and zero-spend
 steps keep the original nominated service boundary and unchanged budget.
 
 ### Nested scheduler installations
+
+The bounded boot drive retains one VM registry installation for its whole
+loop, through the same thread-bound guard used by the ordinary scheduler loops.
+A crate-private drive context owns the exact mutable scheduler borrow. Slots
+clear process attribution before progress and idle hooks; those hooks run under
+the driven VM. Nested entry installs its own VM and restores this drive before
+the next slot. Budgets, parking, typed outcomes and shutdown remain unchanged.
 
 Synchronous entry into another VM restores the exact outer VM installations
 on return and unwind. The private thread-bound guard snapshots existing

@@ -888,6 +888,7 @@ fn drive_until_exit(
     mut idle_hook: Option<&mut BootIdleHook<'_>>,
     mut progress_hook: Option<&mut BootProgressHook<'_>>,
 ) -> DriveOutcome {
+    let mut scheduler = scheduler.drive_context();
     // Poll interval the deadline-sleep is capped to while a socket delivery is
     // registered, so an in-flight `{tcp,..}`/`{ssl,..}` payload is re-checked
     // promptly rather than stranded behind a far-off `receive...after` timer.
@@ -914,7 +915,7 @@ fn drive_until_exit(
         }));
     for _ in 0..budget {
         if let Some(hook) = progress_hook.as_deref_mut() {
-            hook(scheduler);
+            hook(scheduler.scheduler_mut());
         }
 
         let result = loop {
@@ -974,7 +975,7 @@ fn drive_until_exit(
                 // is pending work, not a wedged boot driver.
                 if scheduler.has_active_autoload() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler, BootWaiter::Autoload);
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::Autoload);
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -984,10 +985,10 @@ fn drive_until_exit(
                 // cross-scheduler wait so the hook still runs when sibling
                 // schedulers are present.
                 if let Some(hook) = idle_hook.as_deref_mut()
-                    && hook(scheduler)
+                    && hook(scheduler.scheduler_mut())
                 {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler, BootWaiter::IdleHook);
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::IdleHook);
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -1001,7 +1002,7 @@ fn drive_until_exit(
                 // detection take over.
                 if scheduler.hosted_ingress_may_complete() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler, BootWaiter::HostedIngress);
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::HostedIngress);
                     }
                     scheduler.park_for_io_public(1);
                     retry_sleep_ms_total += 1;
@@ -1050,12 +1051,12 @@ fn drive_until_exit(
                 if has_trap_waiting {
                     if sibling_may_compute {
                         if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                            return wedged(scheduler, BootWaiter::SiblingScheduler);
+                            return wedged(scheduler.scheduler_mut(), BootWaiter::SiblingScheduler);
                         }
                         mscheduler_wait_ms_total += 1;
                     } else {
                         if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                            return wedged(scheduler, BootWaiter::TrapCompletion);
+                            return wedged(scheduler.scheduler_mut(), BootWaiter::TrapCompletion);
                         }
                         retry_sleep_ms_total += 1;
                     }
@@ -1086,7 +1087,7 @@ fn drive_until_exit(
                 }
                 if sibling_may_compute {
                     if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                        return wedged(scheduler, BootWaiter::SiblingScheduler);
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::SiblingScheduler);
                     }
                     // The thing this branch waits for is produced by ANOTHER
                     // THREAD: a sibling scheduler routes a delivery signal
@@ -1099,7 +1100,7 @@ fn drive_until_exit(
                     // few microseconds. `park_scheduler_idle` parks on the
                     // notify instead, keeping the interval as the backstop.
                     mscheduler_wait_ms_total +=
-                        park_scheduler_idle(scheduler, MSCHEDULER_POLL_INTERVAL_MS);
+                        park_scheduler_idle(scheduler.scheduler_mut(), MSCHEDULER_POLL_INTERVAL_MS);
                     continue;
                 }
                 // When the run queue drains while a
@@ -1115,7 +1116,7 @@ fn drive_until_exit(
                 // `rebar_utils:sh/2`, and Common Test's `test_server`.
                 if !scheduler.port_table_mut().is_empty() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler, BootWaiter::OpenPort);
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::OpenPort);
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -1175,7 +1176,7 @@ fn drive_until_exit(
                 let stuck_waiters = scheduler.recoverable_stuck_waiters();
                 if !stuck_waiters.is_empty() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return wedged(scheduler, BootWaiter::StuckWaiter);
+                        return wedged(scheduler.scheduler_mut(), BootWaiter::StuckWaiter);
                     }
                     for pid in stuck_waiters {
                         scheduler.queue_resident_wakeup(pid);
@@ -1188,7 +1189,7 @@ fn drive_until_exit(
                     retry_sleep_ms_total += 1;
                     continue;
                 }
-                return wedged(scheduler, BootWaiter::Quiescent);
+                return wedged(scheduler.scheduler_mut(), BootWaiter::Quiescent);
             }
             // Yielded / Waiting / other process's Exited|Exception -- keep
             // driving.

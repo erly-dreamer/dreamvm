@@ -2104,6 +2104,44 @@ struct VmGlobalGuard {
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Keep one exact VM installation across a controller's bounded drive loop.
+/// The mutable borrow prevents this context from driving another scheduler.
+pub(crate) struct SchedulerDriveContext<'drive> {
+    scheduler: &'drive mut Scheduler,
+    _vm_global_guard: VmGlobalGuard,
+}
+
+impl SchedulerDriveContext<'_> {
+    pub(crate) fn run_one(&mut self) -> RunResult {
+        let result = self.scheduler.run_one_slot(true);
+        if matches!(
+            &result,
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_)
+        ) {
+            self.scheduler.begin_vm_shutdown();
+        }
+        result
+    }
+
+    pub(crate) fn scheduler_mut(&mut self) -> &mut Scheduler {
+        self.scheduler
+    }
+}
+
+impl std::ops::Deref for SchedulerDriveContext<'_> {
+    type Target = Scheduler;
+
+    fn deref(&self) -> &Self::Target {
+        self.scheduler
+    }
+}
+
+impl std::ops::DerefMut for SchedulerDriveContext<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.scheduler
+    }
+}
+
 impl VmGlobalGuard {
     fn snapshot() -> Self {
         Self {
@@ -2410,7 +2448,7 @@ impl Scheduler {
             #[cfg(debug_assertions)]
                 wedge_detections: _,
             #[cfg(feature = "test-observability")]
-                gc_root_observation,
+            gc_root_observation,
             #[cfg(feature = "test-observability")]
             work_observation,
             #[cfg(feature = "test-observability")]
@@ -3516,6 +3554,16 @@ impl Scheduler {
             self.begin_vm_shutdown();
         }
         result
+    }
+
+    /// Borrow a controller drive scope with this VM installed until return or
+    /// unwind. Process slots still clear their PID attribution before hooks.
+    pub(crate) fn drive_context(&mut self) -> SchedulerDriveContext<'_> {
+        let guard = self.install_vm_globals();
+        SchedulerDriveContext {
+            scheduler: self,
+            _vm_global_guard: guard,
+        }
     }
 
     /// Install all VM-global thread-local registries and return a guard that
@@ -9713,7 +9761,7 @@ mod vm_global_tests {
             resource_registry::set_current_process(outer_pid.clone());
             let outer_clock = Arc::new(dreamvm_timer::VirtualClock::new());
             dreamvm_timer::set_virtual_clock(Arc::clone(&outer_clock));
-            let inner = Scheduler::new(AtomTable::default(), BifTable::new());
+            let mut inner = Scheduler::new(AtomTable::default(), BifTable::new());
             let inner_pid = inner.vm_identity_domain().mint_pid(8, 3).unwrap();
             let assert_outer = || {
                 assert!(Arc::ptr_eq(
@@ -9740,19 +9788,20 @@ mod vm_global_tests {
                 ));
             };
             {
-                let _inner_guard = inner.install_vm_globals();
+                let mut drive = inner.drive_context();
+                assert!(matches!(drive.run_one(), RunResult::Drained));
                 assert!(Arc::ptr_eq(
                     &dreamvm_bif_erlang::current_vm().unwrap(),
-                    &inner.env.vm_registries,
+                    &drive.env.vm_registries,
                 ));
                 assert!(Arc::ptr_eq(
                     &dreamvm_resources::blocking_pool::current().unwrap(),
-                    &inner.env.vm_registries.blocking_pool,
+                    &drive.env.vm_registries.blocking_pool,
                 ));
                 assert!(async_bif::owning_pid_attribution().is_none());
                 assert!(resource_registry::ResourceOwner::current().is_err());
                 assert!(dreamvm_timer::snapshot_virtual_clock().is_none());
-                async_bif::set_slot_pid_only(&inner.async_bif_vm_state, inner_pid.clone());
+                async_bif::set_slot_pid_only(&drive.async_bif_vm_state, inner_pid.clone());
                 resource_registry::set_current_process(inner_pid.clone());
                 assert_eq!(
                     resource_registry::ResourceOwner::current().unwrap().pid(),
@@ -9762,8 +9811,9 @@ mod vm_global_tests {
             assert_outer();
             assert!(!inner.async_bif_vm_state.is_executing());
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _inner_guard = inner.install_vm_globals();
-                async_bif::set_slot_pid_only(&inner.async_bif_vm_state, inner_pid.clone());
+                let mut drive = inner.drive_context();
+                assert!(matches!(drive.run_one(), RunResult::Drained));
+                async_bif::set_slot_pid_only(&drive.async_bif_vm_state, inner_pid.clone());
                 resource_registry::set_current_process(inner_pid.clone());
                 panic!("injected nested scheduler unwind");
             }));
