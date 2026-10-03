@@ -188,6 +188,17 @@ fn build_sched(
     Arc<dreamvm_code_server::ActivatedExecutionModule>,
 ) {
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    // spawn_monitor/1 is the real erlang wrapper over spawn_opt/4. Monitor
+    // cleanup also enters the selected erts_internal wrapper on this VM.
+    for name in ["otp/erlang", "otp/erts_internal"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse committed OTP process wrapper");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower committed OTP process wrapper");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate OTP process wrapper in the actual scheduler VM");
+    }
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let bytes = std::fs::read(dir.join("trap_probe.beam")).expect("read probe .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe");

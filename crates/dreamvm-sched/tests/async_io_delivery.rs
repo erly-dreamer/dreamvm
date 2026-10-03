@@ -221,8 +221,16 @@ fn project_delivery(message: dreamvm_term::OwnedTerm) -> Term {
 }
 
 fn take_messages(sched: &mut Scheduler, owner: &Pid) -> Vec<Term> {
-    let mut messages = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    take_messages_until(sched, owner, deadline)
+}
+
+fn take_messages_until(
+    sched: &mut Scheduler,
+    owner: &Pid,
+    deadline: std::time::Instant,
+) -> Vec<Term> {
+    let mut messages = Vec::new();
     loop {
         match sched.test_take_mailbox_message(owner) {
             Ok(Some(message)) => messages.push(project_delivery(message)),
@@ -261,7 +269,34 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     let mut sched = scheduler();
 
     // Owner parked in Waiting (as if blocked in a receive).
-    let owner = admit_waiting_owner(&mut sched, false);
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .expect("parse receive fixture");
+    let module = dreamvm_ir::lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower receive fixture");
+    let module = sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate receive owner");
+    let function = sched
+        .atom_table()
+        .intern("receive_one")
+        .expect("receive entry");
+    let owner = sched.spawn_activated_module(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        let _ = sched.run_one();
+    }
+    assert_eq!(
+        sched.test_with_resident(&owner, |process| process.status.clone()),
+        Some(ProcessStatus::Waiting)
+    );
 
     // Register + arm an active:once socket owned by `owner`.
     let socket_term = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
@@ -273,25 +308,22 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     reg.arm(id, ActiveMode::Once, owner.clone(), Some(rx));
     tx.send(SocketMessage::Data(b"ping".to_vec())).unwrap();
 
-    // A trivial worker keeps run() slotting so the drain runs.
-    let (module, func) = trivial_module(&mut sched, "worker");
-    sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: func,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
-    let _ = sched.run();
-
-    let status = sched
-        .test_with_resident(&owner, |process| process.status.clone())
-        .expect("owner live");
-    let msg = take_messages(&mut sched, &owner)
-        .into_iter()
-        .next()
-        .expect("owner must receive TCP data");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let msg = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "BEAM receiver did not complete within delivery budget"
+        );
+        match sched.run_one() {
+            dreamvm_sched::RunResult::Exited(pid, _, value) if pid == owner => {
+                break project_delivery(value);
+            }
+            dreamvm_sched::RunResult::Exception(pid, error) => {
+                panic!("receive owner or peer {pid:?} raised {error:?}")
+            }
+            _ => {}
+        }
+    };
     match &msg {
         Term::Tuple(elems) if elems.len() == 3 => {
             assert!(
@@ -305,10 +337,9 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
         }
         other => panic!("expected {{tcp, Socket, <<\"ping\">>}}, got {other:?}"),
     }
-    assert_ne!(
-        status,
-        ProcessStatus::Waiting,
-        "a delivered socket message must wake the parked owner"
+    assert!(
+        !sched.test_contains_resident(&owner),
+        "real receive must complete owner exit"
     );
 
     reg.deregister(id);
@@ -378,9 +409,21 @@ fn active_multi_emits_passive_after_n_messages() {
         },
         SpawnOpts::default(),
     );
-    let _ = sched.run();
-
-    let msgs = take_messages(&mut sched, &owner);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let _ = sched.run_one();
+        let count = sched
+            .test_with_resident(&owner, |process| process.inbox.message_len())
+            .expect("owner live");
+        if count >= 3 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "active:2 deferred deliveries did not settle within arrival budget"
+        );
+    }
+    let msgs = take_messages_until(&mut sched, &owner, deadline);
     // Two {tcp, S, Data} then one {tcp_passive, S}; the third data stays buffered.
     assert_eq!(
         msgs.len(),

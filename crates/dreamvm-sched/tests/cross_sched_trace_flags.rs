@@ -191,6 +191,14 @@ fn enable_receive_trace(
                     return dreamvm_etf::owned_to_etf(value).expect("project trace count");
                 }
                 RunResult::Exception(pid, error) => {
+                    if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                        panic!(
+                            "trace caller or peer {pid:?} raised {:?}, reason {:?}, stack {:?}",
+                            exception.class(),
+                            dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                            dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                        );
+                    }
                     panic!("trace caller or peer {pid:?} raised {error:?}")
                 }
                 _ => {}
