@@ -9984,6 +9984,12 @@ mod migration_tests {
 
     #[test]
     fn process_admission_rejects_a_scheduler_lease_from_another_vm() {
+        let (admission, _lease, _term_owner, _runtime_owner) = process_admission();
+        assert!(
+            admission.process().initial_call.is_none(),
+            "private process admission has no initial MFA before BEAM entry",
+        );
+
         let process_vm = VmIdentityDomain::new();
         let lease_vm = VmIdentityDomain::new();
         let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(lease_vm);

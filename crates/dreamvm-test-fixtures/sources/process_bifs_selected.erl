@@ -1,6 +1,6 @@
 %% Selected process BIF evidence keeps VM-local identities inside real BEAM.
 -module(process_bifs_selected).
--export([group/1, external_group/1, timer/1, display/1, info/1, gc/1, flush/1]).
+-export([group/1, external_group/1, timer/1, display/1, info/1, gc/1, flush/1, io_case/1]).
 
 group(unset) -> group_leader() =:= self();
 group(set) ->
@@ -184,3 +184,37 @@ flush(multi) ->
     {Reply, Remaining andalso Empty}.
 
 mailbox_empty() -> receive _ -> false after 0 -> true end.
+
+io_case(self) ->
+    true = group_leader(self(), self()),
+    io:put_chars(<<"x">>);
+io_case(Case) ->
+    Caller = self(),
+    Original = group_leader(),
+    Server = spawn(fun() ->
+        receive {io_request, From, ReplyRef, Request} ->
+            Valid = From =:= Caller andalso is_reference(ReplyRef) andalso mailbox_empty(),
+            From ! {io_reply, ReplyRef, ok},
+            Caller ! {observed_io, self(), Valid, Request},
+            receive stop -> ok end
+        end
+    end),
+    try
+        Result = case Case of
+            named ->
+                true = register(ct_default_gl, Server),
+                io:format(ct_default_gl, <<"~ts~n">>, [<<"block">>]);
+            chars ->
+                true = group_leader(Server, self()),
+                io:put_chars("hi");
+            empty ->
+                true = group_leader(Server, self()),
+                io:put_chars([])
+        end,
+        receive {observed_io, Server, Valid, Request} ->
+            {Result, Valid andalso mailbox_empty(), Request}
+        end
+    after
+        true = group_leader(Original, self()),
+        exit(Server, kill)
+    end.

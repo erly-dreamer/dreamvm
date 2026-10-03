@@ -1,20 +1,9 @@
-//! Unit tests for process-state BIFs added in v0.5 Phase 2 batch 5:
-//! `erlang:group_leader/0`, `erlang:group_leader/2`, and
-//! `erlang:garbage_collect/0`.
-//!
-//! All tests drive the BIF bodies directly via the `ProcessBifTable`
-//! (same pattern as the in-module `#[cfg(test)]` tests in process.rs)
-//! rather than through the full interpreter stack, so they are fast and
-//! deterministic.
+//! Real BEAM evidence for process BIF results, VM-local identities, timer
+//! delivery, monitor flushing, and completed group-leader I/O requests.
+//! The fixture retains local PID/reference comparisons inside BEAM and exposes
+//! exact owned ETF results through the selected runtime harness.
 
-use std::sync::Arc;
-
-use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
-use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{Pid, ReprView, Term};
-
-// `erly_symbols` needed for atom_term helper below.
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -26,6 +15,13 @@ fn selected_case(function: &str, case: &str) -> dreamvm_test_harness::CallResult
     harness
         .load_fixture("process_bifs_selected")
         .expect("committed process fixture");
+    if function == "io_case" {
+        for module in ["otp/io", "otp/unicode", "otp/io_lib"] {
+            harness
+                .load_fixture(module)
+                .expect("committed OTP I/O wrapper");
+        }
+    }
     harness.call(
         "process_bifs_selected",
         function,
@@ -46,54 +42,6 @@ fn selected_badarg(function: &str, case: &str) {
 fn selected_true(function: &str, case: &str) {
     selected_case(function, case)
         .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("true")));
-}
-
-fn make_table() -> ProcessTable {
-    ProcessTable::new(Arc::new(AtomTable::default()))
-}
-
-/// Spawn a new process in the table and return a `Pid` wrapper.
-fn spawn_in(table: &mut ProcessTable) -> Pid {
-    let pid = table.spawn(SpawnOpts::default());
-    table.resident_pid(&pid).expect("spawned pid is resident")
-}
-
-/// Construct a `Pid` with a very high serial number that is guaranteed
-/// not to be in any freshly-created `ProcessTable`. Used to simulate a
-/// dead pid without having to first insert and then remove a process.
-fn dead_pid(table: &ProcessTable) -> Pid {
-    // serial=9999 is far beyond what the table generates in a unit test.
-    table
-        .identity_domain()
-        .mint_pid(1, 9999)
-        .expect("test pid fields are valid")
-}
-
-fn external_pid(node: &str, id: u32) -> Pid {
-    let node = node.parse().expect("valid external node atom");
-    Pid::external(erly_symbols::Pid::new(node, id, 0, 1))
-}
-
-fn dispatch(
-    bif_table: &ProcessBifTable,
-    module: &str,
-    func: &str,
-    arity: u32,
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, dreamvm_error::Exception> {
-    let idx = bif_table
-        .lookup(module, func, arity)
-        .unwrap_or_else(|| panic!("BIF {module}:{func}/{arity} not found in ProcessBifTable"));
-    bif_table
-        .dispatch(
-            idx,
-            caller,
-            args,
-            &mut dreamvm_process::ResidentOps::bind(table, None),
-        )
-        .into_sync_result()
 }
 
 // ---------------------------------------------------------------------------
@@ -180,43 +128,6 @@ fn garbage_collect_0_arms_gc_request() {
 // process_info: initial_call
 // ---------------------------------------------------------------------------
 
-fn atom_term(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
-}
-
-#[test]
-fn process_info_initial_call_returns_undefined_when_not_set() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let pid_term = Term::pid(caller.clone());
-    let key = atom_term("initial_call");
-    let result = dispatch(
-        &table,
-        "erlang",
-        "process_info",
-        2,
-        &caller,
-        &[pid_term, key],
-        &mut pt,
-    )
-    .expect("process_info/2 initial_call must not raise");
-
-    // {initial_call, undefined} when not set (root process).
-    match result.view() {
-        ReprView::Tuple(parts) if parts.len() == 2 => match parts[1].view() {
-            ReprView::Atom(a) => assert_eq!(
-                a.atom().as_str(),
-                "undefined",
-                "initial_call must be undefined when not set"
-            ),
-            other => panic!("expected atom 'undefined', got {other:?}"),
-        },
-        other => panic!("expected 2-tuple, got {other:?}"),
-    }
-}
-
 #[test]
 fn process_info_initial_call_returns_mfa_when_set() {
     selected_case("info", "initial_call").expect_value(erly_etf::Term::Tuple(vec![
@@ -236,7 +147,8 @@ fn process_info_initial_call_returns_mfa_when_set() {
 #[test]
 fn process_info_monitored_by_returns_empty_list_when_none() {
     selected_case("info", "monitored_by").expect_value(erly_etf::Term::Tuple(vec![
-        erly_etf::Term::Atom(erly_symbols::Atom::known("monitored_by")), erly_etf::Term::Nil,
+        erly_etf::Term::Atom(erly_symbols::Atom::known("monitored_by")),
+        erly_etf::Term::Nil,
     ]));
 }
 
@@ -246,11 +158,13 @@ fn process_info_monitored_by_returns_empty_list_when_none() {
 
 #[test]
 fn process_info_backtrace_returns_tuple_with_binary() {
-    let value = dreamvm_etf::owned_to_etf(
-        selected_case("info", "backtrace").expect_ok()).unwrap();
-    assert!(matches!(&value, erly_etf::Term::Tuple(parts)
+    let value = dreamvm_etf::owned_to_etf(selected_case("info", "backtrace").expect_ok()).unwrap();
+    assert!(
+        matches!(&value, erly_etf::Term::Tuple(parts)
         if parts.len() == 2 && matches!(&parts[0], erly_etf::Term::Atom(atom) if atom.as_str() == "backtrace")
-        && matches!(&parts[1], erly_etf::Term::Binary(_))), "backtrace tuple: {value:?}");
+        && matches!(&parts[1], erly_etf::Term::Binary(_))),
+        "backtrace tuple: {value:?}"
+    );
 }
 
 #[test]
@@ -264,45 +178,6 @@ fn process_info_last_calls_returns_false_stub() {
 // ---------------------------------------------------------------------------
 // erts_internal:flush_monitor_messages/3  (task #124)
 // ---------------------------------------------------------------------------
-
-/// Build a reference term owned by the same VM as `table`.
-fn make_ref_term(table: &ProcessTable, lo: u32, hi: u32) -> Term {
-    Term::reference(
-        table
-            .identity_domain()
-            .mint_ref([lo, hi, 0])
-            .expect("test reference words are valid"),
-    )
-}
-
-/// Build the atom `ok`.
-fn atom_ok() -> Term {
-    let a = erly_symbols::Atom::from_utf8(b"ok").expect("ok atom");
-    Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
-}
-
-/// Build a `{'DOWN', Ref, process, Pid, normal}` tuple matching the target ref.
-fn down_msg(ref_term: &Term, sender_pid: &Pid) -> Term {
-    let tag = {
-        let a = erly_symbols::Atom::from_utf8(b"DOWN").expect("DOWN atom");
-        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
-    };
-    let kind = {
-        let a = erly_symbols::Atom::from_utf8(b"process").expect("process atom");
-        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
-    };
-    let reason = {
-        let a = erly_symbols::Atom::from_utf8(b"normal").expect("normal atom");
-        Term::atom_indexed(dreamvm_term::AtomIndex::pack(a, 0, 0))
-    };
-    Term::tuple(vec![
-        tag,
-        ref_term.clone(),
-        kind,
-        Term::pid(sender_pid.clone()),
-        reason,
-    ])
-}
 
 /// flush_monitor_messages with a matching DOWN in the mailbox returns Reply
 /// and drains the message.
@@ -344,14 +219,6 @@ fn flush_monitor_messages_multi_true_drains_all_matching() {
 //
 // OTP: `erts/emulator/beam/erl_bif_info.c` `erts_internal_process_display_2`.
 // ---------------------------------------------------------------------------
-
-/// Asserts the term is the named atom.
-fn assert_atom(term: &Term, expected: &str) {
-    match term.view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected, "wrong atom returned"),
-        other => panic!("expected atom {expected:?}, got {other:?}"),
-    }
-}
 
 #[test]
 fn process_display_self_backtrace_returns_true() {
@@ -395,33 +262,6 @@ fn process_display_non_pid_returns_badarg() {
 // BIFs turn into `BADARG` with `fvalue = am_time`).
 // ---------------------------------------------------------------------------
 
-/// OTP `ERTS_MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END)` for the pinned build,
-/// measured via `erlang:convert_time_unit(erlang:system_info(end_time),
-/// native, millisecond)`. Keep in sync with the constant in
-/// `dreamvm-bif-erlang::process`.
-const OTP_MONOTONIC_END_MS: i64 = 8_646_911_283_000;
-
-fn assert_badarg(err: &dreamvm_error::Exception, ctx: &str) {
-    assert_eq!(
-        err.class,
-        dreamvm_error::Class::Error,
-        "{ctx}: must be an error-class exception"
-    );
-    match err.value.view() {
-        ReprView::Atom(a) => {
-            assert_eq!(a.atom().as_str(), "badarg", "{ctx}: reason must be badarg")
-        }
-        other => panic!("{ctx}: reason must be the badarg atom, got {other:?}"),
-    }
-}
-
-fn abs_true_opts() -> Term {
-    Term::cons(
-        Term::tuple(vec![atom_term("abs"), atom_term("true")]),
-        Term::nil(),
-    )
-}
-
 #[test]
 fn start_timer_3_over_monotonic_end_raises_badarg() {
     selected_badarg("timer", "start_relative_over_end");
@@ -460,36 +300,9 @@ fn start_timer_3_small_time_still_succeeds() {
 //
 // These assert the OBSERVABLE CONTRACTS -- message SHAPES, return-value forms,
 // cancel/read remaining-ms-or-false, and the `{abs, true}` option -- never an
-// exact elapsed time. The real timer wheel + `ProcessTable::expire_timers` are
-// driven with an explicit `now` so expiry is deterministic (no sleep, no
-// flakiness), matching the wheel's time-source-agnostic design. Contracts were
-// captured live from `mise exec erlang -- escript` on OTP 29.0.5; each test
-// names the verified shape.
+// exact elapsed time. Real BEAM receive completion observes the ordinary timer
+// delivery path, retaining reference identity comparisons inside the fixture.
 // ---------------------------------------------------------------------------
-
-/// Extract the `(node, creation, ids)` identity of a ref term, for asserting a
-/// delivered `{timeout, Ref, Msg}` carries the SAME ref the BIF returned.
-fn ref_identity(t: &Term) -> (String, u32, Vec<u32>) {
-    match t.view() {
-        ReprView::Ref(r) => {
-            let r = r.to_erly();
-            (
-                r.node().as_str().to_string(),
-                r.creation(),
-                r.ids().to_vec(),
-            )
-        }
-        other => panic!("expected a ref term, got {other:?}"),
-    }
-}
-
-/// Drain a process's mailbox into a Vec of message terms (FIFO order).
-fn mailbox_msgs(pt: &ProcessTable, pid: &Pid) -> Vec<Term> {
-    pt.get(pid)
-        .expect("process must still be live")
-        .inbox
-        .peek_all()
-}
 
 /// OTP: `erlang:start_timer(T, Self, Msg)` delivers `{timeout, Ref, Msg}` --
 /// the wrapped shape -- where `Ref` is the ref the BIF returned. Verified:
@@ -666,49 +479,6 @@ fn start_timer_to_registered_name_resolves_at_fire_time() {
 // io:put_chars/1 -- routes through the caller's custom group leader
 // ---------------------------------------------------------------------------
 
-/// Dispatch a BIF that may return a `Trap` (e.g. an io_request awaiting a
-/// reply). The io_request message is delivered synchronously inside the BIF
-/// body before the trap future is returned, so the GL's mailbox can be
-/// inspected even though the call traps. Returns `Ok(())` on either a plain
-/// `Term` or a `Trap`; surfaces a raised exception as `Err`.
-fn dispatch_allow_trap(
-    bif_table: &ProcessBifTable,
-    module: &str,
-    func: &str,
-    arity: u32,
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<(), dreamvm_error::Exception> {
-    let idx = bif_table
-        .lookup(module, func, arity)
-        .unwrap_or_else(|| panic!("BIF {module}:{func}/{arity} not found in ProcessBifTable"));
-    // Trap is a legitimate success here (async I/O parks); only a raised
-    // exception is an error.
-    match bif_table.dispatch(
-        idx,
-        caller,
-        args,
-        &mut dreamvm_process::ResidentOps::bind(table, None),
-    ) {
-        dreamvm_error::NativeOutcome::Except(e) => Err(e),
-        _ => Ok(()),
-    }
-}
-
-fn set_group_leader(table: &ProcessBifTable, pt: &mut ProcessTable, who: &Pid, leader: &Pid) {
-    dispatch(
-        table,
-        "erlang",
-        "group_leader",
-        2,
-        who,
-        &[Term::pid(leader.clone()), Term::pid(who.clone())],
-        pt,
-    )
-    .expect("group_leader/2 must not raise");
-}
-
 /// `io:put_chars/1` writes to the calling process's group leader. When the GL
 /// is a custom (non-self) process -- as every eunit test process installs --
 /// the write must be delivered as `{io_request, Caller, ReplyAs, {put_chars,
@@ -721,57 +491,15 @@ fn set_group_leader(table: &ProcessBifTable, pt: &mut ProcessTable, who: &Pid, l
 /// OTP `io_request(Pid, {put_chars,Enc,Chars}) -> {put_chars, Enc, Binary}`.
 #[test]
 fn io_put_chars_1_routes_to_custom_group_leader_as_binary() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let gl = spawn_in(&mut pt);
-    set_group_leader(&table, &mut pt, &caller, &gl);
-
-    // A non-empty charlist must encode to a binary in the io_request.
-    let chars = Term::cons(
-        Term::int(b'h' as i64),
-        Term::cons(Term::int(b'i' as i64), Term::nil()),
-    );
-    dispatch_allow_trap(&table, "io", "put_chars", 1, &caller, &[chars], &mut pt)
-        .expect("io:put_chars/1 must not raise");
-
-    let msgs = mailbox_msgs(&pt, &gl);
-    assert_eq!(
-        msgs.len(),
-        1,
-        "the GL must receive exactly one io_request, got {msgs:?}"
-    );
-    let ReprView::Tuple(elems) = msgs[0].view() else {
-        panic!("io_request must be a 4-tuple, got {:?}", msgs[0].view());
-    };
-    assert_eq!(elems.len(), 4, "io_request tuple arity");
-    assert!(
-        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_request"),
-        "tag must be io_request"
-    );
-    assert!(
-        matches!(elems[1].view(), ReprView::Pid(p) if p == &caller),
-        "From must be the caller pid"
-    );
-    let ReprView::Tuple(req) = elems[3].view() else {
-        panic!("request must be a {{put_chars, unicode, Binary}} tuple");
-    };
-    assert_eq!(req.len(), 3, "put_chars request arity");
-    assert!(
-        matches!(req[0].view(), ReprView::Atom(a) if a.atom().as_str() == "put_chars"),
-        "request tag must be put_chars"
-    );
-    assert!(
-        matches!(req[1].view(), ReprView::Atom(a) if a.atom().as_str() == "unicode"),
-        "encoding must be unicode"
-    );
-    let ReprView::Binary(bytes) = req[2].view() else {
-        panic!(
-            "payload must be a Binary (OTP encodes the chars), got {:?}",
-            req[2].view()
-        );
-    };
-    assert_eq!(bytes, b"hi", "payload bytes must be the encoded chars");
+    selected_case("io_case", "chars").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("put_chars")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("unicode")),
+            erly_etf::Term::Binary(b"hi".to_vec()),
+        ]),
+    ]));
 }
 
 /// The empty-iolist case is the one eunit actually hits: a passing/failing test
@@ -780,39 +508,15 @@ fn io_put_chars_1_routes_to_custom_group_leader_as_binary() {
 /// `print_failure_output(_, [<<>>], _) -> ok` clause suppress the empty line.
 #[test]
 fn io_put_chars_1_empty_iolist_encodes_to_empty_binary() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let gl = spawn_in(&mut pt);
-    set_group_leader(&table, &mut pt, &caller, &gl);
-
-    dispatch_allow_trap(
-        &table,
-        "io",
-        "put_chars",
-        1,
-        &caller,
-        &[Term::nil()],
-        &mut pt,
-    )
-    .expect("io:put_chars/1 on [] must not raise");
-
-    let msgs = mailbox_msgs(&pt, &gl);
-    assert_eq!(
-        msgs.len(),
-        1,
-        "empty put_chars still delivers one io_request"
-    );
-    let ReprView::Tuple(elems) = msgs[0].view() else {
-        panic!("io_request 4-tuple expected");
-    };
-    let ReprView::Tuple(req) = elems[3].view() else {
-        panic!("put_chars request tuple expected");
-    };
-    let ReprView::Binary(bytes) = req[2].view() else {
-        panic!("payload must be an (empty) Binary, got {:?}", req[2].view());
-    };
-    assert!(bytes.is_empty(), "empty iolist must encode to <<>>");
+    selected_case("io_case", "empty").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("put_chars")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("unicode")),
+            erly_etf::Term::Binary(vec![]),
+        ]),
+    ]));
 }
 
 /// `io:format(RegisteredName, Fmt, Args)` where `RegisteredName` names a live
@@ -832,117 +536,36 @@ fn io_put_chars_1_empty_iolist_encodes_to_empty_binary() {
 /// with `Fmt`/`Args` forwarded UNEVALUATED (matching the explicit-pid device path).
 #[test]
 fn io_format_3_to_registered_io_server_forwards_io_request() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let server = spawn_in(&mut pt);
-    // Register the server under a ct_default_gl-like name.
-    dispatch(
-        &table,
-        "erlang",
-        "register",
-        2,
-        &caller,
-        &[atom_term("ct_default_gl"), Term::pid(server.clone())],
-        &mut pt,
-    )
-    .expect("register/2 must succeed");
-
-    let fmt = Term::binary(b"~ts~n".to_vec());
-    let args = Term::cons(Term::binary(b"block".to_vec()), Term::nil());
-    dispatch_allow_trap(
-        &table,
-        "io",
-        "format",
-        3,
-        &caller,
-        &[atom_term("ct_default_gl"), fmt.clone(), args.clone()],
-        &mut pt,
-    )
-    .expect("io:format/3 to a registered io_server must not raise");
-
-    let msgs = mailbox_msgs(&pt, &server);
-    assert_eq!(
-        msgs.len(),
-        1,
-        "the registered io_server must receive exactly one io_request (not host stdout), got {msgs:?}"
-    );
-    let ReprView::Tuple(elems) = msgs[0].view() else {
-        panic!("io_request must be a 4-tuple, got {:?}", msgs[0].view());
-    };
-    assert_eq!(elems.len(), 4, "io_request tuple arity");
-    assert!(
-        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_request"),
-        "tag must be io_request"
-    );
-    assert!(
-        matches!(elems[1].view(), ReprView::Pid(p) if p == &caller),
-        "From must be the caller pid so the io_reply routes back to it"
-    );
-    // Function-form request: {put_chars, unicode, io_lib, format, [Fmt, Args]}.
-    let ReprView::Tuple(req) = elems[3].view() else {
-        panic!("request must be a {{put_chars, unicode, io_lib, format, [Fmt, Args]}} tuple");
-    };
-    assert_eq!(req.len(), 5, "function-form put_chars request arity");
-    assert!(
-        matches!(req[0].view(), ReprView::Atom(a) if a.atom().as_str() == "put_chars"),
-        "request tag must be put_chars"
-    );
-    assert!(
-        matches!(req[3].view(), ReprView::Atom(a) if a.atom().as_str() == "format"),
-        "function atom must be format (unevaluated function-form, per OTP io.erl:1752)"
-    );
-    // [Fmt, Args] forwarded unevaluated.
-    let ReprView::Cons(h, t) = req[4].view() else {
-        panic!("[Fmt, Args] must be a cons");
-    };
-    assert!(
-        matches!(h.view(), ReprView::Binary(b) if b == b"~ts~n"),
-        "Fmt must be forwarded unevaluated"
-    );
-    let ReprView::Cons(a2, _) = t.view() else {
-        panic!("Args must be the second list element");
-    };
-    let ReprView::Cons(inner, _) = a2.view() else {
-        panic!("Args must be the ['block'] list");
-    };
-    assert!(
-        matches!(inner.view(), ReprView::Binary(b) if b == b"block"),
-        "Args must be forwarded unevaluated"
-    );
+    selected_case("io_case", "named").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("put_chars")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("unicode")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("io_lib")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("format")),
+            erly_etf::Term::List {
+                elements: vec![
+                    erly_etf::Term::Binary(b"~ts~n".to_vec()),
+                    erly_etf::Term::List {
+                        elements: vec![erly_etf::Term::Binary(b"block".to_vec())],
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
+                ],
+                tail: Box::new(erly_etf::Term::Nil),
+            },
+        ]),
+    ]));
 }
 
-/// With no custom group leader (GL == self, the default), `io:put_chars/1`
-/// fast-paths to host stdout and returns `ok` -- it must NOT trap or deliver an
-/// io_request to itself. This guards against regressing the common headless
-/// path while fixing the custom-GL path.
+/// The real OTP wrapper rejects an I/O request addressed to the caller itself.
 #[test]
-fn io_put_chars_1_self_group_leader_fast_paths_to_stdout() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    // No group_leader set => GL is self => stdout fast path.
-
-    let chars = Term::binary(b"x".to_vec());
-    let idx = table
-        .lookup("io", "put_chars", 1)
-        .expect("io:put_chars/1 registered");
-    let ret = table.dispatch(
-        idx,
-        &caller,
-        &[chars],
-        &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-    );
-    match ret {
-        dreamvm_error::NativeOutcome::Return(t) => assert!(
-            matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "stdout fast path returns ok"
-        ),
-        other => panic!("stdout fast path must return a plain ok Term, got {other:?}"),
-    }
-    // No io_request delivered to self.
-    assert!(
-        mailbox_msgs(&pt, &caller).is_empty(),
-        "self-GL put_chars must not deliver an io_request to itself"
+fn io_put_chars_1_self_group_leader_raises_calling_self() {
+    let exception = selected_case("io_case", "self").expect_exception();
+    let (class, _, reason, _) = exception.into_parts();
+    assert_eq!(class, dreamvm_error::Class::Error);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reason).unwrap(),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("calling_self")),
     );
 }
