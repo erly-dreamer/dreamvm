@@ -1750,17 +1750,24 @@ fn prepare_operation(
         }
         CodeServiceOperation::LoadAbs { module, path } => {
             reductions = reductions.saturating_add(1);
-            let prepared = std::fs::read(&path)
-                .map_err(|_| "nofile")
-                .and_then(|bytes| {
-                    prepare_candidate(
-                        module,
-                        LoadedFilename::Path(path),
-                        &bytes,
-                        &atom_table,
-                        &bif_table,
-                    )
-                });
+            // OTP code_server resolves load_abs through filename:absname.
+            // Keep cwd access in the existing off-thread preparation owner.
+            let absolute = if path.is_absolute() {
+                Ok(path)
+            } else {
+                std::env::current_dir().map(|cwd| cwd.join(path))
+            };
+            let prepared = absolute.map_err(|_| "nofile").and_then(|path| {
+                let path = path.components().collect::<std::path::PathBuf>();
+                let bytes = std::fs::read(&path).map_err(|_| "nofile")?;
+                prepare_candidate(
+                    module,
+                    LoadedFilename::Path(path),
+                    &bytes,
+                    &atom_table,
+                    &bif_table,
+                )
+            });
             match prepared {
                 Ok(candidate) => Ok(PreparedCodeOperation::Single {
                     kind: SingleLoadKind::Load,

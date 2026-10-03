@@ -52454,6 +52454,71 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let selected_load_file = selected_load_file_operation.is_some();
 
+        let selected_load_abs_operation =
+            if module_name == "code" && func_name == "load_abs" && matches!(arity, 1 | 2) {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                // Keep invalid authored shapes in code.beam. In particular, a
+                // binary is not a load_abs filename even though filename accepts it.
+                let atom = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_atom().map_err(|_| ())
+                })
+                .ok()?;
+                let mut path = match atom {
+                    Some(atom) => {
+                        let mut path = String::new();
+                        path.try_reserve_exact(atom.as_str().len()).ok()?;
+                        path.push_str(atom.as_str());
+                        path
+                    }
+                    None => decode_selected_charlist(terms, self.process.x_regs[0]).ok()?,
+                };
+                let module = if arity == 2 {
+                    with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                        value.as_atom().map_err(|_| ())?.ok_or(())
+                    })
+                    .ok()?
+                } else {
+                    // OTP filename:basename/1 drops exactly one trailing separator,
+                    // then selects the final component. It does not remove an extension.
+                    #[cfg(windows)]
+                    let basename_path = {
+                        let mut normalized = String::new();
+                        normalized.try_reserve_exact(path.len()).ok()?;
+                        normalized.extend(
+                            path.chars()
+                                .map(|character| if character == '\\' { '/' } else { character }),
+                        );
+                        normalized
+                    };
+                    #[cfg(not(windows))]
+                    let basename_path = path.as_str();
+                    #[cfg(windows)]
+                    let basename_path = if basename_path.as_bytes().get(1) == Some(&b':')
+                        && basename_path.as_bytes()[0].is_ascii_alphabetic()
+                    {
+                        &basename_path[2..]
+                    } else {
+                        basename_path.as_str()
+                    };
+                    let basename_path = basename_path.strip_suffix('/').unwrap_or(basename_path);
+                    let basename = basename_path.rsplit('/').next().unwrap_or_default();
+                    Atom::from_utf8(basename.as_bytes()).ok()?
+                };
+                path.try_reserve_exact(5).ok()?;
+                path.push_str(".beam");
+                self.process.charge_resident_yielding_reductions(
+                    u32::try_from(path.len().div_ceil(32)).unwrap_or(u32::MAX),
+                );
+                Some(CodeServiceOperation::LoadAbs {
+                    module,
+                    path: path.into(),
+                })
+            } else {
+                None
+            };
+
+        let selected_load_abs = selected_load_abs_operation.is_some();
+
         let selected_load_binary_operation = if module_name == "code"
             && func_name == "load_binary"
             && arity == 3
@@ -52692,6 +52757,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             selected_ensure_modules_loaded_operation
         } else if selected_load_file {
             selected_load_file_operation
+        } else if selected_load_abs {
+            selected_load_abs_operation
         } else if selected_load_binary {
             selected_load_binary_operation
         } else if selected_stick_dir {
@@ -52787,7 +52854,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
-        if selected_load_file {
+        if selected_load_file || selected_load_abs {
             // Keep an unavailable selected load in interpreted `code.beam`;
             // the synchronous raw-term operation is not a selected fallback.
             return None;

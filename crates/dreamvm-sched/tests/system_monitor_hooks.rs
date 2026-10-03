@@ -88,14 +88,24 @@ fn run_fixture_function(fixture_name: &str, function: &str) -> Term {
             RunResult::Exited(pid, _, value) if pid == entry_pid => {
                 return dreamvm_etf::owned_to_etf(value).expect("project monitor fixture result");
             }
-            RunResult::Exception(pid, err) if pid == entry_pid => {
-                panic!("fixture {fixture_name}: entry pid raised: {err:?}")
-            }
+            RunResult::Exception(pid, err) if pid == entry_pid => match err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stack) = exception.into_parts();
+                    let reason = dreamvm_etf::owned_to_etf(reason);
+                    let stack = format!("{:?}", dreamvm_etf::owned_to_etf(stack));
+                    panic!(
+                        "fixture {fixture_name}:{function}: raised {class:?}, reason={reason:?}, stack={}",
+                        stack.chars().take(1200).collect::<String>()
+                    );
+                }
+                other => panic!("fixture {fixture_name}:{function}: entry fault: {other:?}"),
+            },
             RunResult::Drained => {
                 consecutive_drains += 1;
                 if consecutive_drains >= 50 {
                     panic!(
-                        "fixture {fixture_name}: scheduler drained 50 times consecutively without forward progress"
+                        "fixture {fixture_name}:{function}: scheduler drained 50 times consecutively without forward progress; {}",
+                        sched.render_process_snapshot()
                     )
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
