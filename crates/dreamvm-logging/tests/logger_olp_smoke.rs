@@ -47,9 +47,8 @@ use dreamvm_test_harness::{Harness, Term};
 
 /// Canonical `ok` atom term for use in `expect_value` assertions.
 fn ok_atom() -> Term {
-    use dreamvm_term::AtomIndex;
     use erly_symbols::Atom;
-    Term::from(AtomIndex::pack(Atom::from_utf8(b"ok").expect("atom"), 0, 0))
+    Term::Atom(Atom::from_utf8(b"ok").expect("atom"))
 }
 
 // ---------------------------------------------------------------------------

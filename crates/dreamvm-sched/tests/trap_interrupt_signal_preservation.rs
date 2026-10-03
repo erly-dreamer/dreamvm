@@ -325,13 +325,12 @@ fn queued_down_reason(sched: &mut Scheduler, observer: &Pid, mref: &Ref) -> Opti
     for _ in 0..400 {
         if let Some(message) = take_observed_message(sched, observer) {
             let message = dreamvm_etf::owned_to_etf(message).expect("project monitor reply");
-            if let erly_etf::Term::Tuple(fields) = &message {
-                if fields.len() == 5
-                    && matches!(&fields[0], erly_etf::Term::Atom(atom) if atom.as_str() == "DOWN")
-                    && fields[1] == erly_etf::Term::Reference(mref.to_erly())
-                {
-                    return Some(fields[4].clone());
-                }
+            if let erly_etf::Term::Tuple(fields) = &message
+                && fields.len() == 5
+                && matches!(&fields[0], erly_etf::Term::Atom(atom) if atom.as_str() == "DOWN")
+                && fields[1] == erly_etf::Term::Reference(mref.to_erly())
+            {
+                return Some(fields[4].clone());
             }
             panic!("unexpected monitor reply: {message:?}");
         }
