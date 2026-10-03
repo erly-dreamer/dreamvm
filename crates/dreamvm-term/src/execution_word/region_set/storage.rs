@@ -11267,10 +11267,12 @@ impl RegionSetFunMetadata {
 /// The view carries no construction, mutation, collection, raw-word, child
 /// storage, or owner projection. Child views are lent only to higher-ranked
 /// callbacks, so no direct address can outlive the exact immutable owner
-/// borrow that validates it.
+/// borrow that validates it. Tuple and cons projections can reuse the
+/// admission's immutable published-source witness within that loan.
 #[doc(hidden)]
 pub struct RegionSetTermRef<'owner> {
     owner: &'owner RegionSetOwner,
+    source: Option<&'owner LiveB5Source<'owner>>,
     word: ExecutionWord,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
@@ -11668,6 +11670,7 @@ impl RegionSetTermRef<'_> {
                 let candidate = RegionSetTermRef {
                     owner: self.owner,
                     word: role_word(*entry.key(), ResidentMapOriginRole::Key)?,
+                    source: None,
                     _thread_bound: PhantomData,
                 };
                 if candidate.as_atom()?.as_ref() != Some(key) {
@@ -11792,6 +11795,7 @@ impl RegionSetTermRef<'_> {
                 let candidate = RegionSetTermRef {
                     owner: self.owner,
                     word: role_word(*entry.key(), ResidentMapOriginRole::Key)?,
+                    source: None,
                     _thread_bound: PhantomData,
                 };
                 if candidate.as_atom()?.as_ref() != Some(key) {
@@ -12088,6 +12092,7 @@ impl RegionSetTermRef<'_> {
         Ok(Some(read(RegionSetTermRef {
             owner: self.owner,
             word,
+            source: None,
             _thread_bound: PhantomData,
         })))
     }
@@ -13514,10 +13519,19 @@ impl RegionSetTermRef<'_> {
     /// Returns a projection rejection when the root or tuple descriptor is
     /// malformed for this exact owner.
     pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
-        let Some((_, _, _, arity)) = self.direct_tuple()? else {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if !matches!(decoded, DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed)
+        {
             return Ok(None);
-        };
-        Ok(Some(arity))
+        }
+        self.with_published_source(|source| {
+            Ok(self
+                .direct_tuple_in_source(source)?
+                .map(|(_, _, arity)| arity))
+        })
     }
 
     /// Lend one direct tuple element inside this exact owner borrow.
@@ -13534,23 +13548,37 @@ impl RegionSetTermRef<'_> {
         index: usize,
         read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
-        let Some((source, space, start, arity)) = self.direct_tuple()? else {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if !matches!(decoded, DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed)
+        {
             return Ok(None);
-        };
-        if index >= arity {
-            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index, arity });
         }
-        let stored = source
-            .word(space, start + 1 + index)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let word = stored
-            .decode_execution()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        Ok(Some(read(RegionSetTermRef {
-            owner: self.owner,
-            word,
-            _thread_bound: PhantomData,
-        })))
+        self.with_published_source(|source| {
+            let Some((space, start, arity)) = self.direct_tuple_in_source(source)? else {
+                return Ok(None);
+            };
+            if index >= arity {
+                return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                    index,
+                    arity,
+                });
+            }
+            let stored = source
+                .word(space, start + 1 + index)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let word = stored
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(Some(read(RegionSetTermRef {
+                owner: self.owner,
+                word,
+                source: Some(source),
+                _thread_bound: PhantomData,
+            })))
+        })
     }
 
     /// Hash a pair of atoms when its complete lexical work fits this slice.
@@ -13611,36 +13639,38 @@ impl RegionSetTermRef<'_> {
         if reference.kind() != DirectKind::Cons {
             return Ok(None);
         }
-        let source = LiveB5Source::open_region_set_detach(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let (space, start, kind) = source
-            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if kind != DirectKind::Cons {
-            return Ok(None);
-        }
-        let head = source
-            .word(space, start)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-            .decode_execution()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let tail = source
-            .word(space, start + 1)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-            .decode_execution()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        Ok(Some(read(
-            RegionSetTermRef {
-                owner: self.owner,
-                word: head,
-                _thread_bound: PhantomData,
-            },
-            RegionSetTermRef {
-                owner: self.owner,
-                word: tail,
-                _thread_bound: PhantomData,
-            },
-        )))
+        self.with_published_source(|source| {
+            let (space, start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Cons {
+                return Ok(None);
+            }
+            let head = source
+                .word(space, start)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let tail = source
+                .word(space, start + 1)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(Some(read(
+                RegionSetTermRef {
+                    owner: self.owner,
+                    word: head,
+                    source: Some(source),
+                    _thread_bound: PhantomData,
+                },
+                RegionSetTermRef {
+                    owner: self.owner,
+                    word: tail,
+                    source: Some(source),
+                    _thread_bound: PhantomData,
+                },
+            )))
+        })
     }
 
     /// Lend one list spine sequentially without exposing a resident word.
@@ -13711,6 +13741,7 @@ impl RegionSetTermRef<'_> {
                     if !visit(RegionSetListItem::Element(RegionSetTermRef {
                         owner: self.owner,
                         word: head,
+                        source: None,
                         _thread_bound: PhantomData,
                     })) {
                         return Ok(RegionSetListVisit::Stopped { elements });
@@ -13721,6 +13752,7 @@ impl RegionSetTermRef<'_> {
                     let tail = RegionSetTermRef {
                         owner: self.owner,
                         word,
+                        source: None,
                         _thread_bound: PhantomData,
                     };
                     if !visit(RegionSetListItem::ImproperTail(tail)) {
@@ -13770,6 +13802,7 @@ impl RegionSetTermRef<'_> {
                     let value = RegionSetTermRef {
                         owner: self.owner,
                         word,
+                        source: None,
                         _thread_bound: PhantomData,
                     };
                     let control = visit(RegionSetTermWalkEvent::Enter { edge, value });
@@ -13782,6 +13815,7 @@ impl RegionSetTermRef<'_> {
                             let current = RegionSetTermRef {
                                 owner: self.owner,
                                 word,
+                                source: None,
                                 _thread_bound: PhantomData,
                             };
                             let child = current.tuple_element_word(index)?.ok_or(
@@ -13807,6 +13841,7 @@ impl RegionSetTermRef<'_> {
                             let current = RegionSetTermRef {
                                 owner: self.owner,
                                 word,
+                                source: None,
                                 _thread_bound: PhantomData,
                             };
                             let (head, tail) = current.cons_words()?.ok_or(
@@ -14098,18 +14133,31 @@ impl RegionSetTermRef<'_> {
         &self,
         index: usize,
     ) -> Result<Option<ExecutionWord>, RegionSetTermProjectionRejection> {
-        let Some((source, space, start, arity)) = self.direct_tuple()? else {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if !matches!(decoded, DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed)
+        {
             return Ok(None);
-        };
-        if index >= arity {
-            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index, arity });
         }
-        source
-            .word(space, start + 1 + index)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-            .decode_execution()
-            .map(Some)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+        self.with_published_source(|source| {
+            let Some((space, start, arity)) = self.direct_tuple_in_source(source)? else {
+                return Ok(None);
+            };
+            if index >= arity {
+                return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                    index,
+                    arity,
+                });
+            }
+            source
+                .word(space, start + 1 + index)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map(Some)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+        })
     }
 
     fn detached_message_role(
@@ -14144,12 +14192,23 @@ impl RegionSetTermRef<'_> {
         }
     }
 
-    fn direct_tuple(
+    fn with_published_source<R>(
         &self,
-    ) -> Result<
-        Option<(LiveB5Source<'_>, DirectSpace, usize, usize)>,
-        RegionSetTermProjectionRejection,
-    > {
+        read: impl FnOnce(&LiveB5Source<'_>) -> Result<R, RegionSetTermProjectionRejection>,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        if let Some(source) = self.source {
+            read(source)
+        } else {
+            let source = LiveB5Source::open_region_set_detach(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            read(&source)
+        }
+    }
+
+    fn direct_tuple_in_source(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<(DirectSpace, usize, usize)>, RegionSetTermProjectionRejection> {
         let DecodedExecutionWord::Direct(reference) = self
             .word
             .decode()
@@ -14160,12 +14219,6 @@ impl RegionSetTermRef<'_> {
         if reference.kind() != DirectKind::Boxed {
             return Ok(None);
         }
-        // This lexical owner is already published. Tuple readers use only
-        // its direct coordinate, start, header and bounded field words;
-        // cold children qualify their own exact descriptor when projected.
-        // No unrelated descriptor directory needs preparation here.
-        let source = LiveB5Source::open_region_set_detach(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let (space, start, kind) = source
             .direct_coordinate(reference, RelocationWordLocation::Root(0))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -14183,7 +14236,7 @@ impl RegionSetTermRef<'_> {
         };
         let arity = usize::try_from(header.payload_words())
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        Ok(Some((source, space, start, arity)))
+        Ok(Some((space, start, arity)))
     }
 }
 
@@ -37546,6 +37599,7 @@ impl RegionSetOwner {
         Ok(read(RegionSetTermRef {
             owner: self,
             word,
+            source: None,
             _thread_bound: PhantomData,
         }))
     }
@@ -37561,10 +37615,26 @@ impl RegionSetOwner {
         word: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
-        self.validate_owner_term_word(word)?;
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        let source = if matches!(
+            decoded,
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
+        ) {
+            Some(
+                LiveB5Source::open_region_set_detach(self)
+                    .map_err(map_root_storage_rejection)
+                    .map_err(RegionSetTermRefRejection::Root)?,
+            )
+        } else {
+            None
+        };
+        self.validate_owner_term_word_in_source(word, source.as_ref())?;
         Ok(read(RegionSetTermRef {
             owner: self,
             word,
+            source: source.as_ref(),
             _thread_bound: PhantomData,
         }))
     }
@@ -37599,6 +37669,7 @@ impl RegionSetOwner {
         Ok(RegionSetTermRef {
             owner: self,
             word,
+            source: None,
             _thread_bound: PhantomData,
         }
         .fun_metadata_in_source(reference, &source))
@@ -37642,11 +37713,13 @@ impl RegionSetOwner {
             RegionSetTermRef {
                 owner: self,
                 word: left,
+                source: None,
                 _thread_bound: PhantomData,
             },
             RegionSetTermRef {
                 owner: self,
                 word: right,
+                source: None,
                 _thread_bound: PhantomData,
             },
         ))
@@ -37682,11 +37755,13 @@ impl RegionSetOwner {
             RegionSetTermRef {
                 owner: self,
                 word: pinned.word,
+                source: None,
                 _thread_bound: PhantomData,
             },
             RegionSetTermRef {
                 owner: self,
                 word: sibling,
+                source: None,
                 _thread_bound: PhantomData,
             },
         ))
@@ -38007,6 +38082,7 @@ impl RegionSetOwner {
         let term = RegionSetTermRef {
             owner: self,
             word: record,
+            source: None,
             _thread_bound: PhantomData,
         };
         let Some(projected) =
@@ -38066,6 +38142,7 @@ impl RegionSetOwner {
         let term = RegionSetTermRef {
             owner: self,
             word: record,
+            source: None,
             _thread_bound: PhantomData,
         };
         let Some(projected) = term.with_native_record(|record| {
@@ -38110,6 +38187,14 @@ impl RegionSetOwner {
         &self,
         word: ExecutionWord,
     ) -> Result<(), RegionSetTermRefRejection> {
+        self.validate_owner_term_word_in_source(word, None)
+    }
+
+    fn validate_owner_term_word_in_source(
+        &self,
+        word: ExecutionWord,
+        source: Option<&LiveB5Source<'_>>,
+    ) -> Result<(), RegionSetTermRefRejection> {
         let decoded = word.decode().map_err(|error| {
             RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
         })?;
@@ -38122,18 +38207,32 @@ impl RegionSetOwner {
                 // The owner was validated at publication. A borrowed child
                 // needs its exact direct coordinate, not a fresh traversal
                 // of every unrelated cold descriptor in the same B5.
-                let source = LiveB5Source::open_region_set_detach(self)
-                    .map_err(map_root_storage_rejection)
-                    .map_err(RegionSetTermRefRejection::Root)?;
+                let opened;
+                let source = match source {
+                    Some(source) => source,
+                    None => {
+                        opened = LiveB5Source::open_region_set_detach(self)
+                            .map_err(map_root_storage_rejection)
+                            .map_err(RegionSetTermRefRejection::Root)?;
+                        &opened
+                    }
+                };
                 source
                     .direct_coordinate(reference, RelocationWordLocation::Root(0))
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?;
             }
             DecodedExecutionWord::External(reference) => {
-                let source = LiveB5Source::open_region_set_detach(self)
-                    .map_err(map_root_storage_rejection)
-                    .map_err(RegionSetTermRefRejection::Root)?;
+                let opened;
+                let source = match source {
+                    Some(source) => source,
+                    None => {
+                        opened = LiveB5Source::open_region_set_detach(self)
+                            .map_err(map_root_storage_rejection)
+                            .map_err(RegionSetTermRefRejection::Root)?;
+                        &opened
+                    }
+                };
                 source
                     .validate_external(reference, RelocationWordLocation::Root(0))
                     .map_err(map_root_storage_rejection)
@@ -62940,6 +63039,7 @@ mod tests {
         let lexical = RegionSetTermRef {
             owner: &owner,
             word: commit.exported_root,
+            source: None,
             _thread_bound: PhantomData,
         };
         assert_eq!(
@@ -79764,6 +79864,7 @@ mod tests {
         let malformed = RegionSetTermRef {
             owner: &owner,
             word: leased,
+            source: None,
             _thread_bound: PhantomData,
         };
         let before = callbacks.get();
