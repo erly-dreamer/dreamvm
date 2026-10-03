@@ -78,18 +78,47 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
+fn selected_bifs() -> BifTable {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    bifs
+}
+
+fn activate_erlang_wrappers(sched: &mut Scheduler) {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+        .expect("committed pinned erlang wrappers");
+    let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower public erlang wrappers");
+    sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate public erlang wrappers");
+}
+
+fn exception_projection(error: dreamvm_interp::InterpError) -> (dreamvm_error::Class, Term, Term) {
+    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error else {
+        panic!("unexpected interpreter failure: {error:?}");
+    };
+    let (class, _, reason, stack) = exception.into_parts();
+    (
+        class,
+        dreamvm_etf::owned_to_etf(reason).expect("owned exception reason"),
+        dreamvm_etf::owned_to_etf(stack).expect("owned exception stack"),
+    )
+}
+
 /// Drive a compiled module through a tokio-backed scheduler.  Returns the
 /// exit value of the entry `run/0` function.
 fn drive_with_tokio(dir: &Path, caller: &str) -> Term {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let _guard = rt.enter();
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = Scheduler::new(AtomTable::default(), selected_bifs());
+    activate_erlang_wrappers(&mut sched);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower .beam");
+    let module: DreamModule = lower(&repr, &selected_bifs()).expect("lower .beam");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact caller owner");
@@ -117,7 +146,7 @@ fn drive_with_tokio(dir: &Path, caller: &str) -> Term {
                 return dreamvm_etf::owned_to_etf(value).expect("owned port result ETF projection");
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                panic!("entry raised: {err:?}")
+                panic!("entry raised: {:?}", exception_projection(err))
             }
             RunResult::Drained => {
                 drained_retries += 1;
@@ -626,12 +655,13 @@ fn malformed_port_send_stops_self_owner_and_revokes_resources_once() {
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let _guard = rt.enter();
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = Scheduler::new(AtomTable::default(), selected_bifs());
+    activate_erlang_wrappers(&mut sched);
     sched.code_path_mut().add_pathz(dir.clone());
     let bytes =
         std::fs::read(dir.join("send2_port_badsig_fatal_owner_test.beam")).expect("read beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse beam");
-    let module = lower(&repr, &BifTable::new()).expect("lower beam");
+    let module = lower(&repr, &selected_bifs()).expect("lower beam");
     let module = sched
         .activate_portable_module(std::sync::Arc::new(module))
         .expect("activate exact caller owner");
@@ -655,7 +685,7 @@ fn malformed_port_send_stops_self_owner_and_revokes_resources_once() {
     for _ in 0..10_000 {
         match sched.run_one() {
             RunResult::Exception(pid, error) if pid == entry => {
-                observed = Some(format!("{error:?}"));
+                observed = Some(exception_projection(error));
                 break;
             }
             RunResult::Exited(pid, _, value) if pid == entry => {
@@ -665,10 +695,11 @@ fn malformed_port_send_stops_self_owner_and_revokes_resources_once() {
             _ => {}
         }
     }
-    let error = observed.expect("badsig terminates the owner in its sending slot");
+    let (class, reason, stack) = observed.expect("badsig terminates the owner in its sending slot");
+    assert_eq!(class, dreamvm_error::Class::Exit);
     assert!(
-        error.contains("badsig") && !error.contains("observable_bytecode_ran"),
-        "fatal reason must be badsig, not the following instruction: {error}"
+        matches!(&reason, Term::Atom(atom) if atom.as_str() == "badsig"),
+        "fatal reason must be badsig, not the following instruction: {reason:?}; stack={stack:?}"
     );
     assert_eq!(
         down_rx
