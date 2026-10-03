@@ -2694,3 +2694,12 @@ snapshot as the queue-length list observers, without counting executing work.
 The separate string-key branch in pinned OTP `erl_bif_info.c::statistics_1`
 selects this tuple. `system_info(dirty_io_schedulers)` reports the canonical
 configured IO seat count even before lazy worker admission.
+
+The selected call-count producer publishes concrete matched MFA states under
+its exact trace generation. Counter reset, pause, disable tombstones, ordinary
+local/global exclusion, active-session accounting, and generation advance share
+one write lock. Required key and map storage is admitted before mutation. A
+publication refusal returns its original source, and a compiler retry refreshes
+the callable snapshot rather than carrying stale matches into a new generation.
+The existing call-entry accumulator and trace-info readers consume these same
+registry fields.

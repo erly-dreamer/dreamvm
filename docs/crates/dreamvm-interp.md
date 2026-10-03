@@ -199,6 +199,13 @@ compiler, and publication, rejection, cancellation, and fatal containment each
 consume the trace holder once. The initial scheduler handoff restores the
 pre-instruction reduction budget; bounded detachment and compilation retain
 their own work charges, while same-instruction replay pays the call cost once.
+The selected call-count flag joins the same plan and publication generation.
+Canonical matched function rows come from the existing export projection;
+its snapshot holds the module writer while reading the published callable
+cohort. A generation change during compilation refreshes those rows before
+publication. Profiling-only nonempty programs are rejected after compilation,
+and local match programs may accompany call counting. No second profile
+registry or callable authority is introduced.
 The default-session `trace_pattern('receive', Source, [])` selects the receive
 match-spec target and publishes its immutable program to the receive event
 slot at one trace generation. The receive route snapshots that program at

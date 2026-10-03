@@ -141,3 +141,9 @@ trapping outcomes, registration cost precedence, semantic documents, and
 opaque owner boundaries. Runtime crates run real `.beam` differential oracles
 for observable BIF behavior. The final integrated candidate also runs the
 workspace gate, nextest, and one preflight.
+
+The export projection can return a fallible immutable batch of canonical
+function identities for a trace operation. It reads the same callable snapshot
+as dispatch and export membership; it neither installs breakpoints nor retains
+a second registry. The runtime caller validates its publication generation
+around that snapshot and handles allocation refusal before trace mutation.

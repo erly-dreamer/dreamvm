@@ -163,6 +163,27 @@ pub trait ExportLookup: Send + Sync {
     /// Default no-op so the empty and mock registries need not track it.
     fn unregister_module(&self, _module: &Atom) {}
 
+    /// Snapshot the current callable functions covered by one trace operation.
+    ///
+    /// Each row retains canonical module and function identities. Local
+    /// breakpoint operations include non-exported functions. A caller must
+    /// validate its trace publication generation around this snapshot before
+    /// publishing; this method does not install breakpoints or retain a reader.
+    /// Empty registries return an empty snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation refusal before any result or source mutation.
+    fn matching_trace_functions(
+        &self,
+        _module: Option<&Atom>,
+        _function: Option<&Atom>,
+        _arity: Option<u32>,
+        _include_locals: bool,
+    ) -> Result<Vec<(Atom, Atom, u32)>, TraceFunctionSnapshotRejection> {
+        Ok(Vec::new())
+    }
+
     /// Count the functions a `trace_pattern` MFA-spec matches, the value
     /// `erlang:trace_pattern/3` returns.
     ///
@@ -191,6 +212,13 @@ pub trait ExportLookup: Send + Sync {
     ) -> usize {
         0
     }
+}
+
+/// A callable-function snapshot could not reserve its exact result storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceFunctionSnapshotRejection {
+    /// The immutable source remains published; no snapshot is returned.
+    Allocation,
 }
 
 /// Why a trace-dialect match specification could not be validated.
