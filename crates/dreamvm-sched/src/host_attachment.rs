@@ -2312,11 +2312,12 @@ mod selected_tests {
             recipe,
             ..
         } = fixture();
-        let authority = store
-            .exact_active_root_authority(&pid, directory)
-            .expect("the exact active attachment lends its root authority");
-        assert!(!authority.receive_trace_pending());
-        drop(authority);
+        {
+            let authority = store
+                .exact_active_root_authority(&pid, directory)
+                .expect("the exact active attachment lends its root authority");
+            assert!(!authority.receive_trace_pending());
+        }
 
         store.install_pending_receive_recipe_for_test(&pid, tracer, recipe);
         let authority = store
