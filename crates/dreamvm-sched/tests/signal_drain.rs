@@ -126,25 +126,18 @@ fn system_task_entry(
     tag: &str,
     payload: &str,
 ) -> EntryPoint {
-    let atom = |name: &str| {
-        erly_etf::EtfTerm::Atom(
-            Atom::from_utf8(name.as_bytes())
-                .expect("request atom")
-                .into(),
-        )
-    };
-    let request = erly_etf::EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![
-            atom(tag),
-            erly_etf::EtfTerm::Integer(id.try_into().expect("request id")),
-            atom(payload),
-        ],
-    });
+    let atom =
+        |name: &str| erly_etf::Term::Atom(Atom::from_utf8(name.as_bytes()).expect("request atom"));
+    let request = erly_etf::Term::Tuple(vec![
+        atom(tag),
+        erly_etf::Term::Integer(id.try_into().expect("request id")),
+        atom(payload),
+    ]);
     scheduler
         .prepare_selected_direct_entry(
             function,
             &[
-                erly_etf::EtfTerm::Pid(target.to_erly()),
+                erly_etf::Term::Pid(target.to_erly()),
                 atom("normal"),
                 request,
             ],
@@ -168,27 +161,20 @@ fn submit_system_task(
             "submit_system_task"
         },
     );
-    let atom = |name: &str| {
-        erly_etf::EtfTerm::Atom(
-            Atom::from_utf8(name.as_bytes())
-                .expect("request atom")
-                .into(),
-        )
-    };
+    let atom =
+        |name: &str| erly_etf::Term::Atom(Atom::from_utf8(name.as_bytes()).expect("request atom"));
     let entry = scheduler
         .prepare_selected_direct_entry(
             function,
             &[
-                erly_etf::EtfTerm::Pid(requester.to_erly()),
-                erly_etf::EtfTerm::Pid(target.to_erly()),
+                erly_etf::Term::Pid(requester.to_erly()),
+                erly_etf::Term::Pid(target.to_erly()),
                 atom("normal"),
-                erly_etf::EtfTerm::Tuple(erly_etf::Tuple {
-                    elements: vec![
-                        atom(tag),
-                        erly_etf::EtfTerm::Integer(id.try_into().expect("request id")),
-                        atom(payload),
-                    ],
-                }),
+                erly_etf::Term::Tuple(vec![
+                    atom(tag),
+                    erly_etf::Term::Integer(id.try_into().expect("request id")),
+                    atom(payload),
+                ]),
             ],
         )
         .expect("admit real forwarding requester");
@@ -211,7 +197,7 @@ fn submit_system_task(
 }
 
 /// Detach messages through the receiver's selected mailbox transaction.
-fn take_messages(scheduler: &mut Scheduler, receiver: &Pid) -> Vec<erly_etf::EtfTerm> {
+fn take_messages(scheduler: &mut Scheduler, receiver: &Pid) -> Vec<erly_etf::Term> {
     let mut messages = Vec::new();
     for _ in 0..200 {
         match scheduler.test_take_mailbox_message(receiver) {
@@ -309,7 +295,7 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
         {
             assert_eq!(
                 dreamvm_etf::owned_to_etf(reason).expect("project exit reason"),
-                erly_etf::EtfTerm::Atom(Atom::known("die").into()),
+                erly_etf::Term::Atom(Atom::known("die")),
                 "exit preserves its actual signal reason"
             );
         }
@@ -706,14 +692,12 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
     let target = sched.test_admit_resident(SpawnOpts::default());
 
     let collections_before = sched.vm_registries().gc_accounting.totals().0;
-    let retained_message = erly_etf::EtfTerm::List {
+    let retained_message = erly_etf::Term::List {
         elements: vec![
-            erly_etf::EtfTerm::Tuple(erly_etf::Tuple {
-                elements: vec![erly_etf::EtfTerm::Integer(7), erly_etf::EtfTerm::Integer(8)],
-            }),
-            erly_etf::EtfTerm::Integer(9),
+            erly_etf::Term::Tuple(vec![erly_etf::Term::Integer(7), erly_etf::Term::Integer(8)]),
+            erly_etf::Term::Integer(9),
         ],
-        tail: None,
+        tail: Box::new(erly_etf::Term::Nil),
     };
     let entry = sched
         .prepare_selected_direct_entry(
@@ -895,17 +879,17 @@ fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
     assert_system_task_reply(&messages[0], "garbage_collect", 103, "false");
 }
 
-fn assert_system_task_reply(message: &erly_etf::EtfTerm, tag: &str, id: i64, result: &str) {
-    let erly_etf::EtfTerm::Tuple(reply) = message else {
+fn assert_system_task_reply(message: &erly_etf::Term, tag: &str, id: i64, result: &str) {
+    let erly_etf::Term::Tuple(reply) = message else {
         panic!("system-task reply must be a tuple: {message:?}");
     };
-    assert_eq!(reply.elements.len(), 3);
-    assert!(matches!(&reply.elements[0], erly_etf::EtfTerm::Atom(atom) if atom.as_str() == tag));
+    assert_eq!(reply.len(), 3);
+    assert!(matches!(&reply[0], erly_etf::Term::Atom(atom) if atom.as_str() == tag));
     assert_eq!(
-        reply.elements[1],
-        erly_etf::EtfTerm::Integer(id.try_into().expect("small request id"))
+        reply[1],
+        erly_etf::Term::Integer(id.try_into().expect("small request id"))
     );
-    assert!(matches!(&reply.elements[2], erly_etf::EtfTerm::Atom(atom) if atom.as_str() == result));
+    assert!(matches!(&reply[2], erly_etf::Term::Atom(atom) if atom.as_str() == result));
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,7 +1018,7 @@ fn signal_drain_kill_bypasses_trap_exit() {
         {
             assert_eq!(
                 dreamvm_etf::owned_to_etf(reason).expect("project kill reason"),
-                erly_etf::EtfTerm::Atom(Atom::known("killed").into()),
+                erly_etf::Term::Atom(Atom::known("killed")),
                 "kill becomes killed at the terminal"
             );
         }

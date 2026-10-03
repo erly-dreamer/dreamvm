@@ -223,8 +223,8 @@ fn exit_owned_port(scheduler: &mut Scheduler, owner: &Pid) {
         .prepare_selected_direct_entry(
             function,
             &[
-                erly_etf::EtfTerm::Port(port.to_erly()),
-                erly_etf::EtfTerm::Atom(Atom::known("badsig").into()),
+                erly_etf::Term::Port(port.to_erly()),
+                erly_etf::Term::Atom(Atom::known("badsig")),
             ],
         )
         .expect("admit exact port and reason arguments");
@@ -254,20 +254,16 @@ fn mint_ref(sched: &Scheduler, id: u32) -> Ref {
 }
 
 /// Observe the actual DOWN after the receiver's canonical signal service.
-fn queued_down_reason(
-    sched: &mut Scheduler,
-    observer: &Pid,
-    mref: &Ref,
-) -> Option<erly_etf::EtfTerm> {
+fn queued_down_reason(sched: &mut Scheduler, observer: &Pid, mref: &Ref) -> Option<erly_etf::Term> {
     for _ in 0..400 {
         if let Ok(Some(message)) = sched.test_take_mailbox_message(observer) {
             let message = dreamvm_etf::owned_to_etf(message).expect("project monitor reply");
-            if let erly_etf::EtfTerm::Tuple(fields) = &message {
-                if fields.elements.len() == 5
-                    && matches!(&fields.elements[0], erly_etf::EtfTerm::Atom(atom) if atom.as_str() == "DOWN")
-                    && fields.elements[1] == erly_etf::EtfTerm::Reference(mref.to_erly())
+            if let erly_etf::Term::Tuple(fields) = &message {
+                if fields.len() == 5
+                    && matches!(&fields[0], erly_etf::Term::Atom(atom) if atom.as_str() == "DOWN")
+                    && fields[1] == erly_etf::Term::Reference(mref.to_erly())
                 {
-                    return Some(fields.elements[4].clone());
+                    return Some(fields[4].clone());
                 }
             }
             panic!("unexpected monitor reply: {message:?}");
@@ -279,8 +275,8 @@ fn queued_down_reason(
     None
 }
 
-fn atom_name(term: &erly_etf::EtfTerm) -> String {
-    let erly_etf::EtfTerm::Atom(atom) = term else {
+fn atom_name(term: &erly_etf::Term) -> String {
+    let erly_etf::Term::Atom(atom) = term else {
         panic!("expected atom reason: {term:?}");
     };
     atom.as_str().to_owned()
@@ -357,7 +353,7 @@ fn a_monitor_queued_behind_a_fatal_exit_reports_noproc() {
         .host_op_sender()
         .send(dreamvm_node_substrate::HostOp::Monitor {
             from: observer.clone(),
-            target: dreamvm_node_substrate::MonitorTarget::Pid(victim.clone()),
+            target: dreamvm_node_substrate::HostMonitorTarget::Pid(victim.clone()),
             ref_: mref.clone(),
             deferred: false,
             ack: None,
@@ -393,14 +389,12 @@ fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
     for _ in 0..400 {
         if let Ok(Some(message)) = sched.test_take_mailbox_message(&linker) {
             let message = dreamvm_etf::owned_to_etf(message).expect("project linked EXIT");
-            let erly_etf::EtfTerm::Tuple(fields) = message else {
+            let erly_etf::Term::Tuple(fields) = &message else {
                 panic!("linked EXIT must be a tuple");
             };
-            assert_eq!(fields.elements.len(), 3);
-            assert!(
-                matches!(&fields.elements[0], erly_etf::EtfTerm::Atom(atom) if atom.as_str() == "EXIT")
-            );
-            reason = Some(fields.elements[2].clone());
+            assert_eq!(fields.len(), 3);
+            assert!(matches!(&fields[0], erly_etf::Term::Atom(atom) if atom.as_str() == "EXIT"));
+            reason = Some(fields[2].clone());
             break;
         }
         if matches!(sched.run_one(), RunResult::Drained) {
@@ -602,26 +596,19 @@ fn a_system_task_queued_ahead_of_a_fatal_exit_still_answers_its_requester() {
     let (mut sched, victim, _watcher) = park_a_victim(false);
     let request_id = mint_ref(&sched, 44);
     let (module, function) = fixture_entry(&mut sched, "request_then_exit");
-    let atom = |name: &str| {
-        erly_etf::EtfTerm::Atom(
-            Atom::from_utf8(name.as_bytes())
-                .expect("request atom")
-                .into(),
-        )
-    };
+    let atom =
+        |name: &str| erly_etf::Term::Atom(Atom::from_utf8(name.as_bytes()).expect("request atom"));
     let entry = sched
         .prepare_selected_direct_entry(
             function,
             &[
-                erly_etf::EtfTerm::Pid(victim.to_erly()),
+                erly_etf::Term::Pid(victim.to_erly()),
                 atom("normal"),
-                erly_etf::EtfTerm::Tuple(erly_etf::Tuple {
-                    elements: vec![
-                        atom("garbage_collect"),
-                        erly_etf::EtfTerm::Reference(request_id.to_erly()),
-                        atom("major"),
-                    ],
-                }),
+                erly_etf::Term::Tuple(vec![
+                    atom("garbage_collect"),
+                    erly_etf::Term::Reference(request_id.to_erly()),
+                    atom("major"),
+                ]),
                 atom("die"),
             ],
         )
@@ -643,14 +630,11 @@ fn a_system_task_queued_ahead_of_a_fatal_exit_still_answers_its_requester() {
         }
     }
     let reply = reply.expect("the requester must receive its actual failed system-task reply");
-    let erly_etf::EtfTerm::Tuple(fields) = &reply else {
+    let erly_etf::Term::Tuple(fields) = &reply else {
         panic!("system-task reply must be a tuple: {reply:?}");
     };
-    assert_eq!(fields.elements.len(), 3);
-    assert_eq!(fields.elements[0], atom("garbage_collect"));
-    assert_eq!(
-        fields.elements[1],
-        erly_etf::EtfTerm::Reference(request_id.to_erly())
-    );
-    assert_eq!(fields.elements[2], atom("false"));
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0], atom("garbage_collect"));
+    assert_eq!(fields[1], erly_etf::Term::Reference(request_id.to_erly()));
+    assert_eq!(fields[2], atom("false"));
 }
