@@ -5586,7 +5586,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             .residents
             .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Trap)
         else {
-            eprintln!("selected trap refusal: pending seat pid={pid:?}");
             return false;
         };
         let parked = self.write_process_by_status(pid, |process| {
@@ -5594,7 +5593,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             process.pending_trap = Some(future);
         });
         if parked.is_none() {
-            eprintln!("selected trap refusal: process write pid={pid:?}");
             return false;
         }
         self.residents.commit_pending(prepared);
@@ -20437,6 +20435,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if self_signal_drain {
             self.context.residents.request_self_signal_drain();
         }
+        #[cfg(feature = "test-observability")]
+        eprintln!("selected send finish: selfdrain={self_signal_drain} action={}", self.has_current_resident_action());
         if containment.terminal.holder_drop_panic.is_some() {
             let completion = crate::run_loop::PendingActiveBeamCompletion::new(
                 self.process().pid.clone(),
@@ -20467,6 +20467,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ActiveSelectedStagingDrain::Drained {
                 preclose_panic: None,
             } => {
+                #[cfg(feature = "test-observability")]
+                if self_signal_drain {
+                    let process = self.process();
+                    eprintln!("selected signal staged: pid={:?} pending={} fold={} fatal={} trap={}", process.pid, process.pending_signal_len(), process.resident_signal_fold_request().is_some(), process.has_pending_fatal_exit(), process.flags.trap_exit);
+                }
                 drop(containment);
                 RunningResidentSendSettlement::Installed(
                     if self_signal_drain {
@@ -20541,6 +20546,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
 
+        #[cfg(feature = "test-observability")]
+        eprintln!("selected port send: caller={:?} port={port:?} operation={operation:?}", self.process().pid);
         let owner = match port_table.owner_snapshot(&port) {
             Ok(owner) => owner,
             Err(dreamvm_port::PortIdentityError::Storage) => {
@@ -20620,6 +20627,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_port::ResidentPortBang::BadSignal => None,
         };
         if connected.is_none_or(|connected| connected != &owner) {
+            #[cfg(feature = "test-observability")]
+            eprintln!("selected port badsig: caller={:?} owner={owner:?}", self.process().pid);
             let badsig = OwnedTerm::portable_atom(erly_symbols::Atom::known("badsig"));
             let caller = self.process().pid.clone();
             let delivery = match self.context.state.prepare_resident_port_exit(
@@ -20686,9 +20695,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     delivery,
                 ) {
                     Ok(commit) if commit.must_drain_self() => {
+                        #[cfg(feature = "test-observability")]
+                        eprintln!("selected port badsig: published self drain");
                         self.context.residents.request_self_signal_drain();
                     }
-                    Ok(_) => {}
+                    Ok(commit) => {
+                        #[cfg(feature = "test-observability")]
+                        eprintln!("selected port badsig: published={} nonself", commit.published());
+                    }
                     Err(incident) => retain_first_panic(
                         Err(incident),
                         &mut containment.terminal.holder_drop_panic,
@@ -20753,6 +20767,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     match self.prepare_running_process_bif_postpublication_containment() {
                         Ok(containment) => containment,
                         Err(_) => {
+                            #[cfg(feature = "test-observability")]
+                            eprintln!("selected port command refusal: containment");
                             drop((data, ordinary, seq_trace, return_message));
                             let failure = task
                                 .interp
@@ -20799,7 +20815,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                     }
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(error) => {
+                        #[cfg(feature = "test-observability")]
+                        eprintln!("selected port command refusal: ram preparation {error:?}");
                         drop((data, ordinary, seq_trace, return_message));
                         let failure = task
                             .interp
@@ -20945,7 +20963,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             crate::task::PendingResidentSendOutcome::BeamYield,
                         )
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        #[cfg(feature = "test-observability")]
+                        eprintln!("selected port command refusal: command preparation {error:?}");
                         drop((ordinary, seq_trace, return_message));
                         let failure = task
                             .interp

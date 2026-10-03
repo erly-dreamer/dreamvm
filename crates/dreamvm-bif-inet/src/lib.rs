@@ -146,6 +146,7 @@ pub use list_observability::{
 pub use monitor::InetMonitorDown;
 pub use monitor::{
     InetMonitorRegistry, clear_current_monitor_registry, set_current_monitor_registry,
+    snapshot_current_monitor_registry,
 };
 pub use resource::{ListenerState, SocketState};
 
@@ -162,6 +163,7 @@ pub use selected_controlling_process::{
 pub use resolve::{ResolverIdentity, resolver_identity};
 pub use socket_nif::{
     PrimSocketRegistry, clear_current_prim_socket_registry, set_current_prim_socket_registry,
+    snapshot_current_prim_socket_registry,
 };
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
@@ -169,9 +171,15 @@ pub use tcp::close_owned_sockets_for_owner;
 
 pub use tcp::close_owned_sockets_for_owner_with_owned_reason;
 
-pub use tcp::{TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry};
+pub use tcp::{
+    TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry,
+    snapshot_current_tcp_registry,
+};
 // Per-VM UDP registry installed by the scheduler.
-pub use udp::{UdpRegistry, clear_current_udp_registry, set_current_udp_registry};
+pub use udp::{
+    UdpRegistry, clear_current_udp_registry, set_current_udp_registry,
+    snapshot_current_udp_registry,
+};
 // Hidden test support for exercising scheduler pinning against the real
 // listener registry.
 

@@ -978,6 +978,12 @@ pub fn set_virtual_clock(clock: Arc<VirtualClock>) {
     VIRTUAL_CLOCK.with(|slot| *slot.borrow_mut() = Some(clock));
 }
 
+/// Snapshot the installed clock before a nested scheduler entry.
+#[doc(hidden)]
+pub fn snapshot_virtual_clock() -> Option<Arc<VirtualClock>> {
+    VIRTUAL_CLOCK.with(|slot| slot.borrow().clone())
+}
+
 /// Clear this thread's virtual clock.
 pub fn clear_virtual_clock() {
     VIRTUAL_CLOCK.with(|slot| *slot.borrow_mut() = None);

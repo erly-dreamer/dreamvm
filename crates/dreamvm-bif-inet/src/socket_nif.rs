@@ -1286,6 +1286,12 @@ pub fn clear_current_prim_socket_registry() {
     CURRENT_PRIM_SOCKET_REGISTRY.with(|current| *current.borrow_mut() = None);
 }
 
+/// Snapshot the installed registry before a nested scheduler entry.
+#[doc(hidden)]
+pub fn snapshot_current_prim_socket_registry() -> Option<Arc<PrimSocketRegistry>> {
+    CURRENT_PRIM_SOCKET_REGISTRY.with(|current| current.borrow().clone())
+}
+
 fn current_prim_socket_registry() -> Option<Arc<PrimSocketRegistry>> {
     CURRENT_PRIM_SOCKET_REGISTRY.with(|current| current.borrow().clone())
 }

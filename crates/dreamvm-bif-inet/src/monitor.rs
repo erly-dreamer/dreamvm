@@ -329,6 +329,12 @@ pub fn clear_current_monitor_registry() {
     CURRENT_MONITOR_REGISTRY.with(|current| *current.borrow_mut() = None);
 }
 
+/// Snapshot the installed registry before a nested scheduler entry.
+#[doc(hidden)]
+pub fn snapshot_current_monitor_registry() -> Option<Arc<InetMonitorRegistry>> {
+    CURRENT_MONITOR_REGISTRY.with(|current| current.borrow().clone())
+}
+
 /// Resolve the scheduler-installed registry or the direct-test fallback.
 pub(crate) fn current_or_standalone_monitor_registry() -> Arc<InetMonitorRegistry> {
     CURRENT_MONITOR_REGISTRY.with(|current| {

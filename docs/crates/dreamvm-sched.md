@@ -3800,3 +3800,11 @@ only when its ended scoped read loan spent positive canonical reductions and
 leaves budget remaining. Only that successful admission renews the local read
 allowance. Pending work, capacity service, allocation refusal and zero-spend
 steps keep the original nominated service boundary and unchanged budget.
+
+### Nested scheduler installations
+
+Synchronous entry into another VM restores the exact outer VM installations
+on return and unwind. The private thread-bound guard snapshots existing
+registry handles and process attribution before its first installation. A
+nonvirtual inner VM clears the outer virtual clock while active. The guard
+retains no process execution word, root loan, or resident lease.

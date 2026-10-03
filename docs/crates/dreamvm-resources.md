@@ -444,6 +444,13 @@ second DREAM VM unambiguous: the inner VM selects its own current generation
 or rejects before the body. The thread-local stack remains call-scoped resource
 authority, not a process-global, cross-VM, or code-selection cache.
 
+Scheduler entry captures the installed VM handles and exact process
+attribution before replacing them. Normal return and unwind restore the
+outer context, including async state, resource owner, blocking accounting,
+socket registries, and clock. A nonvirtual inner VM masks the outer virtual
+clock for its entry. Snapshots retain existing handles and canonical PIDs;
+they carry no resident word, root loan, or execution lease.
+
 Each VM domain owns a searchable resource-type table keyed by BEAM module and
 registered name. Successful CREATE publishes a complete generation set
 atomically; an existing searchable key rejects the whole set without a partial

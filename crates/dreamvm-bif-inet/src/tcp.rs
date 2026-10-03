@@ -198,6 +198,12 @@ pub fn clear_current_tcp_registry() {
     CURRENT_TCP_REGISTRY.with(|current| *current.borrow_mut() = None);
 }
 
+/// Snapshot the installed registry before a nested scheduler entry.
+#[doc(hidden)]
+pub fn snapshot_current_tcp_registry() -> Option<Arc<TcpRegistry>> {
+    CURRENT_TCP_REGISTRY.with(|current| current.borrow().clone())
+}
+
 /// Resolve the scheduler-installed registry.
 ///
 /// The per-thread standalone registry exists for direct BIF unit tests. Tokio

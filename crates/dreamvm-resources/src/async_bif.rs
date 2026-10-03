@@ -149,6 +149,37 @@ pub fn current_vm_state() -> Option<Arc<AsyncBifVmState>> {
     CURRENT_VM_STATE.with(|c| c.borrow().clone())
 }
 
+/// Exact thread-local async state and process attribution before nested entry.
+#[doc(hidden)]
+pub struct AsyncBifContextSnapshot {
+    state: Option<Arc<AsyncBifVmState>>,
+    slot_pid: Option<Pid>,
+    executing: bool,
+}
+
+/// Snapshot the installed async context without borrowing a TLS cell.
+#[doc(hidden)]
+pub fn snapshot_current_context() -> AsyncBifContextSnapshot {
+    let state = current_vm_state();
+    let executing = state.as_ref().is_some_and(|state| state.is_executing());
+    AsyncBifContextSnapshot {
+        state,
+        slot_pid: CURRENT_SLOT_PID.with(|slot| slot.borrow().clone()),
+        executing,
+    }
+}
+
+/// Restore a nested entry's previous state and exact process attribution.
+#[doc(hidden)]
+pub fn restore_current_context(snapshot: AsyncBifContextSnapshot) {
+    clear_current_vm_state();
+    if let Some(state) = snapshot.state.as_ref() {
+        state.executing.store(snapshot.executing, Ordering::Relaxed);
+    }
+    CURRENT_VM_STATE.with(|slot| *slot.borrow_mut() = snapshot.state);
+    CURRENT_SLOT_PID.with(|slot| *slot.borrow_mut() = snapshot.slot_pid);
+}
+
 /// Per-thread fallback used by off-slot BIF callers (unit tests that
 /// exercise BIFs without spinning up a Scheduler).
 ///

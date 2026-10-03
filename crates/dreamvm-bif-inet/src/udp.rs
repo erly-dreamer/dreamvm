@@ -774,6 +774,12 @@ pub fn clear_current_udp_registry() {
     CURRENT_UDP_REGISTRY.with(|current| *current.borrow_mut() = None);
 }
 
+/// Snapshot the installed registry before a nested scheduler entry.
+#[doc(hidden)]
+pub fn snapshot_current_udp_registry() -> Option<Arc<UdpRegistry>> {
+    CURRENT_UDP_REGISTRY.with(|current| current.borrow().clone())
+}
+
 /// Resolve the scheduler-installed registry.
 ///
 /// The per-thread standalone registry supports direct BIF unit tests that do

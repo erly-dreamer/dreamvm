@@ -421,6 +421,7 @@ impl OwnerRegistration {
     }
 }
 
+#[derive(Clone)]
 struct CurrentOwnerContext {
     registry: Arc<ResourceOwnerRegistry>,
     pid: Option<Pid>,
@@ -432,6 +433,22 @@ thread_local! {
     /// registry installed by different contexts.
     static CURRENT_CONTEXT: RefCell<Option<CurrentOwnerContext>> =
         const { RefCell::new(None) };
+}
+
+/// One exact registry and process-attribution snapshot for nested entry.
+#[doc(hidden)]
+pub struct ResourceOwnerContextSnapshot(Option<CurrentOwnerContext>);
+
+/// Snapshot the installed owner context without lending its internal cell.
+#[doc(hidden)]
+pub fn snapshot_current_context() -> ResourceOwnerContextSnapshot {
+    ResourceOwnerContextSnapshot(CURRENT_CONTEXT.with(|current| current.borrow().clone()))
+}
+
+/// Restore the exact context captured before nested scheduler entry.
+#[doc(hidden)]
+pub fn restore_current_context(snapshot: ResourceOwnerContextSnapshot) {
+    CURRENT_CONTEXT.with(|current| *current.borrow_mut() = snapshot.0);
 }
 
 /// Install `registry` as the per-VM owner registry for the running slot. Paired

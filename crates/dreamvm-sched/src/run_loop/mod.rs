@@ -1025,6 +1025,10 @@ fn settle_running_pending_send<'scope>(
     slot: &mut BeamSlotDriver<'_>,
     pending: crate::task::PendingResidentSend,
 ) -> PendingResidentMaterializationAttempt {
+    let _attribution = ProcessSlotAttributionGuard::install(
+        slot.async_bif_vm_state,
+        active_kernel.process().pid.clone(),
+    );
     match active_kernel.settle_running_selected_send(
         task,
         heap_scope,
@@ -2065,28 +2069,91 @@ fn plan_running_gc_roots(
     RootCountPlan::running(process, &task.interp, x_root_extent, y_gc_extent)
 }
 
-/// RAII guard that clears all VM-global thread-local registries on drop.
+/// Restore the caller's exact VM installations after nested scheduler entry.
 ///
-/// Created once by `install_vm_globals` and held alive across the entire
-/// outer scheduler loop (`run` / `run_entry`), so the per-slot
-/// `run_one_slot` no longer pays the set+clear
-/// cycle for every registry on each process slot.
-struct VmGlobalGuard;
+/// The snapshots retain existing handles and attribution identities only.
+/// They contain no resident word or lease and stay on the calling thread.
+struct VmGlobalGuard {
+    vm: Option<Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>>,
+    clock: Option<Arc<dreamvm_timer::VirtualClock>>,
+    socket: Option<Arc<socket_delivery::SocketDeliveryRegistry>>,
+    resource: Option<resource_registry::ResourceOwnerContextSnapshot>,
+    inbox: Option<Arc<native_message_inbox::NativeMessageInbox>>,
+    udp: Option<Arc<dreamvm_bif_inet::UdpRegistry>>,
+    tcp: Option<Arc<dreamvm_bif_inet::TcpRegistry>>,
+    monitor: Option<Arc<dreamvm_bif_inet::InetMonitorRegistry>>,
+    prim_socket: Option<Arc<dreamvm_bif_inet::PrimSocketRegistry>>,
+    callback: Option<dreamvm_node_substrate::NativeCallbackHandle>,
+    blocking: Option<Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>>,
+    async_context: Option<async_bif::AsyncBifContextSnapshot>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl VmGlobalGuard {
+    fn snapshot() -> Self {
+        Self {
+            vm: dreamvm_bif_erlang::vm_registries::snapshot_current_vm(),
+            clock: dreamvm_timer::snapshot_virtual_clock(),
+            socket: socket_delivery::current_registry(),
+            resource: Some(resource_registry::snapshot_current_context()),
+            inbox: native_message_inbox::current_inbox(),
+            udp: dreamvm_bif_inet::snapshot_current_udp_registry(),
+            tcp: dreamvm_bif_inet::snapshot_current_tcp_registry(),
+            monitor: dreamvm_bif_inet::snapshot_current_monitor_registry(),
+            prim_socket: dreamvm_bif_inet::snapshot_current_prim_socket_registry(),
+            callback: dreamvm_node_substrate::current_native_callback_handle(),
+            blocking: dreamvm_resources::blocking_pool::current(),
+            async_context: Some(async_bif::snapshot_current_context()),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
 
 impl Drop for VmGlobalGuard {
     fn drop(&mut self) {
-        dreamvm_node_substrate::clear_current_native_callback_handle();
-        dreamvm_resources::blocking_pool::clear_current();
-        async_bif::clear_current_vm_state();
-        native_message_inbox::clear_current_inbox();
-        dreamvm_bif_inet::clear_current_udp_registry();
-        dreamvm_bif_inet::clear_current_tcp_registry();
-        dreamvm_bif_inet::clear_current_monitor_registry();
-        dreamvm_bif_inet::clear_current_prim_socket_registry();
-        dreamvm_bif_erlang::clear_current_vm();
-        dreamvm_timer::clear_virtual_clock();
-        resource_registry::clear_current_registry();
-        socket_delivery::clear_current_registry();
+        dreamvm_bif_erlang::vm_registries::restore_current_vm(self.vm.take());
+        match self.clock.take() {
+            Some(clock) => dreamvm_timer::set_virtual_clock(clock),
+            None => dreamvm_timer::clear_virtual_clock(),
+        }
+        match self.socket.take() {
+            Some(registry) => socket_delivery::set_current_registry(registry),
+            None => socket_delivery::clear_current_registry(),
+        }
+        match self.inbox.take() {
+            Some(inbox) => native_message_inbox::set_current_inbox(inbox),
+            None => native_message_inbox::clear_current_inbox(),
+        }
+        match self.udp.take() {
+            Some(registry) => dreamvm_bif_inet::set_current_udp_registry(registry),
+            None => dreamvm_bif_inet::clear_current_udp_registry(),
+        }
+        match self.tcp.take() {
+            Some(registry) => dreamvm_bif_inet::set_current_tcp_registry(registry),
+            None => dreamvm_bif_inet::clear_current_tcp_registry(),
+        }
+        match self.monitor.take() {
+            Some(registry) => dreamvm_bif_inet::set_current_monitor_registry(registry),
+            None => dreamvm_bif_inet::clear_current_monitor_registry(),
+        }
+        match self.prim_socket.take() {
+            Some(registry) => dreamvm_bif_inet::set_current_prim_socket_registry(registry),
+            None => dreamvm_bif_inet::clear_current_prim_socket_registry(),
+        }
+        match self.callback.take() {
+            Some(handle) => dreamvm_node_substrate::set_current_native_callback_handle(handle),
+            None => dreamvm_node_substrate::clear_current_native_callback_handle(),
+        }
+        match self.blocking.take() {
+            Some(accounting) => dreamvm_resources::blocking_pool::set_current(accounting),
+            None => dreamvm_resources::blocking_pool::clear_current(),
+        }
+        if let Some(context) = self.resource.take() {
+            resource_registry::restore_current_context(context);
+        }
+        if let Some(context) = self.async_context.take() {
+            async_bif::restore_current_context(context);
+        }
     }
 }
 
@@ -3423,13 +3490,14 @@ impl Scheduler {
     }
 
     /// Install all VM-global thread-local registries and return a guard that
-    /// clears them on drop.
+    /// restores the previous installations on drop.
     ///
     /// Called once by the outer scheduler loops (`run`, `run_entry`) so the
     /// per-slot `run_one_slot` does not pay the
     /// registry set/clear cycle on every process slot. The test path
     /// (`run_one`) installs its own guard internally.
     fn install_vm_globals(&self) -> VmGlobalGuard {
+        let guard = VmGlobalGuard::snapshot();
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
         // Pillar-3 virtual clock: only a test-capability VM installs one, so a
         // production VM's `dreamvm_timer::now_ns()` keeps its unchanged real-clock
@@ -3441,6 +3509,8 @@ impl Scheduler {
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             dreamvm_timer::set_virtual_clock(Arc::clone(&self.env.vm_registries.virtual_clock));
+        } else {
+            dreamvm_timer::clear_virtual_clock();
         }
         socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
         resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
@@ -3467,7 +3537,7 @@ impl Scheduler {
             &self.env.vm_registries.blocking_pool,
         ));
         async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
-        VmGlobalGuard
+        guard
     }
 
     fn finish_empty_run_queue(&mut self, process_dispatch_allowed: bool) -> Option<RunResult> {
@@ -4093,6 +4163,10 @@ impl Scheduler {
             {
                 let terminal_signal_pending = {
                     let process = active_kernel.process();
+                    #[cfg(feature = "test-observability")]
+                    if process.pending_signal_len() != 0 || process.resident_signal_fold_request().is_some() {
+                        eprintln!("selected signal entry: pid={:?} pending={} fold={} fatal={} trap={}", process.pid, process.pending_signal_len(), process.resident_signal_fold_request().is_some(), process.has_pending_fatal_exit(), process.flags.trap_exit);
+                    }
                     process.has_high_priority_signal()
                         || process.has_pending_fatal_exit()
                 };
@@ -6106,12 +6180,18 @@ impl Scheduler {
                             operand_materialization_elapsed += elapsed;
                         }
                         let pending = crate::task::PendingResidentSend::BeamUnprepared { request };
-                        match active_kernel.settle_running_selected_send(
-                            task,
-                            &mut heap_scope,
-                            &mut slot.io.port_table,
-                            pending,
-                        ) {
+                        match {
+                            let _attribution = ProcessSlotAttributionGuard::install(
+                                slot.async_bif_vm_state,
+                                erl_pid.clone(),
+                            );
+                            active_kernel.settle_running_selected_send(
+                                task,
+                                &mut heap_scope,
+                                &mut slot.io.port_table,
+                                pending,
+                            )
+                        } {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
                             ) => continue,
@@ -6192,12 +6272,18 @@ impl Scheduler {
                         }
                         let pending =
                             crate::task::PendingResidentSend::RuntimeDebuggerUnprepared { request };
-                        match active_kernel.settle_running_selected_send(
-                            task,
-                            &mut heap_scope,
-                            &mut slot.io.port_table,
-                            pending,
-                        ) {
+                        match {
+                            let _attribution = ProcessSlotAttributionGuard::install(
+                                slot.async_bif_vm_state,
+                                erl_pid.clone(),
+                            );
+                            active_kernel.settle_running_selected_send(
+                                task,
+                                &mut heap_scope,
+                                &mut slot.io.port_table,
+                                pending,
+                            )
+                        } {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                             ) => continue,
@@ -9720,12 +9806,74 @@ mod vm_global_tests {
                 Arc::ptr_eq(&installed, &expected),
                 "native offloads must charge the scheduler's own VM"
             );
+
+            let outer_pid = scheduler.vm_identity_domain().mint_pid(7, 2).unwrap();
+            async_bif::set_slot_pid_only(&scheduler.async_bif_vm_state, outer_pid.clone());
+            resource_registry::set_current_process(outer_pid.clone());
+            let outer_clock = Arc::new(dreamvm_timer::VirtualClock::new());
+            dreamvm_timer::set_virtual_clock(Arc::clone(&outer_clock));
+            let inner = Scheduler::new(AtomTable::default(), BifTable::new());
+            let inner_pid = inner.vm_identity_domain().mint_pid(8, 3).unwrap();
+            let assert_outer = || {
+                assert!(Arc::ptr_eq(
+                    &dreamvm_bif_erlang::current_vm().unwrap(),
+                    &scheduler.env.vm_registries,
+                ));
+                assert!(Arc::ptr_eq(
+                    &dreamvm_resources::blocking_pool::current().unwrap(),
+                    &expected,
+                ));
+                assert!(Arc::ptr_eq(
+                    &async_bif::current_vm_state().unwrap(),
+                    &scheduler.async_bif_vm_state,
+                ));
+                assert_eq!(async_bif::owning_pid_attribution(), Some(outer_pid.clone()));
+                assert!(scheduler.async_bif_vm_state.is_executing());
+                assert_eq!(resource_registry::ResourceOwner::current().unwrap().pid(), outer_pid);
+                assert!(Arc::ptr_eq(
+                    &dreamvm_timer::snapshot_virtual_clock().unwrap(),
+                    &outer_clock,
+                ));
+            };
+            {
+                let _inner_guard = inner.install_vm_globals();
+                assert!(Arc::ptr_eq(
+                    &dreamvm_bif_erlang::current_vm().unwrap(),
+                    &inner.env.vm_registries,
+                ));
+                assert!(Arc::ptr_eq(
+                    &dreamvm_resources::blocking_pool::current().unwrap(),
+                    &inner.env.vm_registries.blocking_pool,
+                ));
+                assert!(async_bif::owning_pid_attribution().is_none());
+                assert!(resource_registry::ResourceOwner::current().is_err());
+                assert!(dreamvm_timer::snapshot_virtual_clock().is_none());
+                async_bif::set_slot_pid_only(&inner.async_bif_vm_state, inner_pid.clone());
+                resource_registry::set_current_process(inner_pid.clone());
+                assert_eq!(resource_registry::ResourceOwner::current().unwrap().pid(), inner_pid);
+            }
+            assert_outer();
+            assert!(!inner.async_bif_vm_state.is_executing());
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _inner_guard = inner.install_vm_globals();
+                async_bif::set_slot_pid_only(&inner.async_bif_vm_state, inner_pid.clone());
+                resource_registry::set_current_process(inner_pid.clone());
+                panic!("injected nested scheduler unwind");
+            }));
+            assert!(unwound.is_err());
+            assert_outer();
+            assert!(!inner.async_bif_vm_state.is_executing());
         }
 
         assert!(
             dreamvm_resources::blocking_pool::current().is_none(),
             "dropping the scheduler-global guard must clear the thread-local"
         );
+        assert!(dreamvm_bif_erlang::current_vm().is_none());
+        assert!(async_bif::current_vm_state().is_none());
+        assert!(async_bif::owning_pid_attribution().is_none());
+        assert!(resource_registry::ResourceOwner::current().is_err());
+        assert!(dreamvm_timer::snapshot_virtual_clock().is_none());
     }
 }
 
