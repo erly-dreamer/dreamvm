@@ -1,6 +1,6 @@
 %% Selected process BIF evidence keeps VM-local identities inside real BEAM.
 -module(process_bifs_selected).
--export([group/1, external_group/1, timer/1]).
+-export([group/1, external_group/1, timer/1, display/1]).
 
 group(unset) -> group_leader() =:= self();
 group(set) ->
@@ -34,8 +34,22 @@ group(dead_target) ->
     group_leader(self(), Pid).
 
 external_group(Leader) ->
-    true = group_leader(Leader, self()),
-    group_leader().
+    Target = spawn(fun() ->
+        receive {inspect, Caller} -> Caller ! {observed_leader, self(), group_leader()} end
+    end),
+    try
+        true = group_leader(Leader, Target),
+        Target ! {inspect, self()},
+        receive {observed_leader, Target, Observed} -> Observed end
+    after exit(Target, kill) end.
+
+display(self) -> erts_internal:process_display(self(), backtrace);
+display(unknown_type) -> erts_internal:process_display(self(), not_backtrace);
+display(non_pid) -> erts_internal:process_display(not_a_pid, backtrace);
+display(dead_pid) ->
+    {Pid, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, Pid, normal} -> ok end,
+    erts_internal:process_display(Pid, backtrace).
 
 %% erl_hl_timer.c::parse_timeout_pos uses an inclusive monotonic end.
 %% The fixed boundary belongs to the pinned OTP build used by the old tests.

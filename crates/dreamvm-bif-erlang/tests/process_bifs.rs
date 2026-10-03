@@ -121,29 +121,21 @@ fn group_leader_2_returns_true_on_success() {
 
 #[test]
 fn group_leader_2_accepts_external_leader_for_local_target() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let target = spawn_in(&mut pt);
-    let leader = external_pid("rpc_client@127.0.0.1", 7);
-
-    let result = dispatch(
-        &table,
-        "erlang",
-        "group_leader",
-        2,
-        &caller,
-        &[Term::pid(leader.clone()), Term::pid(target.clone())],
-        &mut pt,
-    )
-    .expect("a remote rpc caller may lead a local worker");
-
-    assert!(matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
-    assert_eq!(
-        pt.get(&target).unwrap().group_leader.as_ref(),
-        Some(&leader),
-        "the target must retain the external group-leader identity"
-    );
+    let mut harness = dreamvm_test_harness::Harness::new();
+    harness.load_fixture("process_bifs_selected").unwrap();
+    let leader = erly_etf::Term::Pid(erly_symbols::Pid::new(
+        "rpc_client@127.0.0.1".parse().unwrap(),
+        7,
+        0,
+        1,
+    ));
+    harness
+        .call(
+            "process_bifs_selected",
+            "external_group",
+            std::slice::from_ref(&leader),
+        )
+        .expect_value(leader);
 }
 
 #[test]
@@ -626,95 +618,26 @@ fn assert_atom(term: &Term, expected: &str) {
 
 #[test]
 fn process_display_self_backtrace_returns_true() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    // Give the target a spawn point so the dump has a real MFA to print.
-    let m = pt.atom_table().intern("my_mod").unwrap();
-    let f = pt.atom_table().intern("init").unwrap();
-    pt.get_mut(&caller).unwrap().initial_call = Some((m, f, 0));
-
-    let pid_term = Term::pid(caller.clone());
-    let result = dispatch(
-        &table,
-        "erts_internal",
-        "process_display",
-        2,
-        &caller,
-        &[pid_term, atom_term("backtrace")],
-        &mut pt,
-    )
-    .expect("process_display(self, backtrace) must not raise");
-
-    // Writes the backtrace to stderr (observed manually / captured by the
-    // test harness) and returns the atom `true`.
-    assert_atom(&result, "true");
+    selected_case("display", "self")
+        .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("true")));
 }
 
 #[test]
 fn process_display_unknown_type_returns_badopt() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let pid_term = Term::pid(caller.clone());
-    let result = dispatch(
-        &table,
-        "erts_internal",
-        "process_display",
-        2,
-        &caller,
-        &[pid_term, atom_term("not_backtrace")],
-        &mut pt,
-    )
-    .expect("process_display returns the badopt atom, not a raise");
-
-    // OTP: `Type =/= backtrace` -> `am_badopt` (erlang:process_display/2
-    // converts this to a badarg raise).
-    assert_atom(&result, "badopt");
+    selected_case("display", "unknown_type")
+        .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("badopt")));
 }
 
 #[test]
 fn process_display_dead_pid_returns_badarg() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dead = dead_pid(&pt);
-
-    let result = dispatch(
-        &table,
-        "erts_internal",
-        "process_display",
-        2,
-        &caller,
-        &[Term::pid(dead), atom_term("backtrace")],
-        &mut pt,
-    )
-    .expect("process_display returns the badarg atom, not a raise");
-
-    // OTP: a dead/exiting target yields badarg.
-    assert_atom(&result, "badarg");
+    selected_case("display", "dead_pid")
+        .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("badarg")));
 }
 
 #[test]
 fn process_display_non_pid_returns_badarg() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let result = dispatch(
-        &table,
-        "erts_internal",
-        "process_display",
-        2,
-        &caller,
-        &[atom_term("not_a_pid"), atom_term("backtrace")],
-        &mut pt,
-    )
-    .expect("process_display returns the badarg atom, not a raise");
-
-    assert_atom(&result, "badarg");
+    selected_case("display", "non_pid")
+        .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("badarg")));
 }
 
 // ---------------------------------------------------------------------------
