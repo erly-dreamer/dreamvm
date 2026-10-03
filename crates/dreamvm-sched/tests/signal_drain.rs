@@ -482,7 +482,7 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
 //   1. Spawn a process running `loop -> loop end` (never reaches a receive).
 //   2. Run one slot: the process burns its reduction budget and yields
 //      (RunResult::Yielded), it never parks and never exits on its own.
-//   3. Push Signal::Exit { reason: Abnormal("die"), link_exit: false }.
+//   3. Push a rootless ordinary Exit signal with reason SystemLimit.
 //   4. Run more slots: at the next reduction boundary the dispatch loop drains
 //      the signal queue (A.15) and, since trap_exit is false and the reason is
 //      abnormal, the process dies.
@@ -519,8 +519,21 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
 
     let (observer, reference) = monitor_target(&mut sched, &pid);
 
-    // Push an abnormal Exit signal, as a linked process's death would.
-    queue_exit(&sched, &pid, &pid, "die");
+    // This unit starts at the already-queued fatal boundary. SystemLimit is
+    // an ordinary abnormal reason with no destination term roots to prepare.
+    sched
+        .test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(Signal::Exit {
+                origin: ResidentSignalExitOrigin::LocalSource,
+                from: pid.clone(),
+                reason: ExitReason::SystemLimit,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        })
+        .expect("target must be resident");
     // The process is already Runnable (it yielded), so no wake is needed.
 
     // Drive bounded slots: the process must die at a reduction boundary.
@@ -548,7 +561,7 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
          abnormal Exit signal (A.15 reduction-boundary signal check); {}",
         sched.render_process_snapshot()
     );
-    assert_terminal_reason(&mut sched, &pid, &observer, &reference, "die");
+    assert_terminal_reason(&mut sched, &pid, &observer, &reference, "system_limit");
     assert!(
         !sched.test_contains_resident(&pid),
         "exited process must be removed from resident storage"

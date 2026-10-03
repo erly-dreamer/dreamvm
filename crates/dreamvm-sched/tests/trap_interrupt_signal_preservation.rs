@@ -588,6 +588,12 @@ fn a_port_exit_reports_its_own_reason_to_the_owners_monitor() {
             (
                 process.status.clone(),
                 process.rare_opt().is_some_and(|rare| rare.monitors_out.contains_key(&mref)),
+                process.has_staged_arrival(),
+                process.resident_signal_fold_request().is_some(),
+                process.inbox.signal_iter().next().map(|signal| match signal {
+                    Signal::Down { .. } => "Down",
+                    _ => "other",
+                }),
             )
         });
         panic!(
