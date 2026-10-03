@@ -81874,8 +81874,64 @@ mod tests {
         let domain = Domain::new();
         let bytes = (0_u8..65).collect::<Vec<_>>();
 
-        let (mut growth_owner, growth_active, _) =
-            active_writable_fixture(&domain, 65, &bytes, 520);
+        // Reserve a physical tail once, then prove fitting append preserves
+        // all published source coordinates and their entry extents.
+        let (fitting_owner, active, leased) = active_writable_fixture(&domain, 256, &bytes, 520);
+        let grown = fitting_owner
+            .grow_stopped(
+                Box::new([active, leased]),
+                B5Growth {
+                    young_capacity: 64,
+                    old_capacity: 0,
+                    cold_capacity: 1,
+                },
+            )
+            .ok()
+            .expect("reserve a fitting writable descriptor tail");
+        let mut fitting_owner = grown.owner;
+        let fitting_roots = grown.roots;
+        let before = fitting_owner.root_scan_identity(&domain.lease).unwrap();
+        let commit = fitting_owner
+            .install_active_writable_append(
+                &domain.lease,
+                fitting_roots.clone(),
+                0,
+                OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+                RegionSetWritableAppendMode::Private,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 256 / BEAM_WORD_BYTES,
+                    old_binary_words: 0,
+                },
+            )
+            .unwrap();
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert!(before.same_publication(&fitting_owner.root_scan_identity(&domain.lease).unwrap()));
+        assert_eq!(commit.copied_bits, 0);
+        assert_eq!(commit.replacement_young_binary_words, 256 / BEAM_WORD_BYTES);
+        assert_eq!(commit.replacement_old_binary_words, 0);
+        assert!(!commit.retirement_incident);
+        for &root in fitting_roots.iter() {
+            assert_eq!(
+                fitting_owner
+                    .with_owner_term_ref(root, |binary| binary.as_binary_bytes().unwrap())
+                    .unwrap(),
+                Some(bytes.clone()),
+                "fitting append preserves each original alias and its extent"
+            );
+        }
+        let mut expected = bytes.clone();
+        expected.push(0x5a);
+        assert_eq!(
+            active_writable_state(&fitting_owner, fitting_roots[0]),
+            (Some(1), 2, true, false, 256, expected.clone())
+        );
+        assert_eq!(
+            active_writable_state(&fitting_owner, commit.exported_root),
+            (Some(2), 2, true, true, 256, expected)
+        );
+        fitting_owner.close();
+
+        let (mut growth_owner, growth_active, _) = active_writable_fixture(&domain, 65, &bytes, 520);
         let growth_roots = Box::new([growth_active]);
         arm_active_writable_allocation_fault();
         let failure = growth_owner
