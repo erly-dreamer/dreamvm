@@ -1730,7 +1730,11 @@ precise equivalence would be false.
 
 NIF initialization retains its exact request while making deterministic
 progress. Start, resume, and document installation keep their move-only
-carriers in separate call frames under the same complete root inventory. Allocation refusal parks that request until the existing delayed
+carriers in separate call frames under the same complete root inventory.
+NIF and stateless settlement bypass the general materialization frame. Send
+preparation and prepared delivery also keep their phase-local carriers in
+separate frames, retaining the same captured provider generation and retry
+disposition across the join. Allocation refusal parks that request until the existing delayed
 resident service; it cannot immediately requeue as ordinary yielded work.
 
 Rustler-compatible calls preserve that same rule. Their descriptor owns a

@@ -19488,10 +19488,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         disposition: &mut crate::task::SelectedPortTracePending,
     ) -> RunningResidentSendSettlement {
         *disposition = crate::task::SelectedPortTracePending::ResourceRefusal;
-        use crate::task::{
-            PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendPayload,
-            PendingResidentSeqTraceSend,
-        };
         use dreamvm_interp::SelectedSendFailure as Failure;
 
         let vm_registries = match self.vm_registries {
@@ -19521,6 +19517,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(settlement) => return settlement,
         };
 
+        self.settle_running_prepared_send_phase(
+            task,
+            heap_scope,
+            port_table,
+            pending,
+            disposition,
+            current_provider_generation,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one prepared send retains its exact owner, provider, and retry disposition"
+    )]
+    fn settle_running_prepared_send_phase(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        pending: crate::task::PendingResidentSend,
+        disposition: &mut crate::task::SelectedPortTracePending,
+        current_provider_generation: u64,
+    ) -> RunningResidentSendSettlement {
+        use crate::task::{
+            PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendPayload,
+            PendingResidentSeqTraceSend,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
         let PendingResidentSend::Prepared {
             mut completion,
             provider_generation,

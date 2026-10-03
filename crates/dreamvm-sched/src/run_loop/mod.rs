@@ -1058,6 +1058,82 @@ fn settle_running_pending_send<'scope>(
 }
 
 #[inline(never)]
+fn settle_running_pending_nif_init<'scope>(
+    active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
+    task: &mut Task<LatencyPolicy>,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
+    slot: &mut BeamSlotDriver<'_>,
+    request: dreamvm_interp::ResidentNifInitRequest,
+) -> PendingResidentMaterializationAttempt {
+    match active_kernel.settle_running_resident_nif_init(
+        task,
+        heap_scope,
+        &slot.env.code_server,
+        request,
+    ) {
+        crate::process_kernel::RunningResidentNifInitSettlement::ResultReady(request) => {
+            PendingResidentMaterializationAttempt::Retry(
+                PendingResidentMaterialization::StatelessBif(request),
+            )
+        }
+        crate::process_kernel::RunningResidentNifInitSettlement::Retry {
+            request,
+            allocation_retry,
+        } => PendingResidentMaterializationAttempt::NifInitRetry {
+            request,
+            allocation_retry,
+        },
+        crate::process_kernel::RunningResidentNifInitSettlement::Send(pending) => {
+            PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::Send(
+                pending,
+            ))
+        }
+        crate::process_kernel::RunningResidentNifInitSettlement::Fatal(failure) => {
+            PendingResidentMaterializationAttempt::Fatal(
+                InterpError::ResidentNifInitSettlementFailed(failure),
+            )
+        }
+    }
+}
+
+#[inline(never)]
+fn settle_running_pending_stateless_bif<'scope>(
+    active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
+    task: &mut Task<LatencyPolicy>,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
+    slot: &mut BeamSlotDriver<'_>,
+    request: dreamvm_interp::ResidentStatelessBifRequest,
+) -> PendingResidentMaterializationAttempt {
+    let materialization = {
+        let _attribution = ProcessSlotAttributionGuard::install(
+            slot.async_bif_vm_state,
+            active_kernel.process().pid.clone(),
+        );
+        active_kernel.install_running_resident_stateless_bif(
+            task,
+            heap_scope,
+            &slot.env.bifs.bif_table,
+            request,
+        )
+    };
+    match materialization {
+        RunningResidentMaterialization::Installed => {
+            PendingResidentMaterializationAttempt::Installed
+        }
+        RunningResidentMaterialization::Retry(request) => {
+            PendingResidentMaterializationAttempt::Retry(
+                PendingResidentMaterialization::StatelessBif(request),
+            )
+        }
+        RunningResidentMaterialization::Fatal(failure) => {
+            PendingResidentMaterializationAttempt::Fatal(InterpError::StatelessBifDispatchFailed(
+                failure,
+            ))
+        }
+    }
+}
+
+#[inline(never)]
 fn settle_running_non_send_materialization<'scope>(
     active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
     task: &mut Task<LatencyPolicy>,
@@ -1173,36 +1249,8 @@ fn settle_running_non_send_materialization<'scope>(
                 }
             }
         }
-        PendingResidentMaterialization::NifInit(request) => {
-            match active_kernel.settle_running_resident_nif_init(
-                task,
-                heap_scope,
-                &slot.env.code_server,
-                request,
-            ) {
-                crate::process_kernel::RunningResidentNifInitSettlement::ResultReady(request) => {
-                    PendingResidentMaterializationAttempt::Retry(
-                        PendingResidentMaterialization::StatelessBif(request),
-                    )
-                }
-                crate::process_kernel::RunningResidentNifInitSettlement::Retry {
-                    request,
-                    allocation_retry,
-                } => PendingResidentMaterializationAttempt::NifInitRetry {
-                    request,
-                    allocation_retry,
-                },
-                crate::process_kernel::RunningResidentNifInitSettlement::Send(pending) => {
-                    PendingResidentMaterializationAttempt::Retry(
-                        PendingResidentMaterialization::Send(pending),
-                    )
-                }
-                crate::process_kernel::RunningResidentNifInitSettlement::Fatal(failure) => {
-                    PendingResidentMaterializationAttempt::Fatal(
-                        InterpError::ResidentNifInitSettlementFailed(failure),
-                    )
-                }
-            }
+        PendingResidentMaterialization::NifInit(_) => {
+            unreachable!("NIF initialization settles outside the general materialization frame")
         }
         PendingResidentMaterialization::SelectVal(request) => {
             match active_kernel
@@ -1558,34 +1606,8 @@ fn settle_running_non_send_materialization<'scope>(
                 }
             }
         }
-        PendingResidentMaterialization::StatelessBif(request) => {
-            let materialization = {
-                let _attribution = ProcessSlotAttributionGuard::install(
-                    slot.async_bif_vm_state,
-                    active_kernel.process().pid.clone(),
-                );
-                active_kernel.install_running_resident_stateless_bif(
-                    task,
-                    heap_scope,
-                    &slot.env.bifs.bif_table,
-                    request,
-                )
-            };
-            match materialization {
-                RunningResidentMaterialization::Installed => {
-                    PendingResidentMaterializationAttempt::Installed
-                }
-                RunningResidentMaterialization::Retry(request) => {
-                    PendingResidentMaterializationAttempt::Retry(
-                        PendingResidentMaterialization::StatelessBif(request),
-                    )
-                }
-                RunningResidentMaterialization::Fatal(failure) => {
-                    PendingResidentMaterializationAttempt::Fatal(
-                        InterpError::StatelessBifDispatchFailed(failure),
-                    )
-                }
-            }
+        PendingResidentMaterialization::StatelessBif(_) => {
+            unreachable!("stateless BIFs settle outside the general materialization frame")
         }
         PendingResidentMaterialization::DistSpawn(pending) => {
             match active_kernel.install_running_selected_dist_spawn(task, heap_scope, pending) {
@@ -4512,9 +4534,9 @@ impl Scheduler {
 
                 if let Some(pending) = task.pending_resident_materialization.take() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
-                    // Keep the ordinary send terminal out of the large lexical
-                    // materialization frame. A local alias can synchronously
-                    // import a structured message into the current process.
+                    // Keep send, NIF initialization, and stateless BIF settlement
+                    // out of the large general materialization frame. Each can
+                    // synchronously import a structured value into this process.
                     let attempt = match pending {
                         PendingResidentMaterialization::Send(pending) =>
                             settle_running_pending_send(
@@ -4523,6 +4545,22 @@ impl Scheduler {
                                 &mut heap_scope,
                                 &mut slot,
                                 pending,
+                            ),
+                        PendingResidentMaterialization::NifInit(request) =>
+                            settle_running_pending_nif_init(
+                                &mut active_kernel,
+                                task,
+                                &mut heap_scope,
+                                &mut slot,
+                                request,
+                            ),
+                        PendingResidentMaterialization::StatelessBif(request) =>
+                            settle_running_pending_stateless_bif(
+                                &mut active_kernel,
+                                task,
+                                &mut heap_scope,
+                                &mut slot,
+                                request,
                             ),
                         pending => settle_running_non_send_materialization(
                             &mut active_kernel,
