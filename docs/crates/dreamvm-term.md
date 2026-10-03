@@ -540,6 +540,12 @@ HAMT point append carries the existing baseline only when its new Store
 contains no retained binary words. Unchanged Store binaries require the
 ordinary replacement accounting even when incoming origin roles are immediate.
 
+Direct Tuple/Cons role canonicalization lazily opens the same invocation-local
+reader that subsequent rooted operand reads borrow. Each role still checks its
+live domain marker, direct coordinate and selected header. Unrelated callers
+use the same qualification core with a fresh local reader; no reader survives
+an admission, capacity refusal or yield.
+
 A rooted semantic pair invocation lazily borrows one opened reader across its
 bounded steps. Each step borrows the current role identities and schedules;
 every return drops the reader before root admission or owner movement. The

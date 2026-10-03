@@ -7880,6 +7880,15 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         roots: PreparedMapUpdateResidentRootSet<'_>,
         role: usize,
     ) -> Result<Option<LiveSemanticObject>, PreparedMapUpdateSemanticPlanRejection> {
+        Self::live_object_for_role_with_open_source(owner, roots, role, &mut None)
+    }
+
+    fn live_object_for_role_with_open_source<'owner>(
+        owner: &'owner RegionSetOwner,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        role: usize,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Result<Option<LiveSemanticObject>, PreparedMapUpdateSemanticPlanRejection> {
         let word = roots
             .word(role)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
@@ -7924,9 +7933,14 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             )));
         }
         if let Ok(DecodedExecutionWord::Direct(reference)) = word.decode() {
-            let source = LiveB5Source::open_region_set_detach(owner).map_err(|_| {
-                map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
-            })?;
+            if open_source.is_none() {
+                *open_source = Some(LiveB5Source::open_region_set_detach(owner).map_err(|_| {
+                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+                })?);
+            }
+            let source = open_source
+                .as_ref()
+                .expect("the Direct role opened its reader");
             source.marker().validate_domain_liveness().map_err(|_| {
                 map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
             })?;
@@ -7938,7 +7952,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             let is_object = match kind {
                 DirectKind::Cons => true,
                 DirectKind::Boxed => {
-                    LiveRegionSemanticSource::direct_header(&source, space, start)
+                    LiveRegionSemanticSource::direct_header(source, space, start)
                         .map_err(map_map_update_plan_rejection)?
                         .kind()
                         == ObjectKind::Tuple
@@ -8130,7 +8144,19 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         roots: PreparedMapUpdateResidentRootSet<'_>,
         role: usize,
     ) -> Result<PreparedResidentRoleCanonicalization, PreparedMapUpdateSemanticPlanRejection> {
-        let Some(object) = Self::live_object_for_role(owner, roots, role)? else {
+        self.canonicalize_resident_role_with_open_source(owner, roots, role, &mut None)
+    }
+
+    fn canonicalize_resident_role_with_open_source<'owner>(
+        &mut self,
+        owner: &'owner RegionSetOwner,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        role: usize,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Result<PreparedResidentRoleCanonicalization, PreparedMapUpdateSemanticPlanRejection> {
+        let Some(object) =
+            Self::live_object_for_role_with_open_source(owner, roots, role, open_source)?
+        else {
             return Ok(PreparedResidentRoleCanonicalization::Scalar);
         };
         if let Some(canonical) = self.resident_identities.get(&object).copied() {
@@ -35898,7 +35924,12 @@ impl RegionSetOwner {
         let mut open_source = None;
         loop {
             if let Some(role) = workspace.pending_resident_role {
-                match workspace.canonicalize_resident_role(self, roots, role) {
+                match workspace.canonicalize_resident_role_with_open_source(
+                    self,
+                    roots,
+                    role,
+                    &mut open_source,
+                ) {
                     Ok(PreparedResidentRoleCanonicalization::Canonical(canonical))
                         if canonical != role =>
                     {
@@ -35948,7 +35979,7 @@ impl RegionSetOwner {
             let (canonical_left, canonical_right) = if let Some(canonical) = canonical_roots {
                 canonical
             } else {
-                let canonicalize = |workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+                let mut canonicalize = |workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
                                     identity: PreparedMapUpdateSemanticReceiptSource|
                  -> Result<
                     Option<usize>,
@@ -35956,7 +35987,7 @@ impl RegionSetOwner {
                 > {
                     match identity {
                         PreparedMapUpdateSemanticReceiptSource::ResidentRole(role) => {
-                            match workspace.canonicalize_resident_role(self, roots, role)? {
+                            match workspace.canonicalize_resident_role_with_open_source(self, roots, role, &mut open_source)? {
                                 PreparedResidentRoleCanonicalization::Scalar => Ok(Some(role)),
                                 PreparedResidentRoleCanonicalization::Canonical(role) => {
                                     Ok(Some(role))
