@@ -159,29 +159,7 @@ fn group_leader_2_raises_badarg_for_dead_target() {
 
 #[test]
 fn garbage_collect_0_returns_true() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let result = dispatch(
-        &table,
-        "erlang",
-        "garbage_collect",
-        0,
-        &caller,
-        &[],
-        &mut pt,
-    )
-    .expect("garbage_collect/0 must not raise");
-
-    match result.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "true",
-            "garbage_collect/0 must return true"
-        ),
-        other => panic!("expected atom 'true', got {other:?}"),
-    }
+    selected_true("gc", "return");
 }
 
 #[test]
@@ -195,35 +173,7 @@ fn garbage_collect_1_is_left_to_the_otp_erlang_wrapper() {
 
 #[test]
 fn garbage_collect_0_arms_gc_request() {
-    // Verify the flag is set on the caller after garbage_collect/0 runs.
-    // This is the load-bearing new behaviour added in the bg-3 task: the
-    // no-op stub returned true without touching any process state.
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    // Flag should start clear.
-    assert!(
-        pt.get(&caller).unwrap().flags.gc_request.is_none(),
-        "GC request should be clear before garbage_collect/0"
-    );
-
-    dispatch(
-        &table,
-        "erlang",
-        "garbage_collect",
-        0,
-        &caller,
-        &[],
-        &mut pt,
-    )
-    .expect("garbage_collect/0 must not raise");
-
-    // Flag should be armed after the BIF returns.
-    assert!(
-        pt.get(&caller).unwrap().flags.gc_request.is_some(),
-        "garbage_collect/0 should arm a GC request"
-    );
+    selected_true("gc", "collection");
 }
 
 // ---------------------------------------------------------------------------
@@ -269,52 +219,14 @@ fn process_info_initial_call_returns_undefined_when_not_set() {
 
 #[test]
 fn process_info_initial_call_returns_mfa_when_set() {
-    let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
-    let table = ProcessBifTable::new();
-    let mut pt = ProcessTable::new(Arc::clone(&atom_table));
-    let caller = spawn_in(&mut pt);
-
-    // Manually set initial_call on the process (as drain_spawn_intents would).
-    let m = atom_table.intern("my_module").expect("intern");
-    let f = atom_table.intern("my_fun").expect("intern");
-    if let Some(proc) = pt.get_mut(&caller) {
-        proc.initial_call = Some((m.clone(), f.clone(), 3u32));
-    }
-
-    let pid_term = Term::pid(caller.clone());
-    let key = atom_term("initial_call");
-    let result = dispatch(
-        &table,
-        "erlang",
-        "process_info",
-        2,
-        &caller,
-        &[pid_term, key],
-        &mut pt,
-    )
-    .expect("process_info/2 initial_call must not raise");
-
-    // {initial_call, {my_module, my_fun, 3}}
-    match result.view() {
-        ReprView::Tuple(parts) if parts.len() == 2 => match parts[1].view() {
-            ReprView::Tuple(mfa) if mfa.len() == 3 => {
-                match mfa[0].view() {
-                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "my_module"),
-                    other => panic!("expected atom mod, got {other:?}"),
-                }
-                match mfa[1].view() {
-                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "my_fun"),
-                    other => panic!("expected atom fun, got {other:?}"),
-                }
-                match mfa[2].view() {
-                    ReprView::Int(n) => assert_eq!(n, 3),
-                    other => panic!("expected int arity, got {other:?}"),
-                }
-            }
-            other => panic!("expected 3-tuple MFA, got {other:?}"),
-        },
-        other => panic!("expected 2-tuple, got {other:?}"),
-    }
+    selected_case("info", "initial_call").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("initial_call")),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("process_bifs_selected")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("info")),
+            erly_etf::Term::SmallInteger(1),
+        ]),
+    ]));
 }
 
 // ---------------------------------------------------------------------------
@@ -323,32 +235,9 @@ fn process_info_initial_call_returns_mfa_when_set() {
 
 #[test]
 fn process_info_monitored_by_returns_empty_list_when_none() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let pid_term = Term::pid(caller.clone());
-    let key = atom_term("monitored_by");
-    let result = dispatch(
-        &table,
-        "erlang",
-        "process_info",
-        2,
-        &caller,
-        &[pid_term, key],
-        &mut pt,
-    )
-    .expect("process_info/2 monitored_by must not raise");
-
-    match result.view() {
-        ReprView::Tuple(parts) if parts.len() == 2 => {
-            assert!(
-                matches!(parts[1].view(), ReprView::Nil),
-                "monitored_by must be [] when no monitors are set"
-            );
-        }
-        other => panic!("expected 2-tuple, got {other:?}"),
-    }
+    selected_case("info", "monitored_by").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("monitored_by")), erly_etf::Term::Nil,
+    ]));
 }
 
 // ---------------------------------------------------------------------------
@@ -357,64 +246,19 @@ fn process_info_monitored_by_returns_empty_list_when_none() {
 
 #[test]
 fn process_info_backtrace_returns_tuple_with_binary() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let pid_term = Term::pid(caller.clone());
-    let key = atom_term("backtrace");
-    let result = dispatch(
-        &table,
-        "erlang",
-        "process_info",
-        2,
-        &caller,
-        &[pid_term, key],
-        &mut pt,
-    )
-    .expect("process_info/2 backtrace must not raise");
-
-    match result.view() {
-        ReprView::Tuple(parts) if parts.len() == 2 => {
-            assert!(
-                matches!(parts[1].view(), ReprView::Binary(_)),
-                "backtrace value must be a binary"
-            );
-        }
-        other => panic!("expected 2-tuple, got {other:?}"),
-    }
+    let value = dreamvm_etf::owned_to_etf(
+        selected_case("info", "backtrace").expect_ok()).unwrap();
+    assert!(matches!(&value, erly_etf::Term::Tuple(parts)
+        if parts.len() == 2 && matches!(&parts[0], erly_etf::Term::Atom(atom) if atom.as_str() == "backtrace")
+        && matches!(&parts[1], erly_etf::Term::Binary(_))), "backtrace tuple: {value:?}");
 }
 
 #[test]
 fn process_info_last_calls_returns_false_stub() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let pid_term = Term::pid(caller.clone());
-    let key = atom_term("last_calls");
-    let result = dispatch(
-        &table,
-        "erlang",
-        "process_info",
-        2,
-        &caller,
-        &[pid_term, key],
-        &mut pt,
-    )
-    .expect("process_info/2 last_calls must not raise");
-
-    match result.view() {
-        ReprView::Tuple(parts) if parts.len() == 2 => match parts[1].view() {
-            ReprView::Atom(a) => assert_eq!(
-                a.atom().as_str(),
-                "false",
-                "last_calls must return false when call history not enabled"
-            ),
-            other => panic!("expected atom 'false', got {other:?}"),
-        },
-        other => panic!("expected 2-tuple, got {other:?}"),
-    }
+    selected_case("info", "last_calls").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("last_calls")),
+        erly_etf::Term::Atom(erly_symbols::Atom::known("false")),
+    ]));
 }
 
 // ---------------------------------------------------------------------------

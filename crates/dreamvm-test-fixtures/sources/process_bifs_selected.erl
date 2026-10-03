@@ -1,6 +1,6 @@
 %% Selected process BIF evidence keeps VM-local identities inside real BEAM.
 -module(process_bifs_selected).
--export([group/1, external_group/1, timer/1, display/1]).
+-export([group/1, external_group/1, timer/1, display/1, info/1, gc/1]).
 
 group(unset) -> group_leader() =:= self();
 group(set) ->
@@ -102,3 +102,12 @@ timer(cancel_improper_options) ->
 timer(unknown_ref) ->
     Ref = make_ref(),
     {erlang:cancel_timer(Ref), erlang:read_timer(Ref)}.
+
+info(Key) -> process_info(self(), Key).
+
+gc(return) -> erlang:garbage_collect();
+gc(collection) ->
+    {Before, _, _} = erlang:statistics(garbage_collection),
+    true = erlang:garbage_collect(),
+    {After, _, _} = erlang:statistics(garbage_collection),
+    After > Before.
