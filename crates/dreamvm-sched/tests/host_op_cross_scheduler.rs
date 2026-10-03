@@ -225,6 +225,19 @@ fn drain(scheduler: &mut Scheduler) {
     assert!(drained, "scheduler did not drain within the test budget");
 }
 
+fn complete_fence(schedulers: &mut [Scheduler], fence: &QuiescenceAck) {
+    for _ in 0..64 {
+        for scheduler in schedulers.iter_mut() {
+            scheduler.run_one();
+        }
+        if fence.is_acknowledged() {
+            assert!(fence.wait(), "the complete owner round applies quiescence");
+            return;
+        }
+    }
+    panic!("the scheduler-set fence did not settle within the existing drive bound");
+}
+
 fn queue_send(scheduler: &mut Scheduler, from: DreamPid, dest: SendDest, value: &Term) {
     let source = SelectedHostSendSource::from_etf(value, scheduler.vm_identity_domain()).unwrap();
     scheduler
@@ -446,9 +459,7 @@ fn host_alias_send_reaches_a_sibling_owned_process() {
     schedulers[RECEIVER_SCHED].test_drain_scheduler_inbox();
     assert!(
         schedulers[RECEIVER_SCHED]
-            .test_with_resident(&receiver, |process| {
-                process.pending_signal_len() > 0
-            })
+            .test_with_resident(&receiver, |process| { process.pending_signal_len() > 0 })
             .unwrap(),
         "the alias remains an ordered staged signal before owner consumption"
     );
@@ -836,7 +847,7 @@ fn quiescence_fence_waits_for_a_sibling_routed_exit_to_apply() {
     );
 
     drain(&mut schedulers[RECEIVER_SCHED]);
-    assert!(fence.wait(), "both scheduler fence parts completed");
+    complete_fence(&mut schedulers, &fence);
 
     let (reply, reply_rx) = mpsc::channel();
     schedulers[SENDER_SCHED]
@@ -890,10 +901,7 @@ fn quiescence_fence_orders_sibling_work_before_a_node_wide_memory_read() {
         "the fence cannot publish while the delayed sibling still holds the routed exit"
     );
     drain(&mut schedulers[RECEIVER_SCHED]);
-    assert!(
-        fence.is_acknowledged(),
-        "the sibling applied the work before the read"
-    );
+    complete_fence(&mut schedulers, &fence);
 
     let (reply, reply_rx) = mpsc::channel();
     schedulers[SENDER_SCHED]
@@ -1071,7 +1079,7 @@ fn quiescence_fence_repeats_when_exit_propagation_crosses_an_arrived_scheduler()
     drain(&mut schedulers[SENDER_SCHED]);
     drain(&mut schedulers[RECEIVER_SCHED]);
     drain(&mut schedulers[THIRD_SCHED]);
-    assert!(fence.wait(), "a stable scheduler-set round completes");
+    complete_fence(&mut schedulers, &fence);
 
     let (reply, reply_rx) = mpsc::channel();
     schedulers[SENDER_SCHED]

@@ -6773,6 +6773,9 @@ impl Scheduler {
             .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
+            if !self.kernel.resident_is_alive_observed(to) {
+                return Err(ProcessEffectError::NoProcess);
+            }
             let routed_link = CrossSchedSignal::Link {
                 target: to.clone(),
                 from: from.clone(),
@@ -6863,6 +6866,16 @@ impl Scheduler {
 
     /// Publish a validated link without another fallible acknowledgement.
     fn commit_process_link(&mut self, from: &DreamPid, to: &DreamPid) {
+        // An earlier selected exit may still own destination staging. Fold
+        // that exact local owner's signals before observing liveness, just as
+        // the target handles an ordered link after its older exit in OTP.
+        if self.kernel.home_is_local(to) && self.kernel.contains_resident(to) {
+            self.kernel.drain_selected_process_signals_with_ports(
+                to,
+                None,
+                &mut self.io.port_table,
+            );
+        }
         if to
             .local_parts(self.kernel.state().identity_domain())
             .is_some()

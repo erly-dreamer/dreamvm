@@ -3907,3 +3907,11 @@ Selected mailbox-await Service records an observable exit before folding its
 resident signal prefix. A yielded fold retains the interruption in the same
 await holder. Fatal folding retires the process first; otherwise the existing
 rootless interruption recipe and terminal retry transaction settle the call.
+
+Host link admission rejects an already closed local PID before routing a
+sibling link or installing a source half. Deferred local link commit first
+folds the target's older selected arrivals through its guarded owner drain.
+An earlier fatal exit therefore precedes the link's liveness observation and
+produces the existing linked `noproc` result. OTP's `erl_proc_sig_queue.c`
+handles links in the ordered incoming loop and retires links in its exiting
+signal loop; staging does not grant a later link permission to pass that exit.

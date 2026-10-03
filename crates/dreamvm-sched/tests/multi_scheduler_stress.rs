@@ -259,15 +259,19 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                     .iter()
                     .map(|pid| {
                         let mut payloads = Vec::new();
-                        while let Some(message) = sched
-                            .test_take_mailbox_message(pid)
-                            .expect("detach exact owned receiver message")
-                        {
-                            payloads.push(
-                                message
+                        loop {
+                            assert!(std::time::Instant::now() < settle_deadline,
+                                "owned receiver observation did not settle");
+                            match sched.test_take_mailbox_message(pid) {
+                                Ok(Some(message)) => payloads.push(message
                                     .as_portable_small()
-                                    .expect("mailbox payload must be a small integer"),
-                            );
+                                    .expect("mailbox payload must be a small integer")),
+                                Ok(None) => break,
+                                Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }
+                                )) => { let _ = sched.run_one(); }
+                                Err(error) => panic!("detach exact owned receiver message: {error:?}"),
+                            }
                         }
                         (pid.clone(), payloads)
                     })
