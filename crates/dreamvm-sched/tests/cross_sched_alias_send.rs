@@ -48,10 +48,10 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_ir::lower;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{AtomIndex, Pid as DreamPid};
+use dreamvm_term::Pid as DreamPid;
 use erly_etf::Term;
 
 type LocalPidKey = (u32, u32);
@@ -64,67 +64,40 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> Loc
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
 
-/// A module whose single 0-arity function parks forever in `receive`, leaving a
-/// live resident with a mailbox that never self-consumes.
-fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
-    let module_atom: erly_symbols::Atom = format!("xalias_recv_{suffix}")
-        .parse()
-        .expect("module atom");
-    let function_atom: erly_symbols::Atom = "loop".parse().expect("function atom");
-    let atom_image =
-        dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-            .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::Wait { start: Label(2) },
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, atoms.intern("loop").expect("entry atom"))
-}
-
-/// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
-fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
-    let (module, func) = recv_loop_module(sched.atom_table(), suffix);
+/// Run the committed selective receive fixture on the exact scheduler home.
+fn spawn_parked_receiver(sched: &mut Scheduler, _suffix: &str) -> DreamPid {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fun_call_test"))
+        .expect("parse real parked receiver");
+    let portable = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower real parked receiver");
     let module = sched
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate parked receiver module");
+        .activate_portable_module(Arc::new(portable))
+        .expect("activate exact parked receiver");
+    let function = sched.atom_table().intern("tail_park").unwrap();
     let pid = sched.spawn_activated_module(
         module,
         EntryPoint {
-            function: func,
+            function,
             args: vec![],
         },
         SpawnOpts::default(),
     );
     for _ in 0..16 {
-        if let RunResult::Drained = sched.run_one() {
-            break;
+        match sched.run_one() {
+            RunResult::Drained => break,
+            RunResult::Exited(target, reason, _) if target == pid => {
+                panic!("receiver exited: {reason:?}")
+            }
+            RunResult::Exception(target, error) if target == pid => {
+                panic!("receiver faulted: {error:?}")
+            }
+            _ => {}
         }
     }
+    assert!(
+        sched.test_contains_resident(&pid),
+        "the selective receiver remains live"
+    );
     pid
 }
 
@@ -296,15 +269,20 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
         Some(1),
         "P receives exactly one routed alias reply",
     );
-    let message = loop {
+    let mut message = None;
+    for _ in 0..16 {
         match scheds[SCHED_P].test_take_mailbox_message(&p) {
-            Ok(Some(message)) => break message,
+            Ok(Some(value)) => {
+                message = Some(value);
+                break;
+            }
             Ok(None) => panic!("the routed alias reply is absent"),
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
                 dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
             )) => continue,
             Err(error) => panic!("exact alias mailbox observation failed: {error:?}"),
         }
-    };
+    }
+    let message = message.expect("the bounded owned observation completes");
     assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), reply);
 }
