@@ -5933,7 +5933,8 @@ impl Scheduler {
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
     pub fn test_seed_application_master(&mut self, master: dreamvm_term::Pid) {
-        use dreamvm_term::{PreparedTermBuildPlan, Rootset, TermBuildRootMap};
+        use dreamvm_gc::Rootset;
+        use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap};
         self.init_otp_ac_tab_ets();
         let lease = self.kernel.state().term_domain_lease();
         let atoms = &self.env.atom_table;

@@ -52613,6 +52613,177 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let selected_stick_module = selected_stick_module_operation.is_some();
 
+        let selected_path_mutation_operation = if module_name == "code"
+            && ((matches!(
+                func_name,
+                "add_path" | "add_patha" | "add_pathz" | "add_paths" | "add_pathsa" | "add_pathsz"
+            ) && matches!(arity, 1 | 2))
+                || (func_name == "replace_path" && matches!(arity, 2 | 3)))
+        {
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let replace = func_name == "replace_path";
+            // filename:join([Dir]) collapses repeated separators and /./,
+            // but retains leading ./, .., and a final dot component.
+            let normalize_directory = |path: String| -> Option<std::path::PathBuf> {
+                let mut normalized = String::new();
+                normalized.try_reserve_exact(path.len()).ok()?;
+                for character in path.chars() {
+                    #[cfg(windows)]
+                    let character = if character == '\\' { '/' } else { character };
+                    if character == '/' {
+                        if normalized.ends_with("/.") {
+                            normalized.pop();
+                            continue;
+                        }
+                        if normalized.ends_with('/') {
+                            #[cfg(windows)]
+                            if normalized == "/" {
+                                normalized.push('/');
+                            }
+                            continue;
+                        }
+                    }
+                    normalized.push(character);
+                }
+                #[cfg(windows)]
+                if normalized.as_bytes().get(1) == Some(&b':')
+                    && normalized.as_bytes()[0].is_ascii_uppercase()
+                {
+                    normalized
+                        .get_mut(..1)
+                        .expect("an ASCII drive letter is one byte")
+                        .make_ascii_lowercase();
+                }
+                let preserve_separator = normalized == "/"
+                    || (cfg!(windows)
+                        && (normalized == "//"
+                            || normalized.len() == 3
+                                && normalized.as_bytes().get(1) == Some(&b':')));
+                if !preserve_separator && normalized.ends_with('/') {
+                    normalized.pop();
+                }
+                Some(normalized.into())
+            };
+            if (replace && arity == 3) || (!replace && arity == 2) {
+                let cache_index = if replace { 2 } else { 1 };
+                let cache =
+                    with_selected_resident_term(terms, self.process.x_regs[cache_index], |value| {
+                        value.as_atom().map_err(|_| ())?.ok_or(())
+                    })
+                    .ok()?;
+                if !matches!(cache.as_str(), "cache" | "nocache") {
+                    return None;
+                }
+            }
+            let prepend = matches!(func_name, "add_patha" | "add_pathsa");
+            let operation = if replace {
+                let application =
+                    with_selected_resident_term(terms, self.process.x_regs[0], |value| match value
+                        .as_atom()
+                        .map_err(|_| ())?
+                    {
+                        Some(atom) => Ok(atom.as_str().to_owned()),
+                        None => decode_selected_charlist_ref(value),
+                    })
+                    .ok()?;
+                let path =
+                    with_selected_resident_term(terms, self.process.x_regs[1], |value| match value
+                        .as_atom()
+                        .map_err(|_| ())?
+                    {
+                        Some(atom) => Ok(atom.as_str().to_owned()),
+                        None => decode_selected_charlist_ref(value),
+                    })
+                    .ok()?;
+                CodeServiceOperation::ReplacePath {
+                    application,
+                    path: path.into(),
+                }
+            } else if matches!(func_name, "add_paths" | "add_pathsa" | "add_pathsz") {
+                // Invalid directory elements are handled by code.beam's
+                // normalize_paths; improper outer lists retain its exact frame.
+                let paths = decode_selected_code_paths(terms, self.process.x_regs[0]).ok()??;
+                let count = paths.len();
+                let mut paths = paths.into_iter();
+                let mut normalized = Vec::new();
+                normalized.try_reserve_exact(count).ok()?;
+                with_selected_resident_term(terms, self.process.x_regs[0], |list| {
+                    let mut failed = false;
+                    let visit = list
+                        .visit_list(usize::MAX, |item| {
+                            let RegionSetListItem::Element(value) = item else {
+                                return false;
+                            };
+                            let Some(path) = paths.next() else {
+                                failed = true;
+                                return false;
+                            };
+                            let path = match value.as_atom() {
+                                Ok(Some(_)) => path,
+                                Ok(None) => match path
+                                    .into_os_string()
+                                    .into_string()
+                                    .ok()
+                                    .and_then(normalize_directory)
+                                {
+                                    Some(path) => path,
+                                    None => {
+                                        failed = true;
+                                        return false;
+                                    }
+                                },
+                                Err(_) => {
+                                    failed = true;
+                                    return false;
+                                }
+                            };
+                            normalized.push(path);
+                            true
+                        })
+                        .map_err(|_| ())?;
+                    if failed
+                        || !matches!(visit, RegionSetListVisit::Proper { .. })
+                        || paths.next().is_some()
+                    {
+                        return Err(());
+                    }
+                    Ok(())
+                })
+                .ok()?;
+                CodeServiceOperation::AddPaths {
+                    paths: normalized,
+                    prepend,
+                }
+            } else {
+                // Single-directory public guards accept lists, not atoms or binaries.
+                let path = decode_selected_charlist(terms, self.process.x_regs[0]).ok()?;
+                CodeServiceOperation::AddPath {
+                    path: normalize_directory(path)?,
+                    prepend,
+                }
+            };
+            let work = match &operation {
+                CodeServiceOperation::AddPath { path, .. } => path.as_os_str().len(),
+                CodeServiceOperation::AddPaths { paths, .. } => {
+                    paths.iter().fold(paths.len(), |work, path| {
+                        work.saturating_add(path.as_os_str().len())
+                    })
+                }
+                CodeServiceOperation::ReplacePath { application, path } => {
+                    application.len().saturating_add(path.as_os_str().len())
+                }
+                _ => unreachable!("the selected path mutation has an exact typed operation"),
+            };
+            self.process.charge_resident_yielding_reductions(
+                u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+            );
+            Some(operation)
+        } else {
+            None
+        };
+
+        let selected_path_mutation = selected_path_mutation_operation.is_some();
+
         let selected_del_path_operation =
             if module_name == "code" && func_name == "del_path" && arity == 1 {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
@@ -52781,6 +52952,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             selected_stick_dir_operation
         } else if selected_stick_module {
             selected_stick_module_operation
+        } else if selected_path_mutation {
+            selected_path_mutation_operation
         } else if selected_del_path {
             selected_del_path_operation
         } else if selected_set_path {
@@ -52894,7 +53067,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
-        if selected_del_path || selected_set_path || selected_modified_modules {
+        if selected_path_mutation
+            || selected_del_path
+            || selected_set_path
+            || selected_modified_modules
+        {
             // Path mutations and module-status work belong to the code
             // service; the raw-term compatibility dispatcher is withdrawn.
             return None;
