@@ -71,9 +71,22 @@ fn run_entry(entry_fn: &str) -> Term {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_session_smoke");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
     let module: DreamModule = lower(&repr, &bif_table).expect("lower module");
     let mut sched = Scheduler::new(atom_table, bif_table);
+    // Real spawn, demonitor-flush, and list calls need their pinned wrappers.
+    for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse actual trace-session dependency");
+        let module = lower(&repr, sched.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower actual trace-session dependency");
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exact trace-session dependency");
+    }
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");
@@ -102,7 +115,21 @@ fn run_entry(entry_fn: &str) -> Term {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("trace_session_smoke entry raised: {err:?}");
             }
-            RunResult::Drained => break,
+            RunResult::Exception(pid, err) => {
+                panic!("trace-session peer {pid:?} raised: {err:?}");
+            }
+            RunResult::NodeTerminated(reason) => {
+                panic!(
+                    "trace-session node terminated: {:?}",
+                    dreamvm_etf::owned_to_etf(reason)
+                );
+            }
+            RunResult::HaltRequested(status) => {
+                panic!("trace-session node requested halt: {status}")
+            }
+            // Selected service completion can follow an empty runnable queue.
+            // Continue within the original slot budget until the entry returns.
+            RunResult::Drained => {}
             _ => {}
         }
     }
