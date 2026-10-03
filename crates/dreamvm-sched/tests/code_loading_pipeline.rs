@@ -1476,7 +1476,7 @@ fn code_atomic_load_success_promotes_staged_etf_entry_in_one_batch_flip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// OTP's atomic-load filename guard accepts a proper list of arbitrary terms.
+/// OTP's atomic-load filename guard accepts arbitrary cons elements and tails.
 #[test]
 fn code_atomic_load_preserves_arbitrary_advisory_filename_list() {
     let Some(erlc) = erlc_path() else {
@@ -1502,7 +1502,7 @@ fn code_atomic_load_preserves_arbitrary_advisory_filename_list() {
          run() ->\n\
              Ref = make_ref(),\n\
              Shared = {{shared, Ref, [7]}},\n\
-             File = [{{tuple, Shared}}, #{{key => Shared}}, <<1,2>>, self(), Ref, Shared, Shared],\n\
+             File = [{{tuple, Shared}}, #{{key => Shared}}, <<1,2>>, self(), Ref, Shared, Shared | Ref],\n\
              ok = code:atomic_load([{{al_advisory_target, File, <<{byte_list}>>}}]),\n\
              File = code:which(al_advisory_target),\n\
              File = available(code:all_available()),\n\

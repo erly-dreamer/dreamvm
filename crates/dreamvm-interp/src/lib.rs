@@ -179,6 +179,8 @@ fn enter_interpreter_external_callsite(
 }
 
 mod code_service;
+mod selected_atomic_load;
+mod selected_atomic_load_input;
 #[doc(hidden)]
 pub use code_service::BootLoadOrigin;
 
@@ -5850,6 +5852,8 @@ pub enum ResidentBifTarget {
     InitGetArgument,
     /// One arbitrary-key init configuration cache transaction.
     InitConfigFd { set: bool },
+    /// One authored atomic code-load batch awaiting immutable input detachment.
+    CodeAtomicLoad,
     /// DREAM's resident `erlang:system_info(sequential_tracer)` result.
     SystemInfoSequentialTracer,
     /// The VM-owned `erlang:system_flag(system_logger, Value)` transaction.
@@ -6009,6 +6013,7 @@ struct ResidentStatelessBifCohort {
     literals_ready: bool,
     init_get_argument: Option<InitGetArgumentAnswer>,
     config_fd: Option<selected_config_fd::ConfigFdCallOwner>,
+    code_atomic_load: Option<selected_atomic_load::AtomicLoadCallOwner>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
@@ -23873,6 +23878,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             literals_ready: literal_slots.is_empty(),
             init_get_argument,
             config_fd: None,
+            code_atomic_load: None,
             system_info_sequential_tracer: None,
             system_logger_next: None,
             net_kernel_result: None,
@@ -24600,6 +24606,242 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .compatibility_build = Some(answer);
         }
         result
+    }
+
+    fn prepare_selected_code_atomic_load(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        service: CodeServiceHandle,
+        caller: Pid,
+        inputs: Option<selected_atomic_load::AtomicLoadInputs>,
+    ) -> Result<(), InterpError> {
+        let target = ResidentBifTarget::CodeAtomicLoad;
+        if let Some(holder) = self.resident_stateless_bif.as_ref() {
+            if holder.resume_ip != self.ip
+                || holder.target != target
+                || holder.site != site
+                || holder.destination != Register::X(0)
+                || holder.fail != Label::NO_FAIL
+                || holder.tail != tail
+                || !holder.owner.same_dispatch_owner(&owner)
+                || holder.arguments.len() != 1
+                || !holder.code_atomic_load.as_ref().is_some_and(|call| {
+                    Arc::ptr_eq(&call.service, &service) && call.caller == caller
+                })
+            {
+                return Err(ResidentStatelessBifFailure::StaleRequest.into());
+            }
+            if holder.terminal.is_some() {
+                return Ok(());
+            }
+            return Err(InterpError::StatelessBifDispatchRequested {
+                request: ResidentStatelessBifRequest {
+                    generation: holder.generation,
+                    resume_ip: holder.resume_ip,
+                    target,
+                    site,
+                    destination: Register::X(0),
+                    fail: Label::NO_FAIL,
+                    tail,
+                    owner,
+                    activated: Box::default(),
+                    literal_slots: Box::default(),
+                    _thread_bound: core::marker::PhantomData,
+                },
+            });
+        }
+        let inputs = inputs.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let call = selected_atomic_load::AtomicLoadCallOwner::prepare(service, caller, inputs)?;
+        let mut arguments = Vec::new();
+        arguments
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        arguments.push(self.x_regs[0]);
+        let result = self.reserve_resident_stateless_bif(
+            target,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            arguments,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        if matches!(
+            &result,
+            Err(InterpError::StatelessBifDispatchRequested { .. })
+        ) {
+            self.resident_stateless_bif
+                .as_mut()
+                .expect("the atomic-load request installs its holder")
+                .code_atomic_load = Some(call);
+        }
+        result
+    }
+
+    fn code_atomic_load_call_mut(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<&mut selected_atomic_load::AtomicLoadCall, ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.target != ResidentBifTarget::CodeAtomicLoad
+            || holder.terminal.is_some()
+            || holder.arguments.len() != 1
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        holder
+            .code_atomic_load
+            .as_deref_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
+    }
+
+    /// Whether the exact atomic load has detached its authored batch.
+    #[doc(hidden)]
+    pub fn code_atomic_load_source_ready(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        Ok(self.code_atomic_load_call_mut(target)?.source.is_some())
+    }
+
+    /// Whether the exact atomic load retains its bounded source session.
+    #[doc(hidden)]
+    pub fn code_atomic_load_detach_installed(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        Ok(self.code_atomic_load_call_mut(target)?.detach.is_some())
+    }
+
+    /// Start immutable detachment while the original input remains inventoried.
+    #[doc(hidden)]
+    pub fn start_code_atomic_load_detach(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        ResidentStatelessBifFailure,
+    > {
+        let call = self.code_atomic_load_call_mut(target)?;
+        if call.detach.is_some() || call.source.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .expect("the target remains admitted");
+        match scope.start_owned_term_cohort_detach(lease, &holder.arguments) {
+            Ok(detach) => {
+                holder
+                    .code_atomic_load
+                    .as_mut()
+                    .expect("the target retains its purpose")
+                    .detach = Some(detach);
+                Ok(Ok(()))
+            }
+            Err(failure) => Ok(Err(failure)),
+        }
+    }
+
+    /// Borrow the exact bounded source session for one charged step.
+    #[doc(hidden)]
+    pub fn with_code_atomic_load_detach_mut<R>(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
+    ) -> Result<R, ResidentStatelessBifFailure> {
+        let detach = self
+            .code_atomic_load_call_mut(target)?
+            .detach
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        Ok(use_detach(detach))
+    }
+
+    /// Withdraw the ready source session before its existing publication.
+    #[doc(hidden)]
+    pub fn take_code_atomic_load_detach(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
+        self.code_atomic_load_call_mut(target)?
+            .detach
+            .take()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
+    }
+
+    /// Retain the exact immutable batch until service submission or error publication.
+    #[doc(hidden)]
+    pub fn finish_code_atomic_load_detach(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), (ResidentStatelessBifFailure, dreamvm_term::OwnedTermCohort)> {
+        let call = match self.code_atomic_load_call_mut(target) {
+            Ok(call) => call,
+            Err(failure) => return Err((failure, cohort)),
+        };
+        if call.detach.is_some() || call.source.is_some() || cohort.len() != 1 {
+            return Err((ResidentStatelessBifFailure::StaleRequest, cohort));
+        }
+        call.source = Some(
+            cohort
+                .into_terms()
+                .next()
+                .expect("an atomic batch retains its input"),
+        );
+        Ok(())
+    }
+
+    /// Prepare the sole typed service submission or exact Erlang error envelope.
+    #[doc(hidden)]
+    pub fn prepare_code_atomic_load_completion(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<Option<dreamvm_error::TrapFuture>, ResidentStatelessBifFailure> {
+        let count = self.code_atomic_load_call_mut(target)?.inputs.parts.len();
+        let work = count
+            .saturating_add(2)
+            .saturating_mul(count.saturating_add(2));
+        self.charge_resident_yielding_reductions(
+            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+        );
+        self.code_atomic_load_call_mut(target)?.prepare_completion()
+    }
+
+    /// Withdraw an exact error recipe for the canonical complete-inventory installer.
+    #[doc(hidden)]
+    pub fn take_code_atomic_load_error_build(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>, ResidentStatelessBifFailure> {
+        Ok(self.code_atomic_load_call_mut(target)?.error_build.take())
+    }
+
+    /// Restore the same error recipe after a prepublication refusal.
+    #[doc(hidden)]
+    pub fn restore_code_atomic_load_error_build(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        recipe: (Vec<OwnedTerm>, PreparedTermBuildPlan),
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let call = self.code_atomic_load_call_mut(target)?;
+        if call.error_build.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        call.error_build = Some(recipe);
+        Ok(())
     }
 
     fn prepare_selected_init_config_fd(
@@ -43818,6 +44060,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             visit(InterpreterExecutionRootRole::ResidentStatelessBif, slot);
                         });
                     }
+                    if let Some(call) = holder.code_atomic_load.as_mut() {
+                        call.visit_roots_mut(|slot| {
+                            visit(InterpreterExecutionRootRole::ResidentStatelessBif, slot);
+                        });
+                    }
                 }
             }
             InterpreterExecutionRootLifecycle::Hibernate0
@@ -44169,6 +44416,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                     count.checked_add(
                                         holder
                                             .config_fd
+                                            .as_ref()
+                                            .map_or(0, |call| call.root_count()),
+                                    )
+                                })
+                                .and_then(|count| {
+                                    count.checked_add(
+                                        holder
+                                            .code_atomic_load
                                             .as_ref()
                                             .map_or(0, |call| call.root_count()),
                                     )
@@ -51925,6 +52180,50 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
         let is_tail = site.is_tail();
+        if module_name == "code" && func_name == "atomic_load" && arity == 1 {
+            let ctx = self.proc_ctx.as_deref()?;
+            let service = ctx.code_service.clone()?;
+            let caller = ctx.resident_ops.current_pid()?.clone();
+            let resident_site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let installed = self
+                .process
+                .resident_stateless_bif
+                .as_ref()
+                .is_some_and(|holder| holder.target == ResidentBifTarget::CodeAtomicLoad);
+            let inputs = if installed {
+                None
+            } else {
+                let terms = ctx.term_context?;
+                let word = self.process.x_regs[0];
+                let process = &mut self.process;
+                match selected_atomic_load_input::decode(terms, word, |work| {
+                    process.charge_resident_yielding_reductions(
+                        u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                    );
+                }) {
+                    Ok(inputs) => Some(inputs),
+                    Err(failure) => return Some(Err(failure.into())),
+                }
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(
+                self.process
+                    .prepare_selected_code_atomic_load(
+                        resident_site,
+                        is_tail,
+                        self.cur_module.owner().dispatch_borrow(),
+                        service,
+                        caller,
+                        inputs,
+                    )
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
         // `erts_code_purger:purge/1` + `:soft_purge/1` are the registered-process
         // entry points OTP code (`code_server::do_purge/1`, called inline by every
         // `code:load_binary`/`load_file` that must free an old generation before

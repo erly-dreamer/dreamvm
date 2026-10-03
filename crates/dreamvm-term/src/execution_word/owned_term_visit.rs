@@ -462,6 +462,25 @@ impl OwnedTermRolePath {
         }
     }
 
+    /// Copy one exact semantic path with fallible host-storage admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Storage` before publishing a path if its storage is refused.
+    pub fn try_clone(&self) -> Result<Self, OwnedTermRolePathRejection> {
+        let mut steps = Vec::new();
+        steps
+            .try_reserve_exact(self.steps.len())
+            .map_err(|_| OwnedTermRolePathRejection::Storage)?;
+        if steps.capacity() != self.steps.len() {
+            return Err(OwnedTermRolePathRejection::Storage);
+        }
+        steps.extend(self.steps.iter().copied());
+        Ok(Self {
+            steps: steps.into_boxed_slice(),
+        })
+    }
+
     fn child(&self, step: OwnedTermRolePathStep) -> Result<Self, OwnedTermRolePathRejection> {
         let required = self
             .steps

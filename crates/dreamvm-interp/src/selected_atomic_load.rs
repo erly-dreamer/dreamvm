@@ -1,0 +1,278 @@
+//! Authored atomic-loading inputs retained by the selected call holder.
+
+use super::{
+    AtomicLoadInput, CodeServiceHandle, CodeServiceOperation, ResidentStatelessBifFailure,
+};
+use dreamvm_term::{OwnedTerm, OwnedTermRolePath, PreparedTermBuildPlan};
+use erly_symbols::Atom;
+
+pub(super) enum AtomicLoadPart {
+    Module {
+        module: Atom,
+        path: OwnedTermRolePath,
+    },
+    Binary {
+        module: Atom,
+        path: OwnedTermRolePath,
+        filename: OwnedTermRolePath,
+        bytes: Vec<u8>,
+    },
+}
+
+pub(super) enum AtomicLoadInvalid {
+    Element,
+    Partition { tail: OwnedTermRolePath },
+}
+
+pub(super) struct AtomicLoadInputs {
+    pub(super) parts: Vec<AtomicLoadPart>,
+    pub(super) invalid: Option<AtomicLoadInvalid>,
+}
+
+pub(super) struct AtomicLoadCall {
+    pub(super) service: CodeServiceHandle,
+    pub(super) caller: dreamvm_term::Pid,
+    pub(super) inputs: AtomicLoadInputs,
+    pub(super) detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    pub(super) source: Option<OwnedTerm>,
+    pub(super) error_build: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
+}
+
+pub(super) struct AtomicLoadCallOwner(Box<[AtomicLoadCall; 1]>);
+
+impl AtomicLoadCallOwner {
+    pub(super) fn prepare(
+        service: CodeServiceHandle,
+        caller: dreamvm_term::Pid,
+        inputs: AtomicLoadInputs,
+    ) -> Result<Self, ResidentStatelessBifFailure> {
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        if storage.capacity() != 1 {
+            return Err(ResidentStatelessBifFailure::HolderAllocation);
+        }
+        storage.push(AtomicLoadCall {
+            service,
+            caller,
+            inputs,
+            detach: None,
+            source: None,
+            error_build: None,
+        });
+        let storage = storage
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        Ok(Self(storage))
+    }
+}
+
+impl std::ops::Deref for AtomicLoadCallOwner {
+    type Target = AtomicLoadCall;
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl std::ops::DerefMut for AtomicLoadCallOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
+impl AtomicLoadCall {
+    pub(super) fn root_count(&self) -> usize {
+        self.detach.as_ref().map_or(0, |detach| detach.root_count())
+    }
+
+    pub(super) fn visit_roots_mut<'roots>(
+        &'roots mut self,
+        visit: impl FnMut(&'roots mut dreamvm_term::ExecutionWord),
+    ) {
+        if let Some(detach) = self.detach.as_mut() {
+            detach.visit_roots_mut(visit);
+        }
+    }
+
+    pub(super) fn prepare_completion(
+        &mut self,
+    ) -> Result<Option<dreamvm_error::TrapFuture>, ResidentStatelessBifFailure> {
+        let source = self
+            .source
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if self.inputs.invalid.is_some() {
+            if self.error_build.is_some() {
+                return Ok(None);
+            }
+            let mut paths = Vec::new();
+            let partition = matches!(
+                self.inputs.invalid,
+                Some(AtomicLoadInvalid::Partition { .. })
+            );
+            let count = if partition {
+                self.inputs
+                    .parts
+                    .len()
+                    .checked_add(1)
+                    .ok_or(ResidentStatelessBifFailure::HolderAllocation)?
+            } else {
+                1
+            };
+            paths
+                .try_reserve_exact(count)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            match self
+                .inputs
+                .invalid
+                .as_ref()
+                .expect("an invalid call retains its frame purpose")
+            {
+                AtomicLoadInvalid::Element => paths.push(OwnedTermRolePath::root()),
+                AtomicLoadInvalid::Partition { tail } => {
+                    paths.push(
+                        tail.try_clone()
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                    );
+                    for part in &self.inputs.parts {
+                        paths.push(match part {
+                            AtomicLoadPart::Module { path, .. }
+                            | AtomicLoadPart::Binary { path, .. } => path
+                                .try_clone()
+                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                        });
+                    }
+                }
+            }
+            let roles = source
+                .clone()
+                .select_same_backing_roles(paths.into_boxed_slice())
+                .map_err(|failure| {
+                    if matches!(
+                        failure.rejection,
+                        dreamvm_term::OwnedTermRoleSelectionRejection::Storage
+                    ) {
+                        ResidentStatelessBifFailure::HolderAllocation
+                    } else {
+                        ResidentStatelessBifFailure::ForeignOperand
+                    }
+                })?
+                .into_roles();
+            let mut binary_parts = Vec::new();
+            binary_parts
+                .try_reserve_exact(self.inputs.parts.len())
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            binary_parts.extend(
+                self.inputs
+                    .parts
+                    .iter()
+                    .map(|part| matches!(part, AtomicLoadPart::Binary { .. })),
+            );
+            let plan =
+                PreparedTermBuildPlan::build(count, move |builder, roots| {
+                    let first =
+                        builder.existing(roots.get(0).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    let mut args = builder.nil()?;
+                    if partition {
+                        let mut binaries = builder.nil()?;
+                        let mut modules = builder.nil()?;
+                        for (index, binary) in binary_parts.into_iter().enumerate() {
+                            let item = builder.existing(roots.get(index + 1).ok_or(
+                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                            )?)?;
+                            if binary {
+                                binaries = builder.cons(item, binaries)?;
+                            } else {
+                                modules = builder.cons(item, modules)?;
+                            }
+                        }
+                        args = builder.cons(modules, args)?;
+                        args = builder.cons(binaries, args)?;
+                    }
+                    args = builder.cons(first, args)?;
+                    let reason = builder.atom(Atom::known("function_clause"))?;
+                    let module = builder.atom(Atom::from_utf8(b"code").map_err(|_| {
+                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm
+                    })?)?;
+                    let function = builder.atom(
+                        Atom::from_utf8(if partition {
+                            b"partition_load"
+                        } else {
+                            b"atomic_load"
+                        })
+                        .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let result = builder.tuple(&[reason, module, function, args])?;
+                    builder.select_result(result)
+                })
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            self.error_build = Some((roles, plan));
+            return Ok(None);
+        }
+        let mut paths = Vec::new();
+        let binaries = self
+            .inputs
+            .parts
+            .iter()
+            .filter(|part| matches!(part, AtomicLoadPart::Binary { .. }))
+            .count();
+        paths
+            .try_reserve_exact(binaries)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        for part in &self.inputs.parts {
+            if let AtomicLoadPart::Binary { filename, .. } = part {
+                paths.push(
+                    filename
+                        .try_clone()
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                );
+            }
+        }
+        let mut filenames = if paths.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            source
+                .clone()
+                .select_same_backing_roles(paths.into_boxed_slice())
+                .map_err(|failure| {
+                    if matches!(
+                        failure.rejection,
+                        dreamvm_term::OwnedTermRoleSelectionRejection::Storage
+                    ) {
+                        ResidentStatelessBifFailure::HolderAllocation
+                    } else {
+                        ResidentStatelessBifFailure::ForeignOperand
+                    }
+                })?
+                .into_roles()
+                .into_iter()
+        };
+        let mut inputs = Vec::new();
+        inputs
+            .try_reserve_exact(self.inputs.parts.len())
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        for part in std::mem::take(&mut self.inputs.parts) {
+            inputs.push(match part {
+                AtomicLoadPart::Module { module, .. } => AtomicLoadInput::Module(module),
+                AtomicLoadPart::Binary { module, bytes, .. } => AtomicLoadInput::Binary {
+                    module,
+                    filename: dreamvm_code_server::LoadedFilename::Term(
+                        filenames
+                            .next()
+                            .expect("each binary retains one filename role"),
+                    ),
+                    bytes,
+                },
+            });
+        }
+        assert!(filenames.next().is_none());
+        Ok(Some(self.service.submit(
+            self.caller.clone(),
+            CodeServiceOperation::AtomicLoad(inputs),
+        )))
+    }
+}
