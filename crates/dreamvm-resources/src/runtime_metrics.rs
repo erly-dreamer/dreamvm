@@ -3,8 +3,8 @@
 //! Scheduler threads sharing a VM share one typed owner. Independently-created
 //! VMs do not share totals, epochs, or destructive since-last-call baselines.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Default)]
@@ -21,6 +21,147 @@ enum Observation {
     Reductions,
     ExactReductions(u64),
     Runtime,
+}
+
+struct UserCpuSeat {
+    id: u64,
+    metrics: Arc<RuntimeMetrics>,
+    sample: fn() -> Option<u64>,
+    start_us: Option<u64>,
+}
+
+impl UserCpuSeat {
+    fn fold_to(&mut self, end_us: Option<u64>) {
+        match (self.start_us, end_us) {
+            (Some(start), Some(end)) => self.metrics.add_user_cpu_us(end.saturating_sub(start)),
+            _ => self.metrics.mark_user_cpu_unavailable(),
+        }
+        self.start_us = end_us;
+    }
+}
+
+thread_local! {
+    static CURRENT_USER_CPU: std::cell::RefCell<Option<UserCpuSeat>> =
+        const { std::cell::RefCell::new(None) };
+    // Scope identity only, never a BEAM-visible counter or retained authority.
+    static NEXT_USER_CPU_SCOPE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Attribute one synchronous interval to the exact VM metrics owner.
+///
+/// Both scheduler drives and blocking callbacks use this scope. Nested entry
+/// folds and suspends the outer interval; returning or unwinding resumes it
+/// after the inner suffix is folded. Sampling is supplied by the runtime and
+/// must report current-thread user CPU microseconds, without changing context.
+#[doc(hidden)]
+pub struct UserCpuScope {
+    id: u64,
+    sample: fn() -> Option<u64>,
+    previous: Option<UserCpuSeat>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl UserCpuScope {
+    /// Open a scope using the runtime's safe user-mode thread sampler.
+    ///
+    /// # Panics
+    ///
+    /// Panics if nested scopes use different sampling coordinates or the
+    /// thread exhausts its scope identities. Scopes must close in stack order.
+    pub fn enter(metrics: Arc<RuntimeMetrics>, sample: fn() -> Option<u64>) -> Self {
+        CURRENT_USER_CPU.with(|current| {
+            if let Some(outer) = current.borrow().as_ref() {
+                assert!(
+                    std::ptr::fn_addr_eq(outer.sample, sample),
+                    "nested CPU scopes keep one current-thread sampling coordinate"
+                );
+            }
+        });
+        let id = NEXT_USER_CPU_SCOPE.with(|next| {
+            let id = next
+                .get()
+                .checked_add(1)
+                .expect("CPU scope identity exhausted");
+            next.set(id);
+            id
+        });
+        let sampled = sample();
+        let previous = CURRENT_USER_CPU.with(|current| {
+            let mut slot = current.borrow_mut();
+            let mut previous = slot.take();
+            if let Some(outer) = previous.as_mut() {
+                outer.fold_to(sampled);
+                outer.start_us = None;
+            }
+            if sampled.is_none() {
+                metrics.mark_user_cpu_unavailable();
+            }
+            *slot = Some(UserCpuSeat {
+                id,
+                metrics,
+                sample,
+                start_us: sampled,
+            });
+            previous
+        });
+        Self {
+            id,
+            sample,
+            previous,
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    /// Fold the current prefix into the same total before observing its baseline.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a CPU scope or if the query names another VM's owner.
+    pub fn charge_current_prefix(metrics: &Arc<RuntimeMetrics>) -> bool {
+        let sample = CURRENT_USER_CPU.with(|current| {
+            let slot = current.borrow();
+            let seat = slot
+                .as_ref()
+                .expect("runtime statistics retains a CPU scope");
+            assert!(
+                Arc::ptr_eq(&seat.metrics, metrics),
+                "runtime statistics keeps the current VM metrics owner"
+            );
+            seat.sample
+        });
+        let sampled = sample();
+        CURRENT_USER_CPU.with(|current| {
+            let mut slot = current.borrow_mut();
+            let seat = slot
+                .as_mut()
+                .expect("the sampler preserves the current CPU scope");
+            seat.fold_to(sampled);
+            seat.metrics.user_cpu_available()
+        })
+    }
+}
+
+impl Drop for UserCpuScope {
+    fn drop(&mut self) {
+        let sampled = (self.sample)();
+        CURRENT_USER_CPU.with(|current| {
+            let mut slot = current.borrow_mut();
+            assert_eq!(
+                slot.as_ref().map(|seat| seat.id),
+                Some(self.id),
+                "CPU scopes close in calling-stack order"
+            );
+            let mut finished = slot.take().expect("a CPU scope retains its current seat");
+            finished.fold_to(sampled);
+            if let Some(outer) = self.previous.as_mut() {
+                outer.start_us = sampled;
+                if sampled.is_none() {
+                    outer.metrics.mark_user_cpu_unavailable();
+                }
+            }
+            *slot = self.previous.take();
+        });
+    }
 }
 
 /// VM-lifetime runtime statistics.
@@ -228,7 +369,8 @@ impl Default for RuntimeMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeMetrics;
+    use super::{RuntimeMetrics, UserCpuScope};
+    use std::sync::{Arc, atomic::Ordering};
 
     #[test]
     fn alternating_vms_and_recreation_do_not_share_totals_or_baselines() {
@@ -302,6 +444,58 @@ mod tests {
         let other_vm = RuntimeMetrics::new();
         assert_eq!(other_vm.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (0, 0));
         assert_eq!(other_vm.context_switches(), 0);
+
+        // Constructed scalar-clock evidence for ownership partitioning. This
+        // is not a physical CPU or OTP timing oracle.
+        thread_local! {
+            static SCRIPTED_CPU_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        fn sample_scripted_cpu() -> Option<u64> {
+            Some(SCRIPTED_CPU_US.with(std::cell::Cell::get))
+        }
+        let parent = Arc::new(RuntimeMetrics::new());
+        let child = Arc::new(RuntimeMetrics::new());
+        let blocking = crate::blocking_pool::BlockingPoolAccounting::default();
+        blocking.install_cpu_observer(Arc::clone(&parent), sample_scripted_cpu);
+        SCRIPTED_CPU_US.with(|clock| clock.set(0));
+        blocking.run_tracked(|| {
+            SCRIPTED_CPU_US.with(|clock| clock.set(10_000));
+            assert!(UserCpuScope::charge_current_prefix(&parent));
+            assert_eq!(parent.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (10, 10));
+            SCRIPTED_CPU_US.with(|clock| clock.set(20_000));
+            {
+                let _nested = UserCpuScope::enter(Arc::clone(&child), sample_scripted_cpu);
+                SCRIPTED_CPU_US.with(|clock| clock.set(30_000));
+                assert!(UserCpuScope::charge_current_prefix(&child));
+                assert_eq!(child.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (10, 10));
+                SCRIPTED_CPU_US.with(|clock| clock.set(40_000));
+            }
+            SCRIPTED_CPU_US.with(|clock| clock.set(50_000));
+            assert!(UserCpuScope::charge_current_prefix(&parent));
+            assert_eq!(parent.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (30, 20));
+            SCRIPTED_CPU_US.with(|clock| clock.set(60_000));
+            assert!(UserCpuScope::charge_current_prefix(&parent));
+            assert_eq!(
+                parent.observe_runtime(|_| Ok(()), |_| Err::<(), _>("refusal")),
+                Err("refusal"),
+            );
+            SCRIPTED_CPU_US.with(|clock| clock.set(70_000));
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _nested = UserCpuScope::enter(Arc::clone(&child), sample_scripted_cpu);
+                SCRIPTED_CPU_US.with(|clock| clock.set(80_000));
+                panic!("injected nested VM unwind within blocking work");
+            }));
+            assert!(unwound.is_err());
+            SCRIPTED_CPU_US.with(|clock| clock.set(90_000));
+        });
+        assert_eq!(blocking.in_flight(), 0);
+        assert_eq!(parent.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (60, 30));
+        assert_eq!(child.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (30, 20));
+        assert_eq!(
+            parent.user_cpu_us.load(Ordering::Relaxed) + child.user_cpu_us.load(Ordering::Relaxed),
+            90_000,
+            "nested work partitions the one thread interval without overlap",
+        );
     }
 
     #[test]

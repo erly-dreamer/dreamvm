@@ -521,7 +521,9 @@ Independent or recreated VMs receive independent instances:
   memsup/disksup configuration;
 - `io_accounting`: monotone host-I/O byte counts;
 - `runtime_metrics`: reductions, VM epoch, attributed user CPU, opened process
-  slots, and independent destructive statistics baselines;
+  slots, and independent destructive statistics baselines. Scheduler steps
+  and blocking callbacks share one thread-bound CPU scope. Nested entry pauses
+  the outer interval and resumes it after inner return or unwind;
 - `blocking_pool`: configured DREAM blocking-pool ceiling, active offload
   count, bounded per-VM Tokio admission, and the bounded standard-worker
   fallback for drives without Tokio. Both worker paths charge completed user

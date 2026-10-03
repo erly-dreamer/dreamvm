@@ -3809,8 +3809,9 @@ registry handles and process attribution before its first installation. A
 nonvirtual inner VM clears the outer virtual clock while active. The guard
 retains no process execution word, root loan, or resident lease.
 
-Scheduler CPU attribution now spans each complete `run_one_slot`, including
-auxiliary services and unwind cleanup. Nested scheduler steps pause the outer
-sample and resume it after inner settlement. A scheduler nested inside a
-blocking callback still overlaps that callback span; the two producer guards
-need one shared scalar scope before this boundary is complete.
+Scheduler CPU attribution spans each complete `run_one_slot`, including
+auxiliary services and unwind cleanup. Scheduler steps and blocking callbacks
+use one thread-bound scalar scope in the VM metrics owner. Synchronous nested
+entry folds and pauses the outer sample, then resumes it after the inner
+suffix settles on return or unwind. The same sampled boundary partitions
+the intervals without charging nested work to both VMs.

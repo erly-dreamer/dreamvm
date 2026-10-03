@@ -280,23 +280,6 @@ struct WorkerCpuObserver {
     sample: fn() -> Option<u64>,
 }
 
-struct WorkerCpuGuard<'a> {
-    observer: &'a WorkerCpuObserver,
-    start: Option<u64>,
-}
-
-impl Drop for WorkerCpuGuard<'_> {
-    fn drop(&mut self) {
-        match (self.start, (self.observer.sample)()) {
-            (Some(start), Some(end)) => self
-                .observer
-                .metrics
-                .add_user_cpu_us(end.saturating_sub(start)),
-            _ => self.observer.metrics.mark_user_cpu_unavailable(),
-        }
-    }
-}
-
 /// Blocking-pool observability owned by one VM/runtime composition.
 #[derive(Debug)]
 pub struct BlockingPoolAccounting {
@@ -479,11 +462,7 @@ fn run_tracked_counter<T>(
     in_flight.fetch_add(1, Ordering::Relaxed);
     let _guard = InFlightGuard(in_flight);
     let _cpu_guard = cpu_observer.map(|observer| {
-        let start = (observer.sample)();
-        if start.is_none() {
-            observer.metrics.mark_user_cpu_unavailable();
-        }
-        WorkerCpuGuard { observer, start }
+        crate::runtime_metrics::UserCpuScope::enter(Arc::clone(&observer.metrics), observer.sample)
     });
     work()
 }

@@ -33882,7 +33882,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let runtime_available = !matches!(query, Query::Runtime)
-            || crate::run_loop::charge_scheduler_cpu_prefix(&vm.runtime_metrics);
+            || dreamvm_resources::runtime_metrics::UserCpuScope::charge_current_prefix(
+                &vm.runtime_metrics,
+            );
         if !runtime_available {
             // Unsupported host thread accounting is an explicit capability
             // refusal, not a fabricated zero or another kind of clock.
@@ -62579,6 +62581,8 @@ impl ProcessKernel {
                 }
             }
             ResidentSignalFoldSnapshot::PortExit { reason, .. } => {
+                #[cfg(feature = "test-observability")]
+                eprintln!("selected port exit fold: pid={resident_pid:?} reason={reason:?}");
                 let trapping = self
                     .with_resident(pid, |process| process.flags.trap_exit)
                     .unwrap_or(false);
@@ -62612,6 +62616,13 @@ impl ProcessKernel {
                         return SelectedSignalFoldService::Retry;
                     };
                     self.exit_process(resident_pid, reason);
+                    #[cfg(feature = "test-observability")]
+                    eprintln!(
+                        "selected port exit terminal: pid={resident_pid:?} alive={} ownerexit={} status={:?}",
+                        self.resident_is_alive(resident_pid),
+                        self.resident_has_pending_owner_exit(resident_pid),
+                        self.with_resident(pid, |process| process.status.clone())
+                    );
                     SelectedSignalFoldService::Exited
                 }
             }
