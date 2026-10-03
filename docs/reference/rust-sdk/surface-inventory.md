@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_user_io:host_write/2` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (191 items, 9 modules)
+## The Rust SDK surface: `dreamvm-native` (197 items, 9 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -87,7 +87,7 @@ The named modules below remain the complete facade.
 - `atom`
 - `calls`
 
-### `dreamvm_native::codec` (tier `candidate`, 14 items)
+### `dreamvm_native::codec` (tier `candidate`, 20 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -99,10 +99,16 @@ The named modules below remain the complete facade.
 | `Decode` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
+| `OwnedDecodeCapacityFailure` | `dreamvm-nif` |
+| `OwnedDecodeCapacityRequest` | `dreamvm-nif` |
+| `OwnedDecodeProgress` | `dreamvm-nif` |
+| `OwnedDecodeRejection` | `dreamvm-nif` |
+| `OwnedDecodeSession` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
 | `RegionSetTermBuildRejection` | `dreamvm-term` |
 | `SelectedDecodeProgress` | `dreamvm-nif` |
 | `SelectedEncodeContext` | `dreamvm-nif` |
+| `SelectedEncodeSource` | `dreamvm-nif` |
 | `SelectedNodeId` | `dreamvm-nif` |
 | `SelectedTermDocument` | `dreamvm-nif` |
 

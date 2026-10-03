@@ -1577,6 +1577,7 @@ dependencies = [
  "erly-io-lib",
  "erly-symbols",
  "futures-util",
+ "nix",
  "num-bigint",
  "rustix",
  "thiserror",
