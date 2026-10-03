@@ -101,6 +101,7 @@ struct Scenario {
     target: Pid,
     reply: Ref,
     monitor: Ref,
+    peer_terminal: Option<String>,
 }
 impl Scenario {
     fn new(deadline: Term, cross_module: bool) -> Self {
@@ -178,6 +179,7 @@ impl Scenario {
             target,
             reply,
             monitor,
+            peer_terminal: None,
         }
     }
     fn linked_peer(&mut self) -> Pid {
@@ -241,6 +243,34 @@ impl Scenario {
         let pid = self.pid.clone();
         self.send(&pid, value);
     }
+    fn observe_peer_terminal(&mut self, result: RunResult) {
+        let observation = match result {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, _) => {
+                Some(format!("{pid:?}: normal exit"))
+            }
+            RunResult::Exited(pid, SchedulerExitReason::Abnormal(reason), _) => Some(format!(
+                "{pid:?}: abnormal exit {:?}",
+                dreamvm_etf::owned_to_etf(reason)
+            )),
+            RunResult::Exception(
+                pid,
+                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+            ) => {
+                let (class, _, reason, _) = error.into_parts();
+                Some(format!(
+                    "{pid:?}: {class:?} {:?}",
+                    dreamvm_etf::owned_to_etf(reason)
+                ))
+            }
+            RunResult::Exception(pid, error) => {
+                Some(format!("{pid:?}: framework exception {error:?}"))
+            }
+            _ => None,
+        };
+        if let Some(observation) = observation {
+            self.peer_terminal = Some(observation);
+        }
+    }
     fn complete(&mut self, slots: usize) -> (SchedulerExitReason, Term) {
         for _ in 0..slots {
             match self.sched.run_one() {
@@ -251,10 +281,13 @@ impl Scenario {
                     panic!("await failed: {error:?}")
                 }
                 RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(2)),
-                _ => {}
+                other => self.observe_peer_terminal(other),
             }
         }
-        panic!("await did not complete within original slot budget")
+        panic!(
+            "await did not complete within original slot budget; peer={:?}",
+            self.peer_terminal
+        )
     }
     fn assert_reply(&self, value: &Term, payload: &str) {
         assert_eq!(
@@ -352,19 +385,25 @@ fn link_exit_terminates_the_awaiting_process() {
     let target = s.linked_peer();
     s.send(&target, atom("boom"));
     for _ in 0..100 {
-        if matches!(s.sched.run_one(), RunResult::Drained) {
-            break;
+        match s.sched.run_one() {
+            RunResult::Drained => {
+                s.sched.park_for_io_public(1);
+            }
+            other => s.observe_peer_terminal(other),
         }
     }
     assert!(
         !s.sched.test_contains_resident(&s.pid),
-        "linked abnormal exit must terminate awaiter: await={:?}, peer={:?}",
+        "linked abnormal exit must terminate awaiter: terminal={:?}, await={:?}, peer={:?}",
+        s.peer_terminal,
         s.sched.test_with_resident(&s.pid, |p| (
             p.status.clone(),
             p.selected_mailbox_await_status(),
             p.inbox.signal_len(),
             p.inbox.message_len(),
-            p.has_staged_arrival()
+            p.has_staged_arrival(),
+            p.has_pending_owner_exit_reason(),
+            p.flags.trap_exit
         )),
         s.sched.test_with_resident(&target, |p| (
             p.status.clone(),
@@ -384,7 +423,12 @@ fn trap_exit_link_exit_interrupts_the_await() {
     s.send(&target, atom("boom"));
     let (reason, value) = s.complete(200);
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    assert_eq!(value, atom("interrupted"));
+    assert_eq!(
+        value,
+        atom("interrupted"),
+        "peer terminal: {:?}",
+        s.peer_terminal
+    );
 }
 #[test]
 fn watched_reply_applies_seq_trace_receive_semantics() {
