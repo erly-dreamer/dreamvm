@@ -48,7 +48,6 @@ mod portable_terms;
 use portable_terms::*;
 
 use dreamvm_test_harness::{Harness, parse_term_notation};
-use erly_etf::Term;
 
 const FIXTURE: &str = "ets_foldl_tail_call_resume_test";
 

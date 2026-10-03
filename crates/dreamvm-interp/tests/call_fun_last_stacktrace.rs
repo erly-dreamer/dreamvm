@@ -35,6 +35,10 @@
 //!
 //! OTP 29.0.5 oracle (verified live): `result()` -> `clean`.
 
+#[path = "support/portable_terms.rs"]
+mod portable_terms;
+use portable_terms::portable;
+
 use dreamvm::Vm;
 use erly_etf::Term;
 
