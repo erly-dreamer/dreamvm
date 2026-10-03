@@ -39,7 +39,7 @@ fn plain_cli_emits_the_versioned_live_inventory() {
             .as_array()
             .is_some_and(|entries| !entries.is_empty())
     );
-    for pole in ["stateless", "process", "env"] {
+    for pole in ["stateless", "process"] {
         assert!(
             report["entries"]
                 .as_array()
@@ -77,39 +77,20 @@ fn plain_cli_emits_the_versioned_live_inventory() {
 }
 
 #[test]
-fn hidden_subject_observes_exact_stateless_constants_without_changing_policy() {
-    let report = census();
-    let encode_hex = report["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| {
-            entry["module"] == "binary"
-                && entry["function"] == "encode_hex"
-                && entry["arity"] == 1
-                && entry["pole"] == "stateless"
-        })
-        .expect("the stock executable carries binary:encode_hex/1");
-    assert_eq!(
-        encode_hex["disposition"], "source-explicit-authoritative",
-        "offline observation must not weaken the source policy"
-    );
-    assert_eq!(encode_hex["evaluated_shape"], "constant");
-    assert!(encode_hex["capability"].is_null());
-
+fn hidden_subject_refuses_standalone_measurement() {
     let args = erly_etf::Term::List {
         elements: vec![erly_etf::Term::Binary(vec![0xab, 0xcd])],
         tail: Box::new(erly_etf::Term::Nil),
     };
     let args_hex = hex(&erly_etf::encode_with_prefix(&args));
-    let target = Command::cargo_bin("dreamvm")
-        .unwrap()
+    let rejected = Command::cargo_bin("dreamvm")
+        .expect("dreamvm binary builds")
         .args([
             "__native-cost-subject",
             "--identity",
-            encode_hex["identity"].as_str().unwrap(),
+            "binary:encode_hex/1",
             "--fingerprint",
-            encode_hex["fingerprint_sha256"].as_str().unwrap(),
+            "retired-standalone-subject",
             "--args-etf-hex",
             &args_hex,
             "--iterations",
@@ -118,120 +99,9 @@ fn hidden_subject_observes_exact_stateless_constants_without_changing_policy() {
             "target",
         ])
         .output()
-        .expect("source-explicit constant subject runs");
-    assert!(
-        target.status.success(),
-        "{}",
-        String::from_utf8_lossy(&target.stderr)
-    );
-    let target: serde_json::Value = serde_json::from_slice(&target.stdout).unwrap();
-    let expected = erly_etf::encode_with_prefix(&erly_etf::Term::Binary(b"ABCD".to_vec()));
-    assert_eq!(
-        target["outcome_etf_sha256"],
-        format!("{:x}", Sha256::digest(expected))
-    );
-
-    let mc_iterator = report["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| {
-            entry["module"] == "erts_internal"
-                && entry["function"] == "mc_iterator"
-                && entry["arity"] == 1
-        })
-        .expect("the stock executable carries the map-comprehension entry");
-    assert_eq!(
-        mc_iterator["disposition"], "body-continuation-intercept-report-only",
-        "continuation-owned map iteration must not become a measurement subject"
-    );
-    assert!(
-        !report["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["disposition"] == "eligible-default-advisory"),
-        "the production executable intentionally carries no advisory measurement rows"
-    );
-
-    let identity = mc_iterator["identity"].as_str().unwrap();
-    let fingerprint = mc_iterator["fingerprint_sha256"].as_str().unwrap();
-    let args = erly_etf::Term::List {
-        elements: vec![erly_etf::Term::Map(Vec::new())],
-        tail: Box::new(erly_etf::Term::Nil),
-    };
-    let args_hex = hex(&erly_etf::encode_with_prefix(&args));
-
-    let rejected = Command::cargo_bin("dreamvm")
-        .unwrap()
-        .args([
-            "__native-cost-subject",
-            "--identity",
-            identity,
-            "--fingerprint",
-            fingerprint,
-            "--args-etf-hex",
-            &args_hex,
-            "--iterations",
-            "1",
-            "--mode",
-            "target",
-        ])
-        .output()
-        .expect("continuation-owned subject is rejected");
+        .expect("standalone measurement refusal runs");
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains(
-        "only capability-free normal stateless DREAM constants with descriptor-owned charging are observable"
+        "native-cost measurement subjects are unavailable in the selected lexical term composition"
     ));
-
-    let mut stale = fingerprint.to_owned();
-    stale.replace_range(..1, if stale.starts_with('0') { "1" } else { "0" });
-    let rejected = Command::cargo_bin("dreamvm")
-        .unwrap()
-        .args([
-            "__native-cost-subject",
-            "--identity",
-            identity,
-            "--fingerprint",
-            &stale,
-            "--args-etf-hex",
-            &args_hex,
-            "--iterations",
-            "1",
-            "--mode",
-            "target",
-        ])
-        .output()
-        .expect("stale subject is rejected");
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("fingerprint is stale"));
-
-    let control = Command::cargo_bin("dreamvm")
-        .unwrap()
-        .args([
-            "__native-cost-subject",
-            "--identity",
-            encode_hex["identity"].as_str().unwrap(),
-            "--fingerprint",
-            encode_hex["fingerprint_sha256"].as_str().unwrap(),
-            "--args-etf-hex",
-            &args_hex,
-            "--iterations",
-            "2",
-            "--mode",
-            "control",
-        ])
-        .output()
-        .expect("equal-arity control runs");
-    assert!(
-        control.status.success(),
-        "{}",
-        String::from_utf8_lossy(&control.stderr)
-    );
-    let control: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
-    let expected = erly_etf::encode_with_prefix(&erly_etf::Term::Nil);
-    assert_eq!(
-        control["outcome_etf_sha256"],
-        format!("{:x}", Sha256::digest(expected))
-    );
 }
