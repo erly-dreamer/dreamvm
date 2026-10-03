@@ -3911,7 +3911,10 @@ rootless interruption recipe and terminal retry transaction settle the call.
 Host link admission rejects an already closed local PID before routing a
 sibling link or installing a source half. Deferred local link commit first
 folds the target's older selected arrivals through its guarded owner drain.
-An earlier fatal exit therefore precedes the link's liveness observation and
-produces the existing linked `noproc` result. OTP's `erl_proc_sig_queue.c`
+An unfinished staged batch, deferred builder or owner service retains that
+same CommitLink at the HostOp FIFO head and nominates a bounded owner turn.
+Later HostOps cannot pass it. Only after the older prefix settles does the
+commit observe liveness, so an earlier fatal exit produces the existing linked
+`noproc` result. OTP's `erl_proc_sig_queue.c`
 handles links in the ordered incoming loop and retires links in its exiting
 signal loop; staging does not grant a later link permission to pass that exit.

@@ -27065,7 +27065,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             action @ (Action::DetachHeirData
             | Action::DetachMatchPattern
             | Action::DetachInsertKey
-            | Action::DetachInsertObject) => {
+            | Action::DetachInsertObject
+            | Action::DetachDeleteObject) => {
                 use crate::root_inventory::{
                     RunningResidentEtsDetachFailure as DetachFailure,
                     RunningResidentEtsDetachOutcome as DetachOutcome,
@@ -27076,6 +27077,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Action::DetachMatchPattern => Source::MatchPattern,
                     Action::DetachInsertKey => Source::InsertKey,
                     Action::DetachInsertObject => Source::InsertObject,
+                    Action::DetachDeleteObject => Source::DeleteObject,
                     _ => unreachable!("ETS source detach action"),
                 };
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -27328,6 +27330,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(failure) => abort(task, request, failure),
             },
+            Action::ValidateDeleteObject => {
+                let (object, index) = match task.interp.ets_delete_object_projection(&request) {
+                    Ok(projection) => projection,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let mut key = heap_scope.nil();
+                let valid = match heap_scope.project_tuple_element_into(object, index, &mut key) {
+                    Ok(valid) => valid,
+                    Err(_) => return abort(task, request, Failure::Projection),
+                };
+                match task.interp.finish_ets_delete_object_projection(&request, valid) {
+                    Ok(()) => { task.interp.charge_reductions(1); RunningResidentMaterialization::Installed }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
             Action::ProjectInsertKey => {
                 match task.interp.reserve_ets_insert_member(&request) {
                     Ok(()) => {}
@@ -44668,7 +44685,6 @@ impl Drop for PreparedSelectedNativeTimer {
 
 /// Sole owner of process lifecycle, resident execution, and host ingress for
 /// one scheduler.
-#[cfg(not(feature = "beam"))]
 struct PendingSelectedHostRelationship(Option<HostOp>);
 
 #[cfg(not(feature = "beam"))]
@@ -44678,7 +44694,6 @@ enum SelectedNativeHostLinkOutcome {
     Contained,
 }
 
-#[cfg(not(feature = "beam"))]
 impl PendingSelectedHostRelationship {
     fn take(mut self) -> HostOp {
         self.0
@@ -44687,7 +44702,6 @@ impl PendingSelectedHostRelationship {
     }
 }
 
-#[cfg(not(feature = "beam"))]
 impl Drop for PendingSelectedHostRelationship {
     fn drop(&mut self) {
         let Some(op) = self.0.take() else { return };
@@ -44737,7 +44751,6 @@ pub struct ProcessKernel {
     pending_selected_off_vm_call: Option<PendingSelectedOffVmCall>,
 
     pending_selected_off_vm_send: Option<PendingSelectedOffVmSend>,
-    #[cfg(not(feature = "beam"))]
     pending_selected_host_relationship: Option<PendingSelectedHostRelationship>,
 
     prepared_selected_native_timers: Vec<PreparedSelectedNativeTimer>,
@@ -45388,6 +45401,7 @@ impl ProcessKernel {
                 pending_selected_off_vm_call: _,
             #[cfg(feature = "beam")]
                 pending_selected_off_vm_send: _,
+            pending_selected_host_relationship: _,
             #[cfg(feature = "beam")]
                 prepared_selected_native_timers: _,
             #[cfg(feature = "beam")]
@@ -46034,6 +46048,7 @@ impl ProcessKernel {
             pending_selected_timer_delivery: _,
             pending_selected_off_vm_call: _,
             pending_selected_off_vm_send: _,
+            pending_selected_host_relationship: _,
             #[cfg(feature = "beam")]
                 prepared_selected_native_timers: _,
             #[cfg(feature = "beam")]
@@ -52950,7 +52965,6 @@ impl ProcessKernel {
             pending_selected_off_vm_call: None,
 
             pending_selected_off_vm_send: None,
-            #[cfg(not(feature = "beam"))]
             pending_selected_host_relationship: None,
 
             prepared_selected_native_timers: Vec::new(),
@@ -60094,20 +60108,38 @@ impl ProcessKernel {
 
     /// Whether one retained Rust-host send blocks every later HostOp.
     pub(crate) fn selected_host_op_cutoff_active(&self) -> bool {
-        self.host_attachments.selected_operation_pending() || {
-            #[cfg(feature = "beam")]
-            {
-                self.pending_selected_off_vm_call.is_some()
-                    || self.pending_selected_off_vm_send.is_some()
-                    || self.pending_selected_off_vm_eval.is_some()
+        self.host_attachments.selected_operation_pending()
+            || self.pending_selected_host_relationship.is_some()
+            || {
+                #[cfg(feature = "beam")]
+                {
+                    self.pending_selected_off_vm_call.is_some()
+                        || self.pending_selected_off_vm_send.is_some()
+                        || self.pending_selected_off_vm_eval.is_some()
+                }
+                #[cfg(not(feature = "beam"))]
+                {
+                    self.pending_selected_off_vm_call.is_some()
+                        || self.pending_selected_off_vm_send.is_some()
+                }
             }
-            #[cfg(not(feature = "beam"))]
-            {
-                self.pending_selected_off_vm_call.is_some()
-                    || self.pending_selected_off_vm_send.is_some()
-                    || self.pending_selected_host_relationship.is_some()
-            }
-        }
+    }
+
+    /// Withdraw the retained relationship at the current HostOp FIFO head.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_pending_host_relationship(&mut self) -> Option<HostOp> {
+        self.pending_selected_host_relationship
+            .take()
+            .map(PendingSelectedHostRelationship::take)
+    }
+
+    /// Retain the exact deferred link until its older target prefix settles.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_host_link(&mut self, from: DreamPid, to: DreamPid) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(
+            Some(HostOp::CommitLink { from, to }),
+        ));
     }
 
     #[cfg(feature = "beam")]

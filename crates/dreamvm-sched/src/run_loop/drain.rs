@@ -3011,6 +3011,13 @@ impl Scheduler {
             let mut external_taken = 0usize;
             'host_ops: loop {
                 let mut progressed = false;
+                if let Some(op) = self.kernel.take_pending_host_relationship() {
+                    self.apply_host_op(op);
+                    if self.kernel.selected_host_op_cutoff_active() {
+                        break;
+                    }
+                    progressed = true;
+                }
                 // A ready Device FIFO is one ordered cutoff. Consume its finite
                 // installed prefix before any native or external HostOp can
                 // activate a different cutoff. A refusal retains the exact
@@ -6875,6 +6882,24 @@ impl Scheduler {
                 None,
                 &mut self.io.port_table,
             );
+            let older_prefix_pending = self
+                .kernel
+                .with_resident(to, |process| {
+                    process.has_staged_arrival()
+                        || process.has_deferred_message_builders()
+                        || process.has_pending_signals()
+                })
+                .unwrap_or(false)
+                || self.kernel.resident_has_pending_service(to);
+            if older_prefix_pending && self.kernel.resident_is_alive(to) {
+                let _ = self.kernel.nominate_pending_resident_service(
+                    to,
+                    0,
+                    dreamvm_timer::now_ms(),
+                );
+                self.kernel.retain_pending_host_link(from.clone(), to.clone());
+                return;
+            }
         }
         if to
             .local_parts(self.kernel.state().identity_domain())
