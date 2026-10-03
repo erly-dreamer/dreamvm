@@ -733,6 +733,12 @@ of a raw resident backend. Storage stays encapsulated by the
 kernel's reservations, visitors, host-drive compositions, and spawn
 transactions.
 
+System-monitor events enter the retained system send lane as system
+publications. They do not require a Rust-host attachment on the BEAM monitor.
+The ordinary FIFO publisher qualifies the destination owner, retains the typed
+recipe through preparation and capacity retries, and contains retirement when
+ingress closes or the recipient disappears.
+
 Selected direct link and unlink calls admit the complete caller terminal,
 process and port trace carriers, relationship seats, and local fallback or
 remote FIFO carriers before publishing the authored event. The private

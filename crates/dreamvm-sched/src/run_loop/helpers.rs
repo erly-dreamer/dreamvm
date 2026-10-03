@@ -225,10 +225,10 @@ pub(super) fn selected_profile_mfa_at_ip(
     })
 }
 
-/// Queue one selected monitor event against the monitor's exact generation.
+/// Queue one selected monitor event through the system publication lane.
 ///
-/// Host ingress retains the semantic source through preparation and resident
-/// capacity retries. A disappeared monitor or sealed ingress returns the
+/// The retained publisher prepares the semantic source against the destination
+/// owner and preserves it through capacity retries. Sealed ingress returns the
 /// unchanged source here for one contained retirement.
 pub(super) fn queue_selected_system_monitor_event(
     sender: &dreamvm_node_substrate::HostOpSender,
@@ -236,13 +236,17 @@ pub(super) fn queue_selected_system_monitor_event(
     event: SelectedSystemMonitorEvent,
 ) -> bool {
     let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed(event);
-    match sender.send_selected_host_source(
-        monitor.clone(),
-        dreamvm_node_substrate::SendDest::LocalPid(monitor.clone()),
+    match sender.send_recovering(dreamvm_node_substrate::HostOp::OffVmSendSource {
+        from: monitor.clone(),
+        dest: dreamvm_node_substrate::SendDest::LocalPid(monitor.clone()),
         source,
-    ) {
+    }) {
         Ok(()) => true,
-        Err(source) => {
+        Err(rejected) => {
+            let dreamvm_node_substrate::HostOp::OffVmSendSource { source, .. } = rejected.into_op()
+            else {
+                unreachable!("rejected monitor publication retains its exact operation");
+            };
             if source.retire_with_incident().is_some() {
                 tracing::error!(
                     target: "dreamvm_sched::system_monitor",
