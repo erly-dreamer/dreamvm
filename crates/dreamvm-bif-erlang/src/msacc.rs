@@ -182,12 +182,33 @@ impl MsaccCounters {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SlotAccumulator {
     counters: MsaccCounters,
+    epoch: u64,
 }
 
 impl SlotAccumulator {
     /// A fresh zeroed accumulator.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Discard a pending cycle from an earlier enable, disable, or reset.
+    /// Returns whether the cycle epoch changed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the VM microstate counter lock is poisoned.
+    pub fn synchronize_epoch(&mut self, vm: &crate::vm_registries::VmRegistries) -> bool {
+        if self.epoch == vm.msacc_epoch.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let _counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
+        let epoch = vm.msacc_epoch.load(std::sync::atomic::Ordering::Relaxed);
+        if self.epoch == epoch {
+            return false;
+        }
+        self.counters = MsaccCounters::default();
+        self.epoch = epoch;
+        true
     }
 
     /// Record `ns` nanoseconds spent in `state` this slot.
@@ -223,7 +244,13 @@ impl SlotAccumulator {
         }
         {
             let mut map = vm.msacc_counters.lock().expect("msacc_counters poisoned");
-            map.entry(sched_id).or_default().merge(&self.counters);
+            // The same lock serializes reset and publication. A sibling reset
+            // cannot be followed by a stale local cycle resurrecting its data.
+            if self.epoch == vm.msacc_epoch.load(std::sync::atomic::Ordering::Relaxed)
+                && vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                map.entry(sched_id).or_default().merge(&self.counters);
+            }
         }
         self.counters = MsaccCounters::default();
     }
@@ -262,10 +289,9 @@ impl SlotAccumulator {
 /// Set the msacc enable flag, returning the prior state as a boolean.
 ///
 /// `Some(true)` enables, `Some(false)` disables, `None` (the `reset` value)
-/// leaves the enable flag unchanged. Enabling and resetting both clear the
-/// accumulated counters so callers always read deltas from the
-/// enable/reset point (matching OTP, where enable allocates fresh per-thread
-/// `ErtsMsAcc` records and `reset` zeroes them -- `erl_msacc.c:311-318`).
+/// leaves the enable flag unchanged. Reset clears accumulated counters.
+/// Enabling retains prior counters, and repeated enable or disable is a no-op
+/// (OTP `erl_msacc.c`: managed-thread transitions and reset requests).
 ///
 /// Returns the prior enabled state (OTP's `system_flag` returns the previous
 /// boolean for both enable and disable; `reset` returns the current state).
@@ -279,21 +305,18 @@ pub fn set_enabled(new_state: Option<bool>) -> bool {
 /// Change microstate accounting for the explicitly owning VM.
 pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option<bool>) -> bool {
     use std::sync::atomic::Ordering;
+    let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
     let prev = vm.msacc_enabled.load(Ordering::Relaxed);
     match new_state {
-        Some(enable) => {
+        Some(enable) if enable != prev => {
             vm.msacc_enabled.store(enable, Ordering::Relaxed);
-            // Enabling resets the counters so the first gather after enable
-            // reports time accumulated since this point (OTP allocates fresh
-            // zeroed counters on enable).
-            if enable {
-                reset_counters(vm);
-            }
+            vm.msacc_epoch.fetch_add(1, Ordering::Relaxed);
         }
         None => {
-            // `reset`: zero the counters, leave the enable flag as-is.
-            reset_counters(vm);
+            counters.clear();
+            vm.msacc_epoch.fetch_add(1, Ordering::Relaxed);
         }
+        Some(_) => {}
     }
     prev
 }
@@ -315,7 +338,35 @@ pub fn is_enabled_on(vm: &crate::vm_registries::VmRegistries) -> bool {
     vm.msacc_enabled.load(Ordering::Relaxed)
 }
 
-fn reset_counters(vm: &crate::vm_registries::VmRegistries) {
-    let mut map = vm.msacc_counters.lock().expect("msacc_counters poisoned");
-    map.clear();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_rejects_pending_sibling_cycles_and_reenable_retains_counters() {
+        let vm = crate::vm_registries::VmRegistries::new();
+        assert!(!set_enabled_on(&vm, Some(true)));
+        let mut caller = SlotAccumulator::new();
+        let mut sibling = SlotAccumulator::new();
+        assert!(caller.synchronize_epoch(&vm));
+        assert!(sibling.synchronize_epoch(&vm));
+        caller.record(MsaccState::Emulator, 17);
+        caller.flush_into(&vm, 1);
+        sibling.record(MsaccState::Gc, 23);
+        assert!(set_enabled_on(&vm, Some(true)));
+        assert!(!caller.synchronize_epoch(&vm), "double enable is a no-op");
+        assert!(set_enabled_on(&vm, None));
+        sibling.flush_into(&vm, 2);
+        assert!(vm.msacc_counters.lock().unwrap().is_empty());
+        assert!(caller.synchronize_epoch(&vm));
+        caller.record(MsaccState::Emulator, 31);
+        caller.flush_into(&vm, 1);
+        assert!(set_enabled_on(&vm, Some(false)));
+        assert!(!set_enabled_on(&vm, Some(true)));
+        assert_eq!(vm.msacc_counters.lock().unwrap()[&1].emulator_ns, 31);
+        assert!(caller.synchronize_epoch(&vm));
+        caller.record(MsaccState::Emulator, 7);
+        caller.flush_into(&vm, 1);
+        assert_eq!(vm.msacc_counters.lock().unwrap()[&1].emulator_ns, 38);
+    }
 }

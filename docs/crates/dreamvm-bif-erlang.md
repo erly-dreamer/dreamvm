@@ -2596,8 +2596,11 @@ The selected microstate reader snapshots the existing per-VM normal-home
 counters and emits their canonical state maps, including pristine offline
 records. Each gathered record charges interpreter work. A query publishes
 the caller's pending cycle first and excludes that prefix from its final
-emulator fold. Enable and reset still require local-epoch reconciliation
-within the same slot before this timing contract is complete.
+emulator fold. A per-VM transition epoch, checked again under the counter lock at
+publication, prevents stale home accumulators from restoring reset data.
+Enable preserves counters and repeated enable or disable is a no-op.
+In-progress sibling spans are discarded across transitions; same-slot
+enable timing still needs reconciliation before this contract is complete.
 
 Selected scheduler binding readers use the calling VM's sole binding owner.
 The setter probes OS support before policy validation, normalizes

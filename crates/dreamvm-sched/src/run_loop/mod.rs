@@ -3639,6 +3639,9 @@ impl Scheduler {
             // Disabled is one `Relaxed` bool load with no further work -- OTP's
             // zero-cost-when-disabled contract. The `aux` span (the pre-dispatch
             // drains) is timed from `msacc_aux_start` below.
+            if self.msacc_acc.synchronize_epoch(&self.env.vm_registries) {
+                self.msacc_cycle_start = None;
+            }
             let msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries);
             let msacc_aux_start = if msacc_on {
                 let now = std::time::Instant::now();
@@ -4523,6 +4526,13 @@ impl Scheduler {
                 deleted_modules,
                 slot_elapsed,
             ) = loop {
+
+                if slot.msacc_acc.synchronize_epoch(&slot.env.vm_registries) {
+                    *slot.msacc_cycle_start = dreamvm_bif_erlang::msacc::is_enabled_on(
+                        &slot.env.vm_registries,
+                    ).then(std::time::Instant::now);
+                    msacc_emulator_flushed = operand_materialization_elapsed;
+                }
 
                 if let Some(pending) = task.pending_fiber_relationship.take() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
@@ -6415,6 +6425,10 @@ impl Scheduler {
                             operand_materialization_elapsed += elapsed;
                         }
                         let (call, invocation, effect) = completion.into_parts();
+                        if slot.msacc_acc.synchronize_epoch(&slot.env.vm_registries) {
+                            *slot.msacc_cycle_start = None;
+                            msacc_emulator_flushed = operand_materialization_elapsed;
+                        }
                         if matches!(
                             effect.as_ref(),
                             Some(dreamvm_process::SelectedProcessBifEffect::Statistics(
@@ -7026,6 +7040,12 @@ impl Scheduler {
             }
             *slot.deleted_modules_scratch = deleted_modules;
 
+            if slot.msacc_acc.synchronize_epoch(&slot.env.vm_registries) {
+                *slot.msacc_cycle_start = dreamvm_bif_erlang::msacc::is_enabled_on(
+                    &slot.env.vm_registries,
+                ).then(std::time::Instant::now);
+                msacc_emulator_flushed = slot_elapsed.unwrap_or_default();
+            }
             // msacc: the dispatch span (`slot_elapsed`, the `Dispatcher::run` call
             // bracketed by `slot_start`/`slot_start.elapsed()` above) is time
             // running BEAM code -- the `emulator` state.

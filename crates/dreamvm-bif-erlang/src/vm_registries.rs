@@ -861,6 +861,8 @@ pub struct VmRegistries {
     /// off, matching a standard (msacc-compiled-in) OTP build -- `undefined` is
     /// the not-compiled-in value, not the flag-off value.
     pub msacc_enabled: AtomicBool,
+    /// Transition epoch, changed under the microstate counter lock.
+    pub msacc_epoch: AtomicU64,
     /// Per-scheduler-id microstate counters, keyed by `SchedulerId` (`1..=N`).
     /// A scheduler flushes its slot-state nanoseconds here at slot end while
     /// `msacc_enabled` is set. Read by `statistics(microstate_accounting)` to
@@ -1390,6 +1392,7 @@ impl VmRegistries {
             system_profile_delivery: std::sync::Mutex::new(SelectedProfileDeliveryOrder::default()),
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
+            msacc_epoch: AtomicU64::new(0),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
 
             console_input_eof: AtomicBool::new(false),

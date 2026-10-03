@@ -3479,8 +3479,10 @@ Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,
 and the unclassified `other` remainder. The selected reader publishes the
 caller's pending cycle before gathering configured normal homes, including
 offline homes. Prefix publication advances the local cycle; the final
-epilogue folds only the emulator suffix. Enable and reset transitions within
-a live slot still need explicit local-epoch reconciliation.
+epilogue folds only the emulator suffix. A shared transition epoch
+prevents stale local cycles from restoring reset counters. Unchanged epochs
+use an atomic fast path. Sibling spans are discarded across transitions,
+and same-slot enable timing remains incomplete.
 Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
 runnable and must not emit a false inactive/active pair.
