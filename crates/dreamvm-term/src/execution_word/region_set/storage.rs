@@ -11695,8 +11695,11 @@ impl RegionSetTermRef<'_> {
         {
             return Ok(class);
         }
-        let source = LiveRegionSemanticSource::new(self.owner, self.word)
-            .map_err(map_live_semantic_rejection)?;
+        let source = match self.source {
+            Some(source) => LiveRegionSemanticSource::from_open_source(self.owner, source, self.word),
+            None => LiveRegionSemanticSource::new(self.owner, self.word),
+        }
+        .map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
             .map_err(map_live_semantic_rejection)
     }
