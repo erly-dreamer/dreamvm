@@ -561,7 +561,8 @@ fn eldap_write_ops_and_filters_ber_encode_byte_identical_to_otp() {
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
         .expect("kernel.app must be on code path");
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("kernel application descriptor admits its authored atoms");
     drop(atoms);
     let script = make_kernel_boot_script(packed_kernel);
     BootExecutor::new(&mut sched)

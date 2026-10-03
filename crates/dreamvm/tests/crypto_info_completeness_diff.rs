@@ -9,8 +9,8 @@ use std::{path::Path, process::Command};
 
 use dreamvm::Vm;
 use dreamvm_code_server::CodePath;
-use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term;
 
 #[path = "support/selected_value.rs"]
 mod selected_value;
@@ -45,7 +45,7 @@ fn otp_result(erl: &Path, fixture_dir: &Path) -> Term {
         .lines()
         .last()
         .expect("OTP crypto metadata oracle emitted ETF hex");
-    dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP crypto metadata ETF")
+    erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP crypto metadata ETF")
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn every_advertised_hash_and_cipher_info_matches_pinned_otp() {
 
     assert_eq!(
         selected_value::into_etf(actual),
-        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF"),
+        expected,
         "every algorithm advertised by crypto:supports/1 must have the exact \
          pinned-OTP hash_info/1 or cipher_info/1 map"
     );

@@ -23,7 +23,7 @@
 //! ADR 0008: real `.beam` fixtures, no mocks.
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
+use erly_etf::Term;
 use erly_etf::Term as EtfTerm;
 
 #[path = "support/selected_value.rs"]
@@ -57,22 +57,34 @@ fn build_vm() -> Vm {
 // ---------------------------------------------------------------------------
 
 fn atom(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+    Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
 }
 
 fn bin(s: &str) -> Term {
-    Term::binary(s.as_bytes().to_vec())
+    Term::Binary(s.as_bytes().to_vec())
+}
+
+fn cons(head: Term, mut tail: Term) -> Term {
+    if let Term::List { elements, .. } = &mut tail {
+        elements.insert(0, head);
+        tail
+    } else {
+        Term::List {
+            elements: vec![head],
+            tail: Box::new(tail),
+        }
+    }
 }
 
 fn int(n: i64) -> Term {
-    Term::int(n)
+    Term::Integer(i32::try_from(n).expect("string fixture integer fits ETF INTEGER_EXT"))
 }
 
 /// Build a proper Erlang charlist (list of codepoints) from a Rust `&str`.
 fn str_term(s: &str) -> Term {
     s.chars()
         .rev()
-        .fold(Term::nil(), |acc, c| Term::cons(Term::int(c as i64), acc))
+        .fold(Term::Nil, |acc, c| cons(int(c as i64), acc))
 }
 
 /// Build a proper list from raw codepoints.
@@ -80,7 +92,7 @@ fn cps(codepoints: &[i64]) -> Term {
     codepoints
         .iter()
         .rev()
-        .fold(Term::nil(), |acc, &c| Term::cons(Term::int(c), acc))
+        .fold(Term::Nil, |acc, &c| cons(int(c), acc))
 }
 
 // ---------------------------------------------------------------------------
@@ -144,12 +156,7 @@ fn to_expect(t: &EtfTerm) -> Expect {
 }
 
 fn run_terms(vm: &Vm, f: &str, args: &[Term]) -> Result<EtfTerm, dreamvm::VmError> {
-    let args = args
-        .iter()
-        .map(dreamvm_etf::dream_to_etf)
-        .collect::<Result<Vec<_>, _>>()
-        .expect("fixture input projects to ETF");
-    selected_value::run_etf(vm, "string", f, &args).map(selected_value::into_etf)
+    selected_value::run_etf(vm, "string", f, args).map(selected_value::into_etf)
 }
 
 fn assert_str(vm: &Vm, label: &str, f: &str, args: &[Term], expected: Expect) {
@@ -1199,7 +1206,7 @@ fn is_empty_list_true() {
         &vm,
         "is_empty_empty_list",
         "is_empty",
-        &[Term::nil()],
+        &[Term::Nil],
         expect_atom("true"),
     );
 }
@@ -1229,7 +1236,7 @@ fn length_mixed_chardata() {
     // Build [<<"hel">>, "lo"] -- a list where first element is a binary and
     // second is a charlist.
     let lo_chars = str_term("lo");
-    let mixed = Term::cons(bin("hel"), Term::cons(lo_chars, Term::nil()));
+    let mixed = cons(bin("hel"), cons(lo_chars, Term::Nil));
     assert_str(&vm, "length_mixed", "length", &[mixed], expect_int(5));
 }
 
@@ -1239,7 +1246,7 @@ fn length_mixed_chardata() {
 fn uppercase_mixed_chardata() {
     let vm = build_vm();
     let lo_chars = str_term("lo");
-    let mixed = Term::cons(bin("hel"), Term::cons(lo_chars, Term::nil()));
+    let mixed = cons(bin("hel"), cons(lo_chars, Term::Nil));
     assert_str(
         &vm,
         "uppercase_mixed",
@@ -1256,10 +1263,7 @@ fn trim_mixed_chardata() {
     let vm = build_vm();
     // Build [" ", <<"hello">>, " "]
     let sp = str_term(" ");
-    let mixed = Term::cons(
-        sp.clone(),
-        Term::cons(bin("hello"), Term::cons(sp, Term::nil())),
-    );
+    let mixed = cons(sp.clone(), cons(bin("hello"), cons(sp, Term::Nil)));
     assert_str(&vm, "trim_mixed", "trim", &[mixed], expect_bin("hello"));
 }
 
