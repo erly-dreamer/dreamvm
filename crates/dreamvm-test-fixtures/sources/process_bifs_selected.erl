@@ -43,6 +43,18 @@ external_group(Leader) ->
         receive {observed_leader, Target, Observed} -> Observed end
     after exit(Target, kill) end.
 
+display(peer) ->
+    Parent = self(),
+    {Target, Ref} = spawn_monitor(fun() ->
+        Parent ! {ready, self()},
+        receive stop -> ok end
+    end),
+    receive {ready, Target} -> ok end,
+    try
+        Result = erts_internal:process_display(Target, backtrace),
+        Target ! stop,
+        receive {'DOWN', Ref, process, Target, normal} -> Result end
+    after exit(Target, kill) end;
 display(self) -> erts_internal:process_display(self(), backtrace);
 display(unknown_type) -> erts_internal:process_display(self(), not_backtrace);
 display(non_pid) -> erts_internal:process_display(not_a_pid, backtrace);

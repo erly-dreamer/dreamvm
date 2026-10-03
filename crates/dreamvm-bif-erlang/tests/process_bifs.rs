@@ -231,6 +231,11 @@ fn flush_monitor_messages_multi_true_drains_all_matching() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn process_display_waiting_peer_backtrace_returns_true() {
+    selected_true("display", "peer");
+}
+
+#[test]
 fn process_display_self_backtrace_returns_true() {
     selected_case("display", "self")
         .expect_value(erly_etf::Term::Atom(erly_symbols::Atom::known("true")));

@@ -64619,6 +64619,24 @@ impl ProcessKernel {
                 };
             }
         };
+        if restored.is_err() {
+            let mut first = None;
+            if let Some(SelectedIntrospectCompletion {
+                reply,
+                source,
+                display_output,
+            }) = completion
+            {
+                retain_first_panic(source.retire(), &mut first);
+                if let Some(incident) = retire_selected_send_values((reply, display_output)) {
+                    retain_first_panic(Err(incident), &mut first);
+                }
+            }
+            return Err(match first {
+                Some(incident) => SelectedIntrospectTargetBuildFailure::Contained(incident),
+                None => SelectedIntrospectTargetBuildFailure::Fatal,
+            });
+        }
         let settled = completion
             .map(|completion| {
                 self.with_resident_owner(|owner| {
