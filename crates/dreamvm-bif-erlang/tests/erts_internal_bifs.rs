@@ -21,7 +21,14 @@ fn int(n: i64) -> Term {
     } else if let Ok(n) = i32::try_from(n) {
         Term::Integer(n)
     } else {
-        Term::BigInt(n.into())
+        Term::BigInt(erly_etf::BigInt {
+            sign: if n < 0 {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            },
+            digits: n.unsigned_abs().to_le_bytes().to_vec(),
+        })
     }
 }
 fn atom_term(name: &str) -> Term {

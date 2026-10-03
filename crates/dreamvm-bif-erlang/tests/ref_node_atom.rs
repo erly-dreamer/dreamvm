@@ -76,7 +76,7 @@ fn make_ref_carries_live_node_after_dist_up() {
         .activate_distribution(&owner, &mut reservation)
         .expect("activate test node identity");
     let term = invoke_make_ref(&mut scheduler, &bifs);
-    let Term::Reference(reference) =
+    let Term::Reference(ref reference) =
         dreamvm_etf::owned_to_etf(term).expect("project minted reference")
     else {
         panic!("make_ref returned non-reference");

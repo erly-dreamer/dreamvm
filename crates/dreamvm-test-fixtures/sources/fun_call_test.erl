@@ -11,7 +11,7 @@
 %%   apply_badarity/0     -- erlang:apply/2 with a wrong-arity fun -> error:{badarity, _}.
 -module(fun_call_test).
 -export([make_fun/0, make_fun_env/1, call_local_fun/1,
-         compose/2, apply_local/2, apply_one/3, badfun_raises/0,
+         compose/2, apply_local/2, apply_one/3, apply_observe/2, badfun_raises/0,
          apply_nonfun/0, apply_badarity/0]).
 
 %% make_fun/0
@@ -87,3 +87,16 @@ apply_badarity() ->
 %% Keep one opaque selected argument resident across dynamic provider calls.
 apply_one(Module, Function, Value) ->
     apply(Module, Function, [Value]).
+
+%% Observe the same caller mailbox after the actual selected external call.
+apply_observe(Fun, Args) ->
+    Outcome = try apply(Fun, Args) of
+        Value -> {return, Value}
+    catch Class:Reason -> {raise, Class, Reason}
+    end,
+    {Outcome, observed_messages([])}.
+
+observed_messages(Acc) ->
+    receive Message -> observed_messages([Message | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.

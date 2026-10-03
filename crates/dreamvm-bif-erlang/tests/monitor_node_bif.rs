@@ -24,87 +24,78 @@
 //! - `allow_passive_connect` option is parsed and accepted (it is only an
 //!   option-validation surface here).
 //!
-//! The unit tests below use a default `ProcessTable` (a non-distributed node:
-//! `is_alive()` is `false`), so the remote-node forms assert `notalive`.
+//! The real caller runs in a default non-distributed Harness VM. It observes
+//! its own mailbox after the selected call, so remote forms assert `notalive`
+//! and absence of a queued node-down message.
 
-use std::sync::Arc;
-
-use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::ProcessBifTable;
-use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_test_harness::Harness;
+use erly_etf::Term;
 use erly_symbols::Atom;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn make_table() -> ProcessTable {
-    ProcessTable::new(Arc::new(AtomTable::default()))
-}
-
-fn spawn_in(table: &mut ProcessTable) -> Pid {
-    let pid = table.spawn(SpawnOpts::default());
-    table.resident_pid(&pid).expect("spawned pid is resident")
-}
-
 fn atom_term(name: &str) -> Term {
-    let a = Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom");
-    Term::atom(a)
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
 }
-
 fn nil() -> Term {
-    Term::nil()
+    Term::Nil
 }
-
 fn cons(head: Term, tail: Term) -> Term {
-    Term::cons(head, tail)
-}
-
-fn list_of(elems: &[Term]) -> Term {
-    elems
-        .iter()
-        .rev()
-        .cloned()
-        .fold(nil(), |acc, e| cons(e, acc))
-}
-
-fn dispatch(
-    bif_table: &ProcessBifTable,
-    func: &str,
-    arity: u32,
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, dreamvm_error::Exception> {
-    let idx = bif_table
-        .lookup("erlang", func, arity)
-        .unwrap_or_else(|| panic!("BIF erlang:{func}/{arity} not found in ProcessBifTable"));
-    bif_table
-        .dispatch(
-            idx,
-            caller,
-            args,
-            &mut dreamvm_process::ResidentOps::bind(table, None),
-        )
-        .into_sync_result()
-}
-
-/// Assert an `Exception` is `error:notalive`.
-fn assert_notalive(err: dreamvm_error::Exception) {
-    assert_eq!(
-        err.class,
-        dreamvm_error::Class::Error,
-        "class must be error"
-    );
-    match err.value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "notalive",
-            "reason must be the `notalive` atom"
-        ),
-        other => panic!("expected error:notalive, got reason {other:?}"),
+    Term::List {
+        elements: vec![head],
+        tail: Box::new(tail),
     }
+}
+fn list_of(elements: &[Term]) -> Term {
+    Term::List {
+        elements: elements.to_vec(),
+        tail: Box::new(nil()),
+    }
+}
+
+fn dispatch(function: &str, arity: u32, args: &[Term]) -> Result<Term, (Term, Term)> {
+    assert_eq!(args.len(), arity as usize);
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("load real observe wrapper");
+    let value = harness
+        .call(
+            "fun_call_test",
+            "apply_observe",
+            &[
+                Term::Export(erly_etf::Export {
+                    module: Atom::known("erlang"),
+                    function: function.parse().expect("function atom"),
+                    arity: arity as u8,
+                }),
+                list_of(args),
+            ],
+        )
+        .expect_ok();
+    let value = dreamvm_etf::owned_to_etf(value).expect("project observed call");
+    let Term::Tuple(ref fields) = value else {
+        panic!("invalid observation result");
+    };
+    assert_eq!(fields.len(), 2);
+    assert!(
+        matches!(&fields[1], Term::Nil)
+            || matches!(&fields[1], Term::List { elements, .. } if elements.is_empty()),
+        "monitor_node must not queue a message: {:?}",
+        fields[1]
+    );
+    let Term::Tuple(outcome) = &fields[0] else {
+        panic!("invalid outcome");
+    };
+    match outcome.as_slice() {
+        [Term::Atom(tag), value] if tag.as_str() == "return" => Ok(value.clone()),
+        [Term::Atom(tag), class, reason] if tag.as_str() == "raise" => {
+            Err((class.clone(), reason.clone()))
+        }
+        _ => panic!("invalid observed outcome"),
+    }
+}
+fn assert_notalive(err: (Term, Term)) {
+    assert_eq!(err.0, atom_term("error"));
+    assert_eq!(err.1, atom_term("notalive"));
 }
 
 // ---------------------------------------------------------------------------
@@ -115,17 +106,11 @@ fn assert_notalive(err: dreamvm_error::Exception) {
 fn monitor_node_2_true_on_remote_node_non_distributed_is_notalive() {
     // Non-distributed node: monitoring a remote node raises `error:notalive`
     // (OTP `erts_dsig_prepare` NOT_ALIVE arm), NOT `true` + a nodedown.
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
 
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         2,
-        &caller,
         &[atom_term("ghost@nowhere"), atom_term("true")],
-        &mut pt,
     )
     .unwrap_err();
     assert_notalive(err);
@@ -134,42 +119,24 @@ fn monitor_node_2_true_on_remote_node_non_distributed_is_notalive() {
 #[test]
 fn monitor_node_2_remote_node_non_distributed_queues_no_message() {
     // The `notalive` raise queues nothing in the caller's mailbox.
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
 
     let _ = dispatch(
-        &bif_table,
         "monitor_node",
         2,
-        &caller,
         &[atom_term("ghost@nowhere"), atom_term("true")],
-        &mut pt,
     )
     .unwrap_err();
-
-    let messages = pt.get(&caller).expect("caller must exist").inbox.peek_all();
-    assert!(
-        messages.is_empty(),
-        "a notalive raise must not queue a nodedown"
-    );
 }
 
 #[test]
 fn monitor_node_2_false_on_remote_node_non_distributed_is_notalive() {
     // The `false` flag also raises notalive for a remote node (the NOT_ALIVE
     // gate runs before the flag is consulted).
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
 
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         2,
-        &caller,
         &[atom_term("ghost@nowhere"), atom_term("false")],
-        &mut pt,
     )
     .unwrap_err();
     assert_notalive(err);
@@ -179,63 +146,33 @@ fn monitor_node_2_false_on_remote_node_non_distributed_is_notalive() {
 fn monitor_node_2_local_node_no_nodedown() {
     // Monitoring the local node is a no-op (OTP dist.c:6561: dep ==
     // erts_this_dist_entry -> break without queuing anything).
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
 
-    let local = Term::atom(pt.local_node().clone());
-    let r = dispatch(
-        &bif_table,
-        "monitor_node",
-        2,
-        &caller,
-        &[local, atom_term("true")],
-        &mut pt,
-    )
-    .expect("must not raise");
+    let local = atom_term("nonode@nohost");
+    let r = dispatch("monitor_node", 2, &[local, atom_term("true")]).expect("must not raise");
 
     assert_eq!(r, atom_term("true"));
-    let messages = pt.get(&caller).expect("caller must exist").inbox.peek_all();
-    assert!(
-        messages.is_empty(),
-        "monitoring local node must not queue nodedown"
-    );
 }
 
 #[test]
 fn monitor_node_2_non_atom_node_is_badarg() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         2,
-        &caller,
-        &[Term::from(42i64), atom_term("true")],
-        &mut pt,
+        &[Term::SmallInteger(42), atom_term("true")],
     )
     .unwrap_err();
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert_eq!(err.0, atom_term("error"));
 }
 
 #[test]
 fn monitor_node_2_non_boolean_flag_is_badarg() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         2,
-        &caller,
         &[atom_term("node@host"), atom_term("yes")],
-        &mut pt,
     )
     .unwrap_err();
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert_eq!(err.0, atom_term("error"));
 }
 
 // ---------------------------------------------------------------------------
@@ -246,18 +183,12 @@ fn monitor_node_2_non_boolean_flag_is_badarg() {
 fn monitor_node_3_allow_passive_connect_on_remote_non_distributed_is_notalive() {
     // The `allow_passive_connect` option does not bypass the NOT_ALIVE gate: a
     // remote node on a non-distributed VM still raises `error:notalive`.
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
 
     let opts = list_of(&[atom_term("allow_passive_connect")]);
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         3,
-        &caller,
         &[atom_term("ghost@nowhere"), atom_term("true"), opts],
-        &mut pt,
     )
     .unwrap_err();
     assert_notalive(err);
@@ -266,41 +197,22 @@ fn monitor_node_3_allow_passive_connect_on_remote_non_distributed_is_notalive() 
 #[test]
 fn monitor_node_3_remote_non_distributed_queues_no_message() {
     // The notalive raise queues nothing in the caller's mailbox.
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
 
     let opts = list_of(&[atom_term("allow_passive_connect")]);
     let _ = dispatch(
-        &bif_table,
         "monitor_node",
         3,
-        &caller,
         &[atom_term("ghost@nowhere"), atom_term("true"), opts],
-        &mut pt,
     )
     .unwrap_err();
-
-    let messages = pt.get(&caller).expect("caller must exist").inbox.peek_all();
-    assert!(
-        messages.is_empty(),
-        "a notalive raise must not queue a nodedown"
-    );
 }
 
 #[test]
 fn monitor_node_3_remote_empty_options_non_distributed_is_notalive() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         3,
-        &caller,
         &[atom_term("node@host"), atom_term("false"), nil()],
-        &mut pt,
     )
     .unwrap_err();
     assert_notalive(err);
@@ -308,94 +220,60 @@ fn monitor_node_3_remote_empty_options_non_distributed_is_notalive() {
 
 #[test]
 fn monitor_node_3_unknown_option_is_badarg() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
     let opts = list_of(&[atom_term("unknown_opt")]);
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         3,
-        &caller,
         &[atom_term("node@host"), atom_term("true"), opts],
-        &mut pt,
     )
     .unwrap_err();
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert_eq!(err.0, atom_term("error"));
 }
 
 #[test]
 fn monitor_node_3_non_atom_option_is_badarg() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let opts = cons(Term::from(99i64), nil());
+    let opts = cons(Term::SmallInteger(99), nil());
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         3,
-        &caller,
         &[atom_term("node@host"), atom_term("true"), opts],
-        &mut pt,
     )
     .unwrap_err();
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert_eq!(err.0, atom_term("error"));
 }
 
 #[test]
 fn monitor_node_3_improper_list_options_is_badarg() {
     // Improper list: [allow_passive_connect | not_nil]
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
 
-    let opts = Term::cons(atom_term("allow_passive_connect"), Term::from(0i64));
+    let opts = cons(atom_term("allow_passive_connect"), Term::SmallInteger(0));
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         3,
-        &caller,
         &[atom_term("node@host"), atom_term("true"), opts],
-        &mut pt,
     )
     .unwrap_err();
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert_eq!(err.0, atom_term("error"));
 }
 
 #[test]
 fn monitor_node_3_non_atom_node_is_badarg() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         3,
-        &caller,
-        &[Term::from(1i64), atom_term("true"), nil()],
-        &mut pt,
+        &[Term::SmallInteger(1), atom_term("true"), nil()],
     )
     .unwrap_err();
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert_eq!(err.0, atom_term("error"));
 }
 
 #[test]
 fn monitor_node_3_non_boolean_flag_is_badarg() {
-    let bif_table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
     let err = dispatch(
-        &bif_table,
         "monitor_node",
         3,
-        &caller,
         &[atom_term("node@host"), atom_term("maybe"), nil()],
-        &mut pt,
     )
     .unwrap_err();
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert_eq!(err.0, atom_term("error"));
 }
