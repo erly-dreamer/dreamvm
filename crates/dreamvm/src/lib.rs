@@ -2585,8 +2585,8 @@ mod tests {
     // ETS dispatch through the VM
     //
     // Run ets_basic_test:run/0 via Vm::run_scheduled.  The fixture calls
-    // ets:new/2, ets:insert/2, ets:lookup/2, ets:delete/1 from interpreted
-    // bytecode. If EtsBifTable is wired correctly the result is Int(42).
+    // ordinary round trips and exact-object deletion from interpreted
+    // bytecode. Both DREAM and pinned OTP execute the same committed fixture.
     //
     // OTP citation: ets:new/2, ets:insert/2, ets:lookup/2 in
     //   erts/emulator/beam/erl_db.c (ets_new_2, ets_insert_2, ets_lookup_2).
@@ -2599,7 +2599,46 @@ mod tests {
         //   ets:insert(Tid, {key, 42})
         //   [{key, Value}] = ets:lookup(Tid, key)
         //   ets:delete(Tid)
-        //   Value   %% returns 42
+        //   Value   %% returns 42 after exact-object deletion assertions
+        let otp =
+            dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP installation");
+        otp.require_pinned_version().expect("workspace OTP pin");
+        otp.require_canonical_beam().expect("canonical C BEAM");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dreamvm-test-fixtures/fixtures");
+        #[cfg(unix)]
+        let mut oracle = {
+            let mut command = std::process::Command::new("timeout");
+            command
+                .arg("5s")
+                .arg(otp.executable("erl").expect("pinned erl"));
+            command
+        };
+        #[cfg(not(unix))]
+        let mut oracle = std::process::Command::new(otp.executable("erl").expect("pinned erl"));
+        let output = oracle
+            .args(["-noshell", "-boot", "no_dot_erlang", "-pz"])
+            .arg(fixtures)
+            .args([
+                "-eval",
+                "42 = ets_basic_test:run(), io:format(\"ETS-EXACT:42~n\"), halt().",
+            ])
+            .output()
+            .expect("run committed ETS fixture on pinned OTP");
+        assert!(
+            output.status.success(),
+            "OTP ETS fixture failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "ETS-EXACT:42"),
+            "OTP ETS fixture emitted no completion: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ets_basic_test"))
             .expect("ets_basic_test.beam must load and lower to IR");
