@@ -30,161 +30,45 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_ir::{
-    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
-    PortableModuleAtomImage, Register,
-};
 use dreamvm_process::{
     ExitReason, GcRequest, ProcessStatus, Signal, SpawnIntent, SpawnOpts, SystemTaskKind,
 };
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
+use dreamvm_term::{AtomIndex, OwnedTerm, Pid};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
-/// Build a `DreamModule` that enters a receive, accepts any message, and
-/// returns `ok`.
-///
-/// Bytecode layout:
-/// ```
-/// Label(1)  <- function entry
-///   LoopRec { fail: Label(2), dst: X(0) }   <- peek mailbox; jump to L2 if empty
-///   RemoveMessage                             <- consume the peeked message
-///   Move { src: Atom(ok), dst: X(0) }        <- return value
-///   Return
-/// Label(2)  <- no message: park
-///   Wait { start: Label(1) }                 <- resume at LoopRec
-/// ```
-///
-/// The process parks at `Wait` if the mailbox is empty on first entry, or
-/// after each unsuccessful pattern match.  Signal drain happens at `LoopRec`
-/// (before the mailbox scan).
+fn fixture_entry(
+    scheduler: &mut Scheduler,
+    function: &str,
+) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
+    let repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"))
+            .expect("parse signal fixture");
+    let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower signal fixture");
+    let owner = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate signal fixture");
+    (
+        owner,
+        scheduler.atom_table().intern(function).expect("entry atom"),
+    )
+}
 fn receive_any_module(
     scheduler: &mut Scheduler,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
-    let canonical =
-        ["recv_test", "run", "ok"].map(|name| name.parse::<Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [module_atom, function_atom, ok_atom] = &canonical;
-    let mod_name = atom_image.locus_of(module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let ok_locus = atom_image.locus_of(ok_atom).expect("ok locus");
-    let func_name = scheduler.atom_table().intern("run").expect("intern");
-
-    // Instruction offsets (0-indexed):
-    //   0: Label(1)
-    //   1: LoopRec { fail: Label(2), dst: X(0) }
-    //   2: RemoveMessage
-    //   3: Move { src: Atom(ok), dst: X(0) }
-    //   4: Return
-    //   5: Label(2)
-    //   6: Wait { start: Label(1) }
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::LoopRec {
-            fail: Label(2),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Move {
-            src: Operand::Literal(Box::new(ModuleValue::Atom(ok_locus))),
-            dst: Register::X(0),
-        },
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Wait { start: Label(1) },
-    ];
-
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-
-    let module = scheduler
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact receive owner");
-    (module, func_name)
+    fixture_entry(scheduler, "receive_any")
 }
-
-/// Build a `DreamModule` that loops forever WITHOUT ever entering a receive.
-///
-/// Bytecode layout:
-/// ```
-/// Label(1)  <- function entry
-///   Jump Label(1)   <- tight loop; never reaches a LoopRec
-/// ```
-///
-/// This is the A.15 scenario: a process that never reaches `LoopRec` would,
-/// before A.15, ignore a queued abnormal Exit signal indefinitely. With the
-/// reduction-boundary signal check, the signal is handled at the slot boundary
-/// and a non-trap process dies.
 fn spin_forever_module(
     scheduler: &mut Scheduler,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
-    let module_atom: Atom = "spin_test".parse().expect("module atom");
-    let function_atom: Atom = "run".parse().expect("function atom");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let func_name = scheduler.atom_table().intern("run").expect("intern");
-
-    // `Label(1); CallOnly Label(1)` -- the self tail call `run() -> run().`
-    // compiles to. Reductions are charged per call, so the tail call is what
-    // makes the slot end on the reduction boundary this test is about; a bare
-    // `Jump` charges nothing and would fall through to the interpreter's
-    // `SLOT_STEP_CAP` safety valve instead.
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::CallOnly {
-            arity: 0,
-            label: Label(1),
-        },
-    ];
-
-    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-    for (i, instr) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instr {
-            label_offsets.insert(Label(*n), i);
-        }
-    }
-
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-
-    let module = scheduler
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact spin owner");
-    (module, func_name)
+    fixture_entry(scheduler, "spin")
 }
 
-/// Make a fresh `ErlPid` from the nonode@nohost atom for use as a signal sender.
 fn dummy_sender_pid(n: u32) -> dreamvm_term::Pid {
     let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
     let erl_pid = erly_symbols::Pid::new(node, n, 0, 0);
@@ -198,80 +82,10 @@ fn make_scheduler() -> Scheduler {
     Scheduler::new(atom_table, bif_table)
 }
 
-/// Build `system_task_wake:run/3`:
-///
-/// ```erlang
-/// run(Target, Priority, Request) ->
-///     ok = erts_internal:request_system_task(Target, Priority, Request),
-///     receive Reply -> Reply end.
-/// ```
-///
-/// The BIF appends the target to the current slot's `signal_wakeups` vector.
-/// The receive keeps the requester live so the tagged reply remains observable
-/// and isolates the in-slot target wake from the table-level target wake path.
 fn request_system_task_module(
     scheduler: &mut Scheduler,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
-    let canonical = [
-        "system_task_wake",
-        "run",
-        "erts_internal",
-        "request_system_task",
-    ]
-    .map(|name| name.parse::<Atom>().expect("canonical atom"));
-    let atom_image = PortableModuleAtomImage::new(canonical.to_vec()).expect("portable atom image");
-    let [module_atom, function_atom, erts_atom, request_atom] = &canonical;
-    let module = atom_image.locus_of(module_atom).expect("module locus");
-    let function_locus = atom_image.locus_of(function_atom).expect("function locus");
-    let erts_internal = atom_image.locus_of(erts_atom).expect("erts locus");
-    let request_system_task = atom_image.locus_of(request_atom).expect("request locus");
-    let function = scheduler
-        .atom_table()
-        .intern("run")
-        .expect("intern function");
-
-    let instructions = vec![
-        Instruction::Label { n: 1 },
-        Instruction::CallExt {
-            arity: 3,
-            dest: ExtFunc {
-                module: erts_internal,
-                function: request_system_task,
-                arity: 3,
-                bif_slot: None,
-            },
-        },
-        Instruction::Label { n: 2 },
-        Instruction::LoopRec {
-            fail: Label(3),
-            dst: Register::X(0),
-        },
-        Instruction::RemoveMessage,
-        Instruction::Return,
-        Instruction::Label { n: 3 },
-        Instruction::Wait { start: Label(2) },
-    ];
-    let mut label_offsets = LabelOffsets::new();
-    for (offset, instruction) in instructions.iter().enumerate() {
-        if let Instruction::Label { n } = instruction {
-            label_offsets.insert(Label(*n), offset);
-        }
-    }
-    let module = DreamModule::with_defaults(
-        atom_image,
-        module,
-        vec![FunctionIr {
-            name: function_locus,
-            arity: 3,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    let module = scheduler
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate exact system task owner");
-    (module, function)
+    fixture_entry(scheduler, "request_system_task")
 }
 
 // ---------------------------------------------------------------------------
