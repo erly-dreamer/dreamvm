@@ -67,7 +67,7 @@ fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
 
 fn tuple(t: &EtfTerm) -> Vec<EtfTerm> {
     match t {
-        EtfTerm::Tuple(e) => e.elements.clone(),
+        EtfTerm::Tuple(e) => e.clone(),
         other => panic!("expected tuple, got {other:?}"),
     }
 }
@@ -425,7 +425,7 @@ fn yielding_crc32_preserves_late_badarg() {
     let vm = build_vm();
     let invalid = EtfTerm::List {
         elements: vec![EtfTerm::Binary(vec![b'x'; 40_000])],
-        tail: Box::new(EtfTerm::Atom(erly_symbols::Atom::known("bad").into())),
+        tail: Box::new(EtfTerm::Atom(erly_symbols::Atom::known("bad"))),
     };
     let result = run_terms(&vm, "bif_reduction_cost", "crc32_catch", &[invalid])
         .expect("late CRC32 badarg re-enters catch");
@@ -672,15 +672,11 @@ fn yielding_seq_interleaves_and_preserves_result() {
 #[test]
 fn yielding_keyfind_interleaves_and_completes() {
     let vm = build_vm();
-    let missing = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"missing_keyfind").expect("valid atom")).into(),
-    );
-    let present = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"present_keyfind").expect("valid atom")).into(),
-    );
-    let row = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![present, EtfTerm::Integer(1)],
-    });
+    let missing =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"missing_keyfind").expect("valid atom"));
+    let present =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"present_keyfind").expect("valid atom"));
+    let row = EtfTerm::Tuple(vec![present, EtfTerm::Integer(1)]);
     let list = repeated_list(100_000, row.clone(), EtfTerm::Nil);
     let result = run_terms(
         &vm,
@@ -700,15 +696,10 @@ fn yielding_keyfind_interleaves_and_completes() {
 #[test]
 fn yielding_keyfind_preserves_tail_return_and_late_badarg() {
     let vm = build_vm();
-    let target = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"keyfind_target").expect("valid atom")).into(),
-    );
-    let ordinary = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
-    });
-    let target_row = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![target.clone(), EtfTerm::Integer(3)],
-    });
+    let target =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"keyfind_target").expect("valid atom"));
+    let ordinary = EtfTerm::Tuple(vec![EtfTerm::Integer(1), EtfTerm::Integer(2)]);
+    let target_row = EtfTerm::Tuple(vec![target.clone(), EtfTerm::Integer(3)]);
     let proper = repeated_list(
         100_000,
         ordinary.clone(),
@@ -747,15 +738,11 @@ fn yielding_keyfind_preserves_tail_return_and_late_badarg() {
 #[test]
 fn yielding_keymember_interleaves_and_completes() {
     let vm = build_vm();
-    let missing = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"missing_keymember").expect("valid atom")).into(),
-    );
-    let present = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"present_keymember").expect("valid atom")).into(),
-    );
-    let row = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![present, EtfTerm::Integer(1)],
-    });
+    let missing =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"missing_keymember").expect("valid atom"));
+    let present =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"present_keymember").expect("valid atom"));
+    let row = EtfTerm::Tuple(vec![present, EtfTerm::Integer(1)]);
     let list = repeated_list(100_000, row.clone(), EtfTerm::Nil);
     let result = run_terms(
         &vm,
@@ -775,15 +762,10 @@ fn yielding_keymember_interleaves_and_completes() {
 #[test]
 fn yielding_keymember_preserves_first_match_and_late_badarg() {
     let vm = build_vm();
-    let target = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"keymember_target").expect("valid atom")).into(),
-    );
-    let ordinary = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
-    });
-    let target_row = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![target.clone(), EtfTerm::Integer(3)],
-    });
+    let target =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"keymember_target").expect("valid atom"));
+    let ordinary = EtfTerm::Tuple(vec![EtfTerm::Integer(1), EtfTerm::Integer(2)]);
+    let target_row = EtfTerm::Tuple(vec![target.clone(), EtfTerm::Integer(3)]);
     let proper = repeated_list(
         100_000,
         ordinary.clone(),
@@ -821,15 +803,11 @@ fn yielding_keymember_preserves_first_match_and_late_badarg() {
 #[test]
 fn yielding_keysearch_interleaves_and_completes() {
     let vm = build_vm();
-    let missing = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"missing_keysearch").expect("valid atom")).into(),
-    );
-    let present = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"present_keysearch").expect("valid atom")).into(),
-    );
-    let row = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![present, EtfTerm::Integer(1)],
-    });
+    let missing =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"missing_keysearch").expect("valid atom"));
+    let present =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"present_keysearch").expect("valid atom"));
+    let row = EtfTerm::Tuple(vec![present, EtfTerm::Integer(1)]);
     let list = repeated_list(100_000, row.clone(), EtfTerm::Nil);
     let result = run_terms(
         &vm,
@@ -849,15 +827,10 @@ fn yielding_keysearch_interleaves_and_completes() {
 #[test]
 fn yielding_keysearch_preserves_wrapped_first_match_and_late_badarg() {
     let vm = build_vm();
-    let target = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"keysearch_target").expect("valid atom")).into(),
-    );
-    let ordinary = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
-    });
-    let target_row = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![target.clone(), EtfTerm::Integer(3)],
-    });
+    let target =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"keysearch_target").expect("valid atom"));
+    let ordinary = EtfTerm::Tuple(vec![EtfTerm::Integer(1), EtfTerm::Integer(2)]);
+    let target_row = EtfTerm::Tuple(vec![target.clone(), EtfTerm::Integer(3)]);
     let proper = repeated_list(
         100_000,
         ordinary.clone(),
@@ -921,9 +894,8 @@ fn yielding_lists_member_interleaves_and_completes() {
 #[test]
 fn yielding_lists_member_preserves_tail_return_and_late_badarg() {
     let vm = build_vm();
-    let target = EtfTerm::Atom(
-        (erly_symbols::Atom::from_utf8(b"member_target").expect("valid atom")).into(),
-    );
+    let target =
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"member_target").expect("valid atom"));
     let ordinary = EtfTerm::Integer(1);
     let proper = repeated_list(
         200_000,
@@ -1006,9 +978,7 @@ fn yielding_jiffy_encode_preserves_top_level_tail_return() {
 #[test]
 fn late_yielding_jiffy_exception_reenters_try_catch() {
     let vm = build_vm();
-    let invalid = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
-    });
+    let invalid = EtfTerm::Tuple(vec![EtfTerm::Integer(1), EtfTerm::Integer(2)]);
     let document = repeated_binary_list(
         50_000,
         EtfTerm::List {
@@ -1027,9 +997,7 @@ fn late_yielding_jiffy_exception_reenters_try_catch() {
 #[test]
 fn spawned_yielding_jiffy_bif_runs_to_its_late_exception() {
     let vm = build_vm();
-    let invalid = EtfTerm::Tuple(erly_etf::Tuple {
-        elements: vec![EtfTerm::Integer(1), EtfTerm::Integer(2)],
-    });
+    let invalid = EtfTerm::Tuple(vec![EtfTerm::Integer(1), EtfTerm::Integer(2)]);
     let document = repeated_binary_list(
         50_000,
         EtfTerm::List {
