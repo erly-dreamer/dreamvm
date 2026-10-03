@@ -25788,7 +25788,7 @@ impl RegionSetOwner {
         }
     }
 
-    /// Try the existing nonmoving tuple or term-tail writer over qualified
+    /// Try the existing nonmoving tuple, cons, or term-tail writer over qualified
     /// transaction-local inputs. A miss or refusal returns the prepared plan.
     /// Complete moving roots are required only by the fallback installer.
     ///
@@ -25824,6 +25824,21 @@ impl RegionSetOwner {
                 self.try_install_prepared_single_tuple(local_roots, &plan, base)?
             {
                 return Ok(Some(commit));
+            }
+            if !plan.nodes.is_empty()
+                && plan.nodes.len() <= 64
+                && plan.cold_descriptors == 0
+                && plan.young_binary_words == 0
+                && plan
+                    .nodes
+                    .iter()
+                    .all(|node| matches!(node, TermBuildNode::Cons { .. }))
+            {
+                if let Some(commit) =
+                    self.try_install_prepared_cons_build(lease, local_roots, &plan, base)?
+                {
+                    return Ok(Some(commit));
+                }
             }
             self.try_install_prepared_term_tail(lease, local_roots, &mut plan, base)
         })();
@@ -77366,16 +77381,18 @@ mod tests {
         assert!(owner.shallow_validate_root_word(&identity, young).is_err());
         let preserved_old = rewritten[1];
         let first = grown.exported_root;
-        // Ordinary provider builds reach the same nonmoving writer while
-        // retaining a complete root that is not selected by the cons plan.
-        let appended = owner
-            .install_prepared_term_build(
-                &domain.lease,
-                Box::new([rewritten[0], first, preserved_old]),
-                base,
-                appended_plan,
-            )
-            .unwrap();
+        // The local-tail entry reaches the cons writer without admitting the
+        // unselected old root into a complete moving inventory.
+        let appended = match owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[rewritten[0], first],
+            appended_plan,
+            base,
+        ) {
+            Ok(Ok(commit)) => commit,
+            Ok(Err(_)) => panic!("the fitting bounded cons plan must use the local tail writer"),
+            Err((_, rejection)) => panic!("bounded cons tail refused: {rejection:?}"),
+        };
         assert!(appended.rewritten_existing_roots.is_none());
         let after = owner.root_scan_identity(&domain.lease).unwrap();
         assert!(identity.same_publication(&after));
