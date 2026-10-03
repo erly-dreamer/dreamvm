@@ -3543,7 +3543,7 @@ mod selected_tests {
         use dreamvm_bif_traits::{
             BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall,
         };
-        use dreamvm_error::{BifCostMetadata, BifVisibility};
+        use dreamvm_bif_traits::{BifCostMetadata, BifVisibility};
         use dreamvm_term::BifResolver;
 
         fn unexpected_fixture_bif<'call>(

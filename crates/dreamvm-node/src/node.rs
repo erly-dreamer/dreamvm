@@ -210,6 +210,11 @@ impl ReconnectBackoff {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static NODEDOWN_COHORT_RESERVATION_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Stale link/monitor cleanup payload for a peer-restart reconnect.
 ///
 /// Collected by [`DreamNode::fold_peer`] when replacing a physical connection.
@@ -224,11 +229,6 @@ impl ReconnectBackoff {
 /// (EXIT with `am_noconnection`) and origin-monitor set (local `{'DOWN', ...,
 /// noconnection}`). We synthesise the same events here for the stale OLD
 /// incarnation when the peer restarts without a clean disconnect.
-#[cfg(test)]
-thread_local! {
-    static NODEDOWN_COHORT_RESERVATION_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 struct PendingRestartFanout {
     node: NodeName,
     /// Fully qualified cleanup retained before the old controller is withdrawn.
@@ -4711,9 +4711,6 @@ mod tests {
     use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle, PgSchedulerWiring};
     #[cfg(feature = "test-observability")]
     use dreamvm_process::OwnedSeqTraceToken;
-    use dreamvm_process::{
-        ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
-    };
     use dreamvm_term::{
         ExternalNodeLease, NodeIdentityReservation, VmIdentityDomain, VmIdentityLifecycleError,
     };
@@ -4726,13 +4723,10 @@ mod tests {
     use erly_symbols::Ref as ErlRef;
     use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
-    #[cfg(feature = "test-observability")]
     use dreamvm_distribution::DistError;
-    use dreamvm_distribution::NodeDownCause;
-    use dreamvm_test_epmd::EpmdGuard;
 
     use super::{
-        DreamNode, PeerDirection, PendingRestartFanout, RECONNECT_BACKOFF_BASE,
+        DreamNode, PeerDirection, RECONNECT_BACKOFF_BASE,
         RECONNECT_BACKOFF_CAP, ReconnectBackoff,
     };
     use crate::error::NodeCoordError;

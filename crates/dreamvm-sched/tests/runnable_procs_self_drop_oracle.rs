@@ -101,7 +101,7 @@ fn runnable_proc_pid(message: &OwnedTerm) -> Option<Pid> {
     message
         .clone()
         .visit_consuming(&mut visitor)
-        .expect("profile identity");
+        .unwrap_or_else(|_| panic!("profile identity projection failed"));
     visitor.0.into_iter().next()
 }
 

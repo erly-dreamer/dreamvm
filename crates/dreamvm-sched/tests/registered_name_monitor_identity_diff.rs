@@ -16,7 +16,8 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OwnedTerm, Pid};
+use erly_etf::Term as EtfTerm;
 
 const FIXTURE: &str = "registered_name_monitor_identity";
 const EXPECTED: &str = "{ok,name_shape,reassigned_exit,one_down,replacement_alive,demonitor_flush}";
@@ -24,27 +25,68 @@ const EXPECTED: &str = "{ok,name_shape,reassigned_exit,one_down,replacement_aliv
 fn lower_fixture() -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse registered-name monitor fixture");
-    lower(&repr, &BifTable::new()).expect("lower registered-name monitor fixture")
+    lower(&repr, &fixture_bifs()).expect("lower registered-name monitor fixture")
 }
 
-fn tuple_atoms(term: &Term) -> Vec<String> {
-    let ReprView::Tuple(elements) = term.view() else {
+fn fixture_bifs() -> BifTable {
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    table
+}
+
+fn tuple_atoms(term: &EtfTerm) -> Vec<String> {
+    let EtfTerm::Tuple(tuple) = term else {
         panic!("fixture result must be a tuple, got {term:?}");
     };
-    elements
+    tuple
+        .elements
         .iter()
-        .map(|element| match element.view() {
-            ReprView::Atom(atom) => atom.atom().as_str().to_owned(),
+        .map(|element| match element {
+            EtfTerm::Atom(atom) => atom.as_str().to_owned(),
             other => panic!("fixture result element must be an atom, got {other:?}"),
         })
         .collect()
 }
 
-fn run_dream_two_home() -> Term {
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+fn owned_pid(sched: &mut Scheduler, identity: Pid) -> OwnedTerm {
+    let coroutine = dreamvm_fiber::TestCoroutine::new(move |_yielder, ()| {
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+            let value = builder.pid(identity)?;
+            builder.select_result(value)
+        }))
+    });
+    let pid = dreamvm_sched::fiber::spawn_fiber(
+        sched,
+        dreamvm_fiber::FiberFuture::new(coroutine, "route-pid-input".to_owned()),
+    );
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Exited(exited, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if exited == pid =>
+            {
+                return value;
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("PID producer raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("PID producer exceeded 2000 slots")
+}
+fn run_dream_two_home() -> EtfTerm {
+    let primary = Scheduler::new(AtomTable::default(), fixture_bifs());
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
     let module = Arc::new(lower_fixture());
+    for scheduler in &mut schedulers {
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang")).unwrap();
+        let erlang = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        scheduler
+            .activate_portable_module(Arc::new(erlang))
+            .unwrap();
+    }
     let mut owners = Vec::new();
     for scheduler in &mut schedulers {
         owners.push(
@@ -74,11 +116,12 @@ fn run_dream_two_home() -> Term {
         .atom_table()
         .intern("run")
         .expect("intern run/1");
+    let target_argument = owned_pid(&mut schedulers[0], target);
     let watcher = schedulers[0].spawn_activated_module(
         Arc::clone(&owners[0]),
         EntryPoint {
             function: run_fn,
-            args: vec![Term::pid(target)],
+            args: vec![target_argument],
         },
         SpawnOpts::default(),
     );
@@ -86,7 +129,9 @@ fn run_dream_two_home() -> Term {
     for _ in 0..50_000 {
         for scheduler in &mut schedulers {
             match scheduler.run_one() {
-                RunResult::Exited(pid, _, value) if pid == watcher => return value,
+                RunResult::Exited(pid, _, value) if pid == watcher => {
+                    return dreamvm_etf::owned_to_etf(value).expect("project exact fixture result");
+                }
                 RunResult::Exception(pid, error) if pid == watcher => {
                     panic!("registered-name monitor fixture raised: {error:?}")
                 }
