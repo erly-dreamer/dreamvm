@@ -12,7 +12,7 @@
 //! (`erts/emulator/beam/bif.tab` 508-509). They shadow the loaded
 //! `unicode.beam` only on the CallExt dispatch path. Calling `unicode:...`
 //! *directly* as a `run_scheduled` entry would enter the loaded `unicode.beam`
-//! body, whose `/2` clauses are `erlang:nif_error(undef)` stubs -- bypassing the
+//! body, whose `/2` clauses are `erlang:nif_error(undef)` stubs, bypassing the
 //! native shadowing this oracle exists to test. So every case is driven through
 //! `unicode_conv_wrapper:*`, a thin committed fixture that calls `unicode:...`
 //! via CallExt.
@@ -22,7 +22,7 @@
 //! The C BIF `unicode_characters_to_binary_2` handles only `latin1` / `unicode`
 //! / `utf8`; for every other encoding it `BIF_TRAP2`s to the pure-Erlang
 //! `unicode:characters_to_binary_int/2` (`erl_unicode.c:953`). DREAM reproduces
-//! that gate in the interpreter dispatch (`unicode_bif_defers_to_bytecode`): a
+//! that gate in the interpreter dispatch: a
 //! UTF-16 / UTF-32 encoding skips the native BIF and falls through to the loaded
 //! `unicode.beam`, whose `characters_to_binary_int` walks the UTF-16 / UTF-32
 //! grammar. This oracle pins both halves: the native utf8/latin1 fast path AND
@@ -34,11 +34,10 @@
 //! NOT an exception) for an ill-formed sequence mid-stream, and
 //! `{incomplete, EncodedSoFar, Rest}` for a valid-but-truncated trailing
 //! multibyte sequence. The split point (how much got encoded, what the Rest is)
-//! must match OTP exactly -- a wrong split is a silent BEAM-compat divergence.
+//! must match OTP exactly; a wrong split is a silent BEAM-compat divergence.
 //! The UTF-16 / UTF-32 cases below pin those split points.
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 
 #[path = "support/selected_value.rs"]
@@ -65,28 +64,31 @@ fn build_vm() -> Vm {
 }
 
 // ---------------------------------------------------------------------------
-// Term builders + OTP-shaped structural comparison
+// ETF inputs + OTP-shaped structural comparison
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+fn atom(s: &str) -> EtfTerm {
+    EtfTerm::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
 }
 
-fn bin(bytes: &[u8]) -> Term {
-    Term::binary(bytes.to_vec())
+fn bin(bytes: &[u8]) -> EtfTerm {
+    EtfTerm::Binary(bytes.to_vec().into())
 }
 
 /// `{utf16 | utf32, big | little}` encoding tuple.
-fn enc(tag: &str, end: &str) -> Term {
-    Term::tuple(vec![atom(tag), atom(end)])
+fn enc(tag: &str, end: &str) -> EtfTerm {
+    EtfTerm::Tuple(vec![atom(tag), atom(end)])
 }
 
-/// Build a proper DREAM list from codepoints.
-fn cps(slice: &[i64]) -> Term {
-    slice
-        .iter()
-        .rev()
-        .fold(Term::nil(), |t, &c| Term::cons(Term::int(c), t))
+/// Build a proper ETF list from codepoints.
+fn cps(slice: &[i64]) -> EtfTerm {
+    EtfTerm::List {
+        elements: slice
+            .iter()
+            .map(|&value| EtfTerm::Integer(i32::try_from(value).unwrap()))
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
 /// An OTP-shaped expected term: enough to mirror every conversion result
@@ -129,13 +131,8 @@ fn to_e(t: &EtfTerm) -> E {
 
 /// Run `unicode_conv_wrapper:Fun(Args)` through the scheduler and assert the
 /// result matches the OTP golden `expected`.
-fn assert_conv(vm: &Vm, label: &str, fun: &str, args: &[Term], expected: E) {
-    let args = args
-        .iter()
-        .map(dreamvm_etf::dream_to_etf)
-        .collect::<Result<Vec<_>, _>>()
-        .expect("fixture input projects to ETF");
-    let got = selected_value::run_etf(vm, "unicode_conv_wrapper", fun, &args)
+fn assert_conv(vm: &Vm, label: &str, fun: &str, args: &[EtfTerm], expected: E) {
+    let got = selected_value::run_etf(vm, "unicode_conv_wrapper", fun, args)
         .unwrap_or_else(|e| panic!("[{label}] {fun} raised (OTP returns a value here): {e:?}"));
     assert_eq!(
         to_e(&selected_value::into_etf(got)),
@@ -162,7 +159,7 @@ fn incomplete(encoded: E, rest: E) -> E {
 }
 
 // ===========================================================================
-// utf8 / latin1 fast path (native BIF) -- regression guard
+// utf8 / latin1 fast path (native BIF): regression guard
 // ===========================================================================
 
 /// Valid UTF-8 round-trips unchanged. OTP: `<<"abc">>`.
@@ -253,7 +250,7 @@ fn latin1_out_over_limit_split() {
 }
 
 // ===========================================================================
-// UTF-16 -- the fall-through path (was badarg before the fix)
+// UTF-16: the fall-through path (was badarg before the fix)
 // ===========================================================================
 
 /// utf8 -> {utf16,big}. OTP: `unicode:characters_to_binary("abc", utf8, utf16)`
@@ -503,14 +500,58 @@ fn utf32_truncated_tail_incomplete() {
 #[test]
 fn bad_encoding_atom_raises_badarg() {
     let vm = build_vm();
-    let args = [bin(&[1]), atom("utf7"), atom("utf8")]
-        .iter()
-        .map(dreamvm_etf::dream_to_etf)
-        .collect::<Result<Vec<_>, _>>()
-        .expect("fixture input projects to ETF");
+    let args = [bin(&[1]), atom("utf7"), atom("utf8")];
     let r = selected_value::run_etf(&vm, "unicode_conv_wrapper", "ctb3", &args);
     assert!(
         r.is_err(),
         "a junk in-encoding must raise badarg, got {r:?}"
     );
+}
+
+/// Pinned OTP 29.0.5 raises badarg at the public /2 conversion frame.
+/// The C gates in erl_unicode.c defer non-native encodings to unicode.erl.
+#[test]
+fn bad_encoding_two_argument_calls_keep_public_error_frame() {
+    let vm = build_vm();
+    let args = [bin(b"a"), atom("bogus")];
+    for (wrapper, public) in [
+        ("ctb2", "characters_to_binary"),
+        ("ctl2", "characters_to_list"),
+    ] {
+        let failure = selected_value::run_etf(&vm, "unicode_conv_wrapper", wrapper, &args)
+            .expect_err("an invalid encoding raises badarg");
+        let dreamvm::VmError::CallError(failure) = failure else {
+            panic!("{wrapper} returned a non-interpreter error: {failure:?}");
+        };
+        let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = *failure else {
+            panic!("{wrapper} returned a non-exception interpreter failure: {failure:?}");
+        };
+        let (class, _, reason, stacktrace) = exception.into_parts();
+        assert_eq!(class, dreamvm::Class::Error);
+        assert_eq!(selected_value::into_etf(reason), atom("badarg"));
+        let stacktrace = selected_value::into_etf(stacktrace);
+        let EtfTerm::List { elements, .. } = &stacktrace else {
+            panic!("{wrapper} must retain its public stack frame: {stacktrace:?}");
+        };
+        let expected = EtfTerm::Tuple(vec![
+            atom("unicode"),
+            atom(public),
+            EtfTerm::List {
+                elements: args.to_vec(),
+                tail: Box::new(EtfTerm::Nil),
+            },
+            EtfTerm::List {
+                elements: vec![EtfTerm::Tuple(vec![
+                    atom("error_info"),
+                    EtfTerm::Map(vec![(atom("module"), atom("erl_stdlib_errors"))]),
+                ])],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ]);
+        assert_eq!(
+            elements.first(),
+            Some(&expected),
+            "{wrapper} public error frame differs from OTP"
+        );
+    }
 }
