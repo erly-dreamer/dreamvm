@@ -2948,6 +2948,7 @@ impl Scheduler {
                 .ok_or_else(|| DirectSpawnError::ForeignModule {
                     module: portable.module_name().clone(),
                 })?;
+        let initial_module = module_name.clone();
         let entry_ip = portable
             .resolve_function(function.atom(), arity)
             .ok_or_else(|| DirectSpawnError::UndefinedFunction {
@@ -3053,6 +3054,7 @@ impl Scheduler {
             }
         }
         debug_assert!(arguments.as_ref().is_none_or(Vec::is_empty));
+        process.prepare_beam_entry_initial_call(initial_module, function, arity);
         interp.ip = entry_ip;
         let task = Task::new(pid.clone(), interp, module);
         Ok(ReservedBeamProcess {

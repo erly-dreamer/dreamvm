@@ -11331,6 +11331,20 @@ impl ReservedProcess {
         &stored_process(&self.process).pid
     }
 
+    /// Record the authored BEAM entry while its process is still private.
+    ///
+    /// The scheduler supplies identities from the exact activated module and
+    /// its validated entry. Publication exposes this metadata with the task.
+    #[doc(hidden)]
+    pub fn prepare_beam_entry_initial_call(
+        &mut self,
+        module: AtomIndex,
+        function: AtomIndex,
+        arity: u32,
+    ) {
+        stored_process_mut(&mut self.process).initial_call = Some((module, function, arity));
+    }
+
     /// Run one prepublication operation under this process's exact term scope.
     ///
     /// The higher-ranked callback prevents the scope or any owner borrow from
